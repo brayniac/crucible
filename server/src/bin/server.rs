@@ -134,10 +134,10 @@ fn run_with_admin<C: cache_core::Cache + 'static>(
     result
 }
 
-fn create_segment(
+fn build_segcache_builder(
     config: &Config,
     policy: EvictionPolicy,
-) -> Result<impl cache_core::Cache, Box<dyn std::error::Error>> {
+) -> Result<segcache::SegCacheBuilder, Box<dyn std::error::Error>> {
     use segcache::{
         DiskTierConfig, EvictionPolicy as SegEvictionPolicy, HugepageSize, IoUringDiskTierConfig,
         MergeConfig, SegCache,
@@ -169,6 +169,15 @@ fn create_segment(
 
     if let Some(node) = config.numa_node() {
         builder = builder.numa_node(node);
+    }
+    if let Some(node) = config.cache.hashtable_numa_node {
+        builder = builder.hashtable_numa_node(node);
+    }
+    if let Some(node) = config.cache.layer0_numa_node {
+        builder = builder.layer0_numa_node(node);
+    }
+    if let Some(node) = config.cache.layer1_numa_node {
+        builder = builder.layer1_numa_node(node);
     }
 
     if let Some(ref disk_config) = config.cache.disk
@@ -221,15 +230,21 @@ fn create_segment(
         }
     }
 
-    let cache = builder.build()?;
-
-    Ok(cache)
+    Ok(builder)
 }
 
-fn create_slab(
+fn create_segment(
     config: &Config,
     policy: EvictionPolicy,
 ) -> Result<impl cache_core::Cache, Box<dyn std::error::Error>> {
+    let cache = build_segcache_builder(config, policy)?.build()?;
+    Ok(cache)
+}
+
+fn build_slabcache_builder(
+    config: &Config,
+    policy: EvictionPolicy,
+) -> Result<slab_cache::SlabCacheBuilder, Box<dyn std::error::Error>> {
     use slab_cache::{DiskTierConfig, EvictionStrategy, HugepageSize, SlabCache};
 
     let hugepage_size: HugepageSize = config.cache.hugepage.into();
@@ -252,6 +267,9 @@ fn create_slab(
     if let Some(node) = config.numa_node() {
         builder = builder.numa_node(node);
     }
+    if let Some(node) = config.cache.hashtable_numa_node {
+        builder = builder.hashtable_numa_node(node);
+    }
 
     if let Some(ref disk_config) = config.cache.disk
         && disk_config.enabled
@@ -264,8 +282,14 @@ fn create_slab(
         builder = builder.disk_tier(disk_tier);
     }
 
-    let cache = builder.build()?;
+    Ok(builder)
+}
 
+fn create_slab(
+    config: &Config,
+    policy: EvictionPolicy,
+) -> Result<impl cache_core::Cache, Box<dyn std::error::Error>> {
+    let cache = build_slabcache_builder(config, policy)?.build()?;
     Ok(cache)
 }
 
@@ -305,4 +329,48 @@ fn create_heap(
     let cache = builder.build()?;
 
     Ok(cache)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_config(cache_toml: &str) -> Config {
+        let toml = format!(
+            "[cache]\n{cache_toml}\n[[listener]]\nprotocol = \"resp\"\naddress = \"127.0.0.1:6379\"\n"
+        );
+        let config: Config = toml::from_str(&toml).expect("valid config");
+        config.validate().expect("config validates");
+        config
+    }
+
+    #[test]
+    fn segment_builder_wires_single_and_split_numa_nodes() {
+        let single = parse_config("numa_node = 1\n");
+        let builder = build_segcache_builder(&single, EvictionPolicy::S3Fifo).unwrap();
+        assert_eq!(builder.configured_hashtable_numa_node(), Some(1));
+        assert_eq!(builder.configured_layer0_numa_node(), Some(1));
+        assert_eq!(builder.configured_layer1_numa_node(), Some(1));
+
+        let split = parse_config(
+            "numa_node = 1\nhashtable_numa_node = 0\nlayer0_numa_node = 0\nlayer1_numa_node = 2\n",
+        );
+        let builder = build_segcache_builder(&split, EvictionPolicy::S3Fifo).unwrap();
+        assert_eq!(builder.configured_hashtable_numa_node(), Some(0));
+        assert_eq!(builder.configured_layer0_numa_node(), Some(0));
+        assert_eq!(builder.configured_layer1_numa_node(), Some(2));
+    }
+
+    #[test]
+    fn slab_builder_wires_numa_node_and_hashtable_override() {
+        let single = parse_config("backend = \"slab\"\nnuma_node = 1\n");
+        let builder = build_slabcache_builder(&single, EvictionPolicy::Lra).unwrap();
+        assert_eq!(builder.configured_numa_node(), Some(1));
+        assert_eq!(builder.configured_hashtable_numa_node(), Some(1));
+
+        let split = parse_config("backend = \"slab\"\nnuma_node = 1\nhashtable_numa_node = 0\n");
+        let builder = build_slabcache_builder(&split, EvictionPolicy::Lra).unwrap();
+        assert_eq!(builder.configured_numa_node(), Some(1));
+        assert_eq!(builder.configured_hashtable_numa_node(), Some(0));
+    }
 }

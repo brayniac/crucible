@@ -121,6 +121,23 @@ pub struct CacheConfig {
     #[serde(default)]
     pub numa_node: Option<u32>,
 
+    /// Optional NUMA node override for the hashtable (Linux only).
+    /// Defaults to the effective `numa_node` when unset.
+    #[serde(default)]
+    pub hashtable_numa_node: Option<u32>,
+
+    /// Optional NUMA node override for Layer 0 (single-layer segment pool or
+    /// S3-FIFO admission queue; Linux only). Defaults to the effective
+    /// `numa_node` when unset. Segment backend only.
+    #[serde(default)]
+    pub layer0_numa_node: Option<u32>,
+
+    /// Optional NUMA node override for Layer 1 (S3-FIFO main cache; Linux
+    /// only). Defaults to the effective `numa_node` when unset. Segment
+    /// backend with `policy = "s3fifo"` only.
+    #[serde(default)]
+    pub layer1_numa_node: Option<u32>,
+
     /// Disk tier configuration.
     /// When enabled, items evicted from RAM are demoted to disk storage.
     #[serde(default)]
@@ -307,6 +324,9 @@ impl Default for CacheConfig {
             set_retry_timeout_us: default_set_retry_timeout_us(),
             hugepage: HugepageConfig::default(),
             numa_node: None,
+            hashtable_numa_node: None,
+            layer0_numa_node: None,
+            layer1_numa_node: None,
             disk: None,
             maintenance: MaintenanceConfig::default(),
         }
@@ -1045,6 +1065,25 @@ impl Config {
 
         None
     }
+
+    /// Effective NUMA node for the hashtable: explicit
+    /// `cache.hashtable_numa_node`, falling back to [`Self::numa_node`].
+    pub fn hashtable_numa_node(&self) -> Option<u32> {
+        self.cache.hashtable_numa_node.or_else(|| self.numa_node())
+    }
+
+    /// Effective NUMA node for Layer 0 (single-layer segment pool or S3-FIFO
+    /// admission queue): explicit `cache.layer0_numa_node`, falling back to
+    /// [`Self::numa_node`].
+    pub fn layer0_numa_node(&self) -> Option<u32> {
+        self.cache.layer0_numa_node.or_else(|| self.numa_node())
+    }
+
+    /// Effective NUMA node for Layer 1 (S3-FIFO main cache): explicit
+    /// `cache.layer1_numa_node`, falling back to [`Self::numa_node`].
+    pub fn layer1_numa_node(&self) -> Option<u32> {
+        self.cache.layer1_numa_node.or_else(|| self.numa_node())
+    }
 }
 
 /// Detect which NUMA node a set of CPUs belongs to.
@@ -1376,6 +1415,46 @@ mod tests {
             sync_mode: DiskSyncMode::default(),
             recover_on_startup: true,
         });
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn numa_config_defaults_and_resolves_per_component_overrides() {
+        let mut config = minimal_config();
+        assert_eq!(config.numa_node(), None);
+        assert_eq!(config.hashtable_numa_node(), None);
+        assert_eq!(config.layer0_numa_node(), None);
+        assert_eq!(config.layer1_numa_node(), None);
+
+        // Single numa_node applies uniformly to hashtable and layers.
+        config.cache = toml::from_str("numa_node = 1\n").unwrap();
+        assert_eq!(config.numa_node(), Some(1));
+        assert_eq!(config.hashtable_numa_node(), Some(1));
+        assert_eq!(config.layer0_numa_node(), Some(1));
+        assert_eq!(config.layer1_numa_node(), Some(1));
+
+        // CXL default with local DRAM hashtable override.
+        config.cache = toml::from_str("numa_node = 1\nhashtable_numa_node = 0\n").unwrap();
+        assert_eq!(config.numa_node(), Some(1));
+        assert_eq!(config.hashtable_numa_node(), Some(0));
+        assert_eq!(config.layer0_numa_node(), Some(1));
+        assert_eq!(config.layer1_numa_node(), Some(1));
+
+        // Local DRAM default with Layer 1 placed on CXL.
+        config.cache = toml::from_str("numa_node = 0\nlayer1_numa_node = 2\n").unwrap();
+        assert_eq!(config.numa_node(), Some(0));
+        assert_eq!(config.hashtable_numa_node(), Some(0));
+        assert_eq!(config.layer0_numa_node(), Some(0));
+        assert_eq!(config.layer1_numa_node(), Some(2));
+
+        // Explicit per-component placement without a base numa_node.
+        config.cache =
+            toml::from_str("hashtable_numa_node = 0\nlayer0_numa_node = 1\nlayer1_numa_node = 2\n")
+                .unwrap();
+        assert_eq!(config.numa_node(), None);
+        assert_eq!(config.hashtable_numa_node(), Some(0));
+        assert_eq!(config.layer0_numa_node(), Some(1));
+        assert_eq!(config.layer1_numa_node(), Some(2));
         assert!(config.validate().is_ok());
     }
 }

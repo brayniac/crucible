@@ -1159,9 +1159,31 @@ impl SlabCacheBuilder {
     }
 
     /// Set the NUMA node to bind memory to (Linux only).
+    ///
+    /// Applies to both the slab heap and the hashtable unless
+    /// [`hashtable_numa_node`](Self::hashtable_numa_node) overrides the
+    /// hashtable placement.
     pub fn numa_node(mut self, node: u32) -> Self {
         self.config.numa_node = Some(node);
         self
+    }
+
+    /// Override the NUMA node for the hashtable (Linux only).
+    ///
+    /// Defaults to [`numa_node`](Self::numa_node) when unset.
+    pub fn hashtable_numa_node(mut self, node: u32) -> Self {
+        self.config.hashtable_numa_node = Some(node);
+        self
+    }
+
+    /// The NUMA node that will be applied to the slab heap.
+    pub fn configured_numa_node(&self) -> Option<u32> {
+        self.config.numa_node
+    }
+
+    /// Effective NUMA node that will be applied to the hashtable.
+    pub fn configured_hashtable_numa_node(&self) -> Option<u32> {
+        self.config.effective_hashtable_numa_node()
     }
 
     /// Set the default TTL for items.
@@ -1207,7 +1229,12 @@ impl SlabCacheBuilder {
         let allocator = SlabAllocator::new(&self.config)?;
 
         // Create hashtable
-        let hashtable = Arc::new(MultiChoiceHashtable::new(self.config.hashtable_power));
+        let hashtable = Arc::new(MultiChoiceHashtable::with_allocation(
+            self.config.hashtable_power,
+            2,
+            self.config.hugepage_size,
+            self.config.effective_hashtable_numa_node(),
+        )?);
 
         // Build disk layer if configured
         let (disk_layer, promotion_threshold) = match self.disk_tier {
@@ -2327,5 +2354,76 @@ mod tests {
             |_| false
         ));
         assert_eq!(class.item_count(), 0);
+    }
+
+    #[test]
+    fn builder_numa_wiring_defaults_hashtable_to_numa_node_and_respects_override() {
+        let unset = SlabCacheBuilder::new();
+        assert_eq!(unset.configured_numa_node(), None);
+        assert_eq!(unset.configured_hashtable_numa_node(), None);
+
+        let single = SlabCacheBuilder::new().numa_node(1);
+        assert_eq!(single.configured_numa_node(), Some(1));
+        assert_eq!(single.configured_hashtable_numa_node(), Some(1));
+
+        let split = SlabCacheBuilder::new().numa_node(1).hashtable_numa_node(0);
+        assert_eq!(split.configured_numa_node(), Some(1));
+        assert_eq!(split.configured_hashtable_numa_node(), Some(0));
+
+        let ht_only = SlabCacheBuilder::new().hashtable_numa_node(0);
+        assert_eq!(ht_only.configured_numa_node(), None);
+        assert_eq!(ht_only.configured_hashtable_numa_node(), Some(0));
+    }
+
+    #[test]
+    fn hugepage_and_numa_settings_reach_the_slab_hashtable() {
+        let default_cache = create_test_cache();
+        assert_eq!(default_cache.hashtable.allocated_page_size(), None);
+
+        let hp_cache = SlabCacheBuilder::new()
+            .heap_size(4 * 1024 * 1024)
+            .slab_size(64 * 1024)
+            .hashtable_power(10)
+            .hugepage_size(HugepageSize::TwoMegabyte)
+            .build()
+            .expect("hugepage slab cache builds");
+        assert!(hp_cache.hashtable.allocated_page_size().is_some());
+        hp_cache
+            .set_item(b"k", b"v", Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(hp_cache.get_item(b"k").as_deref(), Some(&b"v"[..]));
+
+        let numa_result = SlabCacheBuilder::new()
+            .heap_size(4 * 1024 * 1024)
+            .slab_size(64 * 1024)
+            .hashtable_power(10)
+            .numa_node(0)
+            .build();
+
+        #[cfg(target_os = "linux")]
+        let numa_cache = match numa_result {
+            Ok(cache) => cache,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported
+                ) =>
+            {
+                return;
+            }
+            Err(e) => panic!("unexpected error building NUMA slab cache: {e}"),
+        };
+
+        #[cfg(not(target_os = "linux"))]
+        let numa_cache = numa_result.expect("non-Linux NUMA slab cache builds cleanly");
+
+        assert_eq!(
+            numa_cache.hashtable.allocated_page_size(),
+            Some(cache_core::AllocatedPageSize::Regular)
+        );
+        numa_cache
+            .set_item(b"nk", b"nv", Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(numa_cache.get_item(b"nk").as_deref(), Some(&b"nv"[..]));
     }
 }

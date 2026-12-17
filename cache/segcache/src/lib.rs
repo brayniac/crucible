@@ -404,6 +404,18 @@ pub struct SegCacheBuilder {
     /// NUMA node to bind memory to (Linux only).
     numa_node: Option<u32>,
 
+    /// Optional NUMA node override for the hashtable (Linux only).
+    /// Defaults to `numa_node` when unset.
+    hashtable_numa_node: Option<u32>,
+
+    /// Optional NUMA node override for Layer 0 (single-layer RAM pool, or
+    /// S3-FIFO admission queue; Linux only). Defaults to `numa_node` when unset.
+    layer0_numa_node: Option<u32>,
+
+    /// Optional NUMA node override for Layer 1 (S3-FIFO main cache; Linux
+    /// only). Defaults to `numa_node` when unset.
+    layer1_numa_node: Option<u32>,
+
     /// Eviction policy for the cache.
     eviction_policy: EvictionPolicy,
 
@@ -479,6 +491,9 @@ impl SegCacheBuilder {
             hugepage_size: HugepageSize::None,
             enable_ghosts: false,
             numa_node: None,
+            hashtable_numa_node: None,
+            layer0_numa_node: None,
+            layer1_numa_node: None,
             eviction_policy: EvictionPolicy::Random,
             disk_tier: None,
             io_uring_disk_tier: None,
@@ -569,10 +584,58 @@ impl SegCacheBuilder {
 
     /// Set the NUMA node to bind cache memory to (Linux only).
     ///
-    /// When set, the allocated memory will be bound to the specified NUMA node.
+    /// Applies to the hashtable and all RAM layers unless overridden by
+    /// [`hashtable_numa_node`](Self::hashtable_numa_node),
+    /// [`layer0_numa_node`](Self::layer0_numa_node), or
+    /// [`layer1_numa_node`](Self::layer1_numa_node).
     pub fn numa_node(mut self, node: u32) -> Self {
         self.numa_node = Some(node);
         self
+    }
+
+    /// Override the NUMA node for the hashtable (Linux only).
+    ///
+    /// Defaults to [`numa_node`](Self::numa_node) when unset. Useful for
+    /// pinning indexing metadata to local DRAM while placing segment pools on
+    /// CXL or remote memory.
+    pub fn hashtable_numa_node(mut self, node: u32) -> Self {
+        self.hashtable_numa_node = Some(node);
+        self
+    }
+
+    /// Override the NUMA node for Layer 0 (Linux only).
+    ///
+    /// Layer 0 is the RAM segment pool for single-layer policies, or the
+    /// admission queue (`FifoLayer`) for S3-FIFO. Defaults to
+    /// [`numa_node`](Self::numa_node) when unset.
+    pub fn layer0_numa_node(mut self, node: u32) -> Self {
+        self.layer0_numa_node = Some(node);
+        self
+    }
+
+    /// Override the NUMA node for Layer 1 (Linux only).
+    ///
+    /// Layer 1 is the main cache (`TtlLayer`) for S3-FIFO; ignored by
+    /// single-layer policies. Defaults to [`numa_node`](Self::numa_node) when
+    /// unset.
+    pub fn layer1_numa_node(mut self, node: u32) -> Self {
+        self.layer1_numa_node = Some(node);
+        self
+    }
+
+    /// Effective NUMA node that will be applied to the hashtable.
+    pub fn configured_hashtable_numa_node(&self) -> Option<u32> {
+        self.hashtable_numa_node.or(self.numa_node)
+    }
+
+    /// Effective NUMA node that will be applied to Layer 0.
+    pub fn configured_layer0_numa_node(&self) -> Option<u32> {
+        self.layer0_numa_node.or(self.numa_node)
+    }
+
+    /// Effective NUMA node that will be applied to Layer 1.
+    pub fn configured_layer1_numa_node(&self) -> Option<u32> {
+        self.layer1_numa_node.or(self.numa_node)
     }
 
     /// Set the eviction policy.
@@ -680,9 +743,21 @@ impl SegCacheBuilder {
     /// hugepages were asked for and are unavailable.
     pub fn build(self) -> Result<SegCache, std::io::Error> {
         // Create hashtable
+        let hashtable_numa_node = self.configured_hashtable_numa_node();
         let hashtable = Arc::new(match self.hashtable_seed {
-            Some(seed) => MultiChoiceHashtable::with_seeds(self.hashtable_power, 2, seed),
-            None => MultiChoiceHashtable::new(self.hashtable_power),
+            Some(seed) => MultiChoiceHashtable::with_seeds_and_allocation(
+                self.hashtable_power,
+                2,
+                seed,
+                self.hugepage_size,
+                hashtable_numa_node,
+            )?,
+            None => MultiChoiceHashtable::with_allocation(
+                self.hashtable_power,
+                2,
+                self.hugepage_size,
+                hashtable_numa_node,
+            )?,
         });
 
         // Build based on eviction policy
@@ -735,7 +810,7 @@ impl SegCacheBuilder {
             .heap_size(self.heap_size)
             .hugepage_size(self.hugepage_size);
 
-        if let Some(node) = self.numa_node {
+        if let Some(node) = self.configured_layer0_numa_node() {
             layer_builder = layer_builder.numa_node(node);
         }
 
@@ -826,7 +901,7 @@ impl SegCacheBuilder {
             .heap_size(small_queue_size)
             .hugepage_size(self.hugepage_size);
 
-        if let Some(node) = self.numa_node {
+        if let Some(node) = self.configured_layer0_numa_node() {
             layer0_builder = layer0_builder.numa_node(node);
         }
 
@@ -852,7 +927,7 @@ impl SegCacheBuilder {
             .heap_size(main_cache_size)
             .hugepage_size(self.hugepage_size);
 
-        if let Some(node) = self.numa_node {
+        if let Some(node) = self.configured_layer1_numa_node() {
             layer1_builder = layer1_builder.numa_node(node);
         }
 
@@ -1557,6 +1632,107 @@ mod tests {
             .expect("Failed to create cache");
 
         assert!(cache.metrics().layers.len() == 1);
+    }
+
+    #[test]
+    fn numa_node_defaults_apply_to_hashtable_and_all_layers() {
+        let unset = SegCacheBuilder::new();
+        assert_eq!(unset.configured_hashtable_numa_node(), None);
+        assert_eq!(unset.configured_layer0_numa_node(), None);
+        assert_eq!(unset.configured_layer1_numa_node(), None);
+
+        let single = SegCacheBuilder::new().numa_node(0);
+        assert_eq!(single.configured_hashtable_numa_node(), Some(0));
+        assert_eq!(single.configured_layer0_numa_node(), Some(0));
+        assert_eq!(single.configured_layer1_numa_node(), Some(0));
+    }
+
+    #[test]
+    fn per_component_numa_overrides_take_precedence_over_default() {
+        // CXL default with local DRAM hashtable
+        let cxl_values = SegCacheBuilder::new().numa_node(1).hashtable_numa_node(0);
+        assert_eq!(cxl_values.configured_hashtable_numa_node(), Some(0));
+        assert_eq!(cxl_values.configured_layer0_numa_node(), Some(1));
+        assert_eq!(cxl_values.configured_layer1_numa_node(), Some(1));
+
+        // Hot DRAM hashtable + Layer 0, cold CXL Layer 1
+        let tiered = SegCacheBuilder::new().numa_node(0).layer1_numa_node(2);
+        assert_eq!(tiered.configured_hashtable_numa_node(), Some(0));
+        assert_eq!(tiered.configured_layer0_numa_node(), Some(0));
+        assert_eq!(tiered.configured_layer1_numa_node(), Some(2));
+
+        // Explicit per-component placement without a default numa_node
+        let explicit = SegCacheBuilder::new()
+            .hashtable_numa_node(0)
+            .layer0_numa_node(1)
+            .layer1_numa_node(2);
+        assert_eq!(explicit.configured_hashtable_numa_node(), Some(0));
+        assert_eq!(explicit.configured_layer0_numa_node(), Some(1));
+        assert_eq!(explicit.configured_layer1_numa_node(), Some(2));
+    }
+
+    #[test]
+    fn hugepage_size_reaches_the_segcache_hashtable() {
+        let default_cache = SegCacheBuilder::new()
+            .heap_size(1024 * 1024)
+            .segment_size(64 * 1024)
+            .hashtable_power(10)
+            .build()
+            .expect("default segcache builds");
+        assert_eq!(default_cache.inner.hashtable().allocated_page_size(), None);
+
+        for seeded in [false, true] {
+            let mut builder = SegCacheBuilder::new()
+                .heap_size(1024 * 1024)
+                .segment_size(64 * 1024)
+                .hashtable_power(10)
+                .hugepage_size(HugepageSize::TwoMegabyte);
+            if seeded {
+                builder = builder.hashtable_seed([1, 2, 3, 4]);
+            }
+            let cache = builder.build().expect("hugepage segcache builds");
+            assert!(
+                cache.inner.hashtable().allocated_page_size().is_some(),
+                "seeded={seeded}: hashtable must use HugepageAllocation backing"
+            );
+            cache.set(b"k", b"v", Duration::from_secs(60)).unwrap();
+            assert_eq!(cache.get(b"k").as_deref(), Some(&b"v"[..]));
+        }
+    }
+
+    #[test]
+    fn numa_node_binds_segcache_hashtable_and_layers() {
+        let result = SegCacheBuilder::new()
+            .heap_size(8 * 1024 * 1024)
+            .segment_size(64 * 1024)
+            .hashtable_power(10)
+            .s3fifo()
+            .numa_node(0)
+            .build();
+
+        #[cfg(target_os = "linux")]
+        let cache = match result {
+            Ok(cache) => cache,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported
+                ) =>
+            {
+                return;
+            }
+            Err(e) => panic!("unexpected error building NUMA-bound SegCache: {e}"),
+        };
+
+        #[cfg(not(target_os = "linux"))]
+        let cache = result.expect("non-Linux NUMA SegCache builds cleanly");
+
+        assert_eq!(
+            cache.inner.hashtable().allocated_page_size(),
+            Some(cache_core::AllocatedPageSize::Regular)
+        );
+        cache.set(b"k", b"v", Duration::from_secs(60)).unwrap();
+        assert_eq!(cache.get(b"k").as_deref(), Some(&b"v"[..]));
     }
 
     #[test]
