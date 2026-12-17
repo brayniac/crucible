@@ -1,14 +1,14 @@
 # `cache-bench` Replay Harness Audit (Potemkin Policies)
 
-Audit of `cache-bench/src/{replay,main,cachers,config,trace}.rs` and the four cache backends (`segcache`, `slab-cache`, `heap-cache`, `cache-rs`) against the six evaluation integrity checks from *Potemkin Policies: An Audit of LLM-Evolved Networking Heuristics* (arXiv:2612.15939).
+Reference summary of `cache-bench/src/{replay,main,cachers,config,trace}.rs` and the four cache backends (`segcache`, `slab-cache`, `heap-cache`, `cache-rs`) against the six evaluation integrity checks from *Potemkin Policies: An Audit of LLM-Evolved Networking Heuristics* (arXiv:2612.15939).
 
 ## 1. Defined Correctness Checks Are Enforced (Not Defined-but-Uncalled)
 
 | Check | Status | Details |
 | --- | --- | --- |
-| `OracleCounts::hit_past_ttl == 0` | **Enforced (fixed)** | `replay::check_oracle_invariants` is now called at the top of `replay::envelope_verdict` for `measured.oracle` and from `main::run_trace_replay` for `warmup.oracle`. Nonzero values fail the run with the count and cause. |
-| `OracleCounts::hit_unknown == 0` | **Enforced (fixed)** | Same hard gate as `hit_past_ttl`; flags instrument write-tracking disagreement as an error rather than printing and exiting 0. |
-| `oracle = true` on timestamp-free formats | **Enforced (fixed)** | `apply_record` skips oracle classification when `record.timestamp_secs` is `None`. `Config::validate_trace` now rejects `oracle = true` on `oracleGeneral` / `oracleGeneralCsv` so an enabled oracle cannot silently classify zero records. |
+| `OracleCounts::hit_past_ttl == 0` | **Enforced** | `replay::check_oracle_invariants` runs at the top of `replay::envelope_verdict` for `measured.oracle` and from `main::replay_gate_verdict` (called by `run_trace_replay`) for `warmup.oracle`. Nonzero values fail the run with the count and cause. |
+| `OracleCounts::hit_unknown == 0` | **Enforced** | Same hard gate as `hit_past_ttl`; flags instrument write-tracking disagreement as an error rather than printing and exiting 0. |
+| `oracle = true` on timestamp-free formats | **Enforced** | `apply_record` skips oracle classification when `record.timestamp_secs` is `None`. `Config::validate_trace` rejects `oracle = true` on `oracleGeneral` / `oracleGeneralCsv` so an enabled oracle cannot silently classify zero records. |
 | `measured.miss_ratio().is_some()` | **Enforced** | `replay::envelope_verdict` rejects windows with zero GETs. |
 | `measured.set_errors == 0` | **Enforced** | `replay::envelope_verdict` rejects any refused write and breaks down dominant cause (`hashtable_full`, `out_of_memory`, `value_too_long`, or mixed). |
 | `stats.oversized` | **Reported, non-fatal** | Values exceeding `max_value_bytes` are skipped without truncating and tallied in `measured.oversized` (printed in the replay report). |
@@ -28,7 +28,7 @@ Non-TTL formats (`oracleGeneral`, `oracleGeneralCsv`, where `ttl_secs = 0` and `
 
 ## 3. Policy and Workload Inputs Reach the Engine Without Silent Zeroing or Drops
 
-- **TTLs (`record.ttl_secs`) — fixed no-expiry mismatch:** `record.ttl_secs == 0` means no expiry in Twitter traces and `Oracle::write` (`u32::MAX`). Previously `replay::record_ttl` returned `None`, which `SegCache::set` (`cache/segcache/src/lib.rs:943`) mapped to `DEFAULT_TTL` (3600s, 1 hour) while `CacheRs::set` mapped to `Duration::ZERO` (bucket 1023, ~97 days). `record_ttl` now passes `Some(Duration::from_secs(u32::MAX as u64))`, placing non-expiring records into bucket 1023 on both segment engines. Positive TTLs pass through as `Some(Duration::from_secs(ttl))`.
+- **TTLs (`record.ttl_secs`):** `record.ttl_secs == 0` means no expiry in Twitter traces and `Oracle::write` (`u32::MAX`). `replay::record_ttl` passes `Some(Duration::from_secs(u32::MAX as u64))`, placing non-expiring records into bucket 1023 (~97 days) on both `SegCache` (`cache/segcache/src/lib.rs:943`) and `CacheRs`, rather than passing `None` (which triggers `DEFAULT_TTL = 3600s` on `SegCache`). Positive TTLs pass through as `Some(Duration::from_secs(ttl))`.
 - **Key and value lengths:** `write_key` zero-pads to `record.key_len` without truncating wider IDs. `apply_record` slices `&value_pool[..value_len]` and skips values exceeding `max_value_bytes` rather than truncating.
 - **Op codes:**
   - `Get` / `Gets` call `cache.with_value`, updating hits/misses, `get_bytes`/`hit_bytes`, and (when `insert_on_miss` is true) synthesizing `store` on miss.
@@ -40,16 +40,16 @@ Non-TTL formats (`oracleGeneral`, `oracleGeneralCsv`, where `ttl_secs = 0` and `
   - `SegCache::with_value` -> `TieredCache::with_item` -> `hashtable.lookup` increments ASFC frequency (deterministic PRNG up to 127). `SegCache::contains` uses `hashtable.contains` (no frequency bump).
   - `CacheRs::with_value` -> `inner.get` increments frequency; `CacheRs::contains` uses `get_no_freq_incr` (no frequency bump).
   - `HeapCache::contains_key` (`cache/heap/src/lib.rs:640`) calls `hashtable.lookup` (bumps frequency), though `retained_sizes` probes only after the measured window closes.
-  - **Known backend gap (`slab` disk tier):** `SlabCache::with_value` (`cache/slab/src/lib.rs:655`) calls `pin_ram_item` only and does not read from its disk tier (unlike `SlabCache::get_item`), and `create_slab` does not pass `demotion_threshold`.
-- **`retained_sizes` tracking (fixed):** Previously gated on `!matches!(record.op, Op::Get | Op::Gets | Op::Delete)`, which dropped all `insert_on_miss` fills (`oracleGeneral`) and falsely recorded `Incr`/`Decr` and failed/oversized writes. Now gated on `stats.sets > before.sets`.
-- **Config knob reachability (hardened):**
-  - `Config::validate_main_cache` and `Config::validate_backend_knobs` now reject `main_policy`, `main_merge_segments`, `main_target_ratio`, `main_cost_exponent`, and `overwrite_reclaim` on non-`segment` backends (and merge knobs on non-merge policies / `main_policy = "clock"`), and reject `[cache.disk] enabled = true` on `cachers`.
+  - **Known backend gap (`slab` disk tier):** `SlabCache::with_value` (`cache/slab/src/lib.rs:852`, delegating to `SlabCache::with_item` at `cache/slab/src/lib.rs:655`) calls `pin_ram_item` only and does not read from its disk tier (unlike `SlabCache::get_item`), and `create_slab` does not pass `demotion_threshold`.
+- **`retained_sizes` tracking:** Gated on `stats.sets > before.sets` in `replay::run_replay`, recording `insert_on_miss` fills and successful writes while excluding `Incr`/`Decr`, `Delete`, oversized skips, and failed sets.
+- **Config knob reachability:**
+  - `Config::validate_main_cache` and `Config::validate_backend_knobs` reject `main_policy` on non-`segment` backends or non-`s3fifo` policies, reject `main_merge_segments`, `main_target_ratio`, `main_cost_exponent`, and `overwrite_reclaim` on non-`segment` backends (and merge knobs on non-merge policies or `main_policy = "clock"`), and reject `[cache.disk] enabled = true` on `cachers`.
   - `hashtable_seed` remains accepted on `cachers` by design (`cache-rs` uses fixed deterministic hash seeds unconditionally, so shared config templates work across both engines).
-  - **Known backend gap (`segcache` disk tier):** `DiskTierConfig::promotion_threshold` is accepted in config and passed to `segcache`, where it is currently unused (noted in `docs/journal/2026-09-28-shadowed-ram-tier.md:287`).
+  - **Known backend gap (`segcache` disk tier):** `DiskTierConfig::promotion_threshold` is accepted in config and passed to `segcache`, where it is unused (noted in `docs/journal/2026-09-28-shadowed-ram-tier.md:287`).
 
 ## 4. Capacity and Memory-Bound Enforcement
 
-- **Hard allocation bounds:** `SegCache`, `CacheRs`, and `SlabCache` pre-allocate fixed segment/slab pools sized to `heap_size / segment_size`. `HeapCache` enforces `memory_limit` via `evict_if_needed`.
+- **Hard allocation bounds:** `SegCache`, `CacheRs`, and `SlabCache` pre-allocate fixed segment/slab pools sized to `heap_size / segment_size`. `HeapCache` enforces `memory_limit` (`bytes_limit`) via `ensure_memory_available` (`cache/heap/src/lib.rs:537`).
 - **Fill-envelope check:** `replay::envelope_verdict` rejects runs with `total_segments > 0`, `free_segments > 8`, and `free_segments * 100 > total_segments * 25`. Both `SegCache` and `CacheRs` populate `CacheInternalStats::{free_segments, total_segments, live_bytes, written_bytes, capacity_bytes}`.
 - **Known gaps (follow-ups):**
   - `SlabCache` and `HeapCache` inherit the default `Cache::internal_stats() -> None`, so `envelope_verdict`'s fill check is skipped on `oracleGeneral` replays for those backends.
@@ -58,7 +58,7 @@ Non-TTL formats (`oracleGeneral`, `oracleGeneralCsv`, where `ttl_secs = 0` and `
 
 ## 5. OMR (`miss_ratio`) and BMR (`byte_miss_ratio`) Co-Reporting
 
-- Both `ReplayStats::miss_ratio()` (OMR) and `ReplayStats::byte_miss_ratio()` (BMR) are computed from trace record sizes (`hit_bytes` / `get_bytes` taken from `record.value_len`, independent of engine internals) and printed side-by-side in `main::print_replay_report` (`MISS RATIO:` and `BYTE MISS:`).
+- `ReplayStats::miss_ratio()` (OMR, from GET hit/miss counts) and `ReplayStats::byte_miss_ratio()` (BMR, from `hit_bytes` / `get_bytes` taken from `record.value_len`, independent of engine internals) are printed side-by-side in `main::print_replay_report` (`MISS RATIO:` and `BYTE MISS:`).
 - **Population nuances:**
   - Zero-length values contribute to OMR but not BMR (documented on `ReplayStats::byte_miss_ratio`).
   - `Op::Incr` / `Op::Decr` contribute to OMR (`hits`/`misses`) and `oracle`, but not to BMR (`get_bytes`/`hit_bytes`).
@@ -67,6 +67,6 @@ Non-TTL formats (`oracleGeneral`, `oracleGeneralCsv`, where `ttl_secs = 0` and `
 ## 6. Reproducibility, Fairness, and Trace Integrity
 
 - **Hashtable parity:** `cachers::cachers_hash_power(p) = p + 3` equalizes slot counts between crucible (`2^p` buckets x 8 slots) and cache-rs (`2^(p+3)` slots), with regression tests ensuring it is not the identity.
-- **Seeds:** `hashtable_seed` and `eviction_seed` are plumbed and tested on `segment`, `eviction_seed` is plumbed and tested on `cachers`, and both are explicitly rejected on `slab` and `heap` (note: `slab` random eviction and `heap` random eviction currently seed from `SystemTime::now()`).
+- **Seeds:** `hashtable_seed` and `eviction_seed` are plumbed and tested on `segment`, `eviction_seed` is plumbed and tested on `cachers`, and both are explicitly rejected on `slab` and `heap` (note: `slab` random eviction reads `SystemTime::now()` in `cache/slab/src/allocator.rs:473`; `heap` random and LFU eviction step a deterministic `eviction_counter` initialized to `0` at `cache/heap/src/lib.rs:2269`, though `eviction_seed` is not configurable).
 - **Trace framing:** Partial trailing records return `UnexpectedEof`, unknown op codes return `InvalidData`, and `.zst` decompression is determined strictly by file extension.
 - **Single-threaded determinism:** Replay is single-threaded so eviction interleaving is deterministic; warmup stats and latencies are isolated from the measured window.

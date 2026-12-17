@@ -509,12 +509,19 @@ impl Config {
 
     /// Reject a merge chain length or merge knob that cannot mean what it says.
     fn validate_main_cache(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
-        if config.cache.main_policy.is_some() && config.cache.backend != CacheBackend::Segment {
-            return Err(format!(
-                "main_policy is only supported by backend = \"segment\", not \"{}\"",
-                config.cache.backend
-            )
-            .into());
+        if config.cache.main_policy.is_some() {
+            if config.cache.backend != CacheBackend::Segment {
+                return Err(format!(
+                    "main_policy is only supported by backend = \"segment\", not \"{}\"",
+                    config.cache.backend
+                )
+                .into());
+            }
+            if config.cache.policy != EvictionPolicy::S3Fifo {
+                return Err("main_policy applies only to policy = \"s3fifo\"; the \
+                            single-layer policies configure their own layer directly"
+                    .into());
+            }
         }
         let merge_knob_set = config.cache.main_merge_segments.is_some()
             || config.cache.main_target_ratio.is_some()
@@ -895,7 +902,6 @@ warmup_records = 1000
         }
     }
 
-    #[cfg(feature = "virtual-clock")]
     #[test]
     fn oracle_is_rejected_on_trace_formats_without_timestamps() {
         for fmt in ["oraclegeneral", "oraclegeneralcsv"] {
@@ -963,6 +969,37 @@ warmup_records = 1000
             Err(e) => e.to_string(),
         };
         assert!(err.contains("merge"), "{err}");
+
+        // main_policy on non-s3fifo segment policies (merge, fifo).
+        for policy in ["merge", "fifo"] {
+            let toml = TRACE_TOML
+                .replace("policy = \"s3fifo\"", &format!("policy = \"{policy}\""))
+                .replace(
+                    "hashtable_power = 20",
+                    "hashtable_power = 20\nmain_policy = \"clock\"\nmain_merge_segments = 4",
+                );
+            let err = match Config::from_toml(&toml) {
+                Ok(_) => panic!("main_policy must be rejected for policy = {policy}"),
+                Err(e) => e.to_string(),
+            };
+            assert!(
+                err.contains("main_policy") && err.contains("s3fifo"),
+                "rejection must blame main_policy before merge-knob checks: {err}"
+            );
+        }
+
+        // main_target_ratio and main_cost_exponent with main_policy = "clock".
+        for knob in ["main_target_ratio = 0.8", "main_cost_exponent = 0.5"] {
+            let toml = TRACE_TOML.replace(
+                "hashtable_power = 20",
+                &format!("hashtable_power = 20\nmain_policy = \"clock\"\n{knob}"),
+            );
+            let err = match Config::from_toml(&toml) {
+                Ok(_) => panic!("{knob} must be rejected for main_policy = clock"),
+                Err(e) => e.to_string(),
+            };
+            assert!(err.contains("clock"), "{err}");
+        }
 
         // overwrite_reclaim on cachers.
         let toml = TRACE_TOML

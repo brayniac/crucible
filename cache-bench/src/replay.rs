@@ -1814,8 +1814,22 @@ mod tests {
         }
     }
 
+    /// Clears thread-local virtual clocks on drop so tests replaying
+    /// timestamped records cannot leak frozen trace time onto other tests.
+    struct VirtualClockGuard;
+
+    impl Drop for VirtualClockGuard {
+        fn drop(&mut self) {
+            #[cfg(feature = "virtual-clock")]
+            cache_core::clock::clear_virtual_now();
+            #[cfg(all(feature = "virtual-clock", feature = "cache-rs"))]
+            cache_rs::clock::clear_virtual_now();
+        }
+    }
+
     #[test]
     fn a_cache_that_serves_past_ttl_hits_is_rejected_by_envelope_verdict() {
+        let _clock_guard = VirtualClockGuard;
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&twitter_bytes_at(1, 64, Op::Set, 60, 100));
         bytes.extend_from_slice(&twitter_bytes_at(1, 64, Op::Get, 0, 200));
@@ -1837,6 +1851,7 @@ mod tests {
     #[cfg(feature = "virtual-clock")]
     #[test]
     fn a_zero_ttl_record_does_not_expire_at_the_default_ttl() {
+        let _clock_guard = VirtualClockGuard;
         // Twitter traces encode "no expiry" as ttl_secs == 0. Passing `None`
         // to `Cache::set` asks SegCache for `DEFAULT_TTL` (3600s), which
         // silently expires non-expiring records after one hour of trace time.
@@ -1863,13 +1878,13 @@ mod tests {
         );
         assert_eq!(stats.oracle.miss_early, 0, "{:?}", stats.oracle);
         assert_eq!(stats.oracle.hit_past_ttl, 0, "{:?}", stats.oracle);
-        cache_core::clock::clear_virtual_now();
     }
 
     #[cfg(all(feature = "virtual-clock", feature = "cache-rs"))]
     #[test]
     fn a_zero_ttl_record_stays_live_past_default_ttl_on_cache_rs() {
         let _guard = crate::cachers::test_lock();
+        let _clock_guard = VirtualClockGuard;
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&twitter_bytes_at(1, 64, Op::Set, 0, 100));
         bytes.extend_from_slice(&twitter_bytes_at(1, 64, Op::Get, 0, 100 + 7200));
@@ -1892,12 +1907,11 @@ mod tests {
         assert_eq!(out.measured.hits, 1);
         assert_eq!(out.measured.oracle.miss_early, 0);
         assert_eq!(out.measured.oracle.hit_past_ttl, 0);
-        cache_core::clock::clear_virtual_now();
-        cache_rs::clock::clear_virtual_now();
     }
 
     #[test]
     fn retained_sizes_tracks_insert_on_miss_and_ignores_counter_ops() {
+        let _clock_guard = VirtualClockGuard;
         // 1. oracleGeneral-style insert_on_miss: every record is a GET.
         let mut get_bytes = Vec::new();
         get_bytes.extend_from_slice(&twitter_bytes(1, 64, Op::Get));

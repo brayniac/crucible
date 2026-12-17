@@ -381,13 +381,18 @@ fn run_trace_replay<C: Cache>(
     // expired/unknown hits, refused writes, or never filled is not a weaker
     // result, it is an invalid measurement. Check warmup's oracle invariants
     // too so past-TTL or unknown hits during warmup cannot silently pass.
+    replay_gate_verdict(&outcome, internal)
+        .map_err(|reason| format!("run rejected: {reason}").into())
+}
+
+fn replay_gate_verdict(
+    outcome: &replay::ReplayOutcome,
+    internal: Option<cache_core::CacheInternalStats>,
+) -> Result<(), String> {
     if let Err(reason) = replay::check_oracle_invariants(&outcome.warmup.oracle) {
-        return Err(format!("run rejected: warmup: {reason}").into());
+        return Err(format!("warmup: {reason}"));
     }
-    match replay::envelope_verdict(&outcome.measured, internal) {
-        Ok(()) => Ok(()),
-        Err(reason) => Err(format!("run rejected: {reason}").into()),
-    }
+    replay::envelope_verdict(&outcome.measured, internal)
 }
 
 fn print_replay_report(
@@ -1307,5 +1312,37 @@ warmup_records = 0
         let config = crate::config::Config::from_toml(toml).expect("parse");
         let builder = apply_reproducibility_seeds(segcache::SegCache::builder(), &config.cache);
         assert_eq!(builder.configured_eviction_seed(), None);
+    }
+
+    #[test]
+    fn a_warmup_only_past_ttl_hit_is_rejected_by_replay_gate_verdict() {
+        let outcome = replay::ReplayOutcome {
+            warmup: replay::ReplayStats {
+                hits: 1,
+                oracle: replay::OracleCounts {
+                    hit_past_ttl: 1,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            measured: replay::ReplayStats {
+                hits: 10,
+                misses: 5,
+                sets: 5,
+                ..Default::default()
+            },
+            records_read: 16,
+            intervals: Vec::new(),
+            read_latency: None,
+            write_latency: None,
+            retained_sizes: None,
+        };
+
+        let err = replay_gate_verdict(&outcome, None)
+            .expect_err("a past-TTL hit during warmup must fail the replay gate");
+        assert!(
+            err.contains("warmup") && err.contains("past TTL"),
+            "rejection must name warmup and past-TTL cause: {err}"
+        );
     }
 }
