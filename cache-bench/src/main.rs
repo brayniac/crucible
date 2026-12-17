@@ -377,8 +377,13 @@ fn run_trace_replay<C: Cache>(
         println!("note: {note}");
     }
 
-    // The envelope check is a hard gate, not a warning: a point that measured
-    // no eviction is not a weaker result, it is a different measurement.
+    // The envelope check is a hard gate, not a warning: a point that served
+    // expired/unknown hits, refused writes, or never filled is not a weaker
+    // result, it is an invalid measurement. Check warmup's oracle invariants
+    // too so past-TTL or unknown hits during warmup cannot silently pass.
+    if let Err(reason) = replay::check_oracle_invariants(&outcome.warmup.oracle) {
+        return Err(format!("run rejected: warmup: {reason}").into());
+    }
     match replay::envelope_verdict(&outcome.measured, internal) {
         Ok(()) => Ok(()),
         Err(reason) => Err(format!("run rejected: {reason}").into()),
@@ -402,6 +407,12 @@ fn print_replay_report(
         w.misses,
         w.sets
     );
+    if w.oracle.hit_past_ttl > 0 || w.oracle.hit_unknown > 0 {
+        eprintln!(
+            "  WARMUP ORACLE:  hits past_ttl {} unknown {}",
+            w.oracle.hit_past_ttl, w.oracle.hit_unknown
+        );
+    }
     eprintln!();
     eprintln!("=== Measured window ===");
     eprintln!("  gets:           {}", m.hits + m.misses);
@@ -1168,6 +1179,7 @@ warmup_records = 0
     #[cfg(feature = "cache-rs")]
     #[test]
     fn an_eviction_seed_makes_the_cachers_arm_reproducible() {
+        let _guard = crate::cachers::test_lock();
         let toml = |extra: &str| {
             let text = format!(
                 "[general]\nduration = \"1s\"\nwarmup = \"0s\"\nthreads = 1\n\n\

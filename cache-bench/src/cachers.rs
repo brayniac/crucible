@@ -111,8 +111,11 @@ mod adapter {
         }
 
         fn set(&self, key: &[u8], value: &[u8], ttl: Option<Duration>) -> Result<(), CacheError> {
-            // crucible's `None` TTL means no expiry; cache-rs takes a
-            // Duration, and zero is its no-expiry encoding.
+            // `Cache::set` documents `None` as an implementation-dependent
+            // default TTL (`DEFAULT_TTL = 3600s` on crucible's backends).
+            // cache-rs takes a `Duration` where `Duration::ZERO` maps to the
+            // top (~97-day) TTL bucket; trace replay passes an explicit
+            // `Some(...)` duration so both engines land in the same bucket.
             let ttl = ttl.unwrap_or(Duration::ZERO);
             self.inner
                 .insert(key, value, None, ttl)
@@ -325,21 +328,26 @@ impl cache_core::Cache for Unavailable {
     }
 }
 
+/// Serializes tests that build a cache-rs instance.
+///
+/// cache-rs reports through metriken's process-global registry, so two
+/// instances alive at once share `segment_free`, `segment_current` and
+/// `item_current`. Cargo runs tests in parallel threads, so without this
+/// the segment-fill assertions read another test's cache: observed at
+/// roughly one run in six, on this branch and before it.
+#[cfg(all(test, feature = "cache-rs"))]
+pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Serializes tests that build a cache-rs instance.
-    ///
-    /// cache-rs reports through metriken's process-global registry, so two
-    /// instances alive at once share `segment_free`, `segment_current` and
-    /// `item_current`. Cargo runs tests in parallel threads, so without this
-    /// the segment-fill assertions read another test's cache: observed at
-    /// roughly one run in six, on this branch and before it.
     #[cfg(feature = "cache-rs")]
     fn cachers_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        super::test_lock()
     }
 
     #[cfg(feature = "cache-rs")]
