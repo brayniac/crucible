@@ -690,8 +690,8 @@ impl MultiChoiceHashtable {
 
         let mut result = 0u8;
 
-        for slot_index in 0..8 {
-            let packed = bucket.items[slot_index].load(Ordering::Relaxed);
+        for (slot_index, slot) in bucket.items.iter().enumerate() {
+            let packed = slot.load(Ordering::Relaxed);
 
             if packed != 0
                 && (packed & GHOST_LOCATION) != GHOST_LOCATION
@@ -1006,9 +1006,7 @@ impl MultiChoiceHashtable {
     fn search_bucket_for_ghost(&self, bucket_index: usize, tag: u16) -> Option<u8> {
         let bucket = self.bucket(bucket_index);
 
-        for slot_index in 0..Hashbucket::NUM_ITEM_SLOTS {
-            let slot = &bucket.items[slot_index];
-
+        for slot in &bucket.items {
             // Speculative Relaxed load to check tag
             let speculative = slot.load(Ordering::Relaxed);
 
@@ -1034,8 +1032,8 @@ impl MultiChoiceHashtable {
     fn increment_ghost_freq_in_bucket(&self, bucket_index: usize, tag: u16) {
         let bucket = self.bucket(bucket_index);
 
-        for slot_index in 0..Hashbucket::NUM_ITEM_SLOTS {
-            let packed = bucket.items[slot_index].load(Ordering::Acquire);
+        for slot in &bucket.items {
+            let packed = slot.load(Ordering::Acquire);
 
             if packed != 0 && Hashbucket::is_ghost(packed) && Hashbucket::tag(packed) == tag {
                 let freq = Hashbucket::freq(packed);
@@ -1043,7 +1041,7 @@ impl MultiChoiceHashtable {
                     && let Some(new_packed) =
                         Hashbucket::try_update_freq(packed, freq, self.next_freq_random())
                 {
-                    let _ = bucket.items[slot_index].compare_exchange(
+                    let _ = slot.compare_exchange(
                         packed,
                         new_packed,
                         Ordering::Release,
@@ -1114,9 +1112,7 @@ impl MultiChoiceHashtable {
     ) -> Option<u8> {
         let bucket = self.bucket(bucket_index);
 
-        for slot_index in 0..Hashbucket::NUM_ITEM_SLOTS {
-            let slot = &bucket.items[slot_index];
-
+        for slot in &bucket.items {
             // Speculative Relaxed load to check tag
             let speculative = slot.load(Ordering::Relaxed);
 
@@ -1233,9 +1229,7 @@ impl MultiChoiceHashtable {
     ) -> Option<CacheResult<()>> {
         let bucket = self.bucket(bucket_index);
 
-        for slot_index in 0..Hashbucket::NUM_ITEM_SLOTS {
-            let slot = &bucket.items[slot_index];
-
+        for slot in &bucket.items {
             let speculative = slot.load(Ordering::Relaxed);
             if Hashbucket::tag(speculative) != tag || !Hashbucket::is_ghost(speculative) {
                 continue;
@@ -1269,9 +1263,7 @@ impl MultiChoiceHashtable {
     ) -> Option<CacheResult<()>> {
         let bucket = self.bucket(bucket_index);
 
-        for slot_index in 0..Hashbucket::NUM_ITEM_SLOTS {
-            let slot = &bucket.items[slot_index];
-
+        for slot in &bucket.items {
             // Relaxed is sufficient here - the CAS verifies the expected value.
             if slot.load(Ordering::Relaxed) != 0 {
                 continue;
@@ -1298,9 +1290,7 @@ impl MultiChoiceHashtable {
     ) -> Option<CacheResult<()>> {
         let bucket = self.bucket(bucket_index);
 
-        for slot_index in 0..Hashbucket::NUM_ITEM_SLOTS {
-            let slot = &bucket.items[slot_index];
-
+        for slot in &bucket.items {
             if !Hashbucket::is_ghost(slot.load(Ordering::Relaxed)) {
                 continue;
             }
@@ -1424,9 +1414,7 @@ impl MultiChoiceHashtable {
     fn try_unlink_in_bucket(&self, bucket_index: usize, tag: u16, expected: Location) -> bool {
         let bucket = self.bucket(bucket_index);
 
-        for slot_index in 0..Hashbucket::NUM_ITEM_SLOTS {
-            let slot = &bucket.items[slot_index];
-
+        for slot in &bucket.items {
             // Speculative Relaxed load to check tag
             let speculative = slot.load(Ordering::Relaxed);
 
@@ -1473,9 +1461,7 @@ impl MultiChoiceHashtable {
     fn try_to_ghost_in_bucket(&self, bucket_index: usize, tag: u16, expected: Location) -> bool {
         let bucket = self.bucket(bucket_index);
 
-        for slot_index in 0..Hashbucket::NUM_ITEM_SLOTS {
-            let slot = &bucket.items[slot_index];
-
+        for slot in &bucket.items {
             // Speculative Relaxed load to check tag
             let speculative = slot.load(Ordering::Relaxed);
 
@@ -1528,9 +1514,7 @@ impl MultiChoiceHashtable {
     ) -> bool {
         let bucket = self.bucket(bucket_index);
 
-        for slot_index in 0..Hashbucket::NUM_ITEM_SLOTS {
-            let slot = &bucket.items[slot_index];
-
+        for slot in &bucket.items {
             // Speculative Relaxed load to check tag
             let speculative = slot.load(Ordering::Relaxed);
 
@@ -1644,9 +1628,7 @@ impl MultiChoiceHashtable {
     ) -> Option<CacheResult<()>> {
         let bucket = self.bucket(bucket_index);
 
-        for slot_index in 0..Hashbucket::NUM_ITEM_SLOTS {
-            let slot = &bucket.items[slot_index];
-
+        for slot in &bucket.items {
             // Speculative Relaxed load to check tag
             let speculative = slot.load(Ordering::Relaxed);
 
@@ -1892,9 +1874,7 @@ impl MultiChoiceHashtable {
     fn try_evict_any_ghost(&self, bucket_index: usize, new_packed: u64) -> Option<CacheResult<()>> {
         let bucket = self.bucket(bucket_index);
 
-        for slot_index in 0..Hashbucket::NUM_ITEM_SLOTS {
-            let slot = &bucket.items[slot_index];
-
+        for slot in &bucket.items {
             // Speculative Relaxed load to check ghost status
             let speculative = slot.load(Ordering::Relaxed);
 
@@ -2374,8 +2354,7 @@ impl Hashtable for MultiChoiceHashtable {
 
         let bucket = self.bucket(bucket_index);
 
-        for slot_index in 0..Hashbucket::NUM_ITEM_SLOTS {
-            let slot = &bucket.items[slot_index];
+        for slot in &bucket.items {
             let packed = slot.load(Ordering::Acquire);
 
             // Skip empty and ghost entries
@@ -2401,8 +2380,7 @@ impl Hashtable for MultiChoiceHashtable {
         let bucket = self.bucket(bucket_index);
         let target_location = Location::from_raw(location);
 
-        for slot_index in 0..Hashbucket::NUM_ITEM_SLOTS {
-            let slot = &bucket.items[slot_index];
+        for slot in &bucket.items {
             let packed = slot.load(Ordering::Acquire);
 
             // Skip empty and ghost entries
