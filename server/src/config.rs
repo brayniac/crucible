@@ -122,7 +122,8 @@ pub struct CacheConfig {
     pub numa_node: Option<u32>,
 
     /// Optional NUMA node override for the hashtable (Linux only).
-    /// Defaults to the effective `numa_node` when unset.
+    /// Defaults to the effective `numa_node` when unset. Segment and slab
+    /// backends only; ignored by the heap backend.
     #[serde(default)]
     pub hashtable_numa_node: Option<u32>,
 

@@ -1731,8 +1731,106 @@ mod tests {
             cache.inner.hashtable().allocated_page_size(),
             Some(cache_core::AllocatedPageSize::Regular)
         );
+        assert_eq!(cache.inner.hashtable().numa_node(), Some(0));
+        assert_eq!(cache.inner.layer(0).unwrap().pool().numa_node(), Some(0));
+        assert_eq!(cache.inner.layer(1).unwrap().pool().numa_node(), Some(0));
         cache.set(b"k", b"v", Duration::from_secs(60)).unwrap();
         assert_eq!(cache.get(b"k").as_deref(), Some(&b"v"[..]));
+    }
+
+    #[test]
+    fn per_layer_numa_overrides_reach_built_hashtable_and_pools() {
+        let build_checked = |builder: SegCacheBuilder| -> Option<SegCache> {
+            let result = builder.build();
+            #[cfg(target_os = "linux")]
+            match result {
+                Ok(cache) => Some(cache),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported
+                    ) =>
+                {
+                    None
+                }
+                Err(e) => panic!("unexpected error building SegCache with NUMA override: {e}"),
+            }
+            #[cfg(not(target_os = "linux"))]
+            Some(result.expect("non-Linux NUMA SegCache builds cleanly"))
+        };
+
+        // Single-layer cache with only layer0_numa_node set (base numa_node unset).
+        if let Some(cache) = build_checked(
+            SegCacheBuilder::new()
+                .heap_size(1024 * 1024)
+                .segment_size(64 * 1024)
+                .hashtable_power(10)
+                .layer0_numa_node(0),
+        ) {
+            assert_eq!(cache.inner.hashtable().numa_node(), None);
+            assert_eq!(cache.inner.layer(0).unwrap().pool().numa_node(), Some(0));
+        }
+
+        // S3-FIFO with only hashtable_numa_node set.
+        if let Some(cache) = build_checked(
+            SegCacheBuilder::new()
+                .heap_size(8 * 1024 * 1024)
+                .segment_size(64 * 1024)
+                .hashtable_power(10)
+                .s3fifo()
+                .hashtable_numa_node(0),
+        ) {
+            assert_eq!(cache.inner.hashtable().numa_node(), Some(0));
+            assert_eq!(cache.inner.layer(0).unwrap().pool().numa_node(), None);
+            assert_eq!(cache.inner.layer(1).unwrap().pool().numa_node(), None);
+        }
+
+        // S3-FIFO with only layer0_numa_node set.
+        if let Some(cache) = build_checked(
+            SegCacheBuilder::new()
+                .heap_size(8 * 1024 * 1024)
+                .segment_size(64 * 1024)
+                .hashtable_power(10)
+                .s3fifo()
+                .layer0_numa_node(0),
+        ) {
+            assert_eq!(cache.inner.hashtable().numa_node(), None);
+            assert_eq!(cache.inner.layer(0).unwrap().pool().numa_node(), Some(0));
+            assert_eq!(cache.inner.layer(1).unwrap().pool().numa_node(), None);
+        }
+
+        // S3-FIFO with only layer1_numa_node set.
+        if let Some(cache) = build_checked(
+            SegCacheBuilder::new()
+                .heap_size(8 * 1024 * 1024)
+                .segment_size(64 * 1024)
+                .hashtable_power(10)
+                .s3fifo()
+                .layer1_numa_node(0),
+        ) {
+            assert_eq!(cache.inner.hashtable().numa_node(), None);
+            assert_eq!(cache.inner.layer(0).unwrap().pool().numa_node(), None);
+            assert_eq!(cache.inner.layer(1).unwrap().pool().numa_node(), Some(0));
+        }
+
+        // Distinct non-zero nodes simultaneously on non-Linux (Linux CI runners
+        // are single-socket and mbind rejects nonexistent node IDs with EINVAL).
+        #[cfg(not(target_os = "linux"))]
+        {
+            let cache = SegCacheBuilder::new()
+                .heap_size(8 * 1024 * 1024)
+                .segment_size(64 * 1024)
+                .hashtable_power(10)
+                .s3fifo()
+                .numa_node(1)
+                .hashtable_numa_node(0)
+                .layer1_numa_node(2)
+                .build()
+                .expect("split NUMA nodes build on non-Linux");
+            assert_eq!(cache.inner.hashtable().numa_node(), Some(0));
+            assert_eq!(cache.inner.layer(0).unwrap().pool().numa_node(), Some(1));
+            assert_eq!(cache.inner.layer(1).unwrap().pool().numa_node(), Some(2));
+        }
     }
 
     #[test]

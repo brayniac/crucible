@@ -9,9 +9,9 @@
 
 use crate::error::{CacheError, CacheResult};
 use crate::hashtable::{Displaced, Hashtable, KeyVerifier, Verdict};
-#[cfg(all(not(any(feature = "loom", feature = "shuttle")), any(not(miri), test)))]
+#[cfg(all(not(feature = "loom"), any(not(miri), test)))]
 use crate::hugepage::HugepageAllocation;
-#[cfg(not(any(feature = "loom", feature = "shuttle", miri)))]
+#[cfg(not(any(feature = "loom", miri)))]
 use crate::hugepage::allocate_on_node;
 use crate::hugepage::{AllocatedPageSize, HugepageSize};
 use crate::location::Location;
@@ -38,7 +38,7 @@ pub const DEFAULT_FREQ_SEED: u64 = 0x2545_F491_4F6C_DD1D;
 /// Backing memory for a [`MultiChoiceHashtable`]'s bucket array.
 ///
 /// Uses a boxed slice when neither hugepages nor a NUMA node is requested, and
-/// under `loom`, `shuttle`, or `miri` (where `AtomicU64` is non-POD or
+/// under `loom` (where `AtomicU64` is non-POD) or `miri` (where
 /// `MAP_HUGETLB`/`mbind` are unavailable). Otherwise allocates through
 /// [`crate::hugepage::allocate_on_node`].
 ///
@@ -47,14 +47,14 @@ pub const DEFAULT_FREQ_SEED: u64 = 0x2545_F491_4F6C_DD1D;
 /// Borrows and Tree Borrows.
 enum BucketStorage {
     Boxed(Box<[Hashbucket]>),
-    #[cfg(all(not(any(feature = "loom", feature = "shuttle")), any(not(miri), test)))]
+    #[cfg(all(not(feature = "loom"), any(not(miri), test)))]
     Hugepage {
         alloc: HugepageAllocation,
         len: usize,
     },
 }
 
-#[cfg(not(any(feature = "loom", feature = "shuttle")))]
+#[cfg(not(feature = "loom"))]
 const _: () = {
     assert!(!std::mem::needs_drop::<Hashbucket>());
     assert!(4096_usize.is_multiple_of(std::mem::align_of::<Hashbucket>()));
@@ -69,7 +69,7 @@ impl BucketStorage {
         Self::Boxed(buckets)
     }
 
-    #[cfg(all(not(any(feature = "loom", feature = "shuttle")), any(not(miri), test)))]
+    #[cfg(all(not(feature = "loom"), any(not(miri), test)))]
     fn from_hugepage(alloc: HugepageAllocation, num_buckets: usize) -> Self {
         let byte_len = num_buckets
             .checked_mul(std::mem::size_of::<Hashbucket>())
@@ -96,6 +96,7 @@ impl BucketStorage {
 
     fn allocate(
         num_buckets: usize,
+        byte_len: usize,
         hugepage_size: HugepageSize,
         numa_node: Option<u32>,
     ) -> Result<Self, std::io::Error> {
@@ -103,28 +104,14 @@ impl BucketStorage {
             return Ok(Self::boxed(num_buckets));
         }
 
-        #[cfg(any(feature = "loom", feature = "shuttle", miri))]
+        #[cfg(any(feature = "loom", miri))]
         {
-            let _ = (hugepage_size, numa_node);
+            let _ = (byte_len, hugepage_size, numa_node);
             Ok(Self::boxed(num_buckets))
         }
 
-        #[cfg(not(any(feature = "loom", feature = "shuttle", miri)))]
+        #[cfg(not(any(feature = "loom", miri)))]
         {
-            let byte_len = num_buckets
-                .checked_mul(std::mem::size_of::<Hashbucket>())
-                .ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "hashtable byte size overflow",
-                    )
-                })?;
-            if byte_len > isize::MAX as usize {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "hashtable byte size exceeds isize::MAX",
-                ));
-            }
             let alloc = allocate_on_node(byte_len, hugepage_size, numa_node)?;
             Ok(Self::from_hugepage(alloc, num_buckets))
         }
@@ -134,7 +121,7 @@ impl BucketStorage {
     fn as_slice(&self) -> &[Hashbucket] {
         match self {
             Self::Boxed(buckets) => buckets,
-            #[cfg(all(not(any(feature = "loom", feature = "shuttle")), any(not(miri), test)))]
+            #[cfg(all(not(feature = "loom"), any(not(miri), test)))]
             Self::Hugepage { alloc, len } => {
                 // SAFETY:
                 // - `alloc.as_ptr()` is non-null, aligned to at least
@@ -143,8 +130,8 @@ impl BucketStorage {
                 //   `len * size_of::<Hashbucket>()` bytes (`<= isize::MAX`)
                 //   for the lifetime of `self`.
                 // - Anonymous `mmap` memory is zero-initialized, and under
-                //   `not(any(feature = "loom", feature = "shuttle"))`,
-                //   `Hashbucket` is `#[repr(C, align(64))]` over
+                //   `not(feature = "loom")`, `Hashbucket` is
+                //   `#[repr(C, align(64))]` over
                 //   `[std::sync::atomic::AtomicU64; 8]` with no padding and no
                 //   `Drop`; all-zero bits are 8 empty `AtomicU64::new(0)` slots.
                 // - `HugepageAllocation` exposes no `&mut` to the region and all
@@ -157,7 +144,7 @@ impl BucketStorage {
     fn allocated_page_size(&self) -> Option<AllocatedPageSize> {
         match self {
             Self::Boxed(_) => None,
-            #[cfg(all(not(any(feature = "loom", feature = "shuttle")), any(not(miri), test)))]
+            #[cfg(all(not(feature = "loom"), any(not(miri), test)))]
             Self::Hugepage { alloc, .. } => Some(alloc.page_size()),
         }
     }
@@ -183,6 +170,7 @@ pub struct MultiChoiceHashtable {
     buckets: BucketStorage,
     num_buckets: usize,
     mask: u64,
+    numa_node: Option<u32>,
     /// Number of bucket choices (1-8). Higher values increase max load factor
     /// but add probe overhead. Recommended: 2-3 for most workloads.
     num_choices: u8,
@@ -227,15 +215,35 @@ impl MultiChoiceHashtable {
             MAX_CHOICES
         );
 
-        let num_buckets = 1_usize << power;
+        let num_buckets = 1_usize.checked_shl(u32::from(power)).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("hashtable power ({power}) overflows usize"),
+            )
+        })?;
+        let byte_len = num_buckets
+            .checked_mul(std::mem::size_of::<Hashbucket>())
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "hashtable byte size overflow",
+                )
+            })?;
+        if byte_len > isize::MAX as usize {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "hashtable byte size exceeds isize::MAX",
+            ));
+        }
         let mask = (num_buckets as u64) - 1;
-        let buckets = BucketStorage::allocate(num_buckets, hugepage_size, numa_node)?;
+        let buckets = BucketStorage::allocate(num_buckets, byte_len, hugepage_size, numa_node)?;
 
         Ok(Self {
             hash_builder: Box::new(hash_builder),
             buckets,
             num_buckets,
             mask,
+            numa_node,
             num_choices,
             freq_rng: AtomicU64::new(DEFAULT_FREQ_SEED),
         })
@@ -266,7 +274,7 @@ impl MultiChoiceHashtable {
             HugepageSize::None,
             None,
         )
-        .expect("boxed bucket allocation is infallible")
+        .expect("hashtable power out of range for boxed allocation")
     }
 
     /// Create a new hashtable with configurable N-choice hashing and hugepage
@@ -274,13 +282,17 @@ impl MultiChoiceHashtable {
     ///
     /// When `hugepage_size` is not [`HugepageSize::None`] or `numa_node` is
     /// `Some`, allocates the bucket array via [`crate::hugepage::allocate_on_node`].
-    /// When neither is requested (and under `loom`, `shuttle`, or `miri`), uses
-    /// a standard heap-allocated boxed slice.
+    /// When neither is requested (and under `loom` or `miri`), uses a standard
+    /// heap-allocated boxed slice.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `power < 4` or `num_choices` is not in `1..=MAX_CHOICES`.
     ///
     /// # Errors
     ///
-    /// Returns an I/O error if `mmap` or NUMA binding fails, or if the bucket
-    /// array byte length overflows `isize::MAX`.
+    /// Returns an I/O error if `mmap` or NUMA binding fails, or if `power` or
+    /// the bucket array byte length overflows `usize` / `isize::MAX`.
     pub fn with_allocation(
         power: u8,
         num_choices: u8,
@@ -301,10 +313,14 @@ impl MultiChoiceHashtable {
     ///
     /// Combines [`Self::with_seeds`] and [`Self::with_allocation`].
     ///
+    /// # Panics
+    ///
+    /// Panics if `power < 4` or `num_choices` is not in `1..=MAX_CHOICES`.
+    ///
     /// # Errors
     ///
-    /// Returns an I/O error if `mmap` or NUMA binding fails, or if the bucket
-    /// array byte length overflows `isize::MAX`.
+    /// Returns an I/O error if `mmap` or NUMA binding fails, or if `power` or
+    /// the bucket array byte length overflows `usize` / `isize::MAX`.
     pub fn with_seeds_and_allocation(
         power: u8,
         num_choices: u8,
@@ -324,6 +340,11 @@ impl MultiChoiceHashtable {
     /// Page size of the `mmap` backing, or `None` if backed by a boxed slice.
     pub fn allocated_page_size(&self) -> Option<AllocatedPageSize> {
         self.buckets.allocated_page_size()
+    }
+
+    /// NUMA node requested when allocating this hashtable, if any.
+    pub fn numa_node(&self) -> Option<u32> {
+        self.numa_node
     }
 
     /// Next draw for ASFC's probabilistic increment.
@@ -362,7 +383,7 @@ impl MultiChoiceHashtable {
     /// predictable from outside, which is a collision-attack surface.
     pub fn with_seeds(power: u8, num_choices: u8, seeds: [u64; 4]) -> Self {
         Self::with_seeds_and_allocation(power, num_choices, seeds, HugepageSize::None, None)
-            .expect("boxed bucket allocation is infallible")
+            .expect("hashtable power out of range for boxed allocation")
     }
 
     /// Get the number of bucket choices.
@@ -3826,12 +3847,12 @@ mod tests {
         let ht = MultiChoiceHashtable::with_allocation(6, 2, HugepageSize::TwoMegabyte, None)
             .expect("2MB hugepage allocation should succeed or fall back to regular pages");
 
-        #[cfg(not(any(feature = "shuttle", miri)))]
+        #[cfg(not(miri))]
         assert!(
             ht.allocated_page_size().is_some(),
             "hugepage request must use HugepageAllocation backing"
         );
-        #[cfg(any(feature = "shuttle", miri))]
+        #[cfg(miri)]
         assert_eq!(ht.allocated_page_size(), None);
 
         // Every bucket is 64-byte aligned and zero-initialized.
@@ -3893,10 +3914,11 @@ mod tests {
         #[cfg(not(target_os = "linux"))]
         let ht = result.expect("non-Linux NUMA binding is a no-op over mmap");
 
-        #[cfg(not(any(feature = "shuttle", miri)))]
+        #[cfg(not(miri))]
         assert_eq!(ht.allocated_page_size(), Some(AllocatedPageSize::Regular));
-        #[cfg(any(feature = "shuttle", miri))]
+        #[cfg(miri)]
         assert_eq!(ht.allocated_page_size(), None);
+        assert_eq!(ht.numa_node(), Some(0));
 
         let mut verifier = MockVerifier::new();
         let loc = Location::new(42);
@@ -3930,11 +3952,27 @@ mod tests {
         assert_ne!(placements(&mapped, &KEYS), placements(&other, &KEYS));
     }
 
+    #[test]
+    fn overflowing_power_returns_invalid_input_for_both_boxed_and_hugepage_paths() {
+        for hugepage in [HugepageSize::None, HugepageSize::TwoMegabyte] {
+            for power in [57u8, 64, 255] {
+                let err = match MultiChoiceHashtable::with_allocation(power, 2, hugepage, None) {
+                    Ok(_) => panic!("power={power} ({hugepage:?}) must fail with InvalidInput"),
+                    Err(e) => e,
+                };
+                assert_eq!(
+                    err.kind(),
+                    std::io::ErrorKind::InvalidInput,
+                    "power={power} ({hugepage:?}): {err}"
+                );
+            }
+        }
+    }
+
     /// Exercises `BucketStorage::Hugepage` directly over an anonymous `mmap`
     /// allocation so Miri checks alignment, zero-initialization of `AtomicU64`,
     /// moving the table by value, concurrent atomic access, and `Drop` under
     /// both Stacked Borrows and Tree Borrows.
-    #[cfg(not(feature = "shuttle"))]
     #[test]
     fn hugepage_storage_is_sound_under_miri_and_drop() {
         let power = 5u8;
@@ -3948,6 +3986,7 @@ mod tests {
             buckets: storage,
             num_buckets,
             mask: (num_buckets as u64) - 1,
+            numa_node: None,
             num_choices: 2,
             freq_rng: AtomicU64::new(DEFAULT_FREQ_SEED),
         };
