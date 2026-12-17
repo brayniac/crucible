@@ -476,8 +476,10 @@ pub fn run_replay<C: Cache>(
         );
 
         // Record the size a key was stored at. Last write wins, which is
-        // what the cache holds too.
-        if opts.retained_sizes && !matches!(record.op, Op::Get | Op::Gets | Op::Delete) {
+        // what the cache holds too. Gated on `stats.sets > before.sets` so
+        // `insert_on_miss` fills are included while counter lookups (`Incr`/
+        // `Decr`), deletes, oversized skips, and failed sets are not.
+        if opts.retained_sizes && stats.sets > before.sets {
             written_sizes.insert(record.key_id, (record.key_len, record.value_len));
         }
 
@@ -551,15 +553,45 @@ pub fn run_replay<C: Cache>(
     })
 }
 
+/// Check the oracle's hit invariants: no expired item may be served as a hit,
+/// and no key the oracle never saw written may be served as a hit.
+pub fn check_oracle_invariants(oracle: &OracleCounts) -> Result<(), String> {
+    match (oracle.hit_past_ttl, oracle.hit_unknown) {
+        (0, 0) => Ok(()),
+        (past_ttl, 0) => Err(format!(
+            "oracle observed {past_ttl} hit(s) served past TTL: expired items \
+             were returned as hits, invalidating the miss ratio (check expiry \
+             enforcement and that the backend clock follows trace time)"
+        )),
+        (0, unknown) => Err(format!(
+            "oracle observed {unknown} hit(s) for keys never written: this is \
+             an instrument fault where the oracle and replay driver disagree \
+             on writes, not a cache policy outcome"
+        )),
+        (past_ttl, unknown) => Err(format!(
+            "oracle observed {past_ttl} hit(s) served past TTL and {unknown} \
+             hit(s) for keys never written: both stale expiry hits and \
+             instrument write-tracking faults invalidate the miss ratio"
+        )),
+    }
+}
+
 /// Whether a completed replay measured what it claims to.
 ///
-/// A run that refused writes, read nothing, or never filled its cache is
-/// rejected: each is wrong on its own, whatever any other run did. A run
-/// that filled but never evicted is not -- see [`no_eviction_note`].
+/// A run that served hits past TTL or for unknown keys, refused writes, read
+/// nothing, or never filled its cache is rejected: each is wrong on its own,
+/// whatever any other run did. A run that filled but never evicted is not --
+/// see [`no_eviction_note`].
 pub fn envelope_verdict(
     measured: &ReplayStats,
     internal: Option<cache_core::CacheInternalStats>,
 ) -> Result<(), String> {
+    // Oracle hit invariants come first: a cache serving expired items credits
+    // itself with hits it had no right to take, and an unknown-key hit means
+    // the oracle and replay driver disagreed on writes. Either invalidates the
+    // run regardless of every other counter.
+    check_oracle_invariants(&measured.oracle)?;
+
     if measured.miss_ratio().is_none() {
         return Err("measured window contains no GETs; there is no miss ratio to report".into());
     }
@@ -751,10 +783,17 @@ pub fn tail_spread(intervals: &[f64]) -> Option<f64> {
     Some(hi - lo)
 }
 
-/// TTL to hand the cache for a record, `None` for "no expiry".
+/// TTL to hand the cache for a record.
+///
+/// `record.ttl_secs == 0` means no expiry in the trace, matching [`Oracle`].
+/// Passing `None` to [`Cache::set`] asks for the backend's `DEFAULT_TTL`
+/// (3600s on crucible's backends), which would expire non-expiring records
+/// after one hour of trace time while `cache-rs` maps `None` to its top
+/// ~97-day bucket. Passing `u32::MAX` seconds maps to the top TTL bucket on
+/// both segment engines and avoids `DEFAULT_TTL` expiry.
 fn record_ttl(record: &TraceRecord) -> Option<Duration> {
     if record.ttl_secs == 0 {
-        None
+        Some(Duration::from_secs(u32::MAX as u64))
     } else {
         Some(Duration::from_secs(record.ttl_secs as u64))
     }
@@ -1640,6 +1679,278 @@ mod tests {
         assert_eq!(
             envelope_verdict(&stats_with_gets(), Some(internal(1234))),
             Ok(())
+        );
+    }
+
+    #[test]
+    fn a_run_with_hits_past_ttl_is_rejected() {
+        let stats = ReplayStats {
+            oracle: OracleCounts {
+                hit_past_ttl: 3,
+                ..Default::default()
+            },
+            ..stats_with_gets()
+        };
+
+        let msg = envelope_verdict(&stats, Some(internal(1234)))
+            .expect_err("serving items past their TTL invalidates the miss ratio");
+        assert!(msg.contains("3"), "must report the count: {msg}");
+        assert!(
+            msg.contains("past TTL"),
+            "must name past-TTL hits as the cause: {msg}"
+        );
+    }
+
+    #[test]
+    fn a_run_with_hits_for_unknown_keys_is_rejected() {
+        let stats = ReplayStats {
+            oracle: OracleCounts {
+                hit_unknown: 5,
+                ..Default::default()
+            },
+            ..stats_with_gets()
+        };
+
+        let msg = envelope_verdict(&stats, Some(internal(1234)))
+            .expect_err("hits for keys never written signal an instrument fault");
+        assert!(msg.contains("5"), "must report the count: {msg}");
+        assert!(
+            msg.contains("instrument"),
+            "must identify unknown hits as an instrument fault: {msg}"
+        );
+    }
+
+    #[test]
+    fn a_run_with_both_oracle_hit_violations_reports_both() {
+        let stats = ReplayStats {
+            oracle: OracleCounts {
+                hit_past_ttl: 2,
+                hit_unknown: 4,
+                ..Default::default()
+            },
+            ..stats_with_gets()
+        };
+
+        let msg = envelope_verdict(&stats, Some(internal(1234)))
+            .expect_err("both oracle violations must fail the gate");
+        assert!(msg.contains("2"), "must report past-TTL count: {msg}");
+        assert!(msg.contains("4"), "must report unknown count: {msg}");
+    }
+
+    #[test]
+    fn a_run_with_clean_oracle_counts_passes_the_envelope_check() {
+        let stats = ReplayStats {
+            oracle: OracleCounts {
+                miss_compulsory: 4,
+                miss_expired: 3,
+                miss_early: 3,
+                hit_past_ttl: 0,
+                hit_unknown: 0,
+            },
+            ..stats_with_gets()
+        };
+
+        assert_eq!(envelope_verdict(&stats, Some(internal(1234))), Ok(()));
+    }
+
+    /// Minimal in-memory `Cache` that ignores TTLs, standing in for a backend
+    /// whose expiry clock is disconnected or broken.
+    struct NoExpiryCache {
+        map: std::sync::Mutex<std::collections::HashMap<Vec<u8>, Vec<u8>>>,
+    }
+
+    impl NoExpiryCache {
+        fn new() -> Self {
+            Self {
+                map: std::sync::Mutex::new(std::collections::HashMap::new()),
+            }
+        }
+    }
+
+    impl Cache for NoExpiryCache {
+        fn get(&self, key: &[u8]) -> Option<cache_core::OwnedGuard> {
+            self.map
+                .lock()
+                .unwrap()
+                .get(key)
+                .cloned()
+                .map(cache_core::OwnedGuard::new)
+        }
+
+        fn with_value<F, R>(&self, key: &[u8], f: F) -> Option<R>
+        where
+            F: FnOnce(&[u8]) -> R,
+        {
+            self.map.lock().unwrap().get(key).map(|v| f(v))
+        }
+
+        fn get_value_ref(&self, _key: &[u8]) -> Option<cache_core::ValueRef> {
+            None
+        }
+
+        fn set(
+            &self,
+            key: &[u8],
+            value: &[u8],
+            _ttl: Option<Duration>,
+        ) -> Result<(), cache_core::CacheError> {
+            self.map
+                .lock()
+                .unwrap()
+                .insert(key.to_vec(), value.to_vec());
+            Ok(())
+        }
+
+        fn delete(&self, key: &[u8]) -> bool {
+            self.map.lock().unwrap().remove(key).is_some()
+        }
+
+        fn contains(&self, key: &[u8]) -> bool {
+            self.map.lock().unwrap().contains_key(key)
+        }
+
+        fn flush(&self) {
+            self.map.lock().unwrap().clear();
+        }
+    }
+
+    /// Clears thread-local virtual clocks on drop so tests replaying
+    /// timestamped records cannot leak frozen trace time onto other tests.
+    struct VirtualClockGuard;
+
+    impl Drop for VirtualClockGuard {
+        fn drop(&mut self) {
+            #[cfg(feature = "virtual-clock")]
+            cache_core::clock::clear_virtual_now();
+            #[cfg(all(feature = "virtual-clock", feature = "cache-rs"))]
+            cache_rs::clock::clear_virtual_now();
+        }
+    }
+
+    #[test]
+    fn a_cache_that_serves_past_ttl_hits_is_rejected_by_envelope_verdict() {
+        let _clock_guard = VirtualClockGuard;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&twitter_bytes_at(1, 64, Op::Set, 60, 100));
+        bytes.extend_from_slice(&twitter_bytes_at(1, 64, Op::Get, 0, 200));
+
+        let cache = NoExpiryCache::new();
+        let mut reader = reader_over(bytes);
+        let mut o = opts(0, 100);
+        o.insert_on_miss = false;
+        o.oracle = true;
+
+        let out = run_replay(&cache, &mut reader, &o).expect("replay");
+        assert_eq!(out.measured.oracle.hit_past_ttl, 1);
+
+        let err = envelope_verdict(&out.measured, None)
+            .expect_err("a past-TTL hit observed during replay must fail the gate");
+        assert!(err.contains("1") && err.contains("past TTL"), "{err}");
+    }
+
+    #[cfg(feature = "virtual-clock")]
+    #[test]
+    fn a_zero_ttl_record_does_not_expire_at_the_default_ttl() {
+        let _clock_guard = VirtualClockGuard;
+        // Twitter traces encode "no expiry" as ttl_secs == 0. Passing `None`
+        // to `Cache::set` asks SegCache for `DEFAULT_TTL` (3600s), which
+        // silently expires non-expiring records after one hour of trace time.
+        let cache = small_cache();
+        let mut oracle = Oracle::default();
+        let mut stats = ReplayStats::default();
+
+        step(
+            &cache,
+            &stamped(1, Op::Set, 0, 100),
+            &mut stats,
+            Some(&mut oracle),
+        );
+        step(
+            &cache,
+            &stamped(1, Op::Get, 0, 100 + 7200),
+            &mut stats,
+            Some(&mut oracle),
+        );
+
+        assert_eq!(
+            stats.hits, 1,
+            "a ttl_secs == 0 record must stay live past DEFAULT_TTL (3600s)"
+        );
+        assert_eq!(stats.oracle.miss_early, 0, "{:?}", stats.oracle);
+        assert_eq!(stats.oracle.hit_past_ttl, 0, "{:?}", stats.oracle);
+    }
+
+    #[cfg(all(feature = "virtual-clock", feature = "cache-rs"))]
+    #[test]
+    fn a_zero_ttl_record_stays_live_past_default_ttl_on_cache_rs() {
+        let _guard = crate::cachers::test_lock();
+        let _clock_guard = VirtualClockGuard;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&twitter_bytes_at(1, 64, Op::Set, 0, 100));
+        bytes.extend_from_slice(&twitter_bytes_at(1, 64, Op::Get, 0, 100 + 7200));
+
+        let cache = crate::cachers::CacheRs::new(
+            cache_rs::Segcache::builder()
+                .heap_size(8 * MB)
+                .segment_size(MB as i32)
+                .hash_power(crate::cachers::cachers_hash_power(12))
+                .build()
+                .expect("build cache-rs"),
+            MB as u64,
+        );
+        let mut reader = reader_over(bytes);
+        let mut o = opts(0, 100);
+        o.insert_on_miss = false;
+        o.oracle = true;
+
+        let out = run_replay(&cache, &mut reader, &o).expect("replay");
+        assert_eq!(out.measured.hits, 1);
+        assert_eq!(out.measured.oracle.miss_early, 0);
+        assert_eq!(out.measured.oracle.hit_past_ttl, 0);
+    }
+
+    #[test]
+    fn retained_sizes_tracks_insert_on_miss_and_ignores_counter_ops() {
+        let _clock_guard = VirtualClockGuard;
+        // 1. oracleGeneral-style insert_on_miss: every record is a GET.
+        let mut get_bytes = Vec::new();
+        get_bytes.extend_from_slice(&twitter_bytes(1, 64, Op::Get));
+        get_bytes.extend_from_slice(&twitter_bytes(2, 2048, Op::Get));
+
+        let cache = small_cache();
+        let mut reader = reader_over(get_bytes);
+        let mut o = opts(0, 100);
+        o.insert_on_miss = true;
+        o.retained_sizes = true;
+        let out = run_replay(&cache, &mut reader, &o).expect("replay");
+        let hist = out.retained_sizes.expect("asked for retained_sizes");
+        let total_written: u64 = hist.buckets.iter().map(|(_, w, _)| *w).sum();
+        let total_retained: u64 = hist.buckets.iter().map(|(_, _, r)| *r).sum();
+        assert_eq!(
+            total_written, 2,
+            "insert_on_miss fills must be recorded in retained_sizes: {:?}",
+            hist.buckets
+        );
+        assert_eq!(total_retained, 2, "{:?}", hist.buckets);
+
+        // 2. Twitter-style: Incr does not write and must not overwrite or add
+        //    entries in retained_sizes.
+        let mut twitter = Vec::new();
+        twitter.extend_from_slice(&twitter_bytes(10, 512, Op::Set));
+        twitter.extend_from_slice(&twitter_bytes(10, 8, Op::Incr));
+        twitter.extend_from_slice(&twitter_bytes(11, 8, Op::Incr));
+
+        let cache = small_cache();
+        let mut reader = reader_over(twitter);
+        let mut o = opts(0, 100);
+        o.insert_on_miss = false;
+        o.retained_sizes = true;
+        let out = run_replay(&cache, &mut reader, &o).expect("replay");
+        let hist = out.retained_sizes.expect("asked for retained_sizes");
+        assert_eq!(
+            hist.buckets,
+            vec![(512, 1, 1)],
+            "Incr must not clobber the Set's bucket or register an absent key"
         );
     }
 

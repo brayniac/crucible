@@ -377,12 +377,22 @@ fn run_trace_replay<C: Cache>(
         println!("note: {note}");
     }
 
-    // The envelope check is a hard gate, not a warning: a point that measured
-    // no eviction is not a weaker result, it is a different measurement.
-    match replay::envelope_verdict(&outcome.measured, internal) {
-        Ok(()) => Ok(()),
-        Err(reason) => Err(format!("run rejected: {reason}").into()),
+    // The envelope check is a hard gate, not a warning: a point that served
+    // expired/unknown hits, refused writes, or never filled is not a weaker
+    // result, it is an invalid measurement. Check warmup's oracle invariants
+    // too so past-TTL or unknown hits during warmup cannot silently pass.
+    replay_gate_verdict(&outcome, internal)
+        .map_err(|reason| format!("run rejected: {reason}").into())
+}
+
+fn replay_gate_verdict(
+    outcome: &replay::ReplayOutcome,
+    internal: Option<cache_core::CacheInternalStats>,
+) -> Result<(), String> {
+    if let Err(reason) = replay::check_oracle_invariants(&outcome.warmup.oracle) {
+        return Err(format!("warmup: {reason}"));
     }
+    replay::envelope_verdict(&outcome.measured, internal)
 }
 
 fn print_replay_report(
@@ -402,6 +412,12 @@ fn print_replay_report(
         w.misses,
         w.sets
     );
+    if w.oracle.hit_past_ttl > 0 || w.oracle.hit_unknown > 0 {
+        eprintln!(
+            "  WARMUP ORACLE:  hits past_ttl {} unknown {}",
+            w.oracle.hit_past_ttl, w.oracle.hit_unknown
+        );
+    }
     eprintln!();
     eprintln!("=== Measured window ===");
     eprintln!("  gets:           {}", m.hits + m.misses);
@@ -1168,6 +1184,7 @@ warmup_records = 0
     #[cfg(feature = "cache-rs")]
     #[test]
     fn an_eviction_seed_makes_the_cachers_arm_reproducible() {
+        let _guard = crate::cachers::test_lock();
         let toml = |extra: &str| {
             let text = format!(
                 "[general]\nduration = \"1s\"\nwarmup = \"0s\"\nthreads = 1\n\n\
@@ -1295,5 +1312,37 @@ warmup_records = 0
         let config = crate::config::Config::from_toml(toml).expect("parse");
         let builder = apply_reproducibility_seeds(segcache::SegCache::builder(), &config.cache);
         assert_eq!(builder.configured_eviction_seed(), None);
+    }
+
+    #[test]
+    fn a_warmup_only_past_ttl_hit_is_rejected_by_replay_gate_verdict() {
+        let outcome = replay::ReplayOutcome {
+            warmup: replay::ReplayStats {
+                hits: 1,
+                oracle: replay::OracleCounts {
+                    hit_past_ttl: 1,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            measured: replay::ReplayStats {
+                hits: 10,
+                misses: 5,
+                sets: 5,
+                ..Default::default()
+            },
+            records_read: 16,
+            intervals: Vec::new(),
+            read_latency: None,
+            write_latency: None,
+            retained_sizes: None,
+        };
+
+        let err = replay_gate_verdict(&outcome, None)
+            .expect_err("a past-TTL hit during warmup must fail the replay gate");
+        assert!(
+            err.contains("warmup") && err.contains("past TTL"),
+            "rejection must name warmup and past-TTL cause: {err}"
+        );
     }
 }
