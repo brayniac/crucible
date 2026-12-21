@@ -352,15 +352,15 @@ fn run_trace_replay<C: Cache>(
     );
     eprintln!("  insert on miss: {}", opts.insert_on_miss);
     // A result that does not say whether expiry was live is not comparable
-    // with one that does: with the clock on wall time, a TTL shorter than
-    // the run never fires, and every policy that consults expiry is
+    // with one that does: with the clock on wall time, a TTL longer than the
+    // replay's wall time never fires, and every policy that consults expiry is
     // measured against a mechanism that was effectively switched off.
     eprintln!(
         "  clock:      {}",
         if cfg!(feature = "virtual-clock") {
             "trace time (TTLs fire as recorded)"
         } else {
-            "wall clock (TTLs shorter than the run never fire)"
+            "wall clock (a TTL longer than the replay takes never fires)"
         }
     );
     eprintln!();
@@ -392,6 +392,9 @@ fn replay_gate_verdict(
     if let Err(reason) = replay::check_oracle_invariants(&outcome.warmup.oracle) {
         return Err(format!("warmup: {reason}"));
     }
+    if let Err(reason) = replay::check_trace_order(&outcome.warmup) {
+        return Err(format!("warmup: {reason}"));
+    }
     replay::envelope_verdict(&outcome.measured, internal)
 }
 
@@ -407,11 +410,21 @@ fn print_replay_report(
     eprintln!("  records read:   {}", outcome.records_read);
     eprintln!("  elapsed:        {elapsed:?}");
     eprintln!(
-        "  warmup:         {} gets ({} miss), {} sets",
+        "  warmup:         {} gets ({} miss), {} sets (errors: {})",
         w.hits + w.misses,
         w.misses,
-        w.sets
+        w.sets,
+        w.set_errors
     );
+    let m_back = (m.backwards_records, m.max_backwards_secs);
+    let w_back = (w.backwards_records, w.max_backwards_secs);
+    if m_back.0 + w_back.0 > 0 {
+        eprintln!(
+            "  out of order:   {} records, by up to {} s",
+            m_back.0 + w_back.0,
+            m_back.1.max(w_back.1)
+        );
+    }
     if w.oracle.hit_past_ttl > 0 || w.oracle.hit_unknown > 0 {
         eprintln!(
             "  WARMUP ORACLE:  hits past_ttl {} unknown {}",
@@ -1346,6 +1359,32 @@ warmup_records = 0
         );
     }
 
+    #[test]
+    #[cfg(feature = "virtual-clock")]
+    fn a_warmup_far_out_of_order_is_rejected_by_replay_gate_verdict() {
+        let outcome = replay::ReplayOutcome {
+            warmup: replay::ReplayStats {
+                backwards_records: 1,
+                max_backwards_secs: replay::MAX_BACKWARDS_SECS + 1,
+                ..Default::default()
+            },
+            measured: replay::ReplayStats {
+                misses: 1,
+                ..Default::default()
+            },
+            records_read: 2,
+            read_latency: None,
+            write_latency: None,
+            intervals: Vec::new(),
+            retained_sizes: None,
+        };
+        let err = replay_gate_verdict(&outcome, None).expect_err("warmup is out of order");
+        assert!(
+            err.contains("warmup") && err.contains("stamped earlier"),
+            "{err}"
+        );
+    }
+
     fn replay_config(path: &std::path::Path, warmup_records: u64) -> crate::config::Config {
         let toml = r#"
 [general]
@@ -1377,8 +1416,7 @@ warmup_records = 0
     }
 
     fn run_gate(records: &[[u8; 20]], warmup_records: u64) -> Result<(), String> {
-        use crate::replay::tests::{NoExpiryCache, twitter_bytes_at};
-        let _ = twitter_bytes_at;
+        use crate::replay::tests::NoExpiryCache;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("t.bin");
         std::fs::write(&path, records.concat()).unwrap();

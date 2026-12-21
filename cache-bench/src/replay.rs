@@ -48,7 +48,19 @@ pub struct ReplayStats {
     pub get_bytes: u64,
     /// What the oracle says each miss and hit was, when it is running.
     pub oracle: OracleCounts,
+    /// Records stamped earlier than a record already read.
+    pub backwards_records: u64,
+    /// The largest number of seconds such a record was behind the latest
+    /// stamp read before it.
+    pub max_backwards_secs: u32,
 }
+
+/// The furthest behind the latest stamp a record may be before
+/// [`check_trace_order`] rejects the run.
+///
+/// Trace time does not step back, so an out-of-order record is applied late,
+/// and items written near it expire off by up to that much.
+pub const MAX_BACKWARDS_SECS: u32 = 60;
 
 /// Misses and hits classified against an ideal cache: one with unlimited
 /// room that holds every write until its TTL, exactly, and nothing after.
@@ -90,10 +102,9 @@ fn oracle_key(record: &TraceRecord) -> OracleKey {
 /// expiry. Mirrors the replay's writes and deletes exactly -- every write op
 /// is replayed as a set, and so is a fill after a miss.
 ///
-/// A write the real cache refused is not mirrored. The cache may still hold
-/// the key's previous copy, with that copy's deadline, so neither the new
-/// deadline nor the old one is a correct expectation. Such a key is left out
-/// of every count until a write to it succeeds or it is deleted.
+/// A write the real cache refused is not mirrored. If the cache still holds
+/// the key, it holds the last copy it accepted, so that copy's deadline
+/// stands.
 ///
 /// Its clock is the record's timestamp, which is also what the replay sets
 /// both engines' clocks to before applying the record, and an item expires
@@ -103,7 +114,6 @@ fn oracle_key(record: &TraceRecord) -> OracleKey {
 #[derive(Default)]
 pub struct Oracle {
     deadlines: std::collections::HashMap<OracleKey, u32>,
-    refused: std::collections::HashSet<OracleKey>,
     clock: u32,
 }
 
@@ -115,29 +125,21 @@ impl Oracle {
     }
 
     fn write(&mut self, record: &TraceRecord, now: u32, accepted: bool) {
-        let key = oracle_key(record);
         if !accepted {
-            self.deadlines.remove(&key);
-            self.refused.insert(key);
             return;
         }
         let deadline = match record.ttl_secs {
             0 => u32::MAX,
             ttl => now.saturating_add(ttl),
         };
-        self.refused.remove(&key);
-        self.deadlines.insert(key, deadline);
+        self.deadlines.insert(oracle_key(record), deadline);
     }
 
     fn delete(&mut self, key: OracleKey) {
-        self.refused.remove(&key);
         self.deadlines.remove(&key);
     }
 
     fn classify(&self, key: OracleKey, now: u32, hit: bool, counts: &mut OracleCounts) {
-        if self.refused.contains(&key) {
-            return;
-        }
         let live = self.deadlines.get(&key).map(|&d| now < d);
         match (hit, live) {
             (false, None) => counts.miss_compulsory += 1,
@@ -455,7 +457,7 @@ pub fn run_replay<C: Cache>(
     let value_pool = vec![0xA5u8; opts.max_value_bytes];
     let mut oracle = opts.oracle.then(Oracle::default);
     let mut measured_records = 0u64;
-    #[cfg(feature = "virtual-clock")]
+    // The latest stamp read.
     let mut clock_hwm = 0u32;
 
     // 7/64 matches the histograms in `metrics`: ~1% relative error, and a
@@ -486,12 +488,17 @@ pub fn run_replay<C: Cache>(
         //
         // The clock never steps backwards, matching the oracle's: a record
         // stamped earlier than one already applied is read at the later time.
-        #[cfg(feature = "virtual-clock")]
+        let backwards_secs = record
+            .timestamp_secs
+            .map_or(0, |secs| clock_hwm.saturating_sub(secs));
         if let Some(secs) = record.timestamp_secs {
             clock_hwm = clock_hwm.max(secs);
-            cache_core::clock::set_virtual_now(clock_hwm);
-            #[cfg(feature = "cache-rs")]
-            cache_rs::clock::set_virtual_now(clock_hwm);
+            #[cfg(feature = "virtual-clock")]
+            {
+                cache_core::clock::set_virtual_now(clock_hwm);
+                #[cfg(feature = "cache-rs")]
+                cache_rs::clock::set_virtual_now(clock_hwm);
+            }
         }
 
         let in_warmup = reader.records_read() <= opts.warmup_records;
@@ -500,6 +507,10 @@ pub fn run_replay<C: Cache>(
         } else {
             &mut measured
         };
+        if backwards_secs > 0 {
+            stats.backwards_records += 1;
+            stats.max_backwards_secs = stats.max_backwards_secs.max(backwards_secs);
+        }
 
         // Snapshot and diff rather than re-deriving what the record did: the
         // interval tally and the window tally then agree by construction, and
@@ -627,10 +638,28 @@ pub fn check_oracle_invariants(oracle: &OracleCounts) -> Result<(), String> {
     }
 }
 
+/// Check that no record was stamped more than [`MAX_BACKWARDS_SECS`] behind
+/// the latest one read. One stamp far in the future otherwise holds trace
+/// time still, and no TTL fires until the trace catches up.
+///
+/// Always `Ok` without `virtual-clock`: expiry does not follow trace time
+/// there.
+pub fn check_trace_order(stats: &ReplayStats) -> Result<(), String> {
+    if !cfg!(feature = "virtual-clock") || stats.max_backwards_secs <= MAX_BACKWARDS_SECS {
+        return Ok(());
+    }
+    Err(format!(
+        "{} record(s) were stamped earlier than a record before them, by up to \
+         {} s (limit {MAX_BACKWARDS_SECS} s): trace time stood still meanwhile, \
+         so TTLs fired late (sort the trace by timestamp)",
+        stats.backwards_records, stats.max_backwards_secs
+    ))
+}
+
 /// Whether a completed replay measured what it claims to.
 ///
-/// A run that served hits past TTL or for unknown keys, refused writes, read
-/// nothing, or never filled its cache is rejected: each is wrong on its own,
+/// A run whose trace is out of order, or that served hits past TTL or for
+/// unknown keys, refused writes, read nothing, or never filled its cache is rejected: each is wrong on its own,
 /// whatever any other run did. A run that filled but never evicted is not --
 /// see [`no_eviction_note`].
 pub fn envelope_verdict(
@@ -642,6 +671,7 @@ pub fn envelope_verdict(
     // the oracle and replay driver disagreed on writes. Either invalidates the
     // run regardless of every other counter.
     check_oracle_invariants(&measured.oracle)?;
+    check_trace_order(measured)?;
 
     if measured.miss_ratio().is_none() {
         return Err("measured window contains no GETs; there is no miss ratio to report".into());
@@ -2310,18 +2340,91 @@ pub(crate) mod tests {
         assert_eq!(out.warmup.oracle.hit_past_ttl, 0, "{:?}", out.warmup.oracle);
     }
 
+    /// After a refused overwrite the last accepted deadline still applies, in
+    /// both directions, until a write is accepted.
     #[test]
-    fn a_later_accepted_write_makes_a_refused_key_judgeable_again() {
+    fn a_refused_write_leaves_the_accepted_deadline_in_force() {
         let mut oracle = Oracle::default();
         let mut counts = OracleCounts::default();
         let key = (1, ORACLE_GENERAL_KEY_LEN);
         oracle.write(&stamped(1, Op::Set, 60, 100), 100, true);
         oracle.write(&stamped(1, Op::Set, 10, 100), 100, false);
-        oracle.classify(key, 500, true, &mut counts);
-        assert_eq!(counts, OracleCounts::default(), "refused key is not judged");
-        oracle.write(&stamped(1, Op::Set, 10, 100), 100, true);
-        oracle.classify(key, 500, true, &mut counts);
+        oracle.classify(key, 159, true, &mut counts);
+        assert_eq!(counts, OracleCounts::default(), "live until 160");
+        oracle.classify(key, 160, true, &mut counts);
         assert_eq!(counts.hit_past_ttl, 1);
+
+        oracle.write(&stamped(1, Op::Set, 1000, 160), 160, true);
+        oracle.classify(key, 500, true, &mut counts);
+        assert_eq!(counts.hit_past_ttl, 1, "the accepted write renewed it");
+    }
+
+    /// A key whose only write was refused was never written.
+    #[test]
+    fn a_miss_after_a_refused_first_write_is_compulsory() {
+        let mut oracle = Oracle::default();
+        let mut counts = OracleCounts::default();
+        oracle.write(&stamped(1, Op::Set, 60, 100), 100, false);
+        oracle.classify((1, ORACLE_GENERAL_KEY_LEN), 110, false, &mut counts);
+        assert_eq!(counts.miss_compulsory, 1, "{counts:?}");
+    }
+
+    /// SET 1 ttl 60 t=100, SET 2 t=200, GET 1 t=150. Trace time is 200 at the
+    /// GET, so key 1 has expired for the engine as well as the oracle.
+    #[test]
+    #[cfg(feature = "virtual-clock")]
+    fn the_engine_clock_does_not_step_back_with_the_trace() {
+        let _clock_guard = VirtualClockGuard;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&twitter_bytes_at(1, 64, Op::Set, 60, 100));
+        bytes.extend_from_slice(&twitter_bytes_at(2, 64, Op::Set, 0, 200));
+        bytes.extend_from_slice(&twitter_bytes_at(1, 64, Op::Get, 0, 150));
+        let mut o = opts(0, 100);
+        o.insert_on_miss = false;
+        o.oracle = true;
+
+        let out = run_replay(&small_cache(), &mut reader_over(bytes), &o).expect("replay");
+        assert_eq!(out.measured.misses, 1, "{:?}", out.measured);
+        assert_eq!(out.measured.oracle.miss_expired, 1, "{:?}", out.measured);
+    }
+
+    #[test]
+    fn backwards_records_are_counted_against_the_latest_stamp_in_their_own_window() {
+        let _clock_guard = VirtualClockGuard;
+        let mut bytes = Vec::new();
+        for at in [200, 195, 100, 200, 199, 201] {
+            bytes.extend_from_slice(&twitter_bytes_at(1, 64, Op::Get, 0, at));
+        }
+        let mut o = opts(3, 100);
+        o.insert_on_miss = false;
+
+        let out = run_replay(&small_cache(), &mut reader_over(bytes), &o).expect("replay");
+        assert_eq!(out.warmup.backwards_records, 2);
+        assert_eq!(out.warmup.max_backwards_secs, 100);
+        assert_eq!(out.measured.backwards_records, 1);
+        assert_eq!(out.measured.max_backwards_secs, 1);
+    }
+
+    #[test]
+    fn a_trace_far_out_of_order_is_rejected_when_expiry_follows_it() {
+        let at_limit = ReplayStats {
+            misses: 1,
+            backwards_records: 1,
+            max_backwards_secs: MAX_BACKWARDS_SECS,
+            ..Default::default()
+        };
+        envelope_verdict(&at_limit, None).expect("within the limit");
+        let over = ReplayStats {
+            max_backwards_secs: MAX_BACKWARDS_SECS + 1,
+            ..at_limit
+        };
+        let verdict = envelope_verdict(&over, None);
+        if cfg!(feature = "virtual-clock") {
+            let err = verdict.expect_err("over the limit");
+            assert!(err.contains("stamped earlier"), "{err}");
+        } else {
+            verdict.expect("trace time is not used on wall time");
+        }
     }
 
     /// SET A ttl 64 t=200, SET B ttl 64 t=199, GET B t=263. Read at its own

@@ -6,20 +6,21 @@ Reference summary of `cache-bench/src/{replay,main,cachers,config,trace}.rs` and
 
 The two oracle checks below run only when `[workload.trace] oracle = true`. That setting is off by default, needs a timestamped format (`twitter`) and needs a build with `--features virtual-clock`; `Config::validate_trace` rejects it otherwise. A replay without it classifies nothing and `hit_past_ttl` and `hit_unknown` stay 0 because they were never counted.
 
-The oracle does not judge a key whose latest write the cache refused (`set` returned an error): the cache may still hold the previous copy under its old deadline, so neither deadline is a correct expectation. The key is judged again after its next accepted write or delete. It keys on `(key_id, key_len)`, as the cache keys on the padded key, and reads trace time through a clock that never steps backwards, as the engines' clocks do in `run_replay`.
+When the cache refuses a write (`set` returned an error), the oracle keeps the deadline of the last write it accepted, because that is the only copy the cache can still hold. It keys on `(key_id, key_len)`, as the cache keys on the padded key, and reads trace time through a clock that never steps backwards, as the engines' clocks do in `run_replay`.
 
 | Check | Status | Details |
 | --- | --- | --- |
 | `OracleCounts::hit_past_ttl == 0` | **Enforced** | `replay::check_oracle_invariants` runs at the top of `replay::envelope_verdict` for `measured.oracle` and from `main::replay_gate_verdict` (called by `run_trace_replay`) for `warmup.oracle`. Nonzero values fail the run, exit status 1, with the count and cause. |
 | `OracleCounts::hit_unknown == 0` | **Enforced** | Same hard gate as `hit_past_ttl`; flags an oracle/replay write-tracking disagreement as an error. |
 | `oracle = true` on timestamp-free formats | **Enforced** | `apply_record` skips oracle classification when `record.timestamp_secs` is `None`. `Config::validate_trace` rejects `oracle = true` on `oracleGeneral` / `oracleGeneralCsv` so an enabled oracle cannot silently classify zero records. |
+| Trace order | **Enforced** | `replay::check_trace_order` rejects a warmup or measured window with a record stamped more than 60 s behind the latest one read, in builds with `virtual-clock`. Every such record is counted, and the report prints the count and the largest step. |
 | `measured.miss_ratio().is_some()` | **Enforced** | `replay::envelope_verdict` rejects windows with zero GETs. |
 | `measured.set_errors == 0` | **Enforced** | `replay::envelope_verdict` rejects any refused write and breaks down dominant cause (`hashtable_full`, `out_of_memory`, `value_too_long`, or mixed). |
 | `stats.oversized` | **Reported, non-fatal** | Values exceeding `max_value_bytes` are skipped without truncating and tallied in `measured.oversized` (printed in the replay report). |
 
 ## 2. Virtual-Clock Propagation Across Backends
 
-A build without `virtual-clock` still accepts `twitter` traces on `segment` and `cachers`: expiry follows wall time there, so a TTL shorter than the run does not fire. `run_trace_replay` prints which clock is in use.
+A build without `virtual-clock` still accepts `twitter` traces on `segment` and `cachers`: expiry follows wall time there, so a TTL longer than the replay's wall time does not fire, however much trace time passes. `run_trace_replay` prints which clock is in use.
 
 Under `--features virtual-clock`, `replay::run_replay` advances the thread-local virtual clock before every record carrying `timestamp_secs` (`cache_core::clock::set_virtual_now` and, with `cache-rs`, `cache_rs::clock::set_virtual_now`).
 
@@ -49,7 +50,7 @@ Non-TTL formats (`oracleGeneral`, `oracleGeneralCsv`, where `ttl_secs = 0` and `
   - **Known backend gap (`slab` disk tier):** `SlabCache::with_value` (`cache/slab/src/lib.rs:852`, delegating to `SlabCache::with_item` at `cache/slab/src/lib.rs:655`) calls `pin_ram_item` only and does not read from its disk tier (unlike `SlabCache::get_item`), and `create_slab` does not pass `demotion_threshold`.
 - **`retained_sizes` tracking:** Gated on `stats.sets > before.sets` in `replay::run_replay`, recording `insert_on_miss` fills and successful writes while excluding `Incr`/`Decr`, `Delete`, oversized skips, and failed sets.
 - **Config knob reachability:**
-  - `Config::validate_main_cache` and `Config::validate_backend_knobs` reject `main_policy` on non-`segment` backends or non-`s3fifo` policies, reject `main_merge_segments`, `main_target_ratio`, `main_cost_exponent`, and `overwrite_reclaim` on non-`segment` backends (and merge knobs on non-merge policies or `main_policy = "clock"`), and reject `[cache.disk] enabled = true` on `cachers`.
+  - `Config::validate_main_cache` and `Config::validate_backend_knobs` reject `main_policy` on non-`segment` backends or non-`s3fifo` policies, reject `main_merge_segments`, `main_target_ratio`, `main_cost_exponent`, and `overwrite_reclaim` on non-`segment` backends (and merge knobs on non-merge policies or `main_policy = "clock"`), reject `[cache.disk] enabled = true` on `cachers`, and reject a nonzero `[cache.disk] demotion_threshold` on `slab` when the disk tier is enabled.
   - `hashtable_seed` remains accepted on `cachers` by design (`cache-rs` uses fixed deterministic hash seeds unconditionally, so shared config templates work across both engines).
   - **Known backend gap (`segcache` disk tier):** `DiskTierConfig::promotion_threshold` is accepted in config and passed to `segcache`, where it is unused (noted in `docs/journal/2026-09-28-shadowed-ram-tier.md:287`).
 
