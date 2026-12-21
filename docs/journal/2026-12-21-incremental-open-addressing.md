@@ -8,8 +8,8 @@ updated: 2026-12-21
 
 Status: NO-GO on adopting the paper's table or adding displacement to
 `MultiChoiceHashtable`. Checking the hashtable against the paper found wrong
-sizing documentation and a cache that refuses most new keys when its hashtable
-fills.
+sizing documentation, and a cache that refuses new keys and evicts live items
+when its hashtable is too small.
 
 Paper: Farach-Colton, Krapivin, Kuszmaul, *Incremental Open Addressing Has No
 Time-Space Tradeoff*, [arXiv:2611.04186v1](https://arxiv.org/abs/2611.04186)
@@ -105,27 +105,29 @@ at 2^20. With one choice it is 0.12-0.13 at 2^20.
 `docs/operations.md`, `docs/configuration.md`, `server/config/example.toml` and
 `server/config/redis.toml` count buckets as if each held one item. A bucket
 holds 8. For 100M items `docs/operations.md` gives `hashtable_power = 28`, a
-16 GiB table at 5% load. 2^25 buckets hold them at 37% load in 2 GiB (derived: 64 bytes a bucket).
+16 GiB table at 5% load. 2^25 buckets hold them at 37% load in 2 GiB (derived:
+64 bytes a bucket).
 
 The comments on `MultiChoiceHashtable::with_choices` give maximum loads of
 about 70%, 80% and 85% for one, two and three choices, without a source. The
 measurements above do not support the first at all, and support the other two
 only while filling an empty table.
 
-### A full table refuses most new writes
+### An undersized table refuses new writes and evicts live items
 
 `SegCache` with a 1 GiB heap, 8 MiB segments, 8-byte keys, 100-byte values, no
-TTL and 40,000,000 distinct keys. `server/config/example.toml` sets
-`hashtable_power = 16`, which is 524,288 slots.
+TTL and 40,000,000 distinct keys, one run per row with a fixed
+hash seed. `server/config/example.toml` sets `hashtable_power = 16`, which is
+524,288 slots.
 
-| `hashtable_power` | Eviction | Accepted of first 6M | Accepted of 40M | Segments evicted |
-| --- | --- | --- | --- | --- |
-| 16 | merge | 524,288 | 1,302,288 | 447 |
-| 16 | random | 524,288 | 2,055,148 | 451 |
-| 16 | fifo | 524,288 | 2,621,440 | 451 |
-| 20 | merge | 5,999,996 | 27,875,251 | 447 |
-| 20 | random | 5,999,996 | 34,271,576 | 451 |
-| 20 | fifo | 5,999,996 | 35,044,102 | 451 |
+| `hashtable_power` | Eviction | Accepted of first 6M | Accepted of 40M | Refused of 40M | Segments evicted |
+| --- | --- | --- | --- | --- | --- |
+| 16 | merge | 524,288 | 1,302,288 | 97% | 447 |
+| 16 | random | 524,288 | 2,055,148 | 95% | 451 |
+| 16 | fifo | 524,288 | 2,621,440 | 93% | 451 |
+| 20 | merge | 5,999,996 | 27,875,251 | 30% | 447 |
+| 20 | random | 5,999,996 | 34,271,576 | 14% | 451 |
+| 20 | fifo | 5,999,996 | 35,044,102 | 12% | 451 |
 
 - Every refusal was `HashTableFull`.
 - Nothing was evicted in the first 8,000,000 sets. Eviction runs when the heap
@@ -163,12 +165,15 @@ Do not add displacement (moving an entry to its other bucket to make room):
 - **Readers take no lock.** A reader that has checked the destination bucket
   before the move and reaches the source after it misses a live key. Writing
   the copy before clearing the source does not prevent that. It also gives the
-  key two entries with one location: `resolve_duplicates` unlinks one and
-  returns the location as displaced, and `TieredCache::set` then marks deleted
-  the item that the other entry still names.
+  key two entries with one location, and existing code assumes one. An
+  overwrite replaces the first entry it finds and marks the old item deleted,
+  which can leave the other entry naming that deleted item.
+  `TieredCache::resolve_key` unlinks one of the two and marks their shared item
+  deleted, which loses a live key.
 - **A third choice is simpler.** It takes the refusal rate at 0.75 load from
-  1% to 0.003% or less, for one more bucket read on a miss. That is enough to
-  halve the table in the 100M example, which would run at 0.75.
+  1% to 0.003% or less, for one more bucket fetched on every lookup, because
+  `lookup` prefetches all of them. That is enough to halve the table in the
+  100M example, which would run at 0.75.
 
 Keep two choices, and size for a live load of 0.60 or less.
 
@@ -187,7 +192,7 @@ Keep two choices, and size for a live load of 0.60 or less.
   latency at two and three choices first; this entry did not.
 - **Displacement:** index memory still limits capacity with three choices at
   0.75 load.
-- **Partner hashing:** the displacement condition holds. Evaluate it alongside
-  displacement; it also moves entries under readers that take no lock.
+- **Partner hashing:** the same condition as displacement; evaluate the two
+  together. It also moves entries, so the reader race above applies.
 - **The paper's table:** crucible gains an index that is built once at a known
   size and then only read, such as one for a sealed disk region.
