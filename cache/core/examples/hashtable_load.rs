@@ -1,9 +1,10 @@
 //! Measures how often `MultiChoiceHashtable` refuses an insert, by load.
 //!
-//! Load is live entries divided by slots (8 per bucket). Two modes:
-//! - fill: insert distinct keys into an empty table.
-//! - replace: hold the live count constant, remove a random entry, and insert
-//!   new keys until one is accepted. Every attempt counts.
+//! Load is entries divided by slots (8 per bucket). Two modes:
+//! - fill: insert distinct keys into an empty table. Load counts the keys
+//!   offered, including refused ones.
+//! - replace: hold the live count constant at the given load, remove a random
+//!   entry, and insert new keys until one is accepted. Every attempt counts.
 //!
 //! Prints the range over four hash seeds.
 //!
