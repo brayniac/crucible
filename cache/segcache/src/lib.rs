@@ -427,6 +427,24 @@ pub struct SegCacheBuilder {
     overwrite_reclaim: cache_core::OverwriteReclaim,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The order `SegCacheBuilder::build` allocates its RAM pools and
+    /// hashtable in, for `build_allocates_ram_layers_before_hashtable`.
+    static ALLOCATION_ORDER: std::cell::RefCell<Vec<&'static str>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Record that `SegCacheBuilder::build` is about to allocate `what`. A no-op
+/// outside tests.
+#[inline]
+fn record_allocation(what: &'static str) {
+    #[cfg(test)]
+    ALLOCATION_ORDER.with(|order| order.borrow_mut().push(what));
+    #[cfg(not(test))]
+    let _ = what;
+}
+
 /// The layer strategy a single-layer policy runs.
 ///
 /// Lifted out of `build_single_layer` and pinned by
@@ -721,11 +739,6 @@ impl SegCacheBuilder {
         self
     }
 
-    /// Build the SegCache.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if memory allocation fails or configuration is invalid.
     /// What an overwrite does with the superseded copy's bytes.
     ///
     /// Defaults to the behaviour every overwrite path has always had:
@@ -736,15 +749,43 @@ impl SegCacheBuilder {
         self
     }
 
-    /// Build the cache, allocating the hashtable and the segment pool.
+    /// Build the cache, allocating the segment pools and the hashtable.
     ///
-    /// Fails if the pool cannot reserve its heap -- most often because the
-    /// requested heap does not divide into at least two segments, or because
-    /// hugepages were asked for and are unavailable.
+    /// The RAM layer pools are allocated before the hashtable. A hugepage
+    /// allocation is all or nothing, so when the hugepage pool is short, the
+    /// hashtable (allocated last) is what falls back to regular pages, not
+    /// the segment heap.
+    ///
+    /// # Errors
+    ///
+    /// - The heap does not divide into enough segments for the policy.
+    /// - A segment pool or the hashtable cannot be allocated, including a
+    ///   `hashtable_power` whose table size overflows.
+    /// - Binding a pool or the hashtable to its NUMA node fails, for example
+    ///   because the host has no such node.
+    ///
+    /// Hugepages that are requested but unavailable do not fail the build:
+    /// each allocation falls back to regular pages and logs a warning.
     pub fn build(self) -> Result<SegCache, std::io::Error> {
-        // Create hashtable
+        // Build based on eviction policy
+        let inner = match self.eviction_policy {
+            EvictionPolicy::S3Fifo {
+                small_queue_percent,
+                demotion_threshold,
+            } => self.build_s3fifo(small_queue_percent, demotion_threshold)?,
+
+            _ => self.build_single_layer()?,
+        };
+
+        Ok(SegCache { inner })
+    }
+
+    /// Allocate the hashtable. Called after the RAM layer pools; see
+    /// [`build`](Self::build).
+    fn build_hashtable(&self) -> Result<Arc<MultiChoiceHashtable>, std::io::Error> {
+        record_allocation("hashtable");
         let hashtable_numa_node = self.configured_hashtable_numa_node();
-        let hashtable = Arc::new(match self.hashtable_seed {
+        Ok(Arc::new(match self.hashtable_seed {
             Some(seed) => MultiChoiceHashtable::with_seeds_and_allocation(
                 self.hashtable_power,
                 2,
@@ -758,26 +799,11 @@ impl SegCacheBuilder {
                 self.hugepage_size,
                 hashtable_numa_node,
             )?,
-        });
-
-        // Build based on eviction policy
-        let inner = match self.eviction_policy {
-            EvictionPolicy::S3Fifo {
-                small_queue_percent,
-                demotion_threshold,
-            } => self.build_s3fifo(hashtable, small_queue_percent, demotion_threshold)?,
-
-            _ => self.build_single_layer(hashtable)?,
-        };
-
-        Ok(SegCache { inner })
+        }))
     }
 
     /// Build a single-layer cache architecture.
-    fn build_single_layer(
-        self,
-        hashtable: Arc<MultiChoiceHashtable>,
-    ) -> Result<TieredCache<MultiChoiceHashtable>, std::io::Error> {
+    fn build_single_layer(self) -> Result<TieredCache<MultiChoiceHashtable>, std::io::Error> {
         let eviction_seed = self.eviction_seed;
         let eviction_strategy = single_layer_strategy(&self.eviction_policy);
 
@@ -814,7 +840,9 @@ impl SegCacheBuilder {
             layer_builder = layer_builder.numa_node(node);
         }
 
+        record_allocation("layer0");
         let layer = layer_builder.build()?;
+        let hashtable = self.build_hashtable()?;
 
         let mut builder = TieredCacheBuilder::new(hashtable)
             .with_layer(CacheLayer::Ttl(layer))
@@ -861,7 +889,6 @@ impl SegCacheBuilder {
     /// Build a two-layer S3-FIFO cache architecture.
     fn build_s3fifo(
         self,
-        hashtable: Arc<MultiChoiceHashtable>,
         small_queue_percent: u8,
         demotion_threshold: u8,
     ) -> Result<TieredCache<MultiChoiceHashtable>, std::io::Error> {
@@ -905,6 +932,7 @@ impl SegCacheBuilder {
             layer0_builder = layer0_builder.numa_node(node);
         }
 
+        record_allocation("layer0");
         let layer0 = layer0_builder.build()?;
 
         // Layer 1: TTL-organized main cache with merge eviction
@@ -931,7 +959,9 @@ impl SegCacheBuilder {
             layer1_builder = layer1_builder.numa_node(node);
         }
 
+        record_allocation("layer1");
         let layer1 = layer1_builder.build()?;
+        let hashtable = self.build_hashtable()?;
 
         let mut builder = TieredCacheBuilder::new(hashtable)
             .with_fifo_layer(layer0)
@@ -1813,8 +1843,8 @@ mod tests {
             assert_eq!(cache.inner.layer(1).unwrap().pool().numa_node(), Some(0));
         }
 
-        // Distinct non-zero nodes simultaneously on non-Linux (Linux CI runners
-        // are single-socket and mbind rejects nonexistent node IDs with EINVAL).
+        // Distinct nodes at once, on non-Linux only: `mbind` fails for a node
+        // the host does not have, so Linux uses node 0 only.
         #[cfg(not(target_os = "linux"))]
         {
             let cache = SegCacheBuilder::new()
@@ -1830,6 +1860,36 @@ mod tests {
             assert_eq!(cache.inner.hashtable().numa_node(), Some(0));
             assert_eq!(cache.inner.layer(0).unwrap().pool().numa_node(), Some(1));
             assert_eq!(cache.inner.layer(1).unwrap().pool().numa_node(), Some(2));
+        }
+    }
+
+    #[test]
+    fn build_allocates_ram_layers_before_hashtable() {
+        // A hugepage allocation is all or nothing, so whatever is allocated
+        // last is what falls back when the hugepage pool is short. That must
+        // be the hashtable, not a segment heap.
+        let cases = [
+            (
+                SegCacheBuilder::new()
+                    .heap_size(1024 * 1024)
+                    .segment_size(64 * 1024)
+                    .hashtable_power(10),
+                vec!["layer0", "hashtable"],
+            ),
+            (
+                SegCacheBuilder::new()
+                    .heap_size(8 * 1024 * 1024)
+                    .segment_size(64 * 1024)
+                    .hashtable_power(10)
+                    .s3fifo(),
+                vec!["layer0", "layer1", "hashtable"],
+            ),
+        ];
+        for (builder, expected) in cases {
+            ALLOCATION_ORDER.with(|order| order.borrow_mut().clear());
+            builder.build().expect("cache builds");
+            let order = ALLOCATION_ORDER.with(|order| order.borrow().clone());
+            assert_eq!(order, expected);
         }
     }
 

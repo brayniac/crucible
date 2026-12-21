@@ -144,7 +144,11 @@ pub fn allocate(
 ///
 /// # Returns
 /// * `Ok(HugepageAllocation)` - Successfully allocated memory.
-/// * `Err(std::io::Error)` - All allocation attempts failed.
+/// * `Err(std::io::Error)` - All allocation attempts failed, binding to
+///   `numa_node` failed, or `numa_node` is 64 or more (`InvalidInput`).
+///
+/// Requested hugepages that are unavailable fall back to regular pages with a
+/// warning; [`HugepageAllocation::page_size`] reports what was allocated.
 pub fn allocate_on_node(
     size: usize,
     hugepage_size: HugepageSize,
@@ -154,6 +158,18 @@ pub fn allocate_on_node(
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "cannot allocate zero bytes",
+        ));
+    }
+
+    if let Some(node) = numa_node
+        && node >= libc::c_ulong::BITS
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "NUMA node {node} is out of range; nodes 0-{} are supported",
+                libc::c_ulong::BITS - 1
+            ),
         ));
     }
 
@@ -235,7 +251,7 @@ fn allocate_prefer_1gb(size: usize) -> Result<HugepageAllocation, std::io::Error
                 });
             }
             Err(e) => {
-                tracing::info!(
+                tracing::warn!(
                     error = %e,
                     "1GB hugepage allocation failed, falling back to regular pages",
                 );
@@ -267,7 +283,7 @@ fn allocate_prefer_2mb(size: usize) -> Result<HugepageAllocation, std::io::Error
             });
         }
         Err(e) => {
-            tracing::info!(
+            tracing::warn!(
                 error = %e,
                 "2MB hugepage allocation failed, falling back to regular pages",
             );
@@ -551,6 +567,15 @@ mod tests {
         let alloc = allocate(1024, HugepageSize::OneGigabyte).expect("allocation failed");
         // Will fall back to regular pages since waste would be too high
         assert!(alloc.allocated_size() >= 1024);
+    }
+
+    #[test]
+    fn numa_node_out_of_nodemask_range_is_rejected() {
+        for node in [64, 65, u32::MAX] {
+            let err = allocate_on_node(4096, HugepageSize::None, Some(node))
+                .expect_err("node outside the 64-bit nodemask must be rejected");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "node {node}");
+        }
     }
 
     #[test]

@@ -2393,37 +2393,53 @@ mod tests {
             .unwrap();
         assert_eq!(hp_cache.get_item(b"k").as_deref(), Some(&b"v"[..]));
 
-        let numa_result = SlabCacheBuilder::new()
-            .heap_size(4 * 1024 * 1024)
-            .slab_size(64 * 1024)
-            .hashtable_power(10)
-            .numa_node(0)
-            .build();
+        // Either key alone must reach the hashtable: `numa_node` through the
+        // default, `hashtable_numa_node` directly.
+        for (label, builder) in [
+            ("numa_node", SlabCacheBuilder::new().numa_node(0)),
+            (
+                "hashtable_numa_node",
+                SlabCacheBuilder::new().hashtable_numa_node(0),
+            ),
+        ] {
+            let numa_result = builder
+                .heap_size(4 * 1024 * 1024)
+                .slab_size(64 * 1024)
+                .hashtable_power(10)
+                .build();
 
-        #[cfg(target_os = "linux")]
-        let numa_cache = match numa_result {
-            Ok(cache) => cache,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported
-                ) =>
-            {
-                return;
-            }
-            Err(e) => panic!("unexpected error building NUMA slab cache: {e}"),
-        };
+            #[cfg(target_os = "linux")]
+            let numa_cache = match numa_result {
+                Ok(cache) => cache,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported
+                    ) =>
+                {
+                    eprintln!("skipped {label}: NUMA binding unavailable: {e}");
+                    continue;
+                }
+                Err(e) => panic!("{label}: unexpected error building NUMA slab cache: {e}"),
+            };
 
-        #[cfg(not(target_os = "linux"))]
-        let numa_cache = numa_result.expect("non-Linux NUMA slab cache builds cleanly");
+            #[cfg(not(target_os = "linux"))]
+            let numa_cache = numa_result.expect("non-Linux NUMA slab cache builds cleanly");
 
-        assert_eq!(
-            numa_cache.hashtable.allocated_page_size(),
-            Some(cache_core::AllocatedPageSize::Regular)
-        );
-        numa_cache
-            .set_item(b"nk", b"nv", Duration::from_secs(60))
-            .unwrap();
-        assert_eq!(numa_cache.get_item(b"nk").as_deref(), Some(&b"nv"[..]));
+            assert_eq!(numa_cache.hashtable.numa_node(), Some(0), "{label}");
+            assert_eq!(
+                numa_cache.hashtable.allocated_page_size(),
+                Some(cache_core::AllocatedPageSize::Regular),
+                "{label}"
+            );
+            numa_cache
+                .set_item(b"nk", b"nv", Duration::from_secs(60))
+                .unwrap();
+            assert_eq!(
+                numa_cache.get_item(b"nk").as_deref(),
+                Some(&b"nv"[..]),
+                "{label}"
+            );
+        }
     }
 }

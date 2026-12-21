@@ -42,9 +42,8 @@ pub const DEFAULT_FREQ_SEED: u64 = 0x2545_F491_4F6C_DD1D;
 /// `MAP_HUGETLB`/`mbind` are unavailable). Otherwise allocates through
 /// [`crate::hugepage::allocate_on_node`].
 ///
-/// Holding the owning [`HugepageAllocation`] rather than caching a raw pointer
-/// beside `Box<[Hashbucket]>` keeps moving the table sound under Stacked
-/// Borrows and Tree Borrows.
+/// The slice is derived from the owning allocation on each access, so moving
+/// the table does not invalidate it.
 enum BucketStorage {
     Boxed(Box<[Hashbucket]>),
     #[cfg(all(not(feature = "loom"), any(not(miri), test)))]
@@ -285,14 +284,19 @@ impl MultiChoiceHashtable {
     /// When neither is requested (and under `loom` or `miri`), uses a standard
     /// heap-allocated boxed slice.
     ///
+    /// Requested hugepages that are unavailable fall back to regular pages
+    /// (with a logged warning) rather than failing; call
+    /// [`Self::allocated_page_size`] to see what was allocated.
+    ///
     /// # Panics
     ///
     /// Panics if `power < 4` or `num_choices` is not in `1..=MAX_CHOICES`.
     ///
     /// # Errors
     ///
-    /// Returns an I/O error if `mmap` or NUMA binding fails, or if `power` or
-    /// the bucket array byte length overflows `usize` / `isize::MAX`.
+    /// Returns an I/O error if `mmap` or NUMA binding fails, if `numa_node` is
+    /// 64 or more, or if `power` or the bucket array byte length overflows
+    /// `usize` / `isize::MAX`.
     pub fn with_allocation(
         power: u8,
         num_choices: u8,
@@ -313,14 +317,19 @@ impl MultiChoiceHashtable {
     ///
     /// Combines [`Self::with_seeds`] and [`Self::with_allocation`].
     ///
+    /// Requested hugepages that are unavailable fall back to regular pages
+    /// (with a logged warning) rather than failing; call
+    /// [`Self::allocated_page_size`] to see what was allocated.
+    ///
     /// # Panics
     ///
     /// Panics if `power < 4` or `num_choices` is not in `1..=MAX_CHOICES`.
     ///
     /// # Errors
     ///
-    /// Returns an I/O error if `mmap` or NUMA binding fails, or if `power` or
-    /// the bucket array byte length overflows `usize` / `isize::MAX`.
+    /// Returns an I/O error if `mmap` or NUMA binding fails, if `numa_node` is
+    /// 64 or more, or if `power` or the bucket array byte length overflows
+    /// `usize` / `isize::MAX`.
     pub fn with_seeds_and_allocation(
         power: u8,
         num_choices: u8,
@@ -3955,7 +3964,9 @@ mod tests {
     #[test]
     fn overflowing_power_returns_invalid_input_for_both_boxed_and_hugepage_paths() {
         for hugepage in [HugepageSize::None, HugepageSize::TwoMegabyte] {
-            for power in [57u8, 64, 255] {
+            // 57: byte length exceeds isize::MAX. 58, 63: byte length
+            // overflows usize. 64, 255: bucket count overflows usize.
+            for power in [57u8, 58, 63, 64, 255] {
                 let err = match MultiChoiceHashtable::with_allocation(power, 2, hugepage, None) {
                     Ok(_) => panic!("power={power} ({hugepage:?}) must fail with InvalidInput"),
                     Err(e) => e,
@@ -3967,6 +3978,58 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `numa_node` must reach `mbind`: the bucket array reports `MPOL_BIND` to
+    /// node 0 through `get_mempolicy(MPOL_F_ADDR)`.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[test]
+    fn numa_node_binds_bucket_memory_with_mpol_bind() {
+        const MPOL_BIND: libc::c_int = 2;
+        const MPOL_F_ADDR: libc::c_ulong = 1 << 1;
+        const MASK_WORDS: usize = 16;
+
+        let skippable =
+            |e: &std::io::Error| matches!(e.raw_os_error(), Some(libc::EPERM | libc::ENOSYS));
+
+        let ht = match MultiChoiceHashtable::with_allocation(10, 2, HugepageSize::None, Some(0)) {
+            Ok(ht) => ht,
+            Err(e) if skippable(&e) => {
+                eprintln!("skipped numa_node_binds_bucket_memory_with_mpol_bind: mbind: {e}");
+                return;
+            }
+            Err(e) => panic!("allocation bound to node 0 failed: {e}"),
+        };
+        assert!(ht.allocated_page_size().is_some());
+
+        let addr = ht.buckets.as_ptr() as *mut libc::c_void;
+        let mut mode: libc::c_int = -1;
+        let mut mask = [0 as libc::c_ulong; MASK_WORDS];
+        // SAFETY: `mode` and `mask` are valid for writes of the sizes passed,
+        // and `addr` points into the table's live bucket allocation.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_get_mempolicy,
+                &mut mode as *mut libc::c_int,
+                mask.as_mut_ptr(),
+                (MASK_WORDS * libc::c_ulong::BITS as usize) as libc::c_ulong,
+                addr,
+                MPOL_F_ADDR,
+            )
+        };
+        if rc != 0 {
+            let e = std::io::Error::last_os_error();
+            if skippable(&e) {
+                eprintln!(
+                    "skipped numa_node_binds_bucket_memory_with_mpol_bind: get_mempolicy: {e}"
+                );
+                return;
+            }
+            panic!("get_mempolicy failed: {e}");
+        }
+        assert_eq!(mode, MPOL_BIND, "bucket memory policy");
+        assert_eq!(mask[0], 1, "bucket memory nodemask");
+        assert!(mask[1..].iter().all(|&w| w == 0), "bucket memory nodemask");
     }
 
     /// Exercises `BucketStorage::Hugepage` directly over an anonymous `mmap`
