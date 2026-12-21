@@ -353,7 +353,7 @@ mod tests {
         assert_eq!(builder.configured_layer1_numa_node(), Some(1));
 
         let split = parse_config(
-            "numa_node = 1\nhashtable_numa_node = 0\nlayer0_numa_node = 0\nlayer1_numa_node = 2\n",
+            "policy = \"s3fifo\"\nnuma_node = 1\nhashtable_numa_node = 0\nlayer0_numa_node = 0\nlayer1_numa_node = 2\n",
         );
         let builder = build_segcache_builder(&split, EvictionPolicy::S3Fifo).unwrap();
         assert_eq!(builder.configured_hashtable_numa_node(), Some(0));
