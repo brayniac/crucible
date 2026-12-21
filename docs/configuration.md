@@ -59,13 +59,22 @@ max_value_size = "1MB"
 hashtable_power = 20
 
 # Hugepage support (Linux only): "none", "2mb", "1gb"
-# Reduces TLB misses for large caches
+# Reduces TLB misses for large caches. Applies to the segment pools and the
+# hashtable (64 bytes x 2^hashtable_power).
 hugepage = "none"
 
 # NUMA node binding (Linux only)
 # Allocate cache memory on specific NUMA node
 # Should match cpu_affinity for best performance
+# Segment and slab backends: binds the hashtable and every RAM pool.
 numa_node = 0
+
+# Per-component NUMA overrides (Linux only). Each defaults to numa_node.
+# Setting one the backend or policy does not use is a config error.
+# hashtable_numa_node = 0  # segment and slab backends
+# layer0_numa_node = 0     # segment backend: the RAM pool, or the S3-FIFO
+#                          # admission queue
+# layer1_numa_node = 1     # segment backend with policy = "s3fifo": main cache
 ```
 
 **Backend comparison:**

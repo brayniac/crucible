@@ -319,12 +319,14 @@ cargo clippy
 
 For best performance on Linux:
 
-1. **Enable hugepages**: Configure 2MB or 1GB hugepages and set `hugepage = "2mb"` in config
+1. **Enable hugepages**: Configure 2MB or 1GB hugepages and set `hugepage = "2mb"` in config.
+   Reserve (heap_size + 64 bytes x 2^hashtable_power) / 2MB pages; for the
+   example above (1GB heap, `hashtable_power = 20`) that is (1024 + 64) / 2 = 544:
    ```bash
-   echo 2048 > /proc/sys/vm/nr_hugepages
+   echo 544 > /proc/sys/vm/nr_hugepages
    ```
 2. **CPU pinning**: Use `cpu_affinity` to pin workers to specific cores
-3. **NUMA awareness**: Set `numa_node` to bind cache memory to the local NUMA node
+3. **NUMA awareness**: Set `numa_node` to bind cache memory to the local NUMA node; `hashtable_numa_node`, `layer0_numa_node` and `layer1_numa_node` place components on separate nodes (see [docs/configuration.md](docs/configuration.md))
 4. **io_uring tuning**: Adjust `buffer_count`, `buffer_size`, and `sq_depth` in `[uring]` section
 5. **Disable SMT**: For latency-sensitive workloads, consider pinning to physical cores only
 

@@ -31,8 +31,13 @@ hashtable_power = 20
 # Options: "none", "2mb", "1gb"
 hugepage = "none"
 
-# NUMA node binding (Linux only, optional)
+# NUMA node binding (Linux only, optional): binds the slabs and the hashtable
 # numa_node = 0
+
+# Put the hashtable on a different NUMA node from the slabs (Linux only,
+# optional; defaults to numa_node). The slab backend has no per-layer
+# overrides.
+# hashtable_numa_node = 0
 
 # SET eviction retry timeout in microseconds (async server only).
 # 0 = disable, default: 1000 (1ms).

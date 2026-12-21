@@ -54,11 +54,17 @@ slab_size = "16MB"
 hashtable_power = 21
 
 # Hugepage support for better TLB performance (Linux only)
-# Requires: echo 2048 > /proc/sys/vm/nr_hugepages
+# Covers the slabs and the hashtable (64 bytes x 2^hashtable_power).
+# Requires (4096MB heap + 128MB table) / 2MB pages:
+#   echo 2112 > /proc/sys/vm/nr_hugepages
 hugepage = "none"  # Options: "none", "2mb", "1gb"
 
-# NUMA binding (optional, Linux only)
+# NUMA binding (optional, Linux only): binds the slabs and the hashtable
 # numa_node = 0
+
+# Put the hashtable on a different NUMA node from the slabs (optional, Linux
+# only; defaults to numa_node). The slab backend has no per-layer overrides.
+# hashtable_numa_node = 0
 
 # Maximum time (microseconds) to retry a SET that failed due to eviction
 # pressure (async server only). 0 = disable, default: 1000 (1ms).
