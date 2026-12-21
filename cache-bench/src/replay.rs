@@ -639,8 +639,8 @@ pub fn check_oracle_invariants(oracle: &OracleCounts) -> Result<(), String> {
 }
 
 /// Check that no record was stamped more than [`MAX_BACKWARDS_SECS`] behind
-/// the latest one read. One stamp far in the future otherwise holds trace
-/// time still, and no TTL fires until the trace catches up.
+/// the latest one read. Records are applied at the latest stamp, so one stamp
+/// far in the future stops TTLs firing until the trace catches up.
 ///
 /// Always `Ok` without `virtual-clock`: expiry does not follow trace time
 /// there.
@@ -650,8 +650,9 @@ pub fn check_trace_order(stats: &ReplayStats) -> Result<(), String> {
     }
     Err(format!(
         "{} record(s) were stamped earlier than a record before them, by up to \
-         {} s (limit {MAX_BACKWARDS_SECS} s): trace time stood still meanwhile, \
-         so TTLs fired late (sort the trace by timestamp)",
+         {} s (limit {MAX_BACKWARDS_SECS} s): records are applied at the latest \
+         stamp read, so TTLs near them do not fire as recorded (sort the trace \
+         by timestamp)",
         stats.backwards_records, stats.max_backwards_secs
     ))
 }
@@ -659,8 +660,8 @@ pub fn check_trace_order(stats: &ReplayStats) -> Result<(), String> {
 /// Whether a completed replay measured what it claims to.
 ///
 /// A run whose trace is out of order, or that served hits past TTL or for
-/// unknown keys, refused writes, read nothing, or never filled its cache is rejected: each is wrong on its own,
-/// whatever any other run did. A run that filled but never evicted is not --
+/// unknown keys, refused writes, read nothing, or never filled its cache is
+/// rejected: each is wrong on its own, whatever any other run did. A run that filled but never evicted is not --
 /// see [`no_eviction_note`].
 pub fn envelope_verdict(
     measured: &ReplayStats,
@@ -2383,9 +2384,29 @@ pub(crate) mod tests {
         o.insert_on_miss = false;
         o.oracle = true;
 
-        let out = run_replay(&small_cache(), &mut reader_over(bytes), &o).expect("replay");
-        assert_eq!(out.measured.misses, 1, "{:?}", out.measured);
-        assert_eq!(out.measured.oracle.miss_expired, 1, "{:?}", out.measured);
+        let check = |out: ReplayOutcome, engine: &str| {
+            let m = out.measured;
+            assert_eq!(m.misses, 1, "{engine}: {m:?}");
+            assert_eq!(m.oracle.miss_expired, 1, "{engine}: {m:?}");
+        };
+        let out = run_replay(&small_cache(), &mut reader_over(bytes.clone()), &o);
+        check(out.expect("replay"), "segment");
+
+        #[cfg(feature = "cache-rs")]
+        {
+            let _guard = crate::cachers::test_lock();
+            let cache = crate::cachers::CacheRs::new(
+                cache_rs::Segcache::builder()
+                    .heap_size(8 * MB)
+                    .segment_size(MB as i32)
+                    .hash_power(crate::cachers::cachers_hash_power(12))
+                    .build()
+                    .expect("build cache-rs"),
+                MB as u64,
+            );
+            let out = run_replay(&cache, &mut reader_over(bytes), &o);
+            check(out.expect("replay"), "cachers");
+        }
     }
 
     #[test]
