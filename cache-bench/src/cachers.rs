@@ -333,8 +333,7 @@ impl cache_core::Cache for Unavailable {
 /// cache-rs reports through metriken's process-global registry, so two
 /// instances alive at once share `segment_free`, `segment_current` and
 /// `item_current`. Cargo runs tests in parallel threads, so without this
-/// the segment-fill assertions read another test's cache: observed at
-/// roughly one run in six, on this branch and before it.
+/// the segment-fill assertions read another test's cache.
 #[cfg(all(test, feature = "cache-rs"))]
 pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

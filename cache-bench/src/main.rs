@@ -1345,4 +1345,77 @@ warmup_records = 0
             "rejection must name warmup and past-TTL cause: {err}"
         );
     }
+
+    fn replay_config(path: &std::path::Path, warmup_records: u64) -> crate::config::Config {
+        let toml = r#"
+[general]
+duration = "1s"
+warmup = "0s"
+threads = 1
+
+[cache]
+backend = "segment"
+policy = "s3fifo"
+heap_size = "16MB"
+segment_size = "256KB"
+hashtable_power = 16
+
+[workload.trace]
+path = "/tmp/t.bin"
+format = "twitter"
+warmup_records = 0
+"#;
+        let mut config = crate::config::Config::from_toml(toml).expect("parse");
+        let trace = config.workload.trace.as_mut().expect("trace");
+        trace.path = path.to_path_buf();
+        trace.warmup_records = warmup_records;
+        // `from_toml` refuses `oracle = true` without `virtual-clock`; the
+        // oracle itself reads trace stamps, so the gate under test does not
+        // need the feature.
+        trace.oracle = true;
+        config
+    }
+
+    fn run_gate(records: &[[u8; 20]], warmup_records: u64) -> Result<(), String> {
+        use crate::replay::tests::{NoExpiryCache, twitter_bytes_at};
+        let _ = twitter_bytes_at;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.bin");
+        std::fs::write(&path, records.concat()).unwrap();
+        let config = replay_config(&path, warmup_records);
+        run_trace_replay(config, Arc::new(NoExpiryCache::new())).map_err(|e| e.to_string())
+    }
+
+    fn rec(key: u64, op: trace::Op, ttl: u32, at: u32) -> [u8; 20] {
+        crate::replay::tests::twitter_bytes_at(key, 64, op, ttl, at)
+    }
+
+    /// A cache that ignores TTLs serves key 1 after its TTL. The same trace
+    /// is rejected whichever window the stale hit falls in, and a trace with
+    /// no stale hit passes.
+    #[test]
+    fn run_trace_replay_rejects_an_oracle_violation_in_either_window() {
+        use trace::Op;
+        let stale = [
+            rec(1, Op::Set, 60, 100),
+            rec(1, Op::Get, 0, 200),
+            rec(2, Op::Set, 0, 300),
+            rec(2, Op::Get, 0, 301),
+        ];
+
+        let err = run_gate(&stale, 2).expect_err("stale hit in warmup");
+        assert!(err.contains("warmup") && err.contains("past TTL"), "{err}");
+
+        let err = run_gate(&stale, 1).expect_err("stale hit in the measured window");
+        assert!(err.contains("past TTL") && !err.contains("warmup"), "{err}");
+
+        let live = [
+            rec(1, Op::Set, 600, 100),
+            rec(1, Op::Get, 0, 200),
+            rec(2, Op::Set, 0, 300),
+            rec(2, Op::Get, 0, 301),
+        ];
+        run_gate(&live, 2).expect("no violation in either window");
+        run_gate(&live, 1).expect("no violation in either window");
+    }
 }

@@ -4,16 +4,22 @@ Reference summary of `cache-bench/src/{replay,main,cachers,config,trace}.rs` and
 
 ## 1. Defined Correctness Checks Are Enforced (Not Defined-but-Uncalled)
 
+The two oracle checks below run only when `[workload.trace] oracle = true`. That setting is off by default, needs a timestamped format (`twitter`) and needs a build with `--features virtual-clock`; `Config::validate_trace` rejects it otherwise. A replay without it classifies nothing and `hit_past_ttl` and `hit_unknown` stay 0 because they were never counted.
+
+The oracle does not judge a key whose latest write the cache refused (`set` returned an error): the cache may still hold the previous copy under its old deadline, so neither deadline is a correct expectation. The key is judged again after its next accepted write or delete. It keys on `(key_id, key_len)`, as the cache keys on the padded key, and reads trace time through a clock that never steps backwards, as the engines' clocks do in `run_replay`.
+
 | Check | Status | Details |
 | --- | --- | --- |
-| `OracleCounts::hit_past_ttl == 0` | **Enforced** | `replay::check_oracle_invariants` runs at the top of `replay::envelope_verdict` for `measured.oracle` and from `main::replay_gate_verdict` (called by `run_trace_replay`) for `warmup.oracle`. Nonzero values fail the run with the count and cause. |
-| `OracleCounts::hit_unknown == 0` | **Enforced** | Same hard gate as `hit_past_ttl`; flags instrument write-tracking disagreement as an error rather than printing and exiting 0. |
+| `OracleCounts::hit_past_ttl == 0` | **Enforced** | `replay::check_oracle_invariants` runs at the top of `replay::envelope_verdict` for `measured.oracle` and from `main::replay_gate_verdict` (called by `run_trace_replay`) for `warmup.oracle`. Nonzero values fail the run, exit status 1, with the count and cause. |
+| `OracleCounts::hit_unknown == 0` | **Enforced** | Same hard gate as `hit_past_ttl`; flags an oracle/replay write-tracking disagreement as an error. |
 | `oracle = true` on timestamp-free formats | **Enforced** | `apply_record` skips oracle classification when `record.timestamp_secs` is `None`. `Config::validate_trace` rejects `oracle = true` on `oracleGeneral` / `oracleGeneralCsv` so an enabled oracle cannot silently classify zero records. |
 | `measured.miss_ratio().is_some()` | **Enforced** | `replay::envelope_verdict` rejects windows with zero GETs. |
 | `measured.set_errors == 0` | **Enforced** | `replay::envelope_verdict` rejects any refused write and breaks down dominant cause (`hashtable_full`, `out_of_memory`, `value_too_long`, or mixed). |
 | `stats.oversized` | **Reported, non-fatal** | Values exceeding `max_value_bytes` are skipped without truncating and tallied in `measured.oversized` (printed in the replay report). |
 
 ## 2. Virtual-Clock Propagation Across Backends
+
+A build without `virtual-clock` still accepts `twitter` traces on `segment` and `cachers`: expiry follows wall time there, so a TTL shorter than the run does not fire. `run_trace_replay` prints which clock is in use.
 
 Under `--features virtual-clock`, `replay::run_replay` advances the thread-local virtual clock before every record carrying `timestamp_secs` (`cache_core::clock::set_virtual_now` and, with `cache-rs`, `cache_rs::clock::set_virtual_now`).
 
@@ -28,7 +34,7 @@ Non-TTL formats (`oracleGeneral`, `oracleGeneralCsv`, where `ttl_secs = 0` and `
 
 ## 3. Policy and Workload Inputs Reach the Engine Without Silent Zeroing or Drops
 
-- **TTLs (`record.ttl_secs`):** `record.ttl_secs == 0` means no expiry in Twitter traces and `Oracle::write` (`u32::MAX`). `replay::record_ttl` passes `Some(Duration::from_secs(u32::MAX as u64))`, placing non-expiring records into bucket 1023 (~97 days) on both `SegCache` (`cache/segcache/src/lib.rs:943`) and `CacheRs`, rather than passing `None` (which triggers `DEFAULT_TTL = 3600s` on `SegCache`). Positive TTLs pass through as `Some(Duration::from_secs(ttl))`.
+- **TTLs (`record.ttl_secs`):** `record.ttl_secs == 0` means no expiry in Twitter traces and in `Oracle::write` (`u32::MAX`). `replay::record_ttl` hands the cache `Some(Duration::from_secs(u32::MAX as u64))` for it, which lands in the top TTL bucket (~97 days) on `SegCache` (`cache/segcache/src/lib.rs:943`) and `CacheRs`. `None` would mean `DEFAULT_TTL` (3600 s) on the crucible backends. Positive TTLs are passed as `Some(Duration::from_secs(ttl))`. `oracleGeneral` records all have `ttl_secs == 0`, so they also take the top bucket. A unit test pins the zero-TTL mapping.
 - **Key and value lengths:** `write_key` zero-pads to `record.key_len` without truncating wider IDs. `apply_record` slices `&value_pool[..value_len]` and skips values exceeding `max_value_bytes` rather than truncating.
 - **Op codes:**
   - `Get` / `Gets` call `cache.with_value`, updating hits/misses, `get_bytes`/`hit_bytes`, and (when `insert_on_miss` is true) synthesizing `store` on miss.
@@ -69,4 +75,4 @@ Non-TTL formats (`oracleGeneral`, `oracleGeneralCsv`, where `ttl_secs = 0` and `
 - **Hashtable parity:** `cachers::cachers_hash_power(p) = p + 3` equalizes slot counts between crucible (`2^p` buckets x 8 slots) and cache-rs (`2^(p+3)` slots), with regression tests ensuring it is not the identity.
 - **Seeds:** `hashtable_seed` and `eviction_seed` are plumbed and tested on `segment`, `eviction_seed` is plumbed and tested on `cachers`, and both are explicitly rejected on `slab` and `heap` (note: `slab` random eviction reads `SystemTime::now()` in `cache/slab/src/allocator.rs:473`; `heap` random and LFU eviction step a deterministic `eviction_counter` initialized to `0` at `cache/heap/src/lib.rs:2269`, though `eviction_seed` is not configurable).
 - **Trace framing:** Partial trailing records return `UnexpectedEof`, unknown op codes return `InvalidData`, and `.zst` decompression is determined strictly by file extension.
-- **Single-threaded determinism:** Replay is single-threaded so eviction interleaving is deterministic; warmup stats and latencies are isolated from the measured window.
+- **Determinism:** Replay is single-threaded, so thread interleaving does not affect results. Repeatable runs also need `hashtable_seed` and `eviction_seed` on `segment`, and `eviction_seed` on `cachers`. `slab` and `heap` accept no seeds; slab `lra` eviction reads the wall clock (`last_accessed`) and `random` eviction reads `SystemTime::now()`. Warmup stats and latencies are kept apart from the measured window.

@@ -504,6 +504,21 @@ impl Config {
                  [cache.disk] enabled = false or use backend = \"segment\""
                 .into());
         }
+        // `create_slab` builds its disk tier without a demotion threshold, so
+        // a nonzero one would be accepted and never applied.
+        if config.cache.backend == CacheBackend::Slab
+            && config
+                .cache
+                .disk
+                .as_ref()
+                .is_some_and(|d| d.enabled && d.demotion_threshold != 0)
+        {
+            return Err(
+                "[cache.disk] demotion_threshold is not applied by backend = \
+                 \"slab\"; remove it or use backend = \"segment\""
+                    .into(),
+            );
+        }
         Ok(())
     }
 
@@ -900,6 +915,30 @@ warmup_records = 1000
                 });
             }
         }
+    }
+
+    #[test]
+    fn a_slab_disk_demotion_threshold_is_rejected_because_it_is_not_applied() {
+        let toml = |backend: &str, policy: &str, demotion: u8| {
+            TRACE_TOML
+                .replace("backend = \"segment\"", &format!("backend = \"{backend}\""))
+                .replace("policy = \"s3fifo\"", &format!("policy = \"{policy}\""))
+                .replace("format = \"twitter\"", "format = \"oraclegeneral\"")
+                + &format!(
+                    "\n[cache.disk]\nenabled = true\npath = \"/tmp/d\"\nsize = \"1GB\"\n\
+                     demotion_threshold = {demotion}\n"
+                )
+        };
+        let err = match Config::from_toml(&toml("slab", "lra", 2)) {
+            Ok(_) => panic!("slab must reject a nonzero demotion_threshold"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.contains("demotion_threshold") && err.contains("slab"),
+            "{err}"
+        );
+        Config::from_toml(&toml("slab", "lra", 0)).expect("zero is the tier's default");
+        Config::from_toml(&toml("segment", "s3fifo", 2)).expect("segment applies it");
     }
 
     #[test]
