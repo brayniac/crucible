@@ -132,7 +132,7 @@ enum Superseded<'a> {
 /// discarded.
 ///
 /// Only `get_item`, and the `Cache` methods built on it (`get`, `increment`,
-/// `decrement`, `append`, `prepend`), read the disk tier. `with_item`,
+/// `decrement`, `append`, `prepend`), return a value from the disk tier. `with_item`,
 /// `get_value_ref`, `contains_key`, `ttl` and `frequency` look in RAM only, so
 /// an item that is only on disk reads as a miss. The crucible server refuses
 /// `backend = "slab"` with an enabled disk tier for that reason.
