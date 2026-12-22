@@ -74,6 +74,9 @@ pub struct MemoryPool {
 
     /// Bit split for locations naming this pool.
     layout: LocationLayout,
+
+    /// NUMA node requested when allocating this pool, if any.
+    numa_node: Option<u32>,
 }
 
 // SAFETY: MemoryPool is safe to send/share between threads because:
@@ -87,6 +90,11 @@ impl MemoryPool {
     /// Get the page size that was actually used for the allocation.
     pub fn page_size(&self) -> crate::hugepage::AllocatedPageSize {
         self.heap.page_size()
+    }
+
+    /// Get the NUMA node requested when allocating this pool, if any.
+    pub fn numa_node(&self) -> Option<u32> {
+        self.numa_node
     }
 
     /// Check if this pool uses per-item TTL (TtlHeader) or segment-level TTL (BasicHeader).
@@ -536,6 +544,7 @@ impl MemoryPoolBuilder {
             is_per_item_ttl: self.is_per_item_ttl,
             segment_size: self.segment_size,
             layout,
+            numa_node: self.numa_node,
         })
     }
 }

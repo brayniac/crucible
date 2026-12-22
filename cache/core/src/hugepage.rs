@@ -22,7 +22,8 @@ pub enum HugepageSize {
     /// Falls back to regular pages (with THP hint) if unavailable.
     TwoMegabyte,
     /// 1GB hugepages (MAP_HUGETLB | MAP_HUGE_1GB).
-    /// Falls back directly to regular pages (with THP hint) if unavailable.
+    /// Falls back directly to regular pages (with THP hint) if unavailable or
+    /// if the allocation is under 1GB.
     OneGigabyte,
 }
 
@@ -144,7 +145,11 @@ pub fn allocate(
 ///
 /// # Returns
 /// * `Ok(HugepageAllocation)` - Successfully allocated memory.
-/// * `Err(std::io::Error)` - All allocation attempts failed.
+/// * `Err(std::io::Error)` - All allocation attempts failed, binding to
+///   `numa_node` failed, or `numa_node` is 64 or more (`InvalidInput`).
+///
+/// Requested hugepages that are unavailable fall back to regular pages with a
+/// warning; [`HugepageAllocation::page_size`] reports what was allocated.
 pub fn allocate_on_node(
     size: usize,
     hugepage_size: HugepageSize,
@@ -154,6 +159,18 @@ pub fn allocate_on_node(
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "cannot allocate zero bytes",
+        ));
+    }
+
+    if let Some(node) = numa_node
+        && node >= libc::c_ulong::BITS
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "NUMA node {node} is out of range; nodes 0-{} are supported",
+                libc::c_ulong::BITS - 1
+            ),
         ));
     }
 
@@ -214,12 +231,10 @@ fn bind_to_numa_node(_ptr: *mut u8, _size: usize, _node: u32) -> Result<(), std:
 
 /// Try to allocate with 1GB pages, falling back directly to regular pages.
 fn allocate_prefer_1gb(size: usize) -> Result<HugepageAllocation, std::io::Error> {
-    // Only use 1GB pages if the waste is reasonable (< 50%)
+    // From 1GB up, rounding wastes less than half of the allocation.
     let rounded_1gb = round_up(size, GB);
-    let waste_1gb = rounded_1gb - size;
 
-    if size >= GB && waste_1gb * 2 <= rounded_1gb {
-        // Waste is acceptable, try 1GB pages
+    if size >= GB {
         match try_mmap_hugepage(rounded_1gb, GB) {
             Ok(alloc) => {
                 tracing::info!(
@@ -235,12 +250,18 @@ fn allocate_prefer_1gb(size: usize) -> Result<HugepageAllocation, std::io::Error
                 });
             }
             Err(e) => {
-                tracing::info!(
+                tracing::warn!(
                     error = %e,
+                    size = format_bytes(rounded_1gb),
                     "1GB hugepage allocation failed, falling back to regular pages",
                 );
             }
         }
+    } else {
+        tracing::warn!(
+            size = format_bytes(size),
+            "allocation is smaller than a 1GB hugepage, using regular pages",
+        );
     }
 
     // Fall back to regular pages (with THP hint), rounded to 2MB for alignment
@@ -267,8 +288,9 @@ fn allocate_prefer_2mb(size: usize) -> Result<HugepageAllocation, std::io::Error
             });
         }
         Err(e) => {
-            tracing::info!(
+            tracing::warn!(
                 error = %e,
+                size = format_bytes(rounded_2mb),
                 "2MB hugepage allocation failed, falling back to regular pages",
             );
         }
@@ -551,6 +573,15 @@ mod tests {
         let alloc = allocate(1024, HugepageSize::OneGigabyte).expect("allocation failed");
         // Will fall back to regular pages since waste would be too high
         assert!(alloc.allocated_size() >= 1024);
+    }
+
+    #[test]
+    fn numa_node_out_of_nodemask_range_is_rejected() {
+        for node in [64, 65, u32::MAX] {
+            let err = allocate_on_node(4096, HugepageSize::None, Some(node))
+                .expect_err("node outside the 64-bit nodemask must be rejected");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "node {node}");
+        }
     }
 
     #[test]
