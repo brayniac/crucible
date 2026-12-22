@@ -218,7 +218,8 @@ pub enum DiskIoBackendConfig {
 ///
 /// When enabled, the cache extends its capacity using disk storage.
 /// Items evicted from RAM are demoted to disk instead of being discarded.
-/// On disk hit, items can be promoted back to RAM based on access frequency.
+/// Segment backend only; `Config::validate` refuses an enabled disk tier with
+/// any other.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DiskConfig {
@@ -234,9 +235,9 @@ pub struct DiskConfig {
     #[serde(default = "default_disk_size", deserialize_with = "deserialize_size")]
     pub size: usize,
 
-    /// Read on which a disk item is promoted back to RAM: 2 (the default)
-    /// promotes it on its second read. Slab backend only; the segment
-    /// backend accepts it but does not yet use it.
+    /// Read on which a disk item would be promoted back to RAM. Has no
+    /// effect: the segment backend, the only one with a disk tier, accepts
+    /// it but does not use it.
     #[serde(default = "default_promotion_threshold")]
     pub promotion_threshold: u8,
 
@@ -1014,23 +1015,11 @@ impl Config {
             _ => {}
         }
 
-        // Validate NVMe disk config fields
-        if let Some(ref disk) = self.cache.disk
-            && disk.enabled
-            && disk.io_backend == DiskIoBackendConfig::Nvme
-        {
-            if disk.nvme_device.is_none() {
-                return Err("nvme_device is required when disk io_backend is \"nvme\"".into());
-            }
-            if disk.nvme_nsid.is_none() {
-                return Err("nvme_nsid is required when disk io_backend is \"nvme\"".into());
-            }
-        }
-
         // Only the segment backend reads through its disk tier. The slab
-        // backend's lookups (GET, MGET, APPEND, TTL) check RAM only, so an item
-        // that lives only on disk reads as a miss; the heap backend has no
-        // disk layer at all.
+        // backend's lookups (GET, MGET, TYPE, and the existence check in
+        // APPEND) check RAM only, so an item that is only on disk reads as a
+        // miss. The heap backend has no disk layer. This runs before the NVMe
+        // field check, so that an unsupported backend is reported first.
         if let Some(ref disk) = self.cache.disk
             && disk.enabled
         {
@@ -1049,6 +1038,19 @@ impl Config {
                         .into());
                 }
                 CacheBackend::Segment => {}
+            }
+        }
+
+        // Validate NVMe disk config fields
+        if let Some(ref disk) = self.cache.disk
+            && disk.enabled
+            && disk.io_backend == DiskIoBackendConfig::Nvme
+        {
+            if disk.nvme_device.is_none() {
+                return Err("nvme_device is required when disk io_backend is \"nvme\"".into());
+            }
+            if disk.nvme_nsid.is_none() {
+                return Err("nvme_nsid is required when disk io_backend is \"nvme\"".into());
             }
         }
 
@@ -1455,6 +1457,21 @@ mod tests {
         let msg = config.validate().unwrap_err().to_string();
         assert!(msg.contains("backend = \"heap\""), "{msg}");
         assert!(msg.contains("[cache.disk]"), "{msg}");
+    }
+
+    #[test]
+    fn test_validate_unsupported_backend_reported_before_nvme_fields() {
+        for backend in [CacheBackend::Slab, CacheBackend::Heap] {
+            let mut config = minimal_config();
+            config.cache.backend = backend;
+            config.cache.policy = None;
+            config.cache.disk = Some(DiskConfig {
+                io_backend: DiskIoBackendConfig::Nvme,
+                ..disk_config(true)
+            });
+            let msg = config.validate().unwrap_err().to_string();
+            assert!(msg.contains("does not support [cache.disk]"), "{msg}");
+        }
     }
 
     #[test]

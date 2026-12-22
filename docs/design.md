@@ -231,7 +231,7 @@ The segment backend supports optional disk tiering for extended capacity beyond 
 ```
 ┌─────────────────┐
 │   RAM Layer     │  ← Hot data, fast access
-│  (segment/slab) │
+│    (segment)    │
 └────────┬────────┘
          │ demote (on eviction)
          ▼

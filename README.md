@@ -119,7 +119,7 @@ All storage backends share a **lock-free hashtable** with optional tiering:
   Layer 0:      │  Layer 1:   │    Layer 2:
 │ Admission   │ │  Main Cache │ │   Disk      │
   (optional)    │  (RAM)      │   (optional)
-│ S3-FIFO     │ │  seg/slab/  │ │ seg/slab    │
+│ S3-FIFO     │ │  seg/slab/  │ │ segment     │
   only          │  heap       │   only
 └ ─ ─ ─ ─ ─ ─ ┘ └─────────────┘ └ ─ ─ ─ ─ ─ ─ ┘
        │            ▲    │          ▲    │
