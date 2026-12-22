@@ -3880,6 +3880,119 @@ mod tests {
         assert_eq!(binary_statuses(conn.pending_write_data()), [0x0004]);
     }
 
+    /// A segment cache with 32 KiB segments, holding one item. A value of
+    /// 40,000 bytes takes the small path and one of 70,000 the streaming
+    /// path; neither fits a segment.
+    fn small_segment_cache() -> segcache::SegCache {
+        let cache = segcache::SegCache::builder()
+            .heap_size(16 * 32 * 1024)
+            .segment_size(32 * 1024)
+            .hashtable_power(10)
+            .build()
+            .unwrap();
+        cache.set(b"kept", b"1", Duration::from_secs(60)).unwrap();
+        cache
+    }
+
+    fn free_segments(cache: &segcache::SegCache) -> usize {
+        Cache::internal_stats(cache).unwrap().free_segments as usize
+    }
+
+    /// The value lengths that take the small path and the streaming path.
+    const LARGER_THAN_A_SEGMENT: [usize; 2] = [40_000, 70_000];
+
+    #[test]
+    fn resp_set_larger_than_a_segment_is_refused_without_taking_segments() {
+        for len in LARGER_THAN_A_SEGMENT {
+            let cache = small_segment_cache();
+            let free = free_segments(&cache);
+            let mut input = format!("*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n${len}\r\n").into_bytes();
+            input.extend(vec![b'v'; len]);
+            input.extend_from_slice(b"\r\n*2\r\n$3\r\nGET\r\n$4\r\nkept\r\n");
+            let out = replies_in_chunks(&cache, &input, input.len());
+            let out = String::from_utf8_lossy(&out);
+            let (reply, rest) = out.split_once("\r\n").unwrap();
+            assert!(reply.starts_with("-ERR item too large"), "{len}: {reply}");
+            assert_eq!(rest, "$1\r\n1\r\n", "{len}");
+            assert_eq!(free_segments(&cache), free, "{len}");
+        }
+    }
+
+    #[test]
+    fn resp_append_larger_than_a_segment_is_refused_without_taking_segments() {
+        let cache = small_segment_cache();
+        let free = free_segments(&cache);
+        let len = LARGER_THAN_A_SEGMENT[0];
+        let mut input = format!("*3\r\n$6\r\nAPPEND\r\n$3\r\nfoo\r\n${len}\r\n").into_bytes();
+        input.extend(vec![b'v'; len]);
+        input.extend_from_slice(b"\r\n*2\r\n$3\r\nGET\r\n$4\r\nkept\r\n");
+        let out = replies_in_chunks(&cache, &input, input.len());
+        let out = String::from_utf8_lossy(&out);
+        let (reply, rest) = out.split_once("\r\n").unwrap();
+        assert!(reply.starts_with("-ERR item too large"), "{reply}");
+        assert_eq!(rest, "$1\r\n1\r\n");
+        assert_eq!(free_segments(&cache), free);
+    }
+
+    #[test]
+    fn ascii_storage_commands_larger_than_a_segment_are_refused_without_taking_segments() {
+        for len in LARGER_THAN_A_SEGMENT {
+            for verb in ["set", "add", "replace", "cas", "append", "prepend"] {
+                let cache = small_segment_cache();
+                let free = free_segments(&cache);
+                // Each command names `kept`, so replace, cas, append and
+                // prepend find the key and reach the write.
+                let cas = if verb == "cas" {
+                    let out = replies_in_chunks(&cache, b"gets kept\r\n", 64);
+                    let out = String::from_utf8(out).unwrap();
+                    let line = out.lines().next().unwrap();
+                    format!(" {}", line.rsplit(' ').next().unwrap())
+                } else {
+                    String::new()
+                };
+                let key = if verb == "add" || verb == "set" {
+                    "foo"
+                } else {
+                    "kept"
+                };
+                let mut input = format!("{verb} {key} 0 0 {len}{cas}\r\n").into_bytes();
+                input.extend(vec![b'v'; len]);
+                input.extend_from_slice(b"\r\nget kept\r\n");
+                let out = replies_in_chunks(&cache, &input, input.len());
+                let out = String::from_utf8_lossy(&out);
+                let (reply, rest) = out.split_once("\r\n").unwrap();
+                assert!(
+                    reply.starts_with("CLIENT_ERROR item too large"),
+                    "{verb} {len}: {reply}"
+                );
+                assert_eq!(rest, "VALUE kept 0 1\r\n1\r\nEND\r\n", "{verb} {len}");
+                assert_eq!(free_segments(&cache), free, "{verb} {len}");
+            }
+        }
+    }
+
+    #[test]
+    fn binary_storage_commands_larger_than_a_segment_are_refused_without_taking_segments() {
+        for len in LARGER_THAN_A_SEGMENT {
+            // Set, Add and Replace.
+            for (opcode, key) in [(0x01, &b"foo"[..]), (0x02, b"foo"), (0x03, b"kept")] {
+                let cache = small_segment_cache();
+                let free = free_segments(&cache);
+                let mut input = binary_set(key, &vec![b'v'; len]);
+                input[1] = opcode;
+                input.extend(binary_noop());
+                let out = replies_in_chunks(&cache, &input, input.len());
+                assert_eq!(
+                    binary_statuses(&out),
+                    [0x0004, 0],
+                    "opcode {opcode:#x}, {len}"
+                );
+                assert_eq!(free_segments(&cache), free, "opcode {opcode:#x}, {len}");
+                assert!(cache.contains(b"kept"), "opcode {opcode:#x}, {len}");
+            }
+        }
+    }
+
     #[test]
     fn every_binary_status_reply_fits_push_binary_reply() {
         use memcache_proto::binary::{BinaryResponse, Opcode, Status};
