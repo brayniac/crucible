@@ -769,12 +769,18 @@ impl DiskLayerBuilder {
 
     /// Build the disk layer.
     pub fn build(self) -> std::io::Result<DiskLayer> {
+        if self.recover_on_startup {
+            tracing::warn!(
+                path = %self.path.display(),
+                "recover_on_startup = true has no effect: disk tier recovery is not implemented, \
+                 so the tier starts empty and the contents of an existing file are discarded"
+            );
+        }
         let pool = FilePoolBuilder::new(self.pool_id)
             .per_item_ttl(false) // Disk layer uses segment-level TTL
             .segment_size(self.segment_size)
             .path(&self.path)
             .size(self.size)
-            .create_new(!self.recover_on_startup)
             .sync_mode(self.sync_mode)
             .build()?;
 

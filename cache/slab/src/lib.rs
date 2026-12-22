@@ -1031,7 +1031,8 @@ pub struct DiskTierConfig {
     pub promotion_threshold: u8,
     /// Synchronization mode for disk writes.
     pub sync_mode: SyncMode,
-    /// Whether to recover from existing disk cache on startup.
+    /// Recovery is not implemented: the tier starts empty and an existing
+    /// file's contents are discarded. `true` logs a warning.
     pub recover_on_startup: bool,
 }
 
@@ -1269,6 +1270,71 @@ impl SlabCacheBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn disk_cache(path: &std::path::Path, disk: usize) -> SlabCache {
+        // Default config, so `recover_on_startup` is true as in a server
+        // started without the key.
+        SlabCacheBuilder::new()
+            .heap_size(512 * 1024)
+            .slab_size(64 * 1024)
+            .hashtable_power(12)
+            .disk_tier(DiskTierConfig::new(path, disk))
+            .build()
+            .expect("cache with disk tier")
+    }
+
+    fn write_run(cache: &SlabCache, prefix: &str, n: usize) {
+        let ttl = Duration::from_secs(3600);
+        let value = vec![b'v'; 4000];
+        for i in 0..n {
+            cache
+                .set_item(format!("{prefix}:{i}").as_bytes(), &value, ttl)
+                .unwrap_or_else(|e| panic!("set {i}: {e:?}"));
+        }
+    }
+
+    fn readable(cache: &SlabCache, prefix: &str, n: usize) -> usize {
+        (0..n)
+            .filter(|i| cache.get_item(format!("{prefix}:{i}").as_bytes()).is_some())
+            .count()
+    }
+
+    /// An existing mmap disk file starts with every segment free: a second
+    /// start stores as much as the first, and nothing from the first run is
+    /// readable.
+    #[test]
+    fn an_existing_disk_file_starts_empty_and_takes_writes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("slab.disk");
+        let n = 1500; // 6 MB of values into 512 KiB of RAM and a 32 MB disk tier
+        {
+            let cache = disk_cache(&path, 32 * 1024 * 1024);
+            write_run(&cache, "a", n);
+            assert_eq!(readable(&cache, "a", n), n, "first run");
+        }
+        let cache = disk_cache(&path, 32 * 1024 * 1024);
+        assert_eq!(readable(&cache, "a", n), 0, "no key of the first run");
+        write_run(&cache, "b", n);
+        assert_eq!(readable(&cache, "b", n), n, "second run");
+    }
+
+    /// A file made with another segment size is recreated, not refused.
+    #[test]
+    fn a_disk_file_with_another_segment_size_is_recreated() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("slab.disk");
+        // The slab disk tier uses 8 MiB segments; make the file with 1 MiB.
+        cache_core::FilePoolBuilder::new(2)
+            .segment_size(1024 * 1024)
+            .path(&path)
+            .size(32 * 1024 * 1024)
+            .build()
+            .expect("foreign pool");
+        let n = 1500;
+        let cache = disk_cache(&path, 32 * 1024 * 1024);
+        write_run(&cache, "b", n);
+        assert_eq!(readable(&cache, "b", n), n);
+    }
 
     /// An item with a TTL past `u32::MAX` seconds is readable.
     #[test]

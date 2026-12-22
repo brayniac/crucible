@@ -254,7 +254,8 @@ pub struct DiskConfig {
     #[serde(default)]
     pub sync_mode: DiskSyncMode,
 
-    /// Whether to attempt recovery from existing disk cache on startup.
+    /// Recovery is not implemented: the disk tier starts empty and the
+    /// contents of an existing file are discarded. `true` logs a warning.
     /// Default: true
     #[serde(default = "default_true")]
     pub recover_on_startup: bool,

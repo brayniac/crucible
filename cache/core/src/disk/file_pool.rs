@@ -354,7 +354,6 @@ pub struct FilePoolBuilder {
     path: std::path::PathBuf,
     size: usize,
     sync_mode: SyncMode,
-    create_new: bool,
     align_bytes: usize,
 }
 
@@ -371,7 +370,6 @@ impl FilePoolBuilder {
             path: std::path::PathBuf::from("cache.dat"),
             size: 1024 * 1024 * 1024, // 1GB default
             sync_mode: SyncMode::default(),
-            create_new: true,
             align_bytes: DEFAULT_ALIGN_BYTES,
         }
     }
@@ -423,9 +421,9 @@ impl FilePoolBuilder {
         self
     }
 
-    /// Set whether to create a new file or try to open an existing one.
-    pub fn create_new(mut self, create: bool) -> Self {
-        self.create_new = create;
+    /// Has no effect. An existing file is always recreated: recovery is not
+    /// implemented, so its contents are discarded.
+    pub fn create_new(self, _create: bool) -> Self {
         self
     }
 
@@ -439,7 +437,6 @@ impl FilePoolBuilder {
             path: config.path.clone(),
             size: config.size,
             sync_mode: config.sync_mode,
-            create_new: !config.recover_on_startup,
             align_bytes: DEFAULT_ALIGN_BYTES,
         }
     }
@@ -474,55 +471,22 @@ impl FilePoolBuilder {
             .truncate(false)
             .open(&self.path)?;
 
-        // Check if this is an existing file we should try to recover
-        let file_len = file.metadata()?.len() as usize;
-        let is_new = file_len == 0 || self.create_new;
-
-        if is_new {
-            // Set the file size
-            file.set_len(total_file_size as u64)?;
-        } else if file_len != total_file_size {
-            // Existing file has different size - recreate
-            file.set_len(total_file_size as u64)?;
-        }
+        // Recovery is not implemented: the contents of an existing file are
+        // never used. Resize to the configured geometry, start with every
+        // segment free and rewrite the header. A file made with another
+        // segment size or count is recreated, not refused.
+        file.set_len(total_file_size as u64)?;
 
         // Memory-map the file
         let mut mmap = unsafe { MmapOptions::new().map_mut(&file)? };
 
-        if is_new {
-            // Write the header
-            let header = FilePoolHeader::new(
-                self.pool_id,
-                self.is_per_item_ttl,
-                self.segment_size as u32,
-                num_segments as u32,
-            );
-            let header_bytes = header.to_bytes();
-            mmap[..HEADER_SIZE].copy_from_slice(&header_bytes);
-        } else {
-            // Validate existing header
-            let header = FilePoolHeader::from_bytes(&mmap[..HEADER_SIZE])?;
-
-            // Check configuration matches
-            if header.segment_size != self.segment_size as u32 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "Segment size mismatch: file has {} but config has {}",
-                        header.segment_size, self.segment_size
-                    ),
-                ));
-            }
-            if header.segment_count != num_segments as u32 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "Segment count mismatch: file has {} but config has {}",
-                        header.segment_count, num_segments
-                    ),
-                ));
-            }
-        }
+        let header = FilePoolHeader::new(
+            self.pool_id,
+            self.is_per_item_ttl,
+            self.segment_size as u32,
+            num_segments as u32,
+        );
+        mmap[..HEADER_SIZE].copy_from_slice(&header.to_bytes());
 
         // Initialize free queue first (boxed for stable address)
         let free_queue = std::sync::Arc::new(crossbeam_deque::Injector::new());
@@ -555,11 +519,7 @@ impl FilePoolBuilder {
 
             segments.push(segment);
 
-            // Only add to free queue if this is a new file
-            // For recovery, we'll rebuild the free list after scanning
-            if is_new {
-                free_queue.push(id as u32);
-            }
+            free_queue.push(id as u32);
         }
 
         Ok(FilePool {

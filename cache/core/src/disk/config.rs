@@ -22,7 +22,8 @@ pub struct DiskConfig {
     /// Synchronization mode for disk writes.
     pub sync_mode: SyncMode,
 
-    /// Whether to attempt recovery from existing disk cache on startup.
+    /// Recovery is not implemented: the disk tier always starts empty and the
+    /// contents of an existing file are discarded. `true` logs a warning.
     /// Default: true
     pub recover_on_startup: bool,
 

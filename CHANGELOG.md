@@ -112,6 +112,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   v0.4.1
 
 ### Fixed
+- An mmap disk tier (`io_backend = "mmap"`) whose file already existed
+  started with no free segments and stored almost nothing: on a second start,
+  360 of 4000 4000-byte keys were readable on the segment backend and 1768 on
+  slab, against 4000 on a new file. The tier now starts with every segment
+  free and rewrites the header, and a file made with another segment size or
+  count is recreated instead of refused. The segment backend now passes
+  `recover_on_startup` to the disk tier. Recovery is not implemented, so the
+  tier always starts empty and `recover_on_startup = true` logs a warning.
+  Affects v0.4.1 (segment backend) and v0.5.0
 - Commands that followed a memcache-binary SET of 64 KiB or more in the same
   read were not answered until the client sent more bytes
 - `IoUringDiskLayer::prepare_read` pinned a segment without checking the

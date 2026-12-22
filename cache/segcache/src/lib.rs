@@ -277,7 +277,8 @@ pub struct DiskTierConfig {
     pub promotion_threshold: u8,
     /// Synchronization mode for disk writes.
     pub sync_mode: SyncMode,
-    /// Whether to recover from existing disk cache on startup.
+    /// Recovery is not implemented: the tier starts empty and an existing
+    /// file's contents are discarded. `true` logs a warning.
     pub recover_on_startup: bool,
     /// Reads an item evicted from RAM needs to be demoted here rather than
     /// discarded. 0 (the default) demotes every evicted item, which is how
@@ -863,6 +864,7 @@ impl SegCacheBuilder {
                 .path(disk_config.path)
                 .size(disk_config.size)
                 .sync_mode(disk_config.sync_mode)
+                .recover_on_startup(disk_config.recover_on_startup)
                 .build()?;
 
             builder = builder.with_disk_layer(disk_layer);
@@ -982,6 +984,7 @@ impl SegCacheBuilder {
                 .path(disk_config.path)
                 .size(disk_config.size)
                 .sync_mode(disk_config.sync_mode)
+                .recover_on_startup(disk_config.recover_on_startup)
                 .build()?;
 
             builder = builder.with_disk_layer(disk_layer);
@@ -1174,6 +1177,67 @@ impl Cache for SegCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn disk_cache(path: &std::path::Path, segment_size: usize, disk: usize) -> SegCache {
+        SegCacheBuilder::new()
+            .heap_size(4 * 1024 * 1024)
+            .segment_size(segment_size)
+            .hashtable_power(14)
+            .disk_tier(DiskTierConfig::new(path, disk))
+            .build()
+            .expect("cache with disk tier")
+    }
+
+    fn write_run(cache: &SegCache, prefix: &str, n: usize) {
+        let ttl = Duration::from_secs(3600);
+        let value = [b'v'; 4000];
+        for i in 0..n {
+            cache
+                .set(format!("{prefix}:{i}").as_bytes(), &value, ttl)
+                .unwrap();
+        }
+    }
+
+    fn readable(cache: &SegCache, prefix: &str, n: usize) -> usize {
+        (0..n)
+            .filter(|i| cache.get(format!("{prefix}:{i}").as_bytes()).is_some())
+            .count()
+    }
+
+    /// An existing mmap disk file starts with every segment free: a second
+    /// start stores as much as the first, and nothing from the first run is
+    /// readable.
+    #[test]
+    fn an_existing_disk_file_starts_empty_and_takes_writes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("disk.dat");
+        let n = 4000; // 16 MB of values into 4 MB of RAM and a 32 MB disk tier
+        {
+            let cache = disk_cache(&path, 1024 * 1024, 32 * 1024 * 1024);
+            write_run(&cache, "a", n);
+            assert_eq!(readable(&cache, "a", n), n, "first run");
+        }
+        let cache = disk_cache(&path, 1024 * 1024, 32 * 1024 * 1024);
+        assert_eq!(readable(&cache, "a", n), 0, "no key of the first run");
+        write_run(&cache, "b", n);
+        assert_eq!(readable(&cache, "b", n), n, "second run");
+    }
+
+    /// A file made with another segment size is recreated, not refused.
+    #[test]
+    fn a_disk_file_with_another_segment_size_is_recreated() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("disk.dat");
+        let n = 2000;
+        {
+            let cache = disk_cache(&path, 512 * 1024, 32 * 1024 * 1024);
+            write_run(&cache, "a", n);
+        }
+        let cache = disk_cache(&path, 1024 * 1024, 32 * 1024 * 1024);
+        write_run(&cache, "b", n);
+        assert_eq!(readable(&cache, "b", n), n);
+        assert_eq!(readable(&cache, "a", n), 0);
+    }
 
     /// An S3-FIFO cache whose small-queue percentage gives fewer than three
     /// segments still accepts writes: the small queue is raised to three.
