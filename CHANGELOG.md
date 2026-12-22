@@ -72,11 +72,12 @@ These change what an unchanged configuration does:
   a segment of the small queue. One such client can make almost every SET fail when the small queue
   has fewer than 8 segments, and a few can do so in larger caches, until they finish or disconnect.
   `cache_set_errors` counts the failures. Use `merge` if clients are not trusted
-- The slab backend writes evicted items to its disk tier, which v0.4.1 never did, but only if the
-  file did not exist at startup or `recover_on_startup = false`. Set that, because v0.4.1 already
-  created the file. The segment backend with `io_backend = "mmap"` also stores nothing on disk if
-  the file existed at startup, as in v0.4.1, and ignores `recover_on_startup`: delete the file at
-  `path` before each start
+- Do not enable a disk tier with `backend = "slab"`. The backend now writes evicted items to it,
+  which v0.4.1 did not, but GET never finds an item that is only on disk, so the tier costs writes
+  and saves no misses
+- With `io_backend = "mmap"`, the segment backend stores nothing on disk if the file at `path`
+  existed at startup, as in v0.4.1, and ignores `recover_on_startup`. Delete the file before each
+  start
 - FLUSHALL, FLUSHDB and `flush_all` on the segment backend remove every key but leave the memory in
   use until eviction or expiry reclaims it
 - The server exits with status 1 if its workers do not stop within `drain_timeout_secs`. v0.4.1
@@ -214,8 +215,6 @@ Disk tier:
   TTL bucket failed after the tier first evicted
 - With the same backends, RESP APPEND on a key stored only on disk replaced the value with the
   appended bytes, and INCR and DECR treated the key as absent. They now return an error
-- The slab backend never wrote evicted items to its disk tier. It now does when the file is new; see
-  Upgrading for an existing file
 
 Slab backend:
 - SETs could fail when the slab that `lra` or `lrc` chose was still being read
