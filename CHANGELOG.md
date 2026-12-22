@@ -112,6 +112,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   v0.4.1
 
 ### Fixed
+- `/metrics` omitted ringline's counter groups, so `ringline_connections_accepted`,
+  `ringline_connections_closed`, `ringline_bytes_received`, `ringline_bytes_sent`,
+  `ringline_pool_send_exhausted`, `ringline_pool_timer_exhausted`,
+  `ringline_pool_buffer_ring_empty`, `ringline_udp_datagrams_received` and
+  `ringline_udp_datagrams_sent` were missing since the ringline 0.6 upgrade.
+  They are back under their v0.4.1 names, as are `ringline_cqe_processed` and
+  `ringline_sqe_submit_failures`. A group entry is named `<group>_<op>` from its
+  `op` label; other labels become Prometheus labels, and an entry with no `op`
+  gets an `idx` label. A group appears once any of its counters has been
+  incremented. New ringline counters (for example `ringline_bytes_fallback_received`,
+  `ringline_ring_recv_arm_failures`, `ringline_pool_send_eagain`) are exposed too.
+  Histogram metrics are exposed again as quantiles plus `_count` and `_sum`
+  (the previous code could not match them), and a metric value type `/metrics`
+  does not support is logged once per metric name instead of skipped silently
 - Commands that followed a memcache-binary SET of 64 KiB or more in the same
   read were not answered until the client sent more bytes
 - `IoUringDiskLayer::prepare_read` pinned a segment without checking the
