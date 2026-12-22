@@ -386,6 +386,10 @@ impl<'a> SliceSegment<'a> {
         header_size: usize,
     ) -> Option<u32> {
         let item_size = header_size + optional.len() + key.len() + value.len();
+        // `item_stride` returns 32 bits, so a larger size would wrap.
+        if item_size > self.capacity as usize {
+            return None;
+        }
         // The pool's stride, not a hardcoded 8: every scan advances by the same
         // quantity, and a `Location` cannot name a finer offset.
         let padded_size = self.item_stride(item_size) as usize;
@@ -1364,6 +1368,10 @@ impl Segment for SliceSegment<'_> {
         header_bytes[1] |= 0x40;
 
         let item_size = TtlHeader::SIZE + optional.len() + key.len() + value_len;
+        // `item_stride` returns 32 bits, so a larger size would wrap.
+        if item_size > self.capacity as usize {
+            return None;
+        }
         let padded_size = self.item_stride(item_size) as usize;
 
         let offset = self.reserve_space(padded_size as u32)?;
@@ -1414,6 +1422,10 @@ impl Segment for SliceSegment<'_> {
         header_bytes[1] |= 0x40;
 
         let item_size = BasicHeader::SIZE + optional.len() + key.len() + value_len;
+        // `item_stride` returns 32 bits, so a larger size would wrap.
+        if item_size > self.capacity as usize {
+            return None;
+        }
         let padded_size = self.item_stride(item_size) as usize;
 
         let offset = self.reserve_space(padded_size as u32)?;

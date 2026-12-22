@@ -277,9 +277,13 @@ pub struct Connection {
     retry_on_eviction: bool,
 }
 
-/// Whether `line` starts with a memcache ASCII command that a value follows.
-fn starts_with_storage_command(line: &[u8]) -> bool {
-    let verb = line.split(|&b| b == b' ').next().unwrap_or_default();
+/// Whether `buf` starts with a memcache ASCII command that a value follows.
+fn starts_with_storage_command(buf: &[u8]) -> bool {
+    let verb = buf
+        .trim_ascii_start()
+        .split(|b| b.is_ascii_whitespace())
+        .next()
+        .unwrap_or_default();
     [
         &b"set"[..],
         b"add",
@@ -287,6 +291,7 @@ fn starts_with_storage_command(line: &[u8]) -> bool {
         b"append",
         b"prepend",
         b"cas",
+        b"ms",
     ]
     .iter()
     .any(|v| verb.eq_ignore_ascii_case(v))
@@ -1355,6 +1360,8 @@ impl Connection {
                     PROTOCOL_ERRORS.increment();
                     self.write_buf
                         .extend_from_slice(b"CLIENT_ERROR bad data chunk\r\n");
+                    // Where the value ends is unknown.
+                    self.should_close = true;
                     let state = std::mem::replace(&mut self.streaming_state, StreamingState::None);
                     if let StreamingState::MemcacheAsciiSegment { reservation, .. } = state {
                         cache.cancel_segment_set(reservation);
@@ -1409,6 +1416,8 @@ impl Connection {
                     PROTOCOL_ERRORS.increment();
                     self.write_buf
                         .extend_from_slice(b"CLIENT_ERROR bad data chunk\r\n");
+                    // Where the value ends is unknown.
+                    self.should_close = true;
                     self.streaming_state = StreamingState::None;
                     return true;
                 }
@@ -3663,7 +3672,25 @@ mod tests {
         assert!(conn.should_close());
         assert!(cache.contains(b"kept"));
 
-        // No value follows any other command, so the connection stays open.
+        for line in [
+            &b" set k x 0 1\r\n"[..],
+            b"set\tk\t0\t0\t1\r\n",
+            b"ms k 1\r\n",
+        ] {
+            let mut conn = Connection::new(1024 * 1024);
+            conn.process_from(&mut TestRecvBuf::new(line), &cache);
+            assert!(conn.should_close(), "{}", line.escape_ascii());
+        }
+
+        // A streamed value that is longer than its stated length.
+        let mut input = b"set foo 0 0 70000\r\n".to_vec();
+        input.extend_from_slice(&[b'v'; 70_000]);
+        input.extend_from_slice(b"\r \r\ndelete kept\r\n");
+        let mut conn = Connection::new(1024 * 1024);
+        conn.process_from(&mut TestRecvBuf::new(&input), &cache);
+        assert!(conn.should_close());
+
+        // This command carries no value, so the connection stays open.
         let mut conn = Connection::new(1024 * 1024);
         conn.process_from(&mut TestRecvBuf::new(b"nonsense\r\n"), &cache);
         assert!(conn.pending_write_data().starts_with(b"ERROR "));
@@ -3684,6 +3711,30 @@ mod tests {
             let out = replies_in_chunks(&cache, &input, input.len());
             assert_eq!(binary_statuses(&out), [0x0004, 0], "value of {len}");
         }
+    }
+
+    /// The item size of this SET is just over 2^32, the range of a segment's
+    /// 32-bit sizes. The test sends no byte of the value.
+    #[test]
+    fn binary_set_whose_item_size_exceeds_32_bits_is_not_given_a_reservation() {
+        let cache = segment_cache();
+        let key = b"foo";
+        let mut input = binary_set(key, b"");
+        input[8..12].copy_from_slice(&u32::MAX.to_be_bytes());
+        let mut conn = Connection::new(1024 * 1024);
+        let mut buf = TestRecvBuf::new(&input);
+        conn.process_from(&mut buf, &cache);
+        assert!(matches!(
+            conn.streaming_state,
+            StreamingState::Draining { .. }
+        ));
+
+        let value_len = u32::MAX as usize - 8 - key.len();
+        assert!(
+            cache
+                .begin_segment_set(key, value_len, Some(Duration::from_secs(60)))
+                .is_err()
+        );
     }
 
     #[test]

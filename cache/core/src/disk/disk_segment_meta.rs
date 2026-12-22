@@ -885,6 +885,10 @@ impl Segment for DiskSegmentMeta {
         let header_size = BasicHeader::SIZE;
 
         let item_size = header_size + optional.len() + key.len() + value.len();
+        // `item_stride` returns 32 bits, so a larger size would wrap.
+        if item_size > self.capacity as usize {
+            return None;
+        }
         // The pool's stride, not a hardcoded 8: every scan advances by the same
         // quantity, and a `Location` cannot name a finer offset.
         let padded_size = self.item_stride(item_size) as usize;
@@ -960,6 +964,10 @@ impl Segment for DiskSegmentMeta {
         let header_size = BasicHeader::SIZE;
 
         let item_size = header_size + optional.len() + key.len() + value_len;
+        // `item_stride` returns 32 bits, so a larger size would wrap.
+        if item_size > self.capacity as usize {
+            return None;
+        }
         let padded_size = self.item_stride(item_size) as usize;
 
         let offset = self.reserve_space(padded_size as u32)?;
