@@ -1382,24 +1382,26 @@ impl MultiChoiceHashtable {
         None
     }
 
-    /// `insert`'s pass 5: evict another key's entry to make room.
+    /// `insert`'s pass 5: evict an entry to make room.
     ///
     /// Picks the live entry with the lowest frequency among `buckets`, ties
     /// broken by a rotating start position drawn from the frequency
     /// generator, and replaces it with `new_packed` in one compare-exchange,
-    /// so no other insert can take the slot in between. Returns the evicted
-    /// entry's packed word and location with the guard `pin` returned.
+    /// so no other insert can take the slot in between.
     ///
-    /// Returns `None` without changing the table if a candidate slot was
-    /// empty or a ghost (the claim passes can take it), or if the chosen
-    /// entry changed before the exchange (a reader bumped its frequency or
-    /// another writer took it). The caller runs the claim passes again.
+    /// With `own_key` set (ADD), a chosen entry with the key's tag is
+    /// checked first, and if it holds the key nothing is evicted: a
+    /// concurrent write published it after the ADD found the key absent.
+    /// Without it (SET), such an entry is replaced like any other, which is
+    /// the outcome of two SETs of one key in either order.
     fn try_evict_lowest<G>(
         &self,
         buckets: &[usize],
         new_packed: u64,
         pin: &mut impl FnMut(Location) -> G,
-    ) -> Option<(usize, usize, Location, G)> {
+        own_key: Option<&[u8]>,
+        verifier: &impl KeyVerifier,
+    ) -> Eviction<G> {
         let slots_per_bucket = Hashbucket::NUM_ITEM_SLOTS;
         let total = buckets.len() * slots_per_bucket;
         let start = (self.next_freq_random() % total as u64) as usize;
@@ -1411,20 +1413,79 @@ impl MultiChoiceHashtable {
             let slot_index = position % slots_per_bucket;
             let packed = self.bucket(bucket_index).items[slot_index].load(Ordering::Acquire);
             if packed == 0 || Hashbucket::is_ghost(packed) {
-                return None;
+                return Eviction::Retry;
             }
             if best.is_none_or(|(_, _, b)| Hashbucket::freq(packed) < Hashbucket::freq(b)) {
                 best = Some((bucket_index, slot_index, packed));
             }
         }
+        let Some((bucket_index, slot_index, packed)) = best else {
+            return Eviction::Retry;
+        };
 
-        let (bucket_index, slot_index, packed) = best?;
+        if let Some(key) = own_key
+            && Hashbucket::tag(packed) == Hashbucket::tag(new_packed)
+        {
+            let bucket = self.bucket(bucket_index);
+            match self.verify_slot(bucket, slot_index, key, verifier, false, packed) {
+                Ok(Some(_)) => return Eviction::Own(CacheError::KeyExists),
+                Ok(None) => {}
+                Err(location) => return Eviction::Own(CacheError::KeyUnresolved(location)),
+            }
+        }
+
         let location = Hashbucket::location(packed);
         let guard = pin(location);
-        self.bucket(bucket_index).items[slot_index]
-            .compare_exchange(packed, new_packed, Ordering::AcqRel, Ordering::Relaxed)
-            .ok()
-            .map(|_| (bucket_index, slot_index, location, guard))
+        match self.bucket(bucket_index).items[slot_index].compare_exchange(
+            packed,
+            new_packed,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => Eviction::Evicted {
+                bucket_index,
+                slot_index,
+                location,
+                guard,
+            },
+            Err(_) => Eviction::Retry,
+        }
+    }
+
+    /// After an ADD published its entry for `key` at `location` in
+    /// (`bucket_index`, `slot_index`), check for another live entry for the
+    /// key, published by a racing write since the ADD found it absent.
+    ///
+    /// Returns `Ok(())` if there is none. If there is, withdraws the ADD's
+    /// entry and returns `KeyExists`; the caller frees its item. If another
+    /// writer replaced or removed the ADD's entry before the withdrawal,
+    /// that writer retires the item, so this returns `Ok(())` and the caller
+    /// must not free it. Withdrawing with a single exchange, as this used
+    /// to, failed on a reader's frequency bump and left the entry indexed
+    /// while the caller freed its item.
+    ///
+    /// The `SeqCst` fence between the publish and the scan pairs with the
+    /// one in a racing ADD, as in [`Self::resolve_duplicates`]: of two ADDs
+    /// that each publish, at least one sees the other's entry.
+    fn withdraw_if_duplicate(
+        &self,
+        bucket_index: usize,
+        slot_index: usize,
+        tag: u16,
+        key: &[u8],
+        location: Location,
+        verifier: &impl KeyVerifier,
+    ) -> CacheResult<()> {
+        fence(Ordering::SeqCst);
+        let slot = &self.bucket(bucket_index).items[slot_index];
+        if !self.check_for_duplicate_after_insert(bucket_index, slot, tag, key, verifier) {
+            return Ok(());
+        }
+        if self.withdraw_at(bucket_index, slot_index, location) {
+            Err(CacheError::KeyExists)
+        } else {
+            Ok(())
+        }
     }
 
     /// Clear the slot at (`bucket_index`, `slot_index`) while it still holds
@@ -1817,23 +1878,14 @@ impl MultiChoiceHashtable {
             if packed == 0 {
                 match slot.compare_exchange(0, new_packed, Ordering::Release, Ordering::Acquire) {
                     Ok(_) => {
-                        // Double-check for race condition
-                        if self.check_for_duplicate_after_insert(
+                        return Some(self.withdraw_if_duplicate(
                             bucket_index,
-                            slot,
+                            slot_index,
                             tag,
                             key,
+                            Hashbucket::location(new_packed),
                             verifier,
-                        ) {
-                            let _ = slot.compare_exchange(
-                                new_packed,
-                                0,
-                                Ordering::Release,
-                                Ordering::Relaxed,
-                            );
-                            return Some(Err(CacheError::KeyExists));
-                        }
-                        return Some(Ok(()));
+                        ));
                     }
                     Err(new_current) => {
                         // Check if someone else inserted our key
@@ -2202,25 +2254,54 @@ impl MultiChoiceHashtable {
                     distinct.push(bucket_index);
                 }
             }
-            let Some((bucket_index, slot_index, evicted, guard)) =
-                self.try_evict_lowest(&distinct, new_packed, &mut pin_evicted)
-            else {
+            let (bucket_index, slot_index, evicted, guard) = match self.try_evict_lowest(
+                &distinct,
+                new_packed,
+                &mut pin_evicted,
+                Some(key),
+                verifier,
+            ) {
+                Eviction::Evicted {
+                    bucket_index,
+                    slot_index,
+                    location,
+                    guard,
+                } => (bucket_index, slot_index, location, guard),
                 // A candidate slot changed; run the ADD again from the top.
-                spin_loop();
-                continue;
+                Eviction::Retry => {
+                    spin_loop();
+                    continue;
+                }
+                // A concurrent write published the key since phase 1.
+                Eviction::Own(e) => return (Err(e), None),
             };
 
-            // A racing ADD of this key can have published since phase 1. The
-            // evicted entry is gone either way; withdraw this one and report
-            // the key present.
-            let slot = &self.bucket(bucket_index).items[slot_index];
-            if self.check_for_duplicate_after_insert(bucket_index, slot, tag, key, verifier) {
-                self.withdraw_at(bucket_index, slot_index, location);
-                return (Err(CacheError::KeyExists), Some((evicted, guard)));
-            }
-            return (Ok(()), Some((evicted, guard)));
+            // A racing write of this key can have published in another slot
+            // since phase 1. The evicted entry is gone either way.
+            let result =
+                self.withdraw_if_duplicate(bucket_index, slot_index, tag, key, location, verifier);
+            return (result, Some((evicted, guard)));
         }
     }
+}
+
+/// The outcome of [`MultiChoiceHashtable::try_evict_lowest`].
+enum Eviction<G> {
+    /// The chosen entry was replaced by the new one.
+    Evicted {
+        bucket_index: usize,
+        slot_index: usize,
+        location: Location,
+        guard: G,
+    },
+    /// Nothing changed: a candidate slot was empty or a ghost, which the
+    /// claim passes can take, or the chosen entry changed before the
+    /// exchange (a reader bumped its frequency, or a writer replaced or
+    /// removed it). The caller runs the claim passes again.
+    Retry,
+    /// Nothing changed: the chosen entry holds the ADD's own key, or one
+    /// whose key must be read first.
+    Own(CacheError),
 }
 
 impl Hashtable for MultiChoiceHashtable {
@@ -2353,9 +2434,11 @@ impl Hashtable for MultiChoiceHashtable {
         }
         let distinct = &distinct[..distinct_count];
 
-        // Passes 3-5 repeat until one lands. Pass 5 fails only when a slot
-        // it looked at changed, which is another thread's completed write,
-        // so the system makes progress even when this thread does not.
+        // Passes 3-5 repeat until one lands. Pass 5 retries only when a
+        // slot it looked at was free or changed: another thread's write, or
+        // a reader's frequency bump. Each retry follows another thread's
+        // completed operation, so the system makes progress even when this
+        // thread does not.
         loop {
             // Pass 3: claim an empty slot.
             for &bucket_index in ordered.iter() {
@@ -2375,14 +2458,18 @@ impl Hashtable for MultiChoiceHashtable {
             // coldest. Refusing the write instead left the caller's item
             // written but unindexed, and a refused write's only remedy was
             // segment eviction, which frees slots in unrelated buckets.
-            if let Some((_, _, evicted, guard)) =
-                self.try_evict_lowest(distinct, new_packed, &mut pin_evicted)
-            {
-                let mut displaced = resolve(&mut pin);
-                displaced.push_evicted(evicted, guard);
-                return Ok(displaced);
+            match self.try_evict_lowest(distinct, new_packed, &mut pin_evicted, None, verifier) {
+                Eviction::Evicted {
+                    location, guard, ..
+                } => {
+                    let mut displaced = resolve(&mut pin);
+                    displaced.push_evicted(location, guard);
+                    return Ok(displaced);
+                }
+                Eviction::Retry => spin_loop(),
+                // Not returned without `own_key`.
+                Eviction::Own(e) => return Err(e),
             }
-            spin_loop();
         }
     }
 
@@ -3838,6 +3925,108 @@ mod tests {
         assert!(ht.lookup(&keys[8], &verifier).is_some());
     }
 
+    /// An ADD's eviction does not take an entry holding the ADD's own key,
+    /// which a concurrent write can publish after the ADD found the key
+    /// absent: it reports `KeyExists` and changes nothing.
+    #[test]
+    fn an_add_eviction_does_not_evict_its_own_key() {
+        let ht = MultiChoiceHashtable::with_choices(4, 1);
+        let keys = keys_in_one_bucket(&ht, 8);
+        let (ht, verifier) = full_bucket(&keys);
+        // Every entry but the first is read, so the first is the coldest.
+        for key in &keys[1..8] {
+            assert!(ht.lookup(key, &verifier).is_some());
+        }
+        let bucket = ht.bucket_indices(ht.hash_key(&keys[0]))[0];
+        let tag = MultiChoiceHashtable::tag_from_hash(ht.hash_key(&keys[0]));
+        let before: Vec<u64> = ht
+            .bucket(bucket)
+            .items
+            .iter()
+            .map(|s| s.load(Ordering::Relaxed))
+            .collect();
+
+        let mut pinned = 0;
+        let outcome = ht.try_evict_lowest(
+            &[bucket],
+            Hashbucket::pack(tag, 0, Location::new(100)),
+            &mut |_| pinned += 1,
+            Some(&keys[0]),
+            &verifier,
+        );
+        assert!(matches!(outcome, Eviction::Own(CacheError::KeyExists)));
+        assert_eq!(pinned, 0);
+        let after: Vec<u64> = ht
+            .bucket(bucket)
+            .items
+            .iter()
+            .map(|s| s.load(Ordering::Relaxed))
+            .collect();
+        assert_eq!(before, after);
+
+        // Without `own_key` (SET) the same entry is replaced.
+        let outcome = ht.try_evict_lowest(
+            &[bucket],
+            Hashbucket::pack(tag, 0, Location::new(100)),
+            &mut |_| (),
+            None,
+            &verifier,
+        );
+        assert!(matches!(
+            outcome,
+            Eviction::Evicted { location, .. } if location == Location::new(1)
+        ));
+    }
+
+    /// An ADD that finds a second entry for its key after publishing
+    /// withdraws its own and reports `KeyExists`, even when a reader bumped
+    /// its entry's frequency in between; if another writer already replaced
+    /// its entry, it reports success, since that writer retires its item.
+    #[test]
+    fn an_add_that_meets_a_duplicate_withdraws_unless_its_entry_was_replaced() {
+        let ht = MultiChoiceHashtable::with_choices(4, 1);
+        let keys = keys_in_one_bucket(&ht, 1);
+        let key = &keys[0];
+        let bucket = ht.bucket_indices(ht.hash_key(key))[0];
+        let tag = MultiChoiceHashtable::tag_from_hash(ht.hash_key(key));
+        let mut verifier = MockVerifier::new();
+        verifier.add(key, Location::new(1), false);
+        verifier.add(key, Location::new(2), false);
+        let slots = &ht.bucket(bucket).items;
+
+        // The racing write's entry in slot 0, the ADD's in slot 1 with a
+        // frequency bump applied after its publish.
+        slots[0].store(
+            Hashbucket::pack(tag, 0, Location::new(1)),
+            Ordering::Relaxed,
+        );
+        slots[1].store(
+            Hashbucket::pack(tag, 3, Location::new(2)),
+            Ordering::Relaxed,
+        );
+        assert_eq!(
+            ht.withdraw_if_duplicate(bucket, 1, tag, key, Location::new(2), &verifier),
+            Err(CacheError::KeyExists)
+        );
+        assert_eq!(
+            slots[1].load(Ordering::Relaxed),
+            0,
+            "the ADD's entry stayed"
+        );
+
+        // The ADD's entry already replaced by another writer's.
+        slots[1].store(
+            Hashbucket::pack(tag, 0, Location::new(3)),
+            Ordering::Relaxed,
+        );
+        verifier.add(key, Location::new(3), false);
+        assert_eq!(
+            ht.withdraw_if_duplicate(bucket, 1, tag, key, Location::new(2), &verifier),
+            Ok(())
+        );
+        assert_ne!(slots[1].load(Ordering::Relaxed), 0);
+    }
+
     #[test]
     fn test_hashbucket_default() {
         let bucket = Hashbucket::default();
@@ -4525,8 +4714,11 @@ mod loom_tests {
         });
     }
 
-    /// Two inserts of new keys into one full bucket each evict a different
-    /// entry, both new keys are indexed, and every entry not evicted stays.
+    /// Two inserts of new keys into one full bucket both succeed and evict
+    /// different entries; one of them is the coldest, and every entry
+    /// neither evicted stays. The second insert to run can evict the first's
+    /// new entry, which has frequency 0 against 5 for the others, so the
+    /// test does not require both new keys to be indexed.
     #[test]
     fn concurrent_inserts_into_a_full_bucket_evict_distinct_entries() {
         struct ByLocation(Vec<(Vec<u8>, Location)>);
