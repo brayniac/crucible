@@ -7,159 +7,256 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
-- `cache_core::KeyMemo` and `with_key_memo`: keys read from the io_uring
-  disk tier for the command in progress. Installed by the caller around a
-  synchronous attempt, it lets a `TieredCache` key operation that meets an
-  entry whose key is only on disk stop before changing anything (reads
-  answer absent, writes return `KeyUnresolved`), record the location as
-  `KeyMemo::unresolved`, and refuse every later operation in the command.
-  The caller reads the key (`Cache::key_read` gives the read and pins the
-  segment), records it with `KeyMemo::record`, and runs the command again.
-  A write stored before such an entry was met leaves
-  `KeyMemo::pending_resolve`, finished with `Cache::resolve_key`. With hashes
-  recorded at flush, as in every flush today, no check answers `Unknown`
-- `KeyVerifier::check`, returning `Verdict::{Match, Mismatch, Unknown}`,
-  and `KeyVerifier::unresolved`. On `Unknown`, which a verifier returns
-  when an entry's key must be read from disk, the hashtable stops the
-  operation before changing any entry: reads answer absent, writes return
-  the new `CacheError::KeyUnresolved(location)`, and the location goes to
-  `unresolved`. An insert that has already published keeps its entry and
-  reports the location in `Displaced::unresolved`; `Hashtable::resolve`
-  finishes its duplicate resolution once the key is known. The default
-  `check` answers from `verify`, so existing verifiers are unchanged
-- `cache_core::clock::deadline(now, ttl)`: a TTL converted to a deadline in
-  seconds, saturating at `u32::MAX`
+### Fixed
+- The disk tier stored almost nothing after a restart, because a file that already existed at `path`
+  was opened with no free space. This affected the segment backend with `io_backend = "mmap"` in
+  v0.4.1 and v0.5.0, where `recover_on_startup` was ignored, and the slab backend in v0.5.0 unless
+  `recover_on_startup = false`. The tier now starts empty and uses the whole file. Any existing file
+  at `path` is overwritten; before, one with another segment size or count, or not made by
+  crucible, was refused. A file in use by another process is refused
 
 ### Changed
-- **Key checks on flushed io_uring disk segments compare the real key, not
-  a RAM hash.** The per-segment table of key hashes recorded at flush
-  (12 bytes per item in RAM) is gone. A check on a flushed item answers
-  from the installed `KeyMemo`, or `Verdict::Unknown`: reads answer absent
-  (`lookup` answers `DiskRead` for that entry), writes return
-  `KeyUnresolved`, until the caller reads the key and records it. A caller
-  that installs no memo and does not read keys gets `KeyUnresolved` for
-  every write that meets a disk-resident entry with its key's tag. The
-  test hook `complete_flush_without_key_hashes` is removed;
-  `complete_flush` now does what it did
-- `Cache::commit_segment_set` and `TieredCache::commit_segment_set` take
-  `&mut SegmentReservation`. On `KeyUnresolved` nothing was indexed; commit
-  again with the same reservation, or cancel it with `cancel_segment_set`,
-  which then uncounts the item the commit published
-- `DiskReadParams` carries the entry's `location`
-- **`Hashtable::insert` and `insert_pinned` return `Displaced<G>`**, the
-  entries the call unlinked, each with its `pin` guard, instead of an
-  `Option` of one. Usually empty or one entry; more when concurrent inserts
-  of an absent key each published an entry. The caller retires every one
-- **Heap S3-FIFO evicts from the small queue on insert.** When the small
-  queue holds `small_queue_percent` of the hashtable's slots, an insert
-  processes its oldest entries as an eviction would. An item read no more
-  than `demotion_threshold` times now leaves once that many newer inserts
-  follow it, whether or not memory is short
-- `S3FifoPolicy` is no longer exported from `heap-cache`. Its constructor
-  takes the capacity as a `u64`, and `record_insert` returns the locations
-  of the items it unlinked
-- **`Hashtable` gains `insert_pinned` and `update_if_present_pinned`**,
-  which call a closure with the location of the entry being replaced before
-  replacing it. They are required methods; `insert` and `update_if_present`
-  are now provided methods built on them, so an implementor writes the
-  pinned form instead. The slab cache uses them to pin a replaced item until
-  it is retired, because evicted slab ids are now reused
-- **Restored completion-paced backpressure on the response drain path**: the
-  scatter-gather branch of `drain_pending` awaits its first SQE again via
-  `AsyncSendBuilder::submit_batch_await`, which the ringline 0.6 upgrade had
-  replaced with an executor yield because 0.3.0 removed that method upstream.
-  It is restored in ringline-rs/ringline#337. Awaiting paces a connection
-  against the wire; yielding only defers it by one event-loop iteration, after
-  which the worker drains the whole pending queue and reads more requests. The
-  queued parts are `ValueRef` guards, so pacing bounds how many cache segments
-  are pinned against reclaim by one slow client
-- **Picked up an io_uring liveness fix** (ringline-rs/ringline#340): a worker
-  reaped no completions at all while any task stayed runnable. The event loop
-  declined to block (`submit_and_wait(0)`, which sets no `GETEVENTS`) and
-  `flush()` skipped its syscall on an empty SQ, so under `DEFER_TASKRUN` the
-  kernel never ran task_work -- no accepts, no recv or send dispatch, no
-  send-pool slots recycled. The server's own drain path could reach this: when
-  `submit_batch` fails on pool exhaustion it queues no SQEs and the outer loop
-  yields, which is exactly the shape that hung. Only a completion can free a
-  pool slot, so that wait never ended
+- `recover_on_startup` defaults to `false`. Recovery is not implemented; `true` logs a warning with
+  the mmap and slab disk tiers
 
-- **Back on published crates**: `ringline` 0.6.1 and `ringline-redis` 0.7.0
-  from crates.io, replacing the temporary git pin taken while the two changes
-  above were unreleased. `ringline-redis` is unchanged at 0.7.0 and picks up
-  the new core through its own `ringline = "0.6"` requirement, so `--locked`
-  builds are reproducible from the registry again
+## [0.5.0] - 2026-12-22
+
+### Upgrading
+
+These changes can stop a v0.4.1 configuration from starting:
+
+- **More than one `[[listener]]` is a configuration error.** v0.4.1 opened only the first listener
+  and ignored the rest, although its startup banner printed them all. Delete every `[[listener]]`
+  after the first; the ports in use do not change. The `example.toml`, `heap.toml`, `slab.toml` and
+  `disk-tier.toml` shipped with v0.4.1 each have two. To serve both Redis and memcache clients on
+  separate ports, run two servers
+- `[cache.disk] enabled = true` with `backend = "heap"` is a configuration error. v0.4.1 created
+  the disk file and never wrote an item to it. Remove the section, or use `backend = "segment"`
+- `[cache.disk] io_backend = "nvme"` without `nvme_device` and `nvme_nsid` is a configuration error
+- The segment backend needs a heap of at least 3 segments, or 4 with `policy = "s3fifo"`
+  (`heap_size` / `segment_size`). The S3-FIFO small queue is raised to 3 segments when
+  `small_queue_percent` gives it fewer
+- The segment backend refuses a RAM pool of 512 GiB or more. With `policy = "s3fifo"` the small
+  queue and the main cache are separate pools. The limit is lower when `segment_size` is not a power
+  of two
+- With `io_backend = "directio"` or `"nvme"`, `segment_size` must be a multiple of 4096 bytes
+- The server exits if it cannot bind the `[metrics]` address. v0.4.1 logged the error and ran
+  without the endpoint
+- The proxy checks its configuration at startup, which v0.4.1 did not. `backend.nodes` must not be
+  empty, and `backend.pool_size` and `backend.connect_timeout_ms` must be above 0. With the cache
+  enabled, `cache.heap_size`, `cache.segment_size`, `cache.hashtable_power` and `cache.ttl_ms` must
+  be above 0 and the heap must hold at least 3 segments
+
+These change what an unchanged configuration does:
+
+- **The segment backend's default `policy` is `merge`, not `s3fifo`.** Set `policy = "s3fifo"` to
+  keep the old policy. `small_queue_percent` has no effect with `merge`
+- **`policy = "s3fifo"` promotes only items that were read.** In v0.4.1 every item leaving the
+  small queue was sent to the main cache, read or not. This applies to the segment backend; the
+  heap backend's S3-FIFO now also drops unread items first
+- **`fifo`, `random` and `cte` on the segment backend each evict as named.** v0.4.1 ran the same
+  rule for all three: pick a TTL bucket at random, weighted by its segment count, and evict its
+  oldest segment. `policy = "randomfifo"` selects that rule. `fifo` now evicts the oldest segment,
+  `random` any segment, and `cte` the segment closest to expiry. The proxy's `cache.eviction`
+  values change the same way, including its default `random`, and the proxy has no `randomfifo`
+  value
+- **`policy = "merge"` with a disk tier runs merge.** v0.4.1 used the random-FIFO rule whenever a
+  disk tier was enabled, including for the main cache of `policy = "s3fifo"`. Items merge prunes go
+  to the disk tier
+- `merge` considers 2 segments per pass instead of 4, and ranks items by frequency divided by size
+  instead of frequency alone
+- **`hugepage` and `numa_node` also apply to the hashtable** on the segment and slab backends. The
+  table takes 64 bytes x 2^`hashtable_power`, 4 GiB at the default of 26. Reserve hugepages for
+  `heap_size` plus the table; the server logs a warning and uses regular pages for what does not
+  fit. `numa_node` includes the node detected from `cpu_affinity`
+- Items in the segment backend's disk tier are aligned to 512 bytes instead of 8, so a tier of
+  small items holds fewer of them
+- Heap S3-FIFO evicts items from its small queue when the queue reaches `small_queue_percent` of
+  the hashtable's slots (8 x 2^`hashtable_power`), even when memory is free. Raise
+  `hashtable_power` if the cache should hold more unread items
+- `max_value_size` (default 1 MB) applies to memcache-binary SETs of 64 KiB or more. Raise it if
+  binary clients store larger values. A memcache ASCII SET over the limit closes the connection,
+  where v0.4.1 answered `ERROR` and kept it open
+- A SET under 64 KiB that the cache refuses because of the request, such as a key over 255 bytes,
+  returns an error. v0.4.1 answered `OK` or `STORED`. A SET of 64 KiB or more that finds no space
+  now answers `OK` or `STORED`, where v0.4.1 returned an error; `cache_set_errors` counts it
+- With `policy = "s3fifo"`, a client that starts a SET of 64 KiB or more and does not finish it holds
+  a segment of the small queue. One such client can make almost every SET fail when the small queue
+  has fewer than 8 segments, and a few can do so in larger caches, until they finish or disconnect.
+  `cache_set_errors` counts the failures. Use `merge` if clients are not trusted
+- Do not enable a disk tier with `backend = "slab"`. The backend now writes evicted items to it,
+  which v0.4.1 did not, but most commands do not find an item that is only on disk: GET answers a
+  miss, and RESP APPEND replaces the value with the appended bytes
+- With `io_backend = "mmap"`, the segment backend stores nothing on disk if the file at `path`
+  existed at startup, as in v0.4.1, and ignores `recover_on_startup`. Delete the file before each
+  start
+- FLUSHALL, FLUSHDB and `flush_all` on the segment backend remove every key but leave the memory in
+  use until eviction or expiry reclaims it
+- The server exits with status 1 if its workers do not stop within `drain_timeout_secs`. v0.4.1
+  exited with 0. A second SIGINT or SIGTERM no longer ends the drain early
+- `/metrics` no longer has the `ringline_*` counters, such as `ringline_connections_accepted`,
+  `ringline_bytes_received` and `ringline_pool_send_exhausted`. `ringline_connections_active`
+  remains, and `connections_accepted` is unchanged
+
+### Added
+- `unix_socket` in `[[listener]]` listens on a Unix domain socket instead of `address`. It does not
+  support TLS. See `server/config/unix-socket.toml`
+- `[cache.maintenance]` starts a thread that expires and evicts segments ahead of writes, so fewer
+  SETs evict inline. Off by default. `interval_us` (default 1000) sets the time between passes and
+  `free_segments` (default 4) the number of segments to keep free. Segment backend only
+- `[cache.disk] demotion_threshold` sets how many reads an item needs before eviction from RAM
+  writes it to disk. The default, 0, writes every evicted item, as before. Segment backend only
+- `hashtable_numa_node`, `layer0_numa_node` and `layer1_numa_node` in `[cache]` override
+  `numa_node` for the hashtable, the RAM pool (the small queue with `s3fifo`), and the `s3fifo`
+  main cache. Setting one that the backend or policy does not use is a configuration error
+- `policy = "randomfifo"` for the segment backend
+- Metrics: `disk_key_reads` counts disk reads made to check an entry's key, and the proxy's
+  `proxy_cache_set_errors` counts responses it could not store in its cache
+- Library: `KeyMemo` and `with_key_memo` in `cache-core`, for a caller that runs commands against
+  an io_uring disk tier. An operation that meets an entry whose key is only on disk stops: reads
+  answer absent and writes return `CacheError::KeyUnresolved`. The caller reads the key with
+  `Cache::key_read`, records it with `KeyMemo::record`, and runs the command again. A write that
+  was already stored is finished with `Cache::resolve_key`
+- Library: `KeyVerifier::check`, returning `Verdict::{Match, Mismatch, Unknown}`, and
+  `KeyVerifier::unresolved`. The default `check` calls `verify`, so existing verifiers need no
+  change
+- Library: `Cache::maintain`, `cache_core::clock::deadline`, `CacheError::is_client_error` and
+  `is_corruption`, `EvictionStrategy::Clock`, `OverwriteReclaim`, and
+  `SegCacheBuilder::{hashtable_seed, eviction_seed, main_eviction, overwrite_reclaim}`.
+  `CacheInternalStats` reports disk hits, demoted bytes, expirations, eviction latency, and segment
+  and item counts
+
+### Changed
+- Commands that meet a disk-only key on a `directio` or `nvme` tier read the key from disk before
+  answering. v0.4.1 compared a 12-bit tag
+- Startup and runtime diagnostics that went to stderr directly, such as the hugepage fallback and
+  worker statistics, now go through the configured logging
+- Library changes that need edits in code using the crates:
+  - `EvictionStrategy::ExpireFirst` is removed. `EvictionStrategy::Random` and
+    `EvictionPolicy::Random` in `segcache` now pick any segment; use `RandomFifo` for the old rule.
+    `SegCacheBuilder::new` still defaults to `Random`
+  - `Hashtable::insert` returns `Displaced<G>`, the entries it unlinked, instead of an `Option` of
+    one. The caller retires each of them. Implementors write `insert_pinned` and
+    `update_if_present_pinned`; `insert` and `update_if_present` are provided
+  - `Cache::commit_segment_set` takes `&mut SegmentReservation`. After `KeyUnresolved`, commit the
+    same reservation again or cancel it with `cancel_segment_set`
+  - `ItemLocation::new`, `segment_id`, `offset` and `unpack` take a `LocationLayout`, and
+    `ItemLocation::new` an incarnation
+  - `BasicHeader` and `TtlHeader` decode from a pointer with `from_ptr`, `try_from_ptr` and
+    `from_ptr_unchecked`, replacing the `from_bytes` functions
+  - `Cache::flush` on `TieredCache`, `SlabCache` and `HeapCache` is safe with other operations
+    running. `reset` returns the memory as well, and must not run alongside other operations
+  - `TieredCacheBuilder::build` links each layer to the next, so items evicted from one layer are
+    demoted without setting `next_layer`
+  - `MergeConfig`, `LayerConfig`, `CacheInternalStats`, `DiskReadParams`, and the `DiskTierConfig`
+    and `IoUringDiskTierConfig` of `segcache` have new fields
+  - In the `server` crate, `ListenerConfig::address` is an `Option`
 
 ### Security
-- With the segment backend, the default, a memcache-binary SET whose stated
-  value length was within a few bytes of 4 GiB reserved at most 8 bytes of a
-  segment and then wrote the received value past them. Appends now refuse an item
-  larger than a segment. A listener accepts memcache binary whatever its
-  configured `protocol`, so RESP listeners were affected. Affects v0.4.1
-- An empty key aborted the server with the segment backend, from RESP SET,
-  APPEND and INCR and from memcache-binary commands. It is refused with the
-  new `CacheError::EmptyKey`. Affects v0.4.1
-- A refused memcache-binary SET of 64 KiB or more aborted the server, because
-  the error reply did not fit its buffer. Affects v0.4.1
-- After refusing a memcache SET of 64 KiB or more, the server ran the rest of
-  the value as commands. It now discards the value. A memcache ASCII storage
-  command that does not parse, or a memcache ASCII or RESP value of 64 KiB or
-  more that does not end where stated, now closes the connection. Affects
+- With the segment backend, the default, a memcache-binary SET whose stated value length was within
+  a few bytes of 4 GiB reserved at most 8 bytes of a segment and then wrote the received value past
+  them. Appends now refuse an item larger than a segment. A listener accepts memcache binary
+  whatever its configured `protocol`, so RESP listeners were affected. Affects v0.4.1
+- An empty key aborted the server with the segment backend, from RESP SET, APPEND and INCR and from
+  memcache-binary commands. It is refused with the new `CacheError::EmptyKey`. Affects v0.4.1
+- A refused memcache-binary SET of 64 KiB or more aborted the server, because the error reply did
+  not fit its buffer. Affects v0.4.1
+- After refusing a memcache SET of 64 KiB or more, the server ran the rest of the value as
+  commands. It now discards the value. A memcache ASCII storage command that does not parse, or a
+  memcache ASCII or RESP value of 64 KiB or more that does not end where stated, now closes the
+  connection. Affects v0.4.1
+- `max_value_size` was not applied to a memcache-binary SET of 64 KiB or more, and the slab and
+  heap backends allocated the stated length, up to 4 GiB. A larger value is now refused with the
+  status "Value too large". Affects v0.4.1
+- With the segment backend, a segment receiving a SET of 64 KiB or more could be evicted and reused
+  before the value arrived. The value was then written over other keys' items, so a client that
+  delayed sending it could destroy or change them. Affects v0.4.1
+- With the slab backend, slabs with more than 65,536 slots gave one slot to two keys. The default
+  8 MB slab has that many slots in its smallest size classes. Affects v0.4.1
+- With the slab backend, a deleted or overwritten item's slot could be reused while its value was
+  still being sent. Affects v0.4.1
+- With the slab backend, the server aborted once a size class had allocated 65,536 slabs, counting
+  evicted ones. That is about 512 GiB written to one size class at the default slab size. Affects
   v0.4.1
-- `max_value_size` was not applied to a memcache-binary SET of 64 KiB or more,
-  and the slab and heap backends allocated the stated length, up to 4 GiB. A
-  larger value is now refused with the status "Value too large". Affects
+- With the heap backend, `policy = "s3fifo"` and more than one worker, concurrent SETs could corrupt
+  the eviction queues and abort or hang the server. Affects v0.4.1
+- With the heap backend, two threads deleting or evicting the same item could free another item
+  stored in its place. Affects v0.4.1
+- The proxy leaked memory on every SET with `EX` or `PX`, so a client could exhaust it. Affects
   v0.4.1
+- With `[cache.disk] io_backend = "directio"` or `"nvme"`, a GET could return another key's value
+  when their hashtable tags matched, and a write buffer could be reused while a reply was still being
+  sent from it. Affects v0.4.1
+- With `[cache.disk] io_backend = "directio"` or `"nvme"`, a GET for an item on disk that did not
+  start on a 4096-byte boundary read 8192 bytes into a 4096-byte buffer. Affects v0.4.1
+- Update `rustls` to 0.23.47 (RUSTSEC-2026-0285, RUSTSEC-2026-0346, RUSTSEC-2026-0348,
+  RUSTSEC-2026-0349), `rustls-webpki` to 0.103.17 (RUSTSEC-2026-0049, RUSTSEC-2026-0098,
+  RUSTSEC-2026-0099, RUSTSEC-2026-0104, RUSTSEC-2026-0382), `serde_json` to 1.0.157
+  (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659), `webpki-roots` to 1.0.12
+  (RUSTSEC-2026-0381), `crossbeam-epoch` to 0.9.20 (RUSTSEC-2026-0204) and `memmap2` to 0.9.11
+  (RUSTSEC-2026-0186). v0.4.1 was built with affected versions
 
 ### Fixed
-- An mmap disk tier (`io_backend = "mmap"`) whose file already existed
-  started with no free segments and stored almost nothing: on a second start,
-  360 of 4000 4000-byte keys were readable on the segment backend and 1768 on
-  slab, against 4000 on a new file. The tier now starts with every segment
-  free and rewrites the header, and a file made with another segment size or
-  count is recreated instead of refused. The segment backend now passes
-  `recover_on_startup` to the disk tier. Recovery is not implemented, so the
-  tier always starts empty and `recover_on_startup = true` logs a warning.
-  Affects v0.4.1 (segment backend) and v0.5.0
-- Commands that followed a memcache-binary SET of 64 KiB or more in the same
-  read were not answered until the client sent more bytes
-- `IoUringDiskLayer::prepare_read` pinned a segment without checking the
-  location's incarnation, so a stale location could read a later item's
-  bytes. It now checks under the pin and refuses
-- RESP APPEND on a key whose item was only on a committed io_uring disk
-  segment replaced the value with the appended bytes. `TieredCache::append`
-  and `prepend` reported the unreadable item as `KeyNotFound`, and APPEND
-  then stored its argument as a new value. They now return
-  `SegmentNotAccessible`, which APPEND answers with an error
-- Two concurrent inserts of a key that was absent could both publish an
-  entry, leaving the key with two live entries; a later DELETE removed one
-  and the other value came back. Each insert now unlinks every entry for
-  the key except the one at the highest slot position
-- Heap ADD refused, and REPLACE overwrote, a key whose item had expired but
-  was still indexed; `contains` reported it present and DELETE reported it
-  deleted. All four now treat an expired item as absent and free it
-- A heap SET that needed more than 100 evictions to fit failed with
-  `OutOfMemory` after evicting 100 items; it now evicts up to as many items
-  as are cached. A value whose size, scaled by the fragmentation ratio,
-  exceeds `memory_limit` is refused with `ValueTooLong` before anything is
-  evicted; before, it evicted 100 items and then failed. Eviction now also
-  scales the new item by the fragmentation ratio, so a stored item no
-  longer takes the estimate past the limit
-- The heap cache's fragmentation ratio divided whole-process memory (jemalloc
-  allocated bytes, or RSS on Linux without jemalloc) by the cache's tracked
-  bytes, so the hashtable, slot arrays and every other allocation counted
-  as fragmentation. The ratio reached its 300% clamp and the cache held a
-  third of `memory_limit`; with a 256 MiB limit and 1 KB values, 85 MiB.
-  With the `jemalloc` feature the ratio is now jemalloc's resident bytes
-  divided by its allocated bytes; without it, the configured ratio is kept
-- Heap S3-FIFO tracked no more items than the small queue holds: an insert
-  into a full small queue dropped its oldest entry from tracking, and that
-  item could then never be evicted. With every item tracked, a cache where
-  every item is read again can evict
-- Heap S3-FIFO queue capacities wrapped for `hashtable_power` 28 and above;
-  the main queue is now capped at 2^30 entries
-- The heap cache's lock-free queue could report full or empty while another
-  thread was between claiming a slot and releasing it
+
+All of these bugs are in v0.4.1.
+
+Segment backend:
+- With `policy = "s3fifo"`, the v0.4.1 default, and no disk tier, the main cache was not evicted
+  once full. Items promoted after that were dropped instead of kept
+- CAS, INCR and DECR could lose an update when two clients changed the same key at once
+- Overwriting a key could leave its old entry in the hashtable, and a later DELETE then brought the
+  old value back. Two concurrent SETs of an absent key could do the same
+- A concurrent GET could make a DELETE, REPLACE or eviction of the same key miss it, and a GET
+  could miss a key that was being moved or overwritten. This and the previous entry also affected
+  the slab and heap backends, which use the same hashtable
+- ADD was refused, and REPLACE and CAS succeeded, on a key that had expired
+- With `allow_flush = true`, FLUSHALL could make later writes fail, and could corrupt replies being
+  sent at the time
+- Items whose TTL fell exactly on a TTL bucket boundary could be served up to a second late. TTLs
+  of 2^31 seconds or more were shortened to the smallest bucket
+- An item written to a bucket whose newest segment had expired could not be read, and a bucket's
+  only segment was never reclaimed after it expired
+- Merge eviction made the items it kept unreadable while it moved them, and could bring back a key
+  that was overwritten and then deleted during the move
+- Eviction waited for clients still being sent an item from the segment it had chosen
+
+Disk tier:
+- With `io_backend = "directio"` or `"nvme"`, values longer than the first read were answered as
+  misses
+- With the same backends, a failed or short flush write lost the segment's items, and writes to a
+  TTL bucket failed after the tier first evicted
+- With the same backends, RESP APPEND on a key stored only on disk replaced the value with the
+  appended bytes, and INCR and DECR treated the key as absent. They now return an error
+
+Slab backend:
+- SETs could fail when the slab that `lra` or `lrc` chose was still being read
+- A `segment_size` too large for the slab layout panicked at startup. It is now a configuration
+  error
+
+Heap backend:
+- S3-FIFO dropped the oldest entry from tracking when its small queue was full, and that item could
+  then never be evicted
+- S3-FIFO queue sizes wrapped at `hashtable_power` 28 and above
+- The cache could hold a third of `heap_size`, because the whole process's memory was counted as
+  fragmentation. With the `jemalloc` feature the ratio is now jemalloc's resident bytes divided by
+  its allocated bytes; without it, a fixed ratio is used
+- A SET that needed more than 100 evictions failed after evicting 100 items. It now evicts what it
+  needs, and a value larger than the cache is refused before anything is evicted
+- ADD was refused, REPLACE succeeded, and DELETE reported success on a key that had expired
+- FLUSHALL did not free hashes, lists and sets
+
+Server and proxy:
+- Commands that followed a memcache-binary SET of 64 KiB or more in the same read were not answered
+  until the client sent more bytes
+- `cache_sets` and `cache_set_errors` did not count SETs of 64 KiB or more
+- A connection could stall while sending a response of several megabytes
+- Disk read errors, memcache-binary parse errors and failed cache writes were not logged
+
+### Removed
+- Heap backend: `DiskTierConfig` and `HeapCacheBuilder::{disk_tier, ram_pool_id, disk_pool_id}`
+  from `heap-cache`. The disk tier they configured never stored an item
+- `S3FifoPolicy` is no longer exported from `heap-cache`
+- The `signal` module of the `server` crate
 
 ## [0.4.1] - 2026-02-25
 
