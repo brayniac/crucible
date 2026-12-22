@@ -335,7 +335,7 @@ impl DiskTierConfig {
             promotion_threshold: 2,
             demotion_threshold: 0,
             sync_mode: SyncMode::default(),
-            recover_on_startup: true,
+            recover_on_startup: false,
         }
     }
 
@@ -357,7 +357,7 @@ impl DiskTierConfig {
         self
     }
 
-    /// Set whether to recover on startup.
+    /// No effect except that `true` logs a warning: recovery is not implemented.
     pub fn recover_on_startup(mut self, recover: bool) -> Self {
         self.recover_on_startup = recover;
         self

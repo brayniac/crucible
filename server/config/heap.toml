@@ -43,7 +43,6 @@ hashtable_power = 24
 # size = "100GB"
 # promotion_threshold = 2    # Promote items accessed > N times to RAM
 # sync_mode = "async"        # "sync", "async", or "none"
-# recover_on_startup = true  # No effect: recovery is not implemented, the tier starts empty (true logs a warning)
 
 # Protocol listener (only one listener is supported)
 [[listener]]

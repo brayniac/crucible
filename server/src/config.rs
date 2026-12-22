@@ -255,9 +255,10 @@ pub struct DiskConfig {
     pub sync_mode: DiskSyncMode,
 
     /// Recovery is not implemented: the disk tier starts empty and the
-    /// contents of an existing file are discarded. `true` logs a warning.
-    /// Default: true
-    #[serde(default = "default_true")]
+    /// contents of an existing file are discarded. `true` logs a warning with the
+    /// mmap and slab disk tiers.
+    /// Default: false
+    #[serde(default)]
     pub recover_on_startup: bool,
 
     /// I/O backend: "directio" (default), "nvme", or "mmap" (legacy).
@@ -1408,7 +1409,7 @@ mod tests {
             promotion_threshold: default_promotion_threshold(),
             demotion_threshold: 0,
             sync_mode: DiskSyncMode::default(),
-            recover_on_startup: true,
+            recover_on_startup: false,
         });
         let err = config.validate().unwrap_err();
         assert!(err.to_string().contains("nvme_device is required"));
@@ -1427,7 +1428,7 @@ mod tests {
             promotion_threshold: default_promotion_threshold(),
             demotion_threshold: 0,
             sync_mode: DiskSyncMode::default(),
-            recover_on_startup: true,
+            recover_on_startup: false,
         });
         let err = config.validate().unwrap_err();
         assert!(err.to_string().contains("nvme_nsid is required"));
@@ -1446,7 +1447,7 @@ mod tests {
             promotion_threshold: default_promotion_threshold(),
             demotion_threshold: 0,
             sync_mode: DiskSyncMode::default(),
-            recover_on_startup: true,
+            recover_on_startup: false,
         });
         assert!(config.validate().is_ok());
     }
@@ -1464,7 +1465,7 @@ mod tests {
             promotion_threshold: default_promotion_threshold(),
             demotion_threshold: 0,
             sync_mode: DiskSyncMode::default(),
-            recover_on_startup: true,
+            recover_on_startup: false,
         });
         assert!(config.validate().is_ok());
     }

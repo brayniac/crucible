@@ -49,8 +49,8 @@ promotion_threshold = 2
 #   "async" - periodic background fsync (balanced, recommended)
 #   "none"  - OS handles flushing (fastest, may lose data on crash)
 sync_mode = "async"
-# Recovery is not implemented: the disk tier starts empty and an existing
-# file's contents are discarded. true only logs a warning.
+# No effect: recovery is not implemented, so every backend starts empty and
+# discards the file's contents. With mmap, true logs a warning.
 recover_on_startup = false
 
 # --- Alternative: NVMe passthrough ---

@@ -33,7 +33,8 @@ const DEFAULT_ALIGN_BYTES: usize = 512;
 
 /// Header stored at the beginning of the disk cache file.
 ///
-/// The header contains metadata needed to validate and recover the cache.
+/// The header describes the file's layout. It is written at startup and not read back from an
+/// earlier run.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct FilePoolHeader {
@@ -421,12 +422,6 @@ impl FilePoolBuilder {
         self
     }
 
-    /// Has no effect. An existing file is always recreated: recovery is not
-    /// implemented, so its contents are discarded.
-    pub fn create_new(self, _create: bool) -> Self {
-        self
-    }
-
     /// Build from disk config.
     pub fn from_config(pool_id: u8, config: &DiskConfig, default_segment_size: usize) -> Self {
         let segment_size = config.segment_size.unwrap_or(default_segment_size);
@@ -470,6 +465,14 @@ impl FilePoolBuilder {
             .create(true)
             .truncate(false)
             .open(&self.path)?;
+
+        // Two pools on one file would overwrite each other's segments.
+        file.try_lock().map_err(|e| {
+            io::Error::other(format!(
+                "disk cache file {} is in use: {e}",
+                self.path.display()
+            ))
+        })?;
 
         // Recovery is not implemented: the contents of an existing file are
         // never used. Resize to the configured geometry, start with every
@@ -643,7 +646,6 @@ mod tests {
                 .segment_size(64 * 1024)
                 .path(&path)
                 .size(128 * 1024) // 2 segments
-                .create_new(true)
                 .build()
                 .expect("Failed to create pool");
 
@@ -663,7 +665,6 @@ mod tests {
                 .segment_size(64 * 1024)
                 .path(&path)
                 .size(128 * 1024)
-                .create_new(false)
                 .build()
                 .expect("Failed to reopen pool");
 
@@ -671,7 +672,30 @@ mod tests {
             assert_eq!(header.pool_id, 2);
             assert_eq!(header.segment_size, 64 * 1024);
             assert_eq!(header.segment_count, 2);
+            assert_eq!(pool.free_count(), 2);
         }
+    }
+
+    #[test]
+    fn test_file_in_use_is_refused() {
+        let dir = tempdir().expect("Failed to create temp dir");
+        let path = dir.path().join("lock_test.dat");
+        let build = || {
+            FilePoolBuilder::new(2)
+                .segment_size(64 * 1024)
+                .path(&path)
+                .size(128 * 1024)
+                .build()
+        };
+
+        let first = build().expect("first open");
+        let err = build().err().expect("second open must be refused");
+        assert!(err.to_string().contains("in use"), "{err}");
+        // The refused open did not touch the first pool.
+        assert_eq!(first.free_count(), 2);
+
+        drop(first);
+        build().expect("path opens again after the first pool is dropped");
     }
 
     #[test]

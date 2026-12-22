@@ -1044,7 +1044,7 @@ impl DiskTierConfig {
             size,
             promotion_threshold: 2,
             sync_mode: SyncMode::default(),
-            recover_on_startup: true,
+            recover_on_startup: false,
         }
     }
 
@@ -1060,7 +1060,7 @@ impl DiskTierConfig {
         self
     }
 
-    /// Set whether to recover on startup.
+    /// No effect except that `true` logs a warning: recovery is not implemented.
     pub fn recover_on_startup(mut self, recover: bool) -> Self {
         self.recover_on_startup = recover;
         self
@@ -1272,7 +1272,7 @@ mod tests {
     use super::*;
 
     fn disk_cache(path: &std::path::Path, disk: usize) -> SlabCache {
-        // Default config, so `recover_on_startup` is true as in a server
+        // Default config, so `recover_on_startup` is false as in a server
         // started without the key.
         SlabCacheBuilder::new()
             .heap_size(512 * 1024)
@@ -1316,6 +1316,27 @@ mod tests {
         assert_eq!(readable(&cache, "a", n), 0, "no key of the first run");
         write_run(&cache, "b", n);
         assert_eq!(readable(&cache, "b", n), n, "second run");
+    }
+
+    /// A second cache on a path in use is refused and the first keeps its
+    /// keys; the path opens again once the first is dropped.
+    #[test]
+    fn a_disk_file_in_use_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("slab.disk");
+        let n = 1500;
+        let first = disk_cache(&path, 32 * 1024 * 1024);
+        write_run(&first, "a", n);
+        let second = SlabCacheBuilder::new()
+            .heap_size(512 * 1024)
+            .slab_size(64 * 1024)
+            .hashtable_power(12)
+            .disk_tier(DiskTierConfig::new(&path, 32 * 1024 * 1024))
+            .build();
+        assert!(second.is_err(), "second open of a path in use");
+        assert_eq!(readable(&first, "a", n), n, "first cache keeps its keys");
+        drop(first);
+        disk_cache(&path, 32 * 1024 * 1024);
     }
 
     /// A file made with another segment size is recreated, not refused.

@@ -697,7 +697,7 @@ impl DiskLayerBuilder {
             segment_size: 8 * 1024 * 1024, // 8MB
             path: std::path::PathBuf::from("/var/cache/crucible/disk.dat"),
             size: 10 * 1024 * 1024 * 1024, // 10GB
-            recover_on_startup: true,
+            recover_on_startup: false,
             sync_mode: crate::disk::SyncMode::default(),
         }
     }
@@ -738,7 +738,7 @@ impl DiskLayerBuilder {
         self
     }
 
-    /// Set whether to recover from existing disk cache on startup.
+    /// No effect except that `true` logs a warning: recovery is not implemented.
     pub fn recover_on_startup(mut self, recover: bool) -> Self {
         self.recover_on_startup = recover;
         self

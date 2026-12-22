@@ -34,10 +34,7 @@
 //!
 //! # Recovery
 //!
-//! On startup, the disk tier can recover items from a previous session:
-//! 1. Validate file header (magic, version, configuration)
-//! 2. Scan segments to find valid items
-//! 3. Rebuild hashtable entries for recovered items
+//! Not implemented. The disk tier starts empty and discards the contents of an existing file.
 //!
 //! # Example
 //!
