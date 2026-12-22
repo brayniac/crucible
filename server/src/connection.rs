@@ -310,6 +310,31 @@ fn push_binary_reply(write_buf: &mut BytesMut, encode: impl FnOnce(&mut [u8]) ->
     write_buf.truncate(start + len);
 }
 
+/// The RESP reply for a streamed SET whose commit failed: the error's text
+/// for a client error, and `-ERR Failed to store value` for any other error.
+fn write_resp_commit_error(write_buf: &mut BytesMut, e: &CacheError) {
+    if e.is_client_error() {
+        write_buf.extend_from_slice(b"-ERR ");
+        write_buf.extend_from_slice(e.to_string().as_bytes());
+        write_buf.extend_from_slice(b"\r\n");
+    } else {
+        write_buf.extend_from_slice(b"-ERR Failed to store value\r\n");
+    }
+}
+
+/// The memcache ASCII reply for a streamed SET whose commit failed:
+/// `CLIENT_ERROR` with the error's text for a client error, and `NOT_STORED`
+/// for any other error.
+fn write_mc_commit_error(write_buf: &mut BytesMut, e: &CacheError) {
+    if e.is_client_error() {
+        write_buf.extend_from_slice(b"CLIENT_ERROR ");
+        write_buf.extend_from_slice(e.to_string().as_bytes());
+        write_buf.extend_from_slice(b"\r\n");
+    } else {
+        write_buf.extend_from_slice(b"NOT_STORED\r\n");
+    }
+}
+
 impl Connection {
     /// Create a new connection with the specified max value size.
     pub fn new(max_value_size: usize) -> Self {
@@ -666,20 +691,16 @@ impl Connection {
             SETS.increment();
         }
         match reply {
-            CommitReply::Resp => {
-                self.write_buf.extend_from_slice(if result.is_ok() {
-                    b"+OK\r\n".as_slice()
-                } else {
-                    b"-ERR Failed to store value\r\n".as_slice()
-                });
-            }
+            CommitReply::Resp => match &result {
+                Ok(()) => self.write_buf.extend_from_slice(b"+OK\r\n"),
+                Err(e) => write_resp_commit_error(&mut self.write_buf, e),
+            },
             CommitReply::MemcacheAscii { noreply } => {
                 if !noreply {
-                    self.write_buf.extend_from_slice(if result.is_ok() {
-                        b"STORED\r\n".as_slice()
-                    } else {
-                        b"NOT_STORED\r\n".as_slice()
-                    });
+                    match &result {
+                        Ok(()) => self.write_buf.extend_from_slice(b"STORED\r\n"),
+                        Err(e) => write_mc_commit_error(&mut self.write_buf, e),
+                    }
                 }
             }
             CommitReply::MemcacheBinary { opcode, opaque } => {
@@ -687,10 +708,12 @@ impl Connection {
                 if opcode.is_quiet() {
                     return;
                 }
-                push_binary_reply(&mut self.write_buf, |out| {
-                    if result.is_ok() {
-                        BinaryResponse::encode_stored(out, *opcode, *opaque, 0)
-                    } else {
+                push_binary_reply(&mut self.write_buf, |out| match &result {
+                    Ok(()) => BinaryResponse::encode_stored(out, *opcode, *opaque, 0),
+                    Err(e) if e.is_client_error() => {
+                        BinaryResponse::encode_invalid_arguments(out, *opcode, *opaque)
+                    }
+                    Err(_) => {
                         BinaryResponse::encode_error(out, *opcode, *opaque, Status::ItemNotStored)
                     }
                 });
@@ -1091,8 +1114,7 @@ impl Connection {
                     if let Err(e) = cache.commit_set(reservation) {
                         SET_ERRORS.increment();
                         tracing::warn!(error = %e, "commit_set failed");
-                        self.write_buf
-                            .extend_from_slice(b"-ERR Failed to store value\r\n");
+                        write_resp_commit_error(&mut self.write_buf, &e);
                     } else {
                         SETS.increment();
                         self.write_buf.extend_from_slice(b"+OK\r\n");
@@ -1451,7 +1473,7 @@ impl Connection {
                             SET_ERRORS.increment();
                             tracing::warn!(error = %e, "commit_set failed");
                             if !noreply_val {
-                                self.write_buf.extend_from_slice(b"NOT_STORED\r\n");
+                                write_mc_commit_error(&mut self.write_buf, &e);
                             }
                         }
                     }
@@ -1848,12 +1870,18 @@ impl Connection {
                             if !opcode_val.is_quiet() {
                                 use memcache_proto::binary::Status;
                                 push_binary_reply(&mut self.write_buf, |out| {
-                                    BinaryResponse::encode_error(
-                                        out,
-                                        opcode_val,
-                                        opaque_val,
-                                        Status::ItemNotStored,
-                                    )
+                                    if e.is_client_error() {
+                                        BinaryResponse::encode_invalid_arguments(
+                                            out, opcode_val, opaque_val,
+                                        )
+                                    } else {
+                                        BinaryResponse::encode_error(
+                                            out,
+                                            opcode_val,
+                                            opaque_val,
+                                            Status::ItemNotStored,
+                                        )
+                                    }
                                 });
                             }
                         }
