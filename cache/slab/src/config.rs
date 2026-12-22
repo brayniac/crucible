@@ -158,6 +158,9 @@ pub struct SlabCacheConfig {
     pub hugepage_size: HugepageSize,
     /// NUMA node to bind memory to (Linux only).
     pub numa_node: Option<u32>,
+    /// Optional NUMA node override for the hashtable (Linux only).
+    /// Defaults to `numa_node` when unset.
+    pub hashtable_numa_node: Option<u32>,
     /// Default TTL for items.
     pub default_ttl: Duration,
     /// Enable ghost entries for evicted items.
@@ -176,6 +179,7 @@ impl Default for SlabCacheConfig {
             hashtable_power: DEFAULT_HASHTABLE_POWER,
             hugepage_size: HugepageSize::None,
             numa_node: None,
+            hashtable_numa_node: None,
             default_ttl: DEFAULT_TTL,
             enable_ghosts: false,
             eviction_strategy: EvictionStrategy::DEFAULT,
@@ -200,6 +204,12 @@ impl SlabCacheConfig {
     /// Calculate slots per slab for a given slot size.
     pub fn slots_per_slab_for_size(&self, slot_size: usize) -> usize {
         self.slab_size / slot_size
+    }
+
+    /// Effective NUMA node for the hashtable (`hashtable_numa_node` if set,
+    /// otherwise `numa_node`).
+    pub fn effective_hashtable_numa_node(&self) -> Option<u32> {
+        self.hashtable_numa_node.or(self.numa_node)
     }
 }
 
@@ -419,5 +429,17 @@ mod tests {
         // Should have classes up to 16MB
         assert!(*classes.last().unwrap() <= 16 * 1024 * 1024);
         assert!(*classes.last().unwrap() > 8 * 1024 * 1024); // Should get close to max
+    }
+
+    #[test]
+    fn effective_hashtable_numa_node_falls_back_to_numa_node() {
+        let mut config = SlabCacheConfig::default();
+        assert_eq!(config.effective_hashtable_numa_node(), None);
+
+        config.numa_node = Some(1);
+        assert_eq!(config.effective_hashtable_numa_node(), Some(1));
+
+        config.hashtable_numa_node = Some(0);
+        assert_eq!(config.effective_hashtable_numa_node(), Some(0));
     }
 }

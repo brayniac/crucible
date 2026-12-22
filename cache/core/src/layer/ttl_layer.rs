@@ -1579,6 +1579,9 @@ impl Layer for TtlLayer {
         ttl: Duration,
     ) -> CacheResult<ItemLocation> {
         // Validate inputs
+        if key.is_empty() {
+            return Err(CacheError::EmptyKey);
+        }
         if key.len() > BasicHeader::MAX_KEY_LEN {
             return Err(CacheError::KeyTooLong);
         }
@@ -1767,6 +1770,9 @@ impl Layer for TtlLayer {
         ttl: Duration,
     ) -> CacheResult<(ItemLocation, *mut u8, u32, crate::cache_trait::ValueRef)> {
         // Validate inputs
+        if key.is_empty() {
+            return Err(CacheError::EmptyKey);
+        }
         if key.len() > BasicHeader::MAX_KEY_LEN {
             return Err(CacheError::KeyTooLong);
         }
@@ -3074,6 +3080,17 @@ mod tests {
         // Both should be accessible
         assert!(layer.get_item(loc1, key1).is_some());
         assert!(layer.get_item(loc2, key2).is_some());
+    }
+
+    #[test]
+    fn test_empty_key_is_refused() {
+        let layer = create_test_layer();
+        let ttl = Duration::from_secs(60);
+
+        let result = layer.write_item(b"", b"value", b"", ttl);
+        assert!(matches!(result, Err(CacheError::EmptyKey)));
+        let result = layer.begin_write_item(b"", 5, b"", ttl);
+        assert!(matches!(result, Err(CacheError::EmptyKey)));
     }
 
     #[test]

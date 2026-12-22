@@ -122,6 +122,25 @@ pub struct CacheConfig {
     #[serde(default)]
     pub numa_node: Option<u32>,
 
+    /// Optional NUMA node override for the hashtable (Linux only).
+    /// Defaults to the effective `numa_node` when unset. Segment and slab
+    /// backends only; a config error with the heap backend.
+    #[serde(default)]
+    pub hashtable_numa_node: Option<u32>,
+
+    /// Optional NUMA node override for Layer 0 (single-layer segment pool or
+    /// S3-FIFO admission queue; Linux only). Defaults to the effective
+    /// `numa_node` when unset. Segment backend only; a config error with any
+    /// other.
+    #[serde(default)]
+    pub layer0_numa_node: Option<u32>,
+
+    /// Optional NUMA node override for Layer 1 (S3-FIFO main cache; Linux
+    /// only). Defaults to the effective `numa_node` when unset. Segment
+    /// backend with `policy = "s3fifo"` only; a config error otherwise.
+    #[serde(default)]
+    pub layer1_numa_node: Option<u32>,
+
     /// Disk tier configuration.
     /// When enabled, items evicted from RAM are demoted to disk storage.
     #[serde(default)]
@@ -308,6 +327,9 @@ impl Default for CacheConfig {
             set_retry_timeout_us: default_set_retry_timeout_us(),
             hugepage: HugepageConfig::default(),
             numa_node: None,
+            hashtable_numa_node: None,
+            layer0_numa_node: None,
+            layer1_numa_node: None,
             disk: None,
             maintenance: MaintenanceConfig::default(),
         }
@@ -939,6 +961,8 @@ impl Config {
             .into());
         }
 
+        self.validate_numa_overrides()?;
+
         if self.cache.heap_size < self.cache.segment_size {
             return Err(format!(
                 "heap_size ({}) must be at least segment_size ({})",
@@ -1069,6 +1093,55 @@ impl Config {
         }
 
         None
+    }
+
+    /// Reject a per-component NUMA override the configured backend and
+    /// policy would ignore.
+    ///
+    /// - `hashtable_numa_node`: segment and slab backends.
+    /// - `layer0_numa_node`: segment backend.
+    /// - `layer1_numa_node`: segment backend with `policy = "s3fifo"`, the
+    ///   only segment policy with a second RAM layer.
+    fn validate_numa_overrides(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let c = &self.cache;
+        let set = |name: &'static str, value: Option<u32>| value.map(|_| name);
+        let unsupported: Vec<&str> = match c.backend {
+            CacheBackend::Heap => [
+                set("hashtable_numa_node", c.hashtable_numa_node),
+                set("layer0_numa_node", c.layer0_numa_node),
+                set("layer1_numa_node", c.layer1_numa_node),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+            CacheBackend::Slab => [
+                set("layer0_numa_node", c.layer0_numa_node),
+                set("layer1_numa_node", c.layer1_numa_node),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+            CacheBackend::Segment => {
+                if c.layer1_numa_node.is_some() && c.effective_policy() != EvictionPolicy::S3Fifo {
+                    return Err(format!(
+                        "cache.layer1_numa_node applies only to policy = \"s3fifo\"; \
+                         policy {:?} has one RAM layer, placed by layer0_numa_node",
+                        c.effective_policy()
+                    )
+                    .into());
+                }
+                Vec::new()
+            }
+        };
+        if !unsupported.is_empty() {
+            return Err(format!(
+                "backend {:?} does not use cache.{}",
+                c.backend,
+                unsupported.join(", cache.")
+            )
+            .into());
+        }
+        Ok(())
     }
 }
 
@@ -1422,5 +1495,81 @@ mod tests {
             recover_on_startup: true,
         });
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn numa_overrides_parse_and_default_to_unset() {
+        let config = minimal_config();
+        assert_eq!(config.cache.hashtable_numa_node, None);
+        assert_eq!(config.cache.layer0_numa_node, None);
+        assert_eq!(config.cache.layer1_numa_node, None);
+
+        let cache: CacheConfig = toml::from_str(
+            "numa_node = 1\nhashtable_numa_node = 0\nlayer0_numa_node = 2\nlayer1_numa_node = 3\n",
+        )
+        .unwrap();
+        assert_eq!(cache.numa_node, Some(1));
+        assert_eq!(cache.hashtable_numa_node, Some(0));
+        assert_eq!(cache.layer0_numa_node, Some(2));
+        assert_eq!(cache.layer1_numa_node, Some(3));
+    }
+
+    #[test]
+    fn validate_accepts_numa_overrides_the_backend_uses() {
+        for cache_toml in [
+            "numa_node = 0\n",
+            "hashtable_numa_node = 0\nlayer0_numa_node = 1\n",
+            "policy = \"s3fifo\"\nhashtable_numa_node = 0\nlayer0_numa_node = 1\nlayer1_numa_node = 2\n",
+            "backend = \"slab\"\nnuma_node = 1\nhashtable_numa_node = 0\n",
+            "backend = \"heap\"\nnuma_node = 0\n",
+        ] {
+            let mut config = minimal_config();
+            config.cache = toml::from_str(cache_toml).unwrap();
+            if let Err(e) = config.validate() {
+                panic!("{cache_toml:?} must validate: {e}");
+            }
+        }
+    }
+
+    #[test]
+    fn validate_rejects_numa_overrides_the_backend_ignores() {
+        for (cache_toml, expected) in [
+            ("layer1_numa_node = 1\n", "layer1_numa_node"),
+            (
+                "policy = \"fifo\"\nlayer1_numa_node = 1\n",
+                "layer1_numa_node",
+            ),
+            (
+                "backend = \"slab\"\nlayer0_numa_node = 1\n",
+                "cache.layer0_numa_node",
+            ),
+            (
+                "backend = \"slab\"\nlayer1_numa_node = 1\n",
+                "cache.layer1_numa_node",
+            ),
+            (
+                "backend = \"heap\"\nhashtable_numa_node = 0\n",
+                "cache.hashtable_numa_node",
+            ),
+            (
+                "backend = \"heap\"\nlayer0_numa_node = 0\n",
+                "cache.layer0_numa_node",
+            ),
+            (
+                "backend = \"heap\"\nlayer1_numa_node = 0\n",
+                "cache.layer1_numa_node",
+            ),
+        ] {
+            let mut config = minimal_config();
+            config.cache = toml::from_str(cache_toml).unwrap();
+            let err = match config.validate() {
+                Ok(()) => panic!("{cache_toml:?} must be rejected"),
+                Err(e) => e.to_string(),
+            };
+            assert!(
+                err.contains(expected),
+                "{cache_toml:?}: error {err:?} must name {expected}"
+            );
+        }
     }
 }

@@ -69,14 +69,30 @@ numactl --hardware
 
 Hugepages reduce TLB misses for large caches. Recommended for caches > 1GB.
 
+`hugepage` applies to the segment pools and to the hashtable. The hashtable is
+64 bytes x 2^`hashtable_power` (4 GiB at the default power of 26). Each
+allocation either gets hugepages for its whole size or falls back to regular
+pages and logs a warning, so reserve pages for both.
+
+Pools are allocated in the order layer 0, layer 1 (`policy = "s3fifo"` only),
+hashtable. A reservation that covers the heap but not the hashtable leaves the
+hashtable on regular pages. A reservation smaller than the heap leaves a segment
+pool on regular pages, and the hashtable may still take hugepages.
+
+Each allocation is rounded up to whole pages separately. `policy = "s3fifo"` has
+two segment pools, so it can need one page more than the formulas below give.
+With `hugepage = "1gb"`, an allocation under 1 GB always uses regular pages; that
+includes the hashtable at `hashtable_power` 23 or less.
+
 **2MB hugepages (recommended for most deployments):**
 
 ```bash
-# Calculate pages needed: cache_size / 2MB
-# For 16GB cache: 16384 / 2 = 8192 pages
+# Calculate pages needed: (heap_size + 64 x 2^hashtable_power) / 2MB
+# For a 16GB heap at the default hashtable_power = 26 (4GB table):
+# (16384 + 4096) / 2 = 10240 pages
 
 # Allocate pages (requires root)
-echo 8192 > /proc/sys/vm/nr_hugepages
+echo 10240 > /proc/sys/vm/nr_hugepages
 
 # Verify
 cat /proc/meminfo | grep Huge
@@ -92,7 +108,8 @@ hugepage = "2mb"
 
 ```bash
 # Add to kernel boot parameters
-# hugepagesz=1G hugepages=128
+# 128GB heap + 4GB hashtable (default hashtable_power = 26) = 132 pages
+# hugepagesz=1G hugepages=132
 
 # After reboot, verify
 cat /proc/meminfo | grep Huge
@@ -124,6 +141,22 @@ numa_node = 0
 [workers]
 cpu_affinity = "0-7"  # CPUs on NUMA node 0
 ```
+
+`numa_node` binds the hashtable and every RAM pool. To place them on different
+nodes, for example the hashtable in local DRAM and values on a CXL memory node,
+override per component:
+
+```toml
+[cache]
+policy = "s3fifo"
+numa_node = 2              # default for anything not overridden
+hashtable_numa_node = 0    # hashtable in local DRAM
+layer0_numa_node = 0       # S3-FIFO admission queue in local DRAM
+# layer1 (main cache) uses numa_node = 2
+```
+
+See [configuration.md](configuration.md) for which backends and policies accept
+each key.
 
 ### io_uring Tuning
 
@@ -337,7 +370,7 @@ spec:
       limits:
         memory: "16Gi"
         cpu: "8"
-        hugepages-2Mi: "16Gi"
+        hugepages-2Mi: "20Gi"  # 16Gi heap + 4Gi hashtable (hashtable_power = 26)
     securityContext:
       capabilities:
         add: ["SYS_NICE"]  # For SQPOLL

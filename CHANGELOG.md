@@ -90,9 +90,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the new core through its own `ringline = "0.6"` requirement, so `--locked`
   builds are reproducible from the registry again
 
-## [0.4.1] - 2026-02-25
+### Security
+- With the segment backend, the default, a memcache-binary SET whose stated
+  value length was within a few bytes of 4 GiB reserved at most 8 bytes of a
+  segment and then wrote the received value past them. Appends now refuse an item
+  larger than a segment. A listener accepts memcache binary whatever its
+  configured `protocol`, so RESP listeners were affected. Affects v0.4.1
+- An empty key aborted the server with the segment backend, from RESP SET,
+  APPEND and INCR and from memcache-binary commands. It is refused with the
+  new `CacheError::EmptyKey`. Affects v0.4.1
+- A refused memcache-binary SET of 64 KiB or more aborted the server, because
+  the error reply did not fit its buffer. Affects v0.4.1
+- After refusing a memcache SET of 64 KiB or more, the server ran the rest of
+  the value as commands. It now discards the value. A memcache ASCII storage
+  command that does not parse, or a memcache ASCII or RESP value of 64 KiB or
+  more that does not end where stated, now closes the connection. Affects
+  v0.4.1
+- `max_value_size` was not applied to a memcache-binary SET of 64 KiB or more,
+  and the slab and heap backends allocated the stated length, up to 4 GiB. A
+  larger value is now refused with the status "Value too large". Affects
+  v0.4.1
 
 ### Fixed
+- Commands that followed a memcache-binary SET of 64 KiB or more in the same
+  read were not answered until the client sent more bytes
 - `IoUringDiskLayer::prepare_read` pinned a segment without checking the
   location's incarnation, so a stale location could read a later item's
   bytes. It now checks under the pin and refuses
@@ -130,6 +151,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the main queue is now capped at 2^30 entries
 - The heap cache's lock-free queue could report full or empty while another
   thread was between claiming a slot and releasing it
+
+## [0.4.1] - 2026-02-25
+
+### Fixed
 - **Merge eviction rewritten to SSD GC style** (cache-core): The previous implementation used
   in-place pruning (`segment.prune()`) which marked items as deleted but never freed segments,
   causing `ensure_space` to loop until OutOfMemory. The new implementation reserves a spare

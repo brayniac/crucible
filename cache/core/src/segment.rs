@@ -508,10 +508,13 @@ pub trait Segment: SegmentKeyVerify + Send + Sync {
     /// Note this is *not* the size of the item's bytes. A bounds check against
     /// `capacity` should use `header.padded_size()`, since the padding beyond
     /// it is dead space that the last item in a segment need not own.
+    ///
+    /// The result is 32 bits, so `item_size` must round up to less than 2^32.
     #[inline]
     fn item_stride(&self, item_size: usize) -> u32 {
         let align = self.align_bytes() as usize;
         debug_assert!(align.is_power_of_two() && align >= 8);
+        debug_assert!(item_size <= u32::MAX as usize & !(align - 1));
         ((item_size + align - 1) & !(align - 1)) as u32
     }
 

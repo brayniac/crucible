@@ -424,6 +424,9 @@ impl Layer for DiskLayer {
         optional: &[u8],
         ttl: Duration,
     ) -> CacheResult<ItemLocation> {
+        if key.is_empty() {
+            return Err(CacheError::EmptyKey);
+        }
         if key.len() > BasicHeader::MAX_KEY_LEN {
             return Err(CacheError::KeyTooLong);
         }
@@ -593,6 +596,9 @@ impl Layer for DiskLayer {
         optional: &[u8],
         ttl: Duration,
     ) -> CacheResult<(ItemLocation, *mut u8, u32, crate::cache_trait::ValueRef)> {
+        if key.is_empty() {
+            return Err(CacheError::EmptyKey);
+        }
         if key.len() > BasicHeader::MAX_KEY_LEN {
             return Err(CacheError::KeyTooLong);
         }
@@ -1414,6 +1420,17 @@ mod tests {
         assert_eq!(layer.layer_id(), 2);
         assert_eq!(layer.total_segment_count(), 10);
         assert_eq!(layer.free_segment_count(), 10);
+    }
+
+    #[test]
+    fn test_empty_key_is_refused() {
+        let (_dir, layer) = create_test_layer();
+        let ttl = Duration::from_secs(60);
+
+        let result = layer.write_item(b"", b"value", b"", ttl);
+        assert!(matches!(result, Err(CacheError::EmptyKey)));
+        let result = layer.begin_write_item(b"", 5, b"", ttl);
+        assert!(matches!(result, Err(CacheError::EmptyKey)));
     }
 
     #[test]

@@ -885,6 +885,10 @@ impl Segment for DiskSegmentMeta {
         let header_size = BasicHeader::SIZE;
 
         let item_size = header_size + optional.len() + key.len() + value.len();
+        // `item_stride` returns 32 bits, so a larger size would wrap.
+        if item_size.next_multiple_of(self.align_bytes() as usize) > self.capacity as usize {
+            return None;
+        }
         // The pool's stride, not a hardcoded 8: every scan advances by the same
         // quantity, and a `Location` cannot name a finer offset.
         let padded_size = self.item_stride(item_size) as usize;
@@ -960,6 +964,10 @@ impl Segment for DiskSegmentMeta {
         let header_size = BasicHeader::SIZE;
 
         let item_size = header_size + optional.len() + key.len() + value_len;
+        // `item_stride` returns 32 bits, so a larger size would wrap.
+        if item_size.next_multiple_of(self.align_bytes() as usize) > self.capacity as usize {
+            return None;
+        }
         let padded_size = self.item_stride(item_size) as usize;
 
         let offset = self.reserve_space(padded_size as u32)?;
@@ -1271,6 +1279,21 @@ mod tests {
         );
         seg.attach_write_buffer(buf);
         (seg, pool, injector)
+    }
+
+    /// Item sizes that wrap when rounded in 32 bits.
+    #[test]
+    fn begin_append_refuses_an_item_larger_than_32_bits() {
+        let (meta, _pool, _injector) = segment_with_alignment(4096, 512);
+        assert!(meta.try_reserve());
+        for below_max in [u32::MAX as usize - 4096, 600, 8, 0] {
+            let value_len = u32::MAX as usize - below_max;
+            assert!(
+                meta.begin_append(b"foo", value_len, b"").is_none(),
+                "value of {value_len}"
+            );
+            assert_eq!(meta.write_offset(), 0);
+        }
     }
 
     /// Appends must stride by the pool's alignment, and a scan must agree.
