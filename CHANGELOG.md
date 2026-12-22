@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrading
+
+- **`backend = "slab"` with `[cache.disk] enabled = true` no longer starts.** In v0.5.0 the slab
+  backend wrote evicted items to disk, but GET, MGET, TYPE and memcache gets did not look there, so
+  those items read as misses, and RESP APPEND replaced such a value with the appended bytes. Remove
+  the `[cache.disk]` section, or use `backend = "segment"` to keep the disk tier
+
 ### Added
 - `/metrics` has 11 more ringline counters, including `ringline_bytes_fallback_received`,
   `ringline_pool_send_eagain`, `ringline_pool_recv_parked` and `ringline_udp_send_errors`
