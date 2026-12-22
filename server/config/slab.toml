@@ -43,15 +43,8 @@ hugepage = "none"
 # 0 = disable, default: 1000 (1ms).
 # set_retry_timeout_us = 1000
 
-# Disk tier - extend cache capacity beyond RAM (optional)
-# When enabled, evicted items are demoted to disk instead of discarded.
-# Uncomment to enable:
-# [cache.disk]
-# enabled = true
-# path = "/var/cache/crucible/disk.dat"
-# size = "100GB"
-# promotion_threshold = 2    # Promote items accessed > N times to RAM
-# sync_mode = "async"        # "sync", "async", or "none"
+# Disk tier: not supported by this backend. `[cache.disk] enabled = true` is
+# refused at startup; use backend = "segment" for disk tiering.
 
 # Protocol listener (only one listener is supported)
 [[listener]]

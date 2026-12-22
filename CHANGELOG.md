@@ -7,17 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
-- The disk tier stored almost nothing after a restart, because a file that already existed at `path`
-  was opened with no free space. This affected the segment backend with `io_backend = "mmap"` in
-  v0.4.1 and v0.5.0, where `recover_on_startup` was ignored, and the slab backend in v0.5.0 unless
-  `recover_on_startup = false`. The tier now starts empty and uses the whole file. Any existing file
-  at `path` is overwritten; before, one with another segment size or count, or not made by
-  crucible, was refused. A file in use by another process is refused
+### Upgrading
+
+- **`backend = "slab"` with `[cache.disk] enabled = true` no longer starts.** In v0.5.0 the slab
+  backend wrote evicted items to disk, but GET, MGET, TYPE and memcache gets did not look there, so
+  those items read as misses, and RESP APPEND replaced such a value with the appended bytes. Remove
+  the `[cache.disk]` section, or use `backend = "segment"` to keep the disk tier
+
+### Added
+- `/metrics` has 11 more ringline counters, including `ringline_bytes_fallback_received`,
+  `ringline_pool_send_eagain`, `ringline_pool_recv_parked` and `ringline_udp_send_errors`
 
 ### Changed
-- `recover_on_startup` defaults to `false`. Recovery is not implemented; `true` logs a warning with
-  the mmap and slab disk tiers
+- `[cache.disk] recover_on_startup` defaults to `false`. Recovery is not implemented; `true` logs a
+  warning with `io_backend = "mmap"`
+
+### Fixed
+- With `[cache.disk] io_backend = "mmap"`, the disk tier stored almost nothing after a restart,
+  because a file that already existed at `path` was opened with no free space. The tier now starts
+  empty and uses the whole file. Any existing file at `path` is overwritten; before, one with
+  another segment size or count, or not made by crucible, was refused. A file that another process
+  has locked is refused, so two servers cannot share one. Affects v0.4.1 and v0.5.0
+- `/metrics` did not have the `ringline_*` counters that v0.4.1 had, such as
+  `ringline_connections_accepted`, `ringline_bytes_received` and `ringline_pool_send_exhausted`.
+  They are back under the same names and read 0 until the first event. On the mio backend,
+  `ringline_bytes_received`, `ringline_bytes_sent` and `ringline_cqe_processed` stay at 0.
+  `ringline_pool_send_exhausted`, which was always 0 in v0.4.1, now counts. Affects v0.5.0
 
 ## [0.5.0] - 2026-12-22
 
