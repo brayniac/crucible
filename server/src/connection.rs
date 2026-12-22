@@ -107,10 +107,11 @@ enum DetectedProtocol {
 enum StreamingState {
     /// Normal mode - parse complete commands
     None,
-    /// Draining an oversized value that exceeded max_value_size.
-    /// We need to consume `remaining` bytes (value + trailing CRLF) before resuming.
+    /// Draining the value of a refused SET.
+    /// We need to consume `remaining` bytes before resuming.
     Draining {
-        /// Bytes remaining to drain (includes trailing CRLF)
+        /// Bytes remaining to drain, including the trailing CRLF for RESP and
+        /// memcache ASCII
         remaining: usize,
     },
     /// Receiving value data directly into segment memory (true zero-copy) - RESP protocol
@@ -274,6 +275,19 @@ pub struct Connection {
     /// Whether this connection should signal SET eviction failures for retry
     /// instead of silently dropping. Enabled for the async handler.
     retry_on_eviction: bool,
+}
+
+/// Append one memcache-binary reply that carries no value, encoded by `encode`.
+///
+/// `encode` gets a buffer that holds a header and any status message, and
+/// returns the length it wrote.
+fn push_binary_reply(write_buf: &mut BytesMut, encode: impl FnOnce(&mut [u8]) -> usize) {
+    /// The header is 24 bytes and the longest status message is under 40.
+    const MAX_LEN: usize = 64;
+    let start = write_buf.len();
+    write_buf.resize(start + MAX_LEN, 0);
+    let len = encode(&mut write_buf[start..]);
+    write_buf.truncate(start + len);
 }
 
 impl Connection {
@@ -668,33 +682,13 @@ impl Connection {
                 if opcode.is_quiet() {
                     return;
                 }
-                let response_len = if result.is_ok() {
-                    BinaryResponse::encode_stored(&mut [0u8; 32], *opcode, *opaque, 0)
-                } else {
-                    BinaryResponse::encode_error(
-                        &mut [0u8; 32],
-                        *opcode,
-                        *opaque,
-                        Status::ItemNotStored,
-                    )
-                };
-                let start = self.write_buf.len();
-                self.write_buf.resize(start + response_len, 0);
-                if result.is_ok() {
-                    BinaryResponse::encode_stored(
-                        &mut self.write_buf[start..],
-                        *opcode,
-                        *opaque,
-                        0,
-                    );
-                } else {
-                    BinaryResponse::encode_error(
-                        &mut self.write_buf[start..],
-                        *opcode,
-                        *opaque,
-                        Status::ItemNotStored,
-                    );
-                }
+                push_binary_reply(&mut self.write_buf, |out| {
+                    if result.is_ok() {
+                        BinaryResponse::encode_stored(out, *opcode, *opaque, 0)
+                    } else {
+                        BinaryResponse::encode_error(out, *opcode, *opaque, Status::ItemNotStored)
+                    }
+                });
             }
         }
     }
@@ -961,6 +955,22 @@ impl Connection {
         }
     }
 
+    /// Discard the bytes of a refused streaming SET's value that are in `buf`.
+    ///
+    /// Returns true if a value was being drained.
+    fn drain_refused_value(&mut self, buf: &mut dyn RecvBuf) -> bool {
+        let StreamingState::Draining { remaining } = &mut self.streaming_state else {
+            return false;
+        };
+        let n = buf.len().min(*remaining);
+        *remaining -= n;
+        if *remaining == 0 {
+            self.streaming_state = StreamingState::None;
+        }
+        buf.consume(n);
+        true
+    }
+
     /// Continue receiving value data for a streaming SET.
     ///
     /// Returns true if we were in streaming mode (regardless of completion).
@@ -968,22 +978,7 @@ impl Connection {
     fn continue_streaming_recv<C: Cache>(&mut self, buf: &mut dyn RecvBuf, cache: &C) -> bool {
         match &mut self.streaming_state {
             StreamingState::None => false,
-            StreamingState::Draining { remaining } => {
-                let data = buf.as_slice();
-                if data.len() < *remaining {
-                    // Not enough data yet - consume all and keep draining
-                    *remaining -= data.len();
-                    let len = data.len();
-                    buf.consume(len);
-                    return true;
-                }
-
-                // We have all the bytes to drain
-                let to_consume = *remaining;
-                buf.consume(to_consume);
-                self.streaming_state = StreamingState::None;
-                true
-            }
+            StreamingState::Draining { .. } => self.drain_refused_value(buf),
             StreamingState::ReceivingSegment {
                 reservation,
                 received,
@@ -1319,6 +1314,7 @@ impl Connection {
         cache: &C,
     ) -> bool {
         match &mut self.streaming_state {
+            StreamingState::Draining { .. } => self.drain_refused_value(buf),
             StreamingState::MemcacheAsciiSegment {
                 reservation,
                 received,
@@ -1460,7 +1456,10 @@ impl Connection {
                 if self.suspended.is_some() {
                     break;
                 }
-                if buf.len() == len_before {
+                // The parser can deliver a whole value with its header, so a SET
+                // can finish without consuming anything here.
+                if buf.len() == len_before && !matches!(self.streaming_state, StreamingState::None)
+                {
                     break; // Streaming needs more data
                 }
                 continue;
@@ -1674,30 +1673,17 @@ impl Connection {
                             use crate::metrics::SET_ERRORS;
                             use memcache_proto::binary::BinaryResponse;
                             SET_ERRORS.increment();
-                            let start = self.write_buf.len();
-                            self.write_buf.reserve(32);
-                            unsafe {
-                                self.write_buf.set_len(start + 32);
-                            }
-                            let len = if e.is_client_error() {
-                                BinaryResponse::encode_invalid_arguments(
-                                    &mut self.write_buf[start..],
-                                    opcode,
-                                    opaque,
-                                )
-                            } else {
-                                // Cache-pressure: return stored (best-effort).
-                                if e.is_corruption() {
-                                    tracing::warn!(error = %e, "binary SET failed with corruption error");
+                            push_binary_reply(&mut self.write_buf, |out| {
+                                if e.is_client_error() {
+                                    BinaryResponse::encode_invalid_arguments(out, opcode, opaque)
+                                } else {
+                                    // Cache-pressure: return stored (best-effort).
+                                    if e.is_corruption() {
+                                        tracing::warn!(error = %e, "binary SET failed with corruption error");
+                                    }
+                                    BinaryResponse::encode_stored(out, opcode, opaque, 0)
                                 }
-                                BinaryResponse::encode_stored(
-                                    &mut self.write_buf[start..],
-                                    opcode,
-                                    opaque,
-                                    0,
-                                )
-                            };
-                            self.write_buf.truncate(start + len);
+                            });
 
                             // Consume the header + prefix we've already seen
                             buf.consume(header_consumed + prefix_len);
@@ -1735,6 +1721,7 @@ impl Connection {
         cache: &C,
     ) -> bool {
         match &mut self.streaming_state {
+            StreamingState::Draining { .. } => self.drain_refused_value(buf),
             StreamingState::MemcacheBinarySegment {
                 reservation,
                 received,
@@ -1808,23 +1795,9 @@ impl Connection {
                         Ok(()) => {
                             SETS.increment();
                             if !opcode_val.is_quiet() {
-                                let response_len = BinaryResponse::encode_stored(
-                                    &mut [0u8; 32],
-                                    opcode_val,
-                                    opaque_val,
-                                    0,
-                                );
-                                let start = self.write_buf.len();
-                                self.write_buf.reserve(response_len);
-                                unsafe {
-                                    self.write_buf.set_len(start + response_len);
-                                }
-                                BinaryResponse::encode_stored(
-                                    &mut self.write_buf[start..],
-                                    opcode_val,
-                                    opaque_val,
-                                    0,
-                                );
+                                push_binary_reply(&mut self.write_buf, |out| {
+                                    BinaryResponse::encode_stored(out, opcode_val, opaque_val, 0)
+                                });
                             }
                         }
                         Err(e) => {
@@ -1832,23 +1805,14 @@ impl Connection {
                             tracing::warn!(error = %e, "commit_set failed");
                             if !opcode_val.is_quiet() {
                                 use memcache_proto::binary::Status;
-                                let response_len = BinaryResponse::encode_error(
-                                    &mut [0u8; 32],
-                                    opcode_val,
-                                    opaque_val,
-                                    Status::ItemNotStored,
-                                );
-                                let start = self.write_buf.len();
-                                self.write_buf.reserve(response_len);
-                                unsafe {
-                                    self.write_buf.set_len(start + response_len);
-                                }
-                                BinaryResponse::encode_error(
-                                    &mut self.write_buf[start..],
-                                    opcode_val,
-                                    opaque_val,
-                                    Status::ItemNotStored,
-                                );
+                                push_binary_reply(&mut self.write_buf, |out| {
+                                    BinaryResponse::encode_error(
+                                        out,
+                                        opcode_val,
+                                        opaque_val,
+                                        Status::ItemNotStored,
+                                    )
+                                });
                             }
                         }
                     }
@@ -3556,5 +3520,139 @@ mod tests {
             err_count,
             &response_str[..std::cmp::min(500, response_str.len())]
         );
+    }
+
+    /// The replies to `request` followed by `next`, fed `chunk` bytes at a time.
+    fn replies_in_chunks<C: Cache>(cache: &C, input: &[u8], chunk: usize) -> Vec<u8> {
+        let mut conn = Connection::with_options(8 * 1024 * 1024, false);
+        let mut buf = TestRecvBuf::new(b"");
+        let mut out = Vec::new();
+        for part in input.chunks(chunk) {
+            buf.append(part);
+            conn.process_from(&mut buf, cache);
+            while conn.has_pending_write() {
+                let pending = conn.pending_write_data().to_vec();
+                conn.advance_write(pending.len());
+                out.extend_from_slice(&pending);
+            }
+            assert!(!conn.should_close());
+        }
+        assert!(buf.is_empty(), "every byte was consumed");
+        out
+    }
+
+    fn binary_set(key: &[u8], value: &[u8]) -> Vec<u8> {
+        let mut req = vec![0x80, 0x01];
+        req.extend_from_slice(&(key.len() as u16).to_be_bytes());
+        req.extend_from_slice(&[8, 0, 0, 0]);
+        req.extend_from_slice(&((8 + key.len() + value.len()) as u32).to_be_bytes());
+        req.extend_from_slice(&7u32.to_be_bytes());
+        req.extend_from_slice(&[0; 8 + 8]);
+        req.extend_from_slice(key);
+        req.extend_from_slice(value);
+        req
+    }
+
+    fn binary_noop() -> Vec<u8> {
+        let mut req = vec![0x80, 0x0a];
+        req.extend_from_slice(&[0; 22]);
+        req
+    }
+
+    /// The status of each reply in `out`.
+    fn binary_statuses(mut out: &[u8]) -> Vec<u16> {
+        let mut statuses = Vec::new();
+        while !out.is_empty() {
+            assert_eq!(out[0], 0x81, "reply magic");
+            statuses.push(u16::from_be_bytes([out[6], out[7]]));
+            let body = u32::from_be_bytes([out[8], out[9], out[10], out[11]]) as usize;
+            out = &out[24 + body..];
+        }
+        statuses
+    }
+
+    fn segment_cache() -> segcache::SegCache {
+        segcache::SegCache::builder()
+            .heap_size(8 * 1024 * 1024)
+            .segment_size(1024 * 1024)
+            .hashtable_power(12)
+            .build()
+            .unwrap()
+    }
+
+    fn slab_cache_1mb() -> slab_cache::SlabCache {
+        slab_cache::SlabCache::builder()
+            .heap_size(8 * 1024 * 1024)
+            .slab_size(1024 * 1024)
+            .hashtable_power(12)
+            .build()
+            .unwrap()
+    }
+
+    /// Chunk sizes that split the value, end inside it, and deliver it whole.
+    const REFUSED_SET_CHUNKS: [usize; 4] = [1000, 65_537, 70_000, 4 * 1024 * 1024];
+
+    #[test]
+    fn binary_streaming_set_with_a_long_key_is_refused_and_stays_in_sync() {
+        let cache = segment_cache();
+        let mut input = binary_set(&[b'k'; 300], &[b'v'; 70_000]);
+        input.extend(binary_noop());
+        for chunk in REFUSED_SET_CHUNKS {
+            let out = replies_in_chunks(&cache, &input, chunk);
+            assert_eq!(binary_statuses(&out), [0x0004, 0], "chunk {chunk}");
+        }
+    }
+
+    #[test]
+    fn binary_streaming_set_above_the_largest_slab_class_is_refused_and_stays_in_sync() {
+        let cache = slab_cache_1mb();
+        let mut input = binary_set(b"foo", &vec![b'v'; 1_048_000]);
+        input.extend(binary_noop());
+        for chunk in REFUSED_SET_CHUNKS {
+            let out = replies_in_chunks(&cache, &input, chunk);
+            let statuses = binary_statuses(&out);
+            assert_eq!(statuses.len(), 2, "chunk {chunk}: {statuses:?}");
+            assert_ne!(statuses[0], 0, "chunk {chunk}: the SET is refused");
+            assert_eq!(statuses[1], 0, "chunk {chunk}: the NOOP is answered");
+        }
+    }
+
+    #[test]
+    fn ascii_refused_streaming_set_does_not_run_its_value_as_commands() {
+        let cache = segment_cache();
+        cache.set(b"kept", b"1", Duration::from_secs(60)).unwrap();
+        // Larger than a segment, so no byte of it is stored.
+        let value = b"\r\ndelete kept\r\n".repeat(80_000);
+        let mut input = format!("set foo 0 0 {}\r\n", value.len()).into_bytes();
+        input.extend_from_slice(&value);
+        input.extend_from_slice(b"\r\nget kept\r\n");
+        for chunk in REFUSED_SET_CHUNKS {
+            let out = replies_in_chunks(&cache, &input, chunk);
+            let out = String::from_utf8_lossy(&out);
+            let (_set_reply, rest) = out.split_once("\r\n").unwrap();
+            assert_eq!(rest, "VALUE kept 0 1\r\n1\r\nEND\r\n", "chunk {chunk}");
+        }
+    }
+
+    #[test]
+    fn command_after_a_binary_streaming_set_received_in_one_read_is_answered() {
+        let mut input = binary_set(b"foo", &[b'v'; 70_000]);
+        input.extend(binary_noop());
+        let out = replies_in_chunks(&segment_cache(), &input, input.len());
+        assert_eq!(binary_statuses(&out), [0, 0], "segment");
+        let out = replies_in_chunks(&slab_cache_1mb(), &input, input.len());
+        assert_eq!(binary_statuses(&out), [0, 0], "slab");
+    }
+
+    #[test]
+    fn every_binary_status_reply_fits_push_binary_reply() {
+        use memcache_proto::binary::{BinaryResponse, Opcode, Status};
+        for status in (0..=u16::MAX).filter_map(Status::from_u16) {
+            let mut out = BytesMut::new();
+            push_binary_reply(&mut out, |b| {
+                BinaryResponse::encode_error(b, Opcode::Set, 7, status)
+            });
+            assert!(out.len() >= 24, "{status:?}");
+        }
     }
 }
