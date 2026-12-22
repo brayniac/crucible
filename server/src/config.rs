@@ -82,7 +82,8 @@ pub struct CacheConfig {
     /// Maximum value size (e.g., "1MB", "512KB").
     /// Values larger than this will be rejected by the server.
     /// Must be less than segment_size; for the segment backend, the value
-    /// plus [`SEGMENT_ITEM_OVERHEAD`] must fit in segment_size.
+    /// plus [`SEGMENT_ITEM_OVERHEAD`] must fit in segment_size rounded down
+    /// to a multiple of 8.
     #[serde(
         default = "default_max_value_size",
         deserialize_with = "deserialize_size"
@@ -736,11 +737,18 @@ fn default_cache_backend() -> CacheBackend {
 /// The most bytes a segment-backend item needs besides its value: the larger
 /// of the two item headers (the per-item TTL header the admission layer
 /// writes) and the longest key. The server stores no optional data.
-///
-/// Segment sizes are powers of two in practice, so this ignores the rounding
-/// of segment capacity down to the item alignment.
 pub const SEGMENT_ITEM_OVERHEAD: usize =
     cache_core::TtlHeader::SIZE + cache_core::TtlHeader::MAX_KEY_LEN;
+
+/// The item alignment of the segment backend's pools. A segment holds an item
+/// of at most its size rounded down to this.
+const SEGMENT_ITEM_ALIGN: usize = 8;
+
+/// The largest item, header and key included, that an empty segment of
+/// `segment_size` bytes holds.
+fn segment_item_capacity(segment_size: usize) -> usize {
+    segment_size & !(SEGMENT_ITEM_ALIGN - 1)
+}
 
 fn default_heap_size() -> usize {
     1024 * 1024 * 1024 // 1GB
@@ -980,16 +988,24 @@ impl Config {
         }
 
         // A segment holds the item's header and key as well as its value. A
-        // SET whose item exceeds the segment is refused with `ItemTooLarge`,
-        // so a `max_value_size` that admits such a value lets the parser
-        // accept a value the cache can never store.
+        // SET whose item exceeds what a segment holds is refused with
+        // `ItemTooLarge`, so a `max_value_size` that admits such a value lets
+        // the parser accept a value the cache can never store.
+        let item_capacity = segment_item_capacity(self.cache.segment_size);
         if self.cache.backend == CacheBackend::Segment
-            && self.cache.max_value_size + SEGMENT_ITEM_OVERHEAD > self.cache.segment_size
+            && self
+                .cache
+                .max_value_size
+                .saturating_add(SEGMENT_ITEM_OVERHEAD)
+                > item_capacity
         {
             return Err(format!(
                 "max_value_size ({}) plus {} bytes of item header and key must fit in \
-                 segment_size ({})",
-                self.cache.max_value_size, SEGMENT_ITEM_OVERHEAD, self.cache.segment_size
+                 the {} bytes a segment of segment_size ({}) holds",
+                self.cache.max_value_size,
+                SEGMENT_ITEM_OVERHEAD,
+                item_capacity,
+                self.cache.segment_size
             )
             .into());
         }
@@ -1344,23 +1360,25 @@ mod tests {
     }
 
     /// A segment-backend `max_value_size` must leave room in a segment for
-    /// the header and the longest key (CRUCIBLE-21); the old check only
-    /// required it to be less than `segment_size`.
+    /// the header and the longest key, measured against the segment size
+    /// rounded down to the 8-byte item alignment (CRUCIBLE-21).
     #[test]
     fn test_validate_max_value_size_leaves_room_for_header_and_key() {
         let mut config = minimal_config();
         config.cache.backend = CacheBackend::Segment;
-        config.cache.segment_size = 1024 * 1024;
+        for segment_size in [1024 * 1024, 1024 * 1024 + 7] {
+            config.cache.segment_size = segment_size;
 
-        config.cache.max_value_size = config.cache.segment_size - SEGMENT_ITEM_OVERHEAD;
-        assert!(config.validate().is_ok());
+            config.cache.max_value_size = 1024 * 1024 - SEGMENT_ITEM_OVERHEAD;
+            assert!(config.validate().is_ok(), "segment_size {segment_size}");
 
-        config.cache.max_value_size += 1;
-        let err = config.validate().unwrap_err();
-        assert!(
-            err.to_string().contains("must fit in segment_size"),
-            "unexpected error: {err}"
-        );
+            config.cache.max_value_size += 1;
+            let err = config.validate().unwrap_err();
+            assert!(
+                err.to_string().contains("of item header and key must fit"),
+                "segment_size {segment_size}: unexpected error: {err}"
+            );
+        }
     }
 
     #[test]
