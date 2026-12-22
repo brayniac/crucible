@@ -123,19 +123,20 @@ pub struct CacheConfig {
 
     /// Optional NUMA node override for the hashtable (Linux only).
     /// Defaults to the effective `numa_node` when unset. Segment and slab
-    /// backends only; ignored by the heap backend.
+    /// backends only; a config error with the heap backend.
     #[serde(default)]
     pub hashtable_numa_node: Option<u32>,
 
     /// Optional NUMA node override for Layer 0 (single-layer segment pool or
     /// S3-FIFO admission queue; Linux only). Defaults to the effective
-    /// `numa_node` when unset. Segment backend only.
+    /// `numa_node` when unset. Segment backend only; a config error with any
+    /// other.
     #[serde(default)]
     pub layer0_numa_node: Option<u32>,
 
     /// Optional NUMA node override for Layer 1 (S3-FIFO main cache; Linux
     /// only). Defaults to the effective `numa_node` when unset. Segment
-    /// backend with `policy = "s3fifo"` only.
+    /// backend with `policy = "s3fifo"` only; a config error otherwise.
     #[serde(default)]
     pub layer1_numa_node: Option<u32>,
 

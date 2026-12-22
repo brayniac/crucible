@@ -72,9 +72,17 @@ Hugepages reduce TLB misses for large caches. Recommended for caches > 1GB.
 `hugepage` applies to the segment pools and to the hashtable. The hashtable is
 64 bytes x 2^`hashtable_power` (4 GiB at the default power of 26). Each
 allocation either gets hugepages for its whole size or falls back to regular
-pages and logs a warning, so reserve pages for both. The segment pools are
-allocated before the hashtable, so a short reservation costs the hashtable its
-hugepages first.
+pages and logs a warning, so reserve pages for both.
+
+Pools are allocated in the order layer 0, layer 1 (`policy = "s3fifo"` only),
+hashtable. A reservation that covers the heap but not the hashtable leaves the
+hashtable on regular pages. A reservation smaller than the heap leaves a segment
+pool on regular pages, and the hashtable may still take hugepages.
+
+Each allocation is rounded up to whole pages separately. `policy = "s3fifo"` has
+two segment pools, so it can need one page more than the formulas below give.
+With `hugepage = "1gb"`, an allocation under 1 GB always uses regular pages; that
+includes the hashtable at `hashtable_power` 23 or less.
 
 **2MB hugepages (recommended for most deployments):**
 

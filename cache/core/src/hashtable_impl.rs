@@ -17,6 +17,7 @@ use crate::hugepage::{AllocatedPageSize, HugepageSize};
 use crate::location::Location;
 use crate::sync::{AtomicU64, Ordering, fence, spin_loop};
 use ahash::RandomState;
+use std::ptr::NonNull;
 
 /// Maximum number of bucket choices supported.
 pub const MAX_CHOICES: u8 = 8;
@@ -42,16 +43,35 @@ pub const DEFAULT_FREQ_SEED: u64 = 0x2545_F491_4F6C_DD1D;
 /// `MAP_HUGETLB`/`mbind` are unavailable). Otherwise allocates through
 /// [`crate::hugepage::allocate_on_node`].
 ///
-/// The slice is derived from the owning allocation on each access, so moving
-/// the table does not invalidate it.
-enum BucketStorage {
-    Boxed(Box<[Hashbucket]>),
-    #[cfg(all(not(feature = "loom"), any(not(miri), test)))]
-    Hugepage {
-        alloc: HugepageAllocation,
-        len: usize,
-    },
+/// `ptr` and `len` describe the bucket array in either case, so an access does
+/// not branch on the kind of allocation. `ptr` is the raw pointer the
+/// allocation was made with, so moving the table does not invalidate it.
+struct BucketStorage {
+    ptr: NonNull<Hashbucket>,
+    len: usize,
+    owner: BucketOwner,
 }
+
+/// What frees a [`BucketStorage`]'s memory.
+enum BucketOwner {
+    /// `ptr` and `len` came from a leaked `Box<[Hashbucket]>`, which
+    /// `BucketStorage::drop` takes back.
+    Boxed,
+    /// Unmapped when this is dropped.
+    #[cfg(all(not(feature = "loom"), any(not(miri), test)))]
+    Hugepage(HugepageAllocation),
+}
+
+// SAFETY: `BucketStorage` owns the memory `ptr` refers to and gives out only
+// shared references to it, and `Hashbucket` is `Send` and `Sync` (asserted
+// below).
+unsafe impl Send for BucketStorage {}
+unsafe impl Sync for BucketStorage {}
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Hashbucket>();
+};
 
 #[cfg(not(feature = "loom"))]
 const _: () = {
@@ -65,7 +85,11 @@ impl BucketStorage {
             .map(|_| Hashbucket::new())
             .collect::<Vec<_>>()
             .into_boxed_slice();
-        Self::Boxed(buckets)
+        Self {
+            ptr: NonNull::from(Box::leak(buckets)).cast(),
+            len: num_buckets,
+            owner: BucketOwner::Boxed,
+        }
     }
 
     #[cfg(all(not(feature = "loom"), any(not(miri), test)))]
@@ -87,9 +111,10 @@ impl BucketStorage {
             "backing allocation is not {}-byte aligned",
             std::mem::align_of::<Hashbucket>()
         );
-        Self::Hugepage {
-            alloc,
+        Self {
+            ptr: NonNull::new(alloc.as_ptr().cast()).expect("mmap returned null"),
             len: num_buckets,
+            owner: BucketOwner::Hugepage(alloc),
         }
     }
 
@@ -118,33 +143,37 @@ impl BucketStorage {
 
     #[inline]
     fn as_slice(&self) -> &[Hashbucket] {
-        match self {
-            Self::Boxed(buckets) => buckets,
-            #[cfg(all(not(feature = "loom"), any(not(miri), test)))]
-            Self::Hugepage { alloc, len } => {
-                // SAFETY:
-                // - `alloc.as_ptr()` is non-null, aligned to at least
-                //   `align_of::<Hashbucket>()` (64 bytes, verified in
-                //   `from_hugepage`), and covers at least
-                //   `len * size_of::<Hashbucket>()` bytes (`<= isize::MAX`)
-                //   for the lifetime of `self`.
-                // - Anonymous `mmap` memory is zero-initialized, and under
-                //   `not(feature = "loom")`, `Hashbucket` is
-                //   `#[repr(C, align(64))]` over
-                //   `[std::sync::atomic::AtomicU64; 8]` with no padding and no
-                //   `Drop`; all-zero bits are 8 empty `AtomicU64::new(0)` slots.
-                // - `HugepageAllocation` exposes no `&mut` to the region and all
-                //   slot mutations go through `AtomicU64` interior mutability.
-                unsafe { std::slice::from_raw_parts(alloc.as_ptr().cast::<Hashbucket>(), *len) }
-            }
-        }
+        // SAFETY:
+        // - `ptr` is non-null, aligned for `Hashbucket`, and valid for `len`
+        //   buckets (at most `isize::MAX` bytes) until `self` is dropped: it
+        //   comes from a boxed slice of that length, or from an allocation
+        //   that `from_hugepage` checked for size and alignment.
+        // - Every bucket is initialized. `boxed` writes each one. Anonymous
+        //   `mmap` memory is zeroed, and under `not(feature = "loom")`
+        //   `Hashbucket` is `#[repr(C, align(64))]` over
+        //   `[std::sync::atomic::AtomicU64; 8]`, for which all-zero bits are 8
+        //   empty slots.
+        // - No `&mut` to the buckets exists before `drop`; slots change only
+        //   through `AtomicU64`.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
     }
 
     fn allocated_page_size(&self) -> Option<AllocatedPageSize> {
-        match self {
-            Self::Boxed(_) => None,
+        match &self.owner {
+            BucketOwner::Boxed => None,
             #[cfg(all(not(feature = "loom"), any(not(miri), test)))]
-            Self::Hugepage { alloc, .. } => Some(alloc.page_size()),
+            BucketOwner::Hugepage(alloc) => Some(alloc.page_size()),
+        }
+    }
+}
+
+impl Drop for BucketStorage {
+    fn drop(&mut self) {
+        if matches!(self.owner, BucketOwner::Boxed) {
+            let buckets = std::ptr::slice_from_raw_parts_mut(self.ptr.as_ptr(), self.len);
+            // SAFETY: `boxed` leaked a `Box<[Hashbucket]>` with this pointer
+            // and length, and this is the only place that takes it back.
+            drop(unsafe { Box::from_raw(buckets) });
         }
     }
 }

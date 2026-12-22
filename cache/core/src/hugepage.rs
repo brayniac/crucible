@@ -22,7 +22,8 @@ pub enum HugepageSize {
     /// Falls back to regular pages (with THP hint) if unavailable.
     TwoMegabyte,
     /// 1GB hugepages (MAP_HUGETLB | MAP_HUGE_1GB).
-    /// Falls back directly to regular pages (with THP hint) if unavailable.
+    /// Falls back directly to regular pages (with THP hint) if unavailable or
+    /// if the allocation is under 1GB.
     OneGigabyte,
 }
 
@@ -230,12 +231,10 @@ fn bind_to_numa_node(_ptr: *mut u8, _size: usize, _node: u32) -> Result<(), std:
 
 /// Try to allocate with 1GB pages, falling back directly to regular pages.
 fn allocate_prefer_1gb(size: usize) -> Result<HugepageAllocation, std::io::Error> {
-    // Only use 1GB pages if the waste is reasonable (< 50%)
+    // From 1GB up, rounding wastes less than half of the allocation.
     let rounded_1gb = round_up(size, GB);
-    let waste_1gb = rounded_1gb - size;
 
-    if size >= GB && waste_1gb * 2 <= rounded_1gb {
-        // Waste is acceptable, try 1GB pages
+    if size >= GB {
         match try_mmap_hugepage(rounded_1gb, GB) {
             Ok(alloc) => {
                 tracing::info!(
@@ -253,10 +252,16 @@ fn allocate_prefer_1gb(size: usize) -> Result<HugepageAllocation, std::io::Error
             Err(e) => {
                 tracing::warn!(
                     error = %e,
+                    size = format_bytes(rounded_1gb),
                     "1GB hugepage allocation failed, falling back to regular pages",
                 );
             }
         }
+    } else {
+        tracing::warn!(
+            size = format_bytes(size),
+            "allocation is smaller than a 1GB hugepage, using regular pages",
+        );
     }
 
     // Fall back to regular pages (with THP hint), rounded to 2MB for alignment
@@ -285,6 +290,7 @@ fn allocate_prefer_2mb(size: usize) -> Result<HugepageAllocation, std::io::Error
         Err(e) => {
             tracing::warn!(
                 error = %e,
+                size = format_bytes(rounded_2mb),
                 "2MB hugepage allocation failed, falling back to regular pages",
             );
         }

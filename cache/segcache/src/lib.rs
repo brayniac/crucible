@@ -751,10 +751,11 @@ impl SegCacheBuilder {
 
     /// Build the cache, allocating the segment pools and the hashtable.
     ///
-    /// The RAM layer pools are allocated before the hashtable. A hugepage
-    /// allocation is all or nothing, so when the hugepage pool is short, the
-    /// hashtable (allocated last) is what falls back to regular pages, not
-    /// the segment heap.
+    /// The RAM layer pools are allocated in layer order, then the hashtable. A
+    /// hugepage allocation is all or nothing. If the free hugepages cover the
+    /// layer pools but not the hashtable, the hashtable is on regular pages. If
+    /// they do not cover the layer pools, a pool that does not fit is on
+    /// regular pages, and the hashtable may still get hugepages.
     ///
     /// # Errors
     ///
