@@ -1030,10 +1030,11 @@ impl Config {
         Ok(())
     }
 
-    /// The disk I/O backend the workers drive, or `None` without a disk tier.
+    /// The segment backend's disk `io_backend`, or `None` for any other
+    /// backend or without an enabled disk tier.
     ///
-    /// Only the segment backend reads `io_backend`. The slab backend maps its
-    /// disk file and sizes it itself, so the workers must not open or resize it.
+    /// The slab backend maps its disk file and sizes it when the cache is
+    /// built, whatever `io_backend` says, so the server must not resize it.
     pub fn worker_disk_io_backend(&self) -> Option<DiskIoBackendConfig> {
         if self.cache.backend != CacheBackend::Segment {
             return None;
