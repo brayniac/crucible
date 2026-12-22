@@ -3718,6 +3718,126 @@ mod tests {
         assert_eq!(old.locations().collect::<Vec<_>>(), vec![location1]);
     }
 
+    /// `n` distinct keys whose single candidate bucket in a one-choice
+    /// table is the same.
+    fn keys_in_one_bucket(ht: &MultiChoiceHashtable, n: usize) -> Vec<Vec<u8>> {
+        let bucket_of = |key: &[u8]| ht.bucket_indices(ht.hash_key(key))[0];
+        let target = bucket_of(b"k0");
+        (0..)
+            .map(|i: u32| format!("k{i}").into_bytes())
+            .filter(|key| bucket_of(key) == target)
+            .take(n)
+            .collect()
+    }
+
+    /// A one-choice table whose only candidate bucket for `keys[..8]` is
+    /// full, each key `keys[i]` at location `i + 1`.
+    fn full_bucket(keys: &[Vec<u8>]) -> (MultiChoiceHashtable, MockVerifier) {
+        let ht = MultiChoiceHashtable::with_choices(4, 1);
+        let mut verifier = MockVerifier::new();
+        for (i, key) in keys.iter().enumerate() {
+            verifier.add(key, Location::new(i as u64 + 1), false);
+        }
+        for (i, key) in keys[..8].iter().enumerate() {
+            let displaced = ht
+                .insert(key, Location::new(i as u64 + 1), &verifier)
+                .expect("the bucket has room");
+            assert!(displaced.is_empty());
+        }
+        (ht, verifier)
+    }
+
+    /// A key whose candidate buckets are full of live entries evicts the
+    /// one with the lowest frequency, reports it as evicted, and pins it
+    /// with `pin_evicted`, not `pin`.
+    #[test]
+    fn an_insert_into_a_full_bucket_evicts_its_coldest_entry() {
+        let ht = MultiChoiceHashtable::with_choices(4, 1);
+        let keys = keys_in_one_bucket(&ht, 9);
+        let (ht, verifier) = full_bucket(&keys);
+        // Read every key but the fourth, so it alone has frequency 0.
+        for (i, key) in keys[..8].iter().enumerate() {
+            if i != 3 {
+                assert!(ht.lookup(key, &verifier).is_some());
+            }
+        }
+
+        let mut pinned = Vec::new();
+        let mut pinned_evicted = Vec::new();
+        let displaced = ht
+            .insert_pinned(
+                &keys[8],
+                Location::new(9),
+                &verifier,
+                |location| pinned.push(location),
+                |location| pinned_evicted.push(location),
+            )
+            .expect("a full bucket evicts rather than refusing");
+
+        assert_eq!(displaced.evicted(), Some(Location::new(4)));
+        assert_eq!(
+            displaced.locations().collect::<Vec<_>>(),
+            [Location::new(4)]
+        );
+        assert!(pinned.is_empty(), "the evicted entry is not the key's own");
+        assert_eq!(pinned_evicted, [Location::new(4)]);
+        assert!(ht.lookup(&keys[3], &verifier).is_none());
+        assert_eq!(
+            ht.lookup(&keys[8], &verifier).map(|(location, _)| location),
+            Some(Location::new(9))
+        );
+        for (i, key) in keys[..8].iter().enumerate() {
+            assert_eq!(ht.contains(key, &verifier), i != 3, "key {i}");
+        }
+    }
+
+    /// Replacing a key's own entry in a full bucket evicts nothing.
+    #[test]
+    fn an_overwrite_in_a_full_bucket_evicts_nothing() {
+        let ht = MultiChoiceHashtable::with_choices(4, 1);
+        let keys = keys_in_one_bucket(&ht, 8);
+        let (ht, mut verifier) = full_bucket(&keys);
+        verifier.add(&keys[0], Location::new(100), false);
+
+        let displaced = ht
+            .insert(&keys[0], Location::new(100), &verifier)
+            .expect("overwrite");
+        assert_eq!(displaced.evicted(), None);
+        assert_eq!(
+            displaced.locations().collect::<Vec<_>>(),
+            [Location::new(1)]
+        );
+    }
+
+    /// ADD into a full bucket: the plain form still refuses, the pinned
+    /// form evicts the coldest entry and returns it, and an ADD of a key
+    /// that is present evicts nothing.
+    #[test]
+    fn an_add_into_a_full_bucket_evicts_only_through_the_pinned_form() {
+        let ht = MultiChoiceHashtable::with_choices(4, 1);
+        let keys = keys_in_one_bucket(&ht, 9);
+        let (ht, verifier) = full_bucket(&keys);
+        for key in &keys[1..8] {
+            assert!(ht.lookup(key, &verifier).is_some());
+        }
+
+        assert_eq!(
+            ht.insert_if_absent(&keys[8], Location::new(9), &verifier),
+            Err(CacheError::HashTableFull)
+        );
+        let (result, evicted) =
+            ht.insert_if_absent_pinned(&keys[1], Location::new(2), &verifier, |_| ());
+        assert_eq!(result, Err(CacheError::KeyExists));
+        assert_eq!(evicted, None);
+
+        let (result, evicted) =
+            ht.insert_if_absent_pinned(&keys[8], Location::new(9), &verifier, |l| l);
+        assert_eq!(result, Ok(()));
+        assert_eq!(evicted, Some((Location::new(1), Location::new(1))));
+        assert!(ht.lookup(&keys[0], &verifier).is_none());
+        assert!(ht.lookup(&keys[8], &verifier).is_some());
+    }
+
     #[test]
     fn test_hashbucket_default() {
         let bucket = Hashbucket::default();
@@ -4402,6 +4522,82 @@ mod loom_tests {
 
             // At least one should succeed
             assert!(found1 || found2);
+        });
+    }
+
+    /// Two inserts of new keys into one full bucket each evict a different
+    /// entry, both new keys are indexed, and every entry not evicted stays.
+    #[test]
+    fn concurrent_inserts_into_a_full_bucket_evict_distinct_entries() {
+        struct ByLocation(Vec<(Vec<u8>, Location)>);
+        impl KeyVerifier for ByLocation {
+            fn verify(&self, key: &[u8], location: Location, _allow_deleted: bool) -> bool {
+                self.0.iter().any(|(k, l)| k == key && *l == location)
+            }
+        }
+
+        loom::model(|| {
+            let ht = Arc::new(MultiChoiceHashtable::with_choices(4, 1));
+            // Keys sharing the table's one candidate bucket. Hashing touches
+            // no atomics, and the test hash builder is seeded.
+            let bucket_of = |key: &[u8]| ht.bucket_indices(ht.hash_key(key))[0];
+            let target = bucket_of(b"k0");
+            let keys: Arc<Vec<Vec<u8>>> = Arc::new(
+                (0..)
+                    .map(|i: u32| format!("k{i}").into_bytes())
+                    .filter(|key| bucket_of(key) == target)
+                    .take(10)
+                    .collect(),
+            );
+            let verifier = Arc::new(ByLocation(
+                keys.iter()
+                    .enumerate()
+                    .map(|(i, key)| (key.clone(), Location::new(i as u64 + 1)))
+                    .collect(),
+            ));
+            // Fill the bucket with direct stores, which cost the model one
+            // step each: every entry has frequency 5 but the fourth, which
+            // has 0, so both inserts choose it and the one whose exchange
+            // fails chooses again.
+            for (i, key) in keys[..8].iter().enumerate() {
+                let tag = MultiChoiceHashtable::tag_from_hash(ht.hash_key(key));
+                let freq = if i == 3 { 0 } else { 5 };
+                ht.bucket(target).items[i].store(
+                    Hashbucket::pack(tag, freq, Location::new(i as u64 + 1)),
+                    Ordering::Relaxed,
+                );
+            }
+
+            let spawn = |i: usize| {
+                let ht = ht.clone();
+                let verifier = verifier.clone();
+                let key = keys[i].clone();
+                thread::spawn(move || {
+                    Hashtable::insert(&*ht, &key, Location::new(i as u64 + 1), &*verifier)
+                        .expect("a full bucket evicts")
+                        .evicted()
+                        .expect("an entry was evicted")
+                })
+            };
+            let a = spawn(8);
+            let b = spawn(9);
+            let a = a.join().unwrap();
+            let b = b.join().unwrap();
+
+            assert_ne!(a, b, "both inserts evicted the same entry");
+            assert!(
+                a == Location::new(4) || b == Location::new(4),
+                "the coldest entry was evicted"
+            );
+            for (i, key) in keys.iter().enumerate() {
+                let location = Location::new(i as u64 + 1);
+                let expected = location != a && location != b;
+                assert_eq!(
+                    ht_lookup(&ht, key, &*verifier).is_some(),
+                    expected,
+                    "key {i}"
+                );
+            }
         });
     }
 

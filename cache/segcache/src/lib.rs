@@ -2253,12 +2253,12 @@ mod tests {
     }
 
     /// A hashtable far smaller than the heap: 2^8 buckets of 8 slots
-    /// (2,048 entries) over a 16 MiB heap that holds about 140,000 of
-    /// these items.
+    /// (2,048 entries) over an 8 MiB heap that holds about 70,000 of these
+    /// items.
     fn small_table_cache(policy: EvictionPolicy) -> SegCache {
         SegCacheBuilder::new()
-            .heap_size(16 * 1024 * 1024)
-            .segment_size(1024 * 1024)
+            .heap_size(8 * 1024 * 1024)
+            .segment_size(512 * 1024)
             .hashtable_power(8)
             .eviction_policy(policy)
             .build()
@@ -2330,8 +2330,8 @@ mod tests {
             let label = format!("{policy:?}");
             let cache = small_table_cache(policy);
             // Key and value bytes alone pass twice the heap.
-            let writes = 400_000;
-            assert!(writes as usize * (8 + 100) > 2 * 16 * 1024 * 1024);
+            let writes = 200_000;
+            assert!(writes as usize * (8 + 100) > 2 * 8 * 1024 * 1024);
             write_distinct(&cache, 0..writes);
 
             // Measured when this test was written: zero segment evictions
