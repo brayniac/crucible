@@ -3076,7 +3076,7 @@ mod tests {
             Err(CacheError::ItemTooLarge { size: max + 1, max }),
             "layer {id}: an item one byte over a segment must be refused by size"
         );
-        if !matches!(layer, CacheLayer::IoUringDisk(_) | CacheLayer::Disk(_)) {
+        if !matches!(layer, CacheLayer::IoUringDisk(_)) {
             assert!(
                 matches!(
                     layer.begin_write_item(key, too_big.len(), b"", Duration::from_secs(3600)),
@@ -3160,18 +3160,22 @@ mod tests {
         check_oversized_item_is_refused(CacheLayer::IoUringDisk(layer));
     }
 
-    /// Through the cache, an oversized SET is refused before the eviction
+    /// Through the cache, an oversized write is refused before the eviction
     /// pass, so a full layer 0 loses no items to make room the item cannot
-    /// use, and no segment is taken (CRUCIBLE-21).
-    #[test]
-    fn test_set_refuses_item_larger_than_a_segment_without_evicting() {
+    /// use, and no segment is taken (CRUCIBLE-21). `write` makes the
+    /// oversized write against a cache whose layer 0 is at its eviction
+    /// threshold and which holds the key `resident0000`.
+    fn check_oversized_write_evicts_nothing(
+        what: &str,
+        write: impl Fn(&TieredCache<MultiChoiceHashtable>, &[u8]) -> CacheResult<()>,
+    ) {
         let cache = create_test_cache();
         let value = vec![b'v'; 4096];
 
-        // Fill layer 0 down to the eviction threshold, so the next `set`
+        // Fill layer 0 down to the eviction threshold, so the next write
         // would run an eviction pass.
         let mut keys = Vec::new();
-        while cache.layers[0].free_segment_count() > cache.eviction_threshold {
+        while keys.is_empty() || cache.layers[0].free_segment_count() > cache.eviction_threshold {
             let key = format!("resident{:04}", keys.len());
             cache
                 .set(key.as_bytes(), &value, b"", Duration::from_secs(3600))
@@ -3186,21 +3190,16 @@ mod tests {
             .collect();
 
         let too_big = vec![b'v'; 64 * 1024];
+        let refused = write(&cache, &too_big);
         assert!(
-            matches!(
-                cache.set(b"oversized", &too_big, b"", Duration::from_secs(3600)),
-                Err(CacheError::ItemTooLarge { .. })
-            ),
-            "an oversized set must be refused by size"
+            matches!(refused, Err(CacheError::ItemTooLarge { .. })),
+            "{what}: an oversized write must be refused by size, got {refused:?}"
         );
-        assert!(matches!(
-            cache.begin_segment_set(b"oversized", too_big.len(), Duration::from_secs(3600)),
-            Err(CacheError::ItemTooLarge { .. })
-        ));
 
         assert_eq!(
             cache.stats().evictions.load(Ordering::Relaxed),
-            evictions_before
+            evictions_before,
+            "{what}: a refused write must not evict"
         );
         let free_after: Vec<usize> = cache
             .layers
@@ -3209,15 +3208,40 @@ mod tests {
             .collect();
         assert_eq!(
             free_after, free_before,
-            "a refused set must not take segments"
+            "{what}: a refused write must not take segments"
         );
         for key in &keys {
             assert_eq!(
                 cache.get(key.as_bytes()),
                 Some(value.clone()),
-                "{key} was lost to a refused set"
+                "{what}: {key} was lost to a refused write"
             );
         }
+    }
+
+    #[test]
+    fn test_set_refuses_item_larger_than_a_segment_without_evicting() {
+        let ttl = Duration::from_secs(3600);
+        check_oversized_write_evicts_nothing("set", |cache, value| {
+            cache.set(b"oversized", value, b"", ttl)
+        });
+        check_oversized_write_evicts_nothing("begin_segment_set", |cache, value| {
+            cache
+                .begin_segment_set(b"oversized", value.len(), ttl)
+                .map(|_| ())
+        });
+        check_oversized_write_evicts_nothing("add", |cache, value| {
+            cache.add(b"oversized", value, b"", ttl)
+        });
+        check_oversized_write_evicts_nothing("replace", |cache, value| {
+            cache.replace(b"resident0000", value, b"", ttl)
+        });
+        check_oversized_write_evicts_nothing("cas", |cache, value| {
+            let (_, token) = cache.get_with_cas(b"resident0000").expect("resident");
+            cache
+                .cas(b"resident0000", value, b"", ttl, token)
+                .map(|_| ())
+        });
     }
 
     /// The disk arms of the hot-path verifier reject a stale tag too.
