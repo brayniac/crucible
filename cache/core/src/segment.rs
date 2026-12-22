@@ -632,6 +632,22 @@ pub trait Segment: SegmentKeyVerify + Send + Sync {
         new_prev: Option<u32>,
     ) -> bool;
 
+    /// Rewrite the chain pointers (`None` keeps one) and leave the state as
+    /// it is, whatever it is.
+    ///
+    /// For the chain's own pointer rewrites, made under the bucket's chain
+    /// mutex while other threads may change the segment's state. Reading
+    /// the state for an identity `cas_metadata` and losing the CAS to such a
+    /// change drops the rewrite.
+    fn set_chain_ids(&self, new_next: Option<u32>, new_prev: Option<u32>) {
+        loop {
+            let state = self.state();
+            if self.cas_metadata(state, state, new_next, new_prev) {
+                return;
+            }
+        }
+    }
+
     /// Try to free a segment stuck in `AwaitingRelease` state.
     ///
     /// This handles the race where the last reader drops between the eviction

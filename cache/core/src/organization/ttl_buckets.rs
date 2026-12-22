@@ -712,12 +712,7 @@ impl TtlBucket {
             && let Some(next_segment) = pool.get(next_id)
         {
             // Update next's prev pointer to INVALID (it's now the head)
-            next_segment.cas_metadata(
-                next_segment.state(),
-                next_segment.state(),
-                None,
-                Some(INVALID_SEGMENT_ID),
-            );
+            next_segment.set_chain_ids(None, Some(INVALID_SEGMENT_ID));
         }
 
         self.head.store(next_id, Ordering::Release);
@@ -780,23 +775,13 @@ impl TtlBucket {
         if prev_id != INVALID_SEGMENT_ID
             && let Some(prev_segment) = pool.get(prev_id)
         {
-            prev_segment.cas_metadata(
-                prev_segment.state(),
-                prev_segment.state(),
-                Some(next_id),
-                None,
-            );
+            prev_segment.set_chain_ids(Some(next_id), None);
         }
 
         // Update next's prev pointer
         if next_id != INVALID_SEGMENT_ID {
             if let Some(next_segment) = pool.get(next_id) {
-                next_segment.cas_metadata(
-                    next_segment.state(),
-                    next_segment.state(),
-                    None,
-                    Some(prev_id),
-                );
+                next_segment.set_chain_ids(None, Some(prev_id));
             }
         } else {
             // This was the tail
@@ -892,24 +877,14 @@ impl TtlBucket {
         } else if prev_of_a != INVALID_SEGMENT_ID
             && let Some(prev_segment) = pool.get(prev_of_a)
         {
-            prev_segment.cas_metadata(
-                prev_segment.state(),
-                prev_segment.state(),
-                Some(spare_id),
-                None,
-            );
+            prev_segment.set_chain_ids(Some(spare_id), None);
         }
 
         // Update next segment's prev pointer
         if next_of_b != INVALID_SEGMENT_ID
             && let Some(next_segment) = pool.get(next_of_b)
         {
-            next_segment.cas_metadata(
-                next_segment.state(),
-                next_segment.state(),
-                None,
-                Some(spare_id),
-            );
+            next_segment.set_chain_ids(None, Some(spare_id));
         }
 
         // Transition src_a and src_b to AwaitingRelease
@@ -1044,12 +1019,7 @@ impl TtlBucket {
         if next_of_last != INVALID_SEGMENT_ID
             && let Some(next_segment) = pool.get(next_of_last)
         {
-            next_segment.cas_metadata(
-                next_segment.state(),
-                next_segment.state(),
-                None,
-                Some(spare_id),
-            );
+            next_segment.set_chain_ids(None, Some(spare_id));
         }
 
         // Splice the spare in: either it is the new head, or the segment
@@ -1059,12 +1029,7 @@ impl TtlBucket {
         } else if prev_of_first != INVALID_SEGMENT_ID
             && let Some(prev_segment) = pool.get(prev_of_first)
         {
-            prev_segment.cas_metadata(
-                prev_segment.state(),
-                prev_segment.state(),
-                Some(spare_id),
-                None,
-            );
+            prev_segment.set_chain_ids(Some(spare_id), None);
         }
 
         // Transition all sources to AwaitingRelease with cleared chain pointers

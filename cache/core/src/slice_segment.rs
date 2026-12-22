@@ -1142,75 +1142,85 @@ impl Segment for SliceSegment<'_> {
         new_next: Option<u32>,
         new_prev: Option<u32>,
     ) -> bool {
-        let current = self.metadata.load(Ordering::Acquire);
-        let current_meta = Metadata::unpack(current);
+        // Retried while the state is still `expected_state`: a concurrent
+        // change to another field (a chain pointer, under the bucket's chain
+        // mutex) is not a refusal, and a caller that ignored it would lose its
+        // transition -- a rollback left in `Relinking`, or a neighbour's
+        // pointer left naming a freed segment.
+        let mut current = self.metadata.load(Ordering::Acquire);
+        loop {
+            let current_meta = Metadata::unpack(current);
 
-        if current_meta.state != expected_state {
-            return false;
-        }
+            if current_meta.state != expected_state {
+                return false;
+            }
 
-        let new_meta = current_meta.with_state(new_state).with_chain_ids(
-            new_next.unwrap_or(current_meta.next),
-            new_prev.unwrap_or(current_meta.prev),
-        );
+            let new_meta = current_meta.with_state(new_state).with_chain_ids(
+                new_next.unwrap_or(current_meta.next),
+                new_prev.unwrap_or(current_meta.prev),
+            );
 
-        // *Recycling out of* `Locked` ends a used incarnation -- not merely
-        // being `Locked`, and not every way of leaving it. The segment has
-        // been drained and cleared, and the layers recycle it as
-        // `Locked -> Reserved` before releasing it `Reserved -> Free`. Bumping
-        // here, inside the same CAS that publishes the new state, is what
-        // makes a stale location stop resolving -- and no thread can observe
-        // the new state paired with the old tag.
-        //
-        // Naming the destinations is load-bearing twice over:
-        //
-        // * a chain-pointer-only rewrite that stays in `Locked` is mid-life,
-        //   and eleven identity CASes in `organization/` take exactly that
-        //   shape;
-        // * `Locked -> AwaitingRelease` is the #133 deferral -- the evictor
-        //   claimed `Locked`, found readers still holding the segment, and is
-        //   handing it back. Nothing has been cleared and the readers' pins
-        //   are still good, so the incarnation has *not* ended; it ends later,
-        //   at `AwaitingRelease -> Free`, where `try_free_condemned` bumps it.
-        //
-        // Keying on the source state alone would advance the tag twice in one
-        // lifetime, halving the space the collision argument rests on. Every
-        // other transition is mid-life and carries the tag forward unchanged.
-        let new_meta = if current_meta.state == State::Locked
-            && matches!(new_state, State::Reserved | State::Free)
-        {
-            new_meta.bump_incarnation()
-        } else {
-            new_meta
-        };
-
-        // The transitions that *end* reader admission are the condemner half
-        // of the Dekker pair with every two-phase acquire: this CAS is the
-        // store, and the `ref_count_seqcst()` load the caller makes next is
-        // the load. Both have to sit in the SC total order, so the CAS is
-        // `SeqCst` for those and `AcqRel` for the rest.
-        //
-        // `Draining -> AwaitingRelease` shuts out every reader;
-        // `Draining -> Locked` shuts out the `holds_valid_data` readers that
-        // `Draining` still admitted and is the point past which the evictor
-        // rewrites segment bytes. `Sealed -> Draining` is the store the
-        // guard-path readers (`is_readable()`, which excludes `Draining`)
-        // pair against, and the layers load `ref_count` right after it.
-        //
-        // Everything else -- chain-pointer rewrites, `Locked -> Reserved`,
-        // `Reserved -> Free`, the `Relinking` shuffles -- is either mid-life
-        // or already exclusive, and stays `AcqRel`. Blanket-SeqCst here would
-        // be noise on the merge paths' eleven identity CASes.
-        let (success, failure) =
-            if crate::state::transition_excludes_readers(expected_state, new_state) {
-                (Ordering::SeqCst, Ordering::SeqCst)
+            // *Recycling out of* `Locked` ends a used incarnation -- not merely
+            // being `Locked`, and not every way of leaving it. The segment has
+            // been drained and cleared, and the layers recycle it as
+            // `Locked -> Reserved` before releasing it `Reserved -> Free`. Bumping
+            // here, inside the same CAS that publishes the new state, is what
+            // makes a stale location stop resolving -- and no thread can observe
+            // the new state paired with the old tag.
+            //
+            // Naming the destinations is load-bearing twice over:
+            //
+            // * a chain-pointer-only rewrite that stays in `Locked` is mid-life,
+            //   and eleven identity CASes in `organization/` take exactly that
+            //   shape;
+            // * `Locked -> AwaitingRelease` is the #133 deferral -- the evictor
+            //   claimed `Locked`, found readers still holding the segment, and is
+            //   handing it back. Nothing has been cleared and the readers' pins
+            //   are still good, so the incarnation has *not* ended; it ends later,
+            //   at `AwaitingRelease -> Free`, where `try_free_condemned` bumps it.
+            //
+            // Keying on the source state alone would advance the tag twice in one
+            // lifetime, halving the space the collision argument rests on. Every
+            // other transition is mid-life and carries the tag forward unchanged.
+            let new_meta = if current_meta.state == State::Locked
+                && matches!(new_state, State::Reserved | State::Free)
+            {
+                new_meta.bump_incarnation()
             } else {
-                (Ordering::AcqRel, Ordering::Acquire)
+                new_meta
             };
 
-        self.metadata
-            .compare_exchange(current, new_meta.pack(), success, failure)
-            .is_ok()
+            // The transitions that *end* reader admission are the condemner half
+            // of the Dekker pair with every two-phase acquire: this CAS is the
+            // store, and the `ref_count_seqcst()` load the caller makes next is
+            // the load. Both have to sit in the SC total order, so the CAS is
+            // `SeqCst` for those and `AcqRel` for the rest.
+            //
+            // `Draining -> AwaitingRelease` shuts out every reader;
+            // `Draining -> Locked` shuts out the `holds_valid_data` readers that
+            // `Draining` still admitted and is the point past which the evictor
+            // rewrites segment bytes. `Sealed -> Draining` is the store the
+            // guard-path readers (`is_readable()`, which excludes `Draining`)
+            // pair against, and the layers load `ref_count` right after it.
+            //
+            // Everything else -- chain-pointer rewrites, `Locked -> Reserved`,
+            // `Reserved -> Free`, the `Relinking` shuffles -- is either mid-life
+            // or already exclusive, and stays `AcqRel`. Blanket-SeqCst here would
+            // be noise on the merge paths' eleven identity CASes.
+            let (success, failure) =
+                if crate::state::transition_excludes_readers(expected_state, new_state) {
+                    (Ordering::SeqCst, Ordering::SeqCst)
+                } else {
+                    (Ordering::AcqRel, Ordering::Acquire)
+                };
+            match self
+                .metadata
+                .compare_exchange(current, new_meta.pack(), success, failure)
+            {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
     }
 
     fn next(&self) -> Option<u32> {

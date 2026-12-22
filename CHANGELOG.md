@@ -21,6 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - With the segment backend, a DELETE could free a segment of live items, which no read then found.
   The DELETE emptied the oldest segment in a TTL bucket while another DELETE compacted that
   segment into a new one, and the first DELETE then freed the new segment. Affects v0.4.1 and v0.5.0
+- With the segment backend, a DELETE that compacted two segments could make the keys of both
+  unreadable. A concurrent change to a neighbouring segment could leave its link to a freed segment
+  in place, and a later compaction that followed the stale link discarded the items it had already
+  moved. Affects v0.4.1 and v0.5.0
 
 ## [0.5.0] - 2026-12-22
 
