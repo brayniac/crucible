@@ -73,8 +73,8 @@ These change what an unchanged configuration does:
   has fewer than 8 segments, and a few can do so in larger caches, until they finish or disconnect.
   `cache_set_errors` counts the failures. Use `merge` if clients are not trusted
 - Do not enable a disk tier with `backend = "slab"`. The backend now writes evicted items to it,
-  which v0.4.1 did not, but GET never finds an item that is only on disk, so the tier costs writes
-  and saves no misses
+  which v0.4.1 did not, but most commands do not find an item that is only on disk: GET answers a
+  miss, and RESP APPEND replaces the value with the appended bytes
 - With `io_backend = "mmap"`, the segment backend stores nothing on disk if the file at `path`
   existed at startup, as in v0.4.1, and ignores `recover_on_startup`. Delete the file before each
   start
