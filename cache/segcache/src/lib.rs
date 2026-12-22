@@ -2232,4 +2232,135 @@ mod tests {
             assert!(cache.contains(key.as_bytes()));
         }
     }
+
+    /// Writes `range` of distinct keys of 8 bytes with 100-byte values,
+    /// asserting every write is accepted.
+    fn write_distinct(cache: &SegCache, range: std::ops::Range<u32>) {
+        let value = [0x5Au8; 100];
+        for i in range {
+            let key = format!("k{i:07}");
+            cache
+                .set(key.as_bytes(), &value, Duration::from_secs(3600))
+                .unwrap_or_else(|e| panic!("set of key {i} refused: {e}"));
+        }
+    }
+
+    /// How many of `range`'s keys are readable.
+    fn readable(cache: &SegCache, range: std::ops::Range<u32>) -> u64 {
+        range
+            .filter(|i| cache.contains(format!("k{i:07}").as_bytes()))
+            .count() as u64
+    }
+
+    /// A hashtable far smaller than the heap: 2^8 buckets of 8 slots
+    /// (2,048 entries) over a 16 MiB heap that holds about 140,000 of
+    /// these items.
+    fn small_table_cache(policy: EvictionPolicy) -> SegCache {
+        SegCacheBuilder::new()
+            .heap_size(16 * 1024 * 1024)
+            .segment_size(1024 * 1024)
+            .hashtable_power(8)
+            .eviction_policy(policy)
+            .build()
+            .expect("cache")
+    }
+
+    const SMALL_TABLE_SLOTS: u32 = (1 << 8) * 8;
+
+    /// With every slot of a key's candidate buckets taken, a write evicts
+    /// the coldest entry there instead of being refused. Writing ten times
+    /// the slot count leaves the recent keys readable and every resident
+    /// item indexed.
+    ///
+    /// Before the fix every write after the table filled its candidate
+    /// buckets returned `HashTableFull`, and the item it had written stayed
+    /// in its segment, deleted.
+    #[test]
+    fn a_full_hashtable_evicts_rather_than_refusing_writes() {
+        let cache = small_table_cache(EvictionPolicy::default());
+        let writes = 10 * SMALL_TABLE_SLOTS;
+        write_distinct(&cache, 0..writes);
+
+        let stats = Cache::internal_stats(&cache).expect("stats");
+        assert_eq!(stats.evictions, 0, "the heap never filled");
+        assert!(
+            stats.hashtable_evictions >= u64::from(writes - SMALL_TABLE_SLOTS),
+            "writes past the table's size evict entries: {}",
+            stats.hashtable_evictions
+        );
+
+        // An entry survives about one table's worth of later writes on
+        // average, so nearly all of the last 5% of a table are present.
+        let recent = SMALL_TABLE_SLOTS / 20;
+        let found = readable(&cache, writes - recent..writes);
+        assert!(
+            found * 10 >= u64::from(recent) * 9,
+            "{found} of the last {recent} keys readable"
+        );
+
+        // No item is live without an entry, and none is indexed twice.
+        let indexed = readable(&cache, 0..writes);
+        assert_eq!(cache.inner.resident_items(), indexed);
+        assert_eq!(
+            indexed + stats.hashtable_evictions,
+            u64::from(writes),
+            "every write is either indexed or was evicted from the table"
+        );
+        for i in 0..writes {
+            cache.delete(format!("k{i:07}").as_bytes());
+        }
+        assert_eq!(cache.inner.resident_items(), 0, "live items leaked");
+    }
+
+    /// Past the point where the heap fills, new keys are still accepted,
+    /// and segment eviction removes segments whose items the hashtable had
+    /// already evicted: almost no live item is lost to it.
+    ///
+    /// Before the fix, refused writes filled the heap with deleted items
+    /// and segment eviction then discarded live items to make room for
+    /// more refused writes.
+    #[test]
+    fn a_full_hashtable_keeps_accepting_writes_after_the_heap_fills() {
+        for policy in [
+            EvictionPolicy::default(),
+            EvictionPolicy::Fifo,
+            EvictionPolicy::Random,
+            EvictionPolicy::Merge(MergeConfig::default()),
+        ] {
+            let label = format!("{policy:?}");
+            let cache = small_table_cache(policy);
+            // Key and value bytes alone pass twice the heap.
+            let writes = 400_000;
+            assert!(writes as usize * (8 + 100) > 2 * 16 * 1024 * 1024);
+            write_distinct(&cache, 0..writes);
+
+            // Measured when this test was written: zero segment evictions
+            // for all four policies, since every segment the hashtable
+            // emptied was reclaimed without an eviction pass. Not asserted;
+            // the bound on lost live items below holds either way.
+            let stats = Cache::internal_stats(&cache).expect("stats");
+
+            let recent = SMALL_TABLE_SLOTS / 20;
+            let found = readable(&cache, writes - recent..writes);
+            assert!(
+                found * 10 >= u64::from(recent) * 9,
+                "{label}: {found} of the last {recent} keys readable"
+            );
+
+            let indexed = readable(&cache, 0..writes);
+            assert_eq!(cache.inner.resident_items(), indexed, "{label}");
+
+            // Every write is indexed, evicted from the table, or lost to
+            // segment eviction while still live.
+            let lost_live = u64::from(writes) - indexed - stats.hashtable_evictions;
+            assert!(
+                lost_live * 100 <= u64::from(SMALL_TABLE_SLOTS),
+                "{label}: segment eviction discarded {lost_live} live items"
+            );
+            assert!(
+                indexed * 10 >= u64::from(SMALL_TABLE_SLOTS) * 9,
+                "{label}: the table stays full: {indexed} entries"
+            );
+        }
+    }
 }

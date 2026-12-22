@@ -3679,4 +3679,58 @@ mod tests {
         let cache = create_test_cache();
         assert!(cache.data_structures_enabled());
     }
+
+    /// With every slot of a key's candidate buckets taken, a write evicts
+    /// the coldest entry there instead of being refused, and the evicted
+    /// item's slot and bytes are released.
+    ///
+    /// 2^8 buckets of 8 slots (2,048 entries) under a 64 MiB limit that
+    /// these items would never reach. Before the fix a write whose two
+    /// buckets were full returned `HashTableFull`, which happens well before
+    /// every slot of the table is used.
+    #[test]
+    fn a_full_hashtable_evicts_rather_than_refusing_writes() {
+        const SLOTS: u32 = (1 << 8) * 8;
+        for policy in [
+            EvictionPolicy::S3Fifo,
+            EvictionPolicy::Lfu,
+            EvictionPolicy::Random,
+        ] {
+            let cache = HeapCache::builder()
+                .eviction_policy(policy)
+                .hashtable_power(8)
+                .memory_limit(64 * 1024 * 1024)
+                .build()
+                .expect("cache");
+            let value = [0x5Au8; 100];
+            let writes = 10 * SLOTS;
+            for i in 0..writes {
+                let key = format!("k{i:07}");
+                Cache::set(&cache, key.as_bytes(), &value, None)
+                    .unwrap_or_else(|e| panic!("{policy:?}: set of key {i} refused: {e}"));
+            }
+
+            let readable = |range: std::ops::Range<u32>| -> Vec<u32> {
+                range
+                    .filter(|i| cache.contains_key(format!("k{i:07}").as_bytes()))
+                    .collect()
+            };
+            let recent = SLOTS / 20;
+            let found = readable(writes - recent..writes).len() as u32;
+            assert!(
+                found * 10 >= recent * 9,
+                "{policy:?}: {found} of the last {recent} keys readable"
+            );
+
+            // Every occupied slot is indexed, and deleting every indexed key
+            // leaves no slot and no byte accounted.
+            let indexed = readable(0..writes);
+            assert_eq!(cache.len(), indexed.len(), "{policy:?}");
+            for i in indexed {
+                assert!(cache.delete_item(format!("k{i:07}").as_bytes()));
+            }
+            assert_eq!(cache.len(), 0, "{policy:?}: slots leaked");
+            assert_eq!(cache.bytes_used(), 0, "{policy:?}: bytes leaked");
+        }
+    }
 }

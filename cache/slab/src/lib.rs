@@ -2456,4 +2456,58 @@ mod tests {
             );
         }
     }
+
+    /// With every slot of a key's candidate buckets taken, a write evicts
+    /// the coldest entry there instead of being refused, and the evicted
+    /// item's slab slot is freed.
+    ///
+    /// 2^8 buckets of 8 slots (2,048 entries) over a 16 MiB heap that holds
+    /// about 100,000 of these items. Before the fix every write after the
+    /// table filled a key's candidate buckets returned `HashTableFull`.
+    #[test]
+    fn a_full_hashtable_evicts_rather_than_refusing_writes() {
+        const SLOTS: u32 = (1 << 8) * 8;
+        let cache = SlabCacheBuilder::new()
+            .heap_size(16 * 1024 * 1024)
+            .slab_size(1024 * 1024)
+            .hashtable_power(8)
+            .build()
+            .expect("cache");
+        let value = [0x5Au8; 100];
+        let ttl = Duration::from_secs(3600);
+        let writes = 10 * SLOTS;
+        for i in 0..writes {
+            let key = format!("k{i:07}");
+            cache
+                .set_item(key.as_bytes(), &value, ttl)
+                .unwrap_or_else(|e| panic!("set of key {i} refused: {e}"));
+        }
+
+        let readable = |range: std::ops::Range<u32>| -> Vec<u32> {
+            range
+                .filter(|i| cache.contains_key(format!("k{i:07}").as_bytes()))
+                .collect()
+        };
+        let recent = SLOTS / 20;
+        let found = readable(writes - recent..writes).len() as u32;
+        assert!(
+            found * 10 >= recent * 9,
+            "{found} of the last {recent} keys readable"
+        );
+
+        // Every item a slab holds is indexed, and deleting every indexed key
+        // leaves none.
+        let items = || -> u64 {
+            (0..cache.allocator.num_classes())
+                .filter_map(|class| cache.class_stats(class as u8))
+                .map(|stats| stats.item_count)
+                .sum()
+        };
+        let indexed = readable(0..writes);
+        assert_eq!(items(), indexed.len() as u64);
+        for i in indexed {
+            assert!(cache.delete_item(format!("k{i:07}").as_bytes()));
+        }
+        assert_eq!(items(), 0, "slab slots leaked");
+    }
 }
