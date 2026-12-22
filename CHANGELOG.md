@@ -33,8 +33,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Server metric `cache_hashtable_full`: write attempts refused with
   `HashTableFull`, counted per attempt including retries. Before, such a
   refusal counted only in `cache_set_errors`, indistinguishable from a full
-  heap. The admin endpoint also exports `cache_hashtable_evictions`, from
-  the new `CacheInternalStats::hashtable_evictions`
+  heap. With the eviction below, no write on segcache, slab or heap returns
+  `HashTableFull`, so it reads 0 on this release
+- Admin metric `cache_hashtable_evictions` (segcache only), from the new
+  `CacheInternalStats::hashtable_evictions`: items a write evicted because
+  its key's candidate hashtable buckets held only live entries
 
 ### Changed
 - `Hashtable::insert_pinned` takes a second closure, `pin_evicted`, called
@@ -126,13 +129,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Once a key's candidate hashtable buckets held only live entries, SET and
   ADD of a new key failed with `HashTableFull` on segcache, slab and heap.
   With `hashtable_power = 16` (524,288 entries) and a 1 GiB segcache heap,
-  writes of 100-byte values were refused after the first 524,288 keys, and
-  each refused write still used segment space, so the heap filled and
-  segment eviction discarded live items. The server answered these SETs
+  524,288 of the first 6 million distinct keys with 100-byte values were
+  stored, and each refused write still used segment space, so the heap
+  filled and segment eviction discarded live items. The server answered these SETs
   with success. A write now evicts the lowest-frequency entry in the key's
   candidate buckets and frees that item's storage
 - Commands that followed a memcache-binary SET of 64 KiB or more in the same
   read were not answered until the client sent more bytes
+- A segcache compaction or merge eviction that relocated an item whose
+  entry was replaced or unlinked meanwhile marked the copy deleted without
+  uncounting it, so `resident_items` stayed one too high for each such race
+- An ADD that published its entry and found a racing write's entry for the
+  same key withdrew its own with a single compare-exchange. A reader's
+  frequency bump made that fail, leaving the entry indexed while the caller
+  freed its item
 - `IoUringDiskLayer::prepare_read` pinned a segment without checking the
   location's incarnation, so a stale location could read a later item's
   bytes. It now checks under the pin and refuses

@@ -266,9 +266,9 @@ pub trait Hashtable: Send + Sync {
     /// the displaced entries, and an entry published by another insert may be
     /// too.
     ///
-    /// # Returns
-    /// `pin_evicted` is called for an entry whose key is not `key`, so it
-    /// must not check the key. The same retry rules apply.
+    /// `pin_evicted` is called for the entry evicted to make room. Its key
+    /// is usually not `key`, so it must not check the key. The same retry
+    /// rules apply.
     ///
     /// # Returns
     /// - `Ok(displaced)`: the entries this call unlinked, each with its

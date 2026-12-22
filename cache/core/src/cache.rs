@@ -804,8 +804,9 @@ impl<H: Hashtable> TieredCache<H> {
                 }
             }
             Err(e) => {
-                // Not indexed: `MultiChoiceHashtable` evicts rather than
-                // refusing, so this is another implementation's refusal.
+                // Not indexed: `KeyUnresolved`, or another `Hashtable`
+                // implementation's `HashTableFull`. `MultiChoiceHashtable`
+                // evicts rather than refusing.
                 layer.mark_deleted(location);
                 return Err(e);
             }
@@ -934,8 +935,9 @@ impl<H: Hashtable> TieredCache<H> {
             // once the key is read, or cancels it.
             Err(e @ CacheError::KeyUnresolved(_)) => return Err(e),
             Err(e) => {
-                // Not indexed: `MultiChoiceHashtable` evicts rather than
-                // refusing, so this is another implementation's refusal.
+                // Not indexed: another `Hashtable` implementation's
+                // `HashTableFull`. `MultiChoiceHashtable` evicts rather than
+                // refusing.
                 layer.mark_deleted(location);
                 return Err(e);
             }
