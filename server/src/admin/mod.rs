@@ -408,7 +408,7 @@ fn generate_prometheus_output(cache_stats_fn: &CacheStatsFn) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use metriken::{AtomicHistogram, ShardedCounterGroup, metric};
+    use metriken::{AtomicHistogram, GaugeGroup, HistogramGroup, ShardedCounterGroup, metric};
 
     #[test]
     fn test_prometheus_name_sanitization() {
@@ -464,7 +464,7 @@ mod tests {
         assert!(out.contains("# TYPE crucibletest_hist summary\n"), "{out}");
         assert!(out.contains("crucibletest_hist{quantile=\"0.5\"}"), "{out}");
         assert!(out.contains("crucibletest_hist_count 4\n"), "{out}");
-        assert!(out.contains("crucibletest_hist_sum "), "{out}");
+        assert!(out.contains("crucibletest_hist_sum 1067\n"), "{out}");
     }
 
     struct OtherMetric;
@@ -538,5 +538,36 @@ mod tests {
         write_type(&mut out, &mut typed, "x", "counter");
         write_type(&mut out, &mut typed, "x", "counter");
         assert_eq!(out, "# TYPE x counter\n");
+    }
+
+    #[metric(name = "crucibletest/labelled")]
+    static TEST_LABELLED: ShardedCounterGroup = ShardedCounterGroup::new(2);
+
+    #[metric(name = "crucibletest/gauges")]
+    static TEST_GAUGES: GaugeGroup = GaugeGroup::new(2);
+
+    #[metric(name = "crucibletest/hists")]
+    static TEST_HISTS: HistogramGroup = HistogramGroup::new(1, 4, 16);
+
+    #[test]
+    fn group_entries_share_a_type_line_and_escape_labels() {
+        TEST_LABELLED.insert_metadata(0, "k".into(), "a\nb".into());
+        TEST_LABELLED.add(1, 3);
+        TEST_GAUGES.set(1, -4);
+        TEST_HISTS.insert_metadata(0, "op".into(), "get".into());
+        TEST_HISTS.insert_metadata(0, "k".into(), "v".into());
+        TEST_HISTS.increment(0, 10).unwrap();
+        let out = generate_prometheus_output(&None);
+        for want in [
+            "# TYPE crucibletest_labelled counter\n\
+             crucibletest_labelled{idx=\"0\",k=\"a\\nb\"} 0\n\
+             crucibletest_labelled{idx=\"1\"} 3\n",
+            "# TYPE crucibletest_gauges gauge\ncrucibletest_gauges{idx=\"1\"} -4\n",
+            "# TYPE crucibletest_hists_get summary\n\
+             crucibletest_hists_get{k=\"v\",quantile=\"0.5\"} 10\n",
+            "crucibletest_hists_get_count{k=\"v\"} 1\ncrucibletest_hists_get_sum{k=\"v\"} 10\n",
+        ] {
+            assert!(out.contains(want), "missing {want}\n{out}");
+        }
     }
 }
