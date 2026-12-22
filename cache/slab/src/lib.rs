@@ -1278,8 +1278,6 @@ mod tests {
     use super::*;
 
     fn disk_cache(path: &std::path::Path, disk: usize) -> SlabCache {
-        // Default config, so `recover_on_startup` is false as in a server
-        // started without the key.
         SlabCacheBuilder::new()
             .heap_size(512 * 1024)
             .slab_size(64 * 1024)

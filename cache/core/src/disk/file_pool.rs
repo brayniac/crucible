@@ -9,7 +9,7 @@ use crate::location_layout::LocationLayout;
 use crate::pool::RamPool;
 use crate::segment::Segment;
 use memmap2::{MmapMut, MmapOptions};
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
 use std::path::Path;
 
@@ -467,12 +467,24 @@ impl FilePoolBuilder {
             .open(&self.path)?;
 
         // Two pools on one file would overwrite each other's segments.
-        file.try_lock().map_err(|e| {
-            io::Error::other(format!(
-                "disk cache file {} is in use: {e}",
-                self.path.display()
-            ))
-        })?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::ResourceBusy,
+                    format!(
+                        "disk cache file {} is in use by another cache",
+                        self.path.display()
+                    ),
+                ));
+            }
+            // Some filesystems do not support locks.
+            Err(TryLockError::Error(e)) => tracing::warn!(
+                path = %self.path.display(),
+                error = %e,
+                "could not lock the disk cache file; make sure no other server uses it"
+            ),
+        }
 
         // Recovery is not implemented: the contents of an existing file are
         // never used. Resize to the configured geometry, start with every
@@ -680,22 +692,23 @@ mod tests {
     fn test_file_in_use_is_refused() {
         let dir = tempdir().expect("Failed to create temp dir");
         let path = dir.path().join("lock_test.dat");
-        let build = || {
+        let build = |size| {
             FilePoolBuilder::new(2)
                 .segment_size(64 * 1024)
                 .path(&path)
-                .size(128 * 1024)
+                .size(size)
                 .build()
         };
 
-        let first = build().expect("first open");
-        let err = build().err().expect("second open must be refused");
+        let first = build(128 * 1024).expect("first open");
+        let before = std::fs::read(&path).expect("read file");
+        let err = build(64 * 1024).err().expect("second open must be refused");
         assert!(err.to_string().contains("in use"), "{err}");
-        // The refused open did not touch the first pool.
-        assert_eq!(first.free_count(), 2);
+        // The refused open neither resized nor wrote the file.
+        assert!(std::fs::read(&path).expect("read file") == before);
 
         drop(first);
-        build().expect("path opens again after the first pool is dropped");
+        build(128 * 1024).expect("path opens again after the first pool is dropped");
     }
 
     #[test]
