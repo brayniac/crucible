@@ -138,7 +138,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   read were not answered until the client sent more bytes
 - A segcache compaction or merge eviction that relocated an item whose
   entry was replaced or unlinked meanwhile marked the copy deleted without
-  uncounting it, so `resident_items` stayed one too high for each such race
+  uncounting it, so `resident_items` stayed one too high for each such race.
+  A layer-0 demotion in the same race left its copy live and unindexed
 - An ADD that published its entry and found a racing write's entry for the
   same key withdrew its own with a single compare-exchange. A reader's
   frequency bump made that fail, leaving the entry indexed while the caller

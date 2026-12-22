@@ -2044,7 +2044,13 @@ impl<H: Hashtable> TieredCache<H> {
                 if let Ok(new_location) = target_layer.write_item(key, value, optional, ttl) {
                     // Atomically update hashtable to point to new location
                     // preserve_freq=true to keep the frequency counter
-                    hashtable.cas_location(key, old_location, new_location.to_location(), true);
+                    if !hashtable.cas_location(key, old_location, new_location.to_location(), true)
+                    {
+                        // The entry was replaced or unlinked since the item
+                        // was read, so the copy is not indexed. Delete and
+                        // uncount it, as the slab disk demoter does.
+                        target_layer.mark_deleted(new_location);
+                    }
                     stats.demotions.fetch_add(1, Ordering::Relaxed);
                     stats.demoted_bytes.fetch_add(
                         (key.len() + value.len() + optional.len()) as u64,

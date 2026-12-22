@@ -1457,12 +1457,17 @@ impl MultiChoiceHashtable {
     /// key, published by a racing write since the ADD found it absent.
     ///
     /// Returns `Ok(())` if there is none. If there is, withdraws the ADD's
-    /// entry and returns `KeyExists`; the caller frees its item. If another
-    /// writer replaced or removed the ADD's entry before the withdrawal,
-    /// that writer retires the item, so this returns `Ok(())` and the caller
-    /// must not free it. Withdrawing with a single exchange, as this used
-    /// to, failed on a reader's frequency bump and left the entry indexed
-    /// while the caller freed its item.
+    /// entry and returns `KeyExists`; the caller frees its item. If the
+    /// ADD's entry changed before the withdrawal, this returns `Ok(())` and
+    /// the caller must not free the item: an overwrite, delete or eviction
+    /// that replaced or removed the entry retires the item, and a
+    /// relocation (`cas_location` by compaction, merge or demotion) moved
+    /// it. In the overwrite and relocation cases the racing entry found by
+    /// the scan stays too, so the key keeps two live entries; that race
+    /// predates eviction from full buckets and is not resolved here.
+    /// Withdrawing with a single exchange, as this used to, failed on a
+    /// reader's frequency bump and left the entry indexed while the caller
+    /// freed its item.
     ///
     /// The `SeqCst` fence between the publish and the scan pairs with the
     /// one in a racing ADD, as in [`Self::resolve_duplicates`]: of two ADDs
