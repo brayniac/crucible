@@ -130,6 +130,11 @@ enum Superseded<'a> {
 /// Optionally supports a disk tier for extended capacity. When enabled,
 /// items evicted from RAM are demoted to disk storage instead of being
 /// discarded.
+///
+/// Reads are not tiered: `with_item`, `get_value_ref`, `contains_key`, `ttl`
+/// and `frequency` verify against RAM only, so an item that is only on disk
+/// reads as a miss. The crucible server refuses `backend = "slab"` with an
+/// enabled disk tier for that reason.
 pub struct SlabCache {
     /// The hashtable for key lookups.
     hashtable: Arc<MultiChoiceHashtable>,

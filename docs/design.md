@@ -226,7 +226,7 @@ Choose heap when item sizes vary dramatically or you need data structure flexibi
 
 ### RAM → Disk Tiering
 
-Both segment and slab backends support optional disk tiering for extended capacity beyond RAM:
+The segment backend supports optional disk tiering for extended capacity beyond RAM:
 
 ```
 ┌─────────────────┐
@@ -248,7 +248,7 @@ When enabled:
 - On disk hit, items with frequency above threshold are **promoted** back to RAM
 - Effectively gives you a much larger cache with RAM-speed access for hot data
 
-The heap backend does not currently support disk tiering.
+The slab and heap backends do not support disk tiering; a configuration that enables it is refused at startup.
 
 ## Eviction Policies
 

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrading
+
+- **`backend = "slab"` with `[cache.disk] enabled = true` no longer starts.** In v0.5.0 the slab
+  backend wrote items to disk but GET, MGET, memcache gets, TTL and `contains` did not look there,
+  so those items read as misses, and RESP APPEND replaced such a value with the appended bytes.
+  Remove the `[cache.disk]` section, or use `backend = "segment"` to keep the disk tier. The check
+  is in `Config::validate`, which also refuses the heap backend with a disk tier as before.
+
 ## [0.5.0] - 2026-12-22
 
 ### Upgrading

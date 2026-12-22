@@ -1027,6 +1027,31 @@ impl Config {
             }
         }
 
+        // Only the segment backend reads through its disk tier. The slab
+        // backend's lookups (GET, MGET, APPEND, TTL) check RAM only, so an item
+        // that lives only on disk reads as a miss; the heap backend has no
+        // disk layer at all.
+        if let Some(ref disk) = self.cache.disk
+            && disk.enabled
+        {
+            match self.cache.backend {
+                CacheBackend::Slab => {
+                    return Err("backend = \"slab\" does not support [cache.disk] \
+                                enabled = true: reads do not look on disk, so items \
+                                demoted there read as misses; remove the [cache.disk] \
+                                section or use backend = \"segment\""
+                        .into());
+                }
+                CacheBackend::Heap => {
+                    return Err("backend = \"heap\" does not support [cache.disk] \
+                                enabled = true; remove the [cache.disk] section or \
+                                use backend = \"segment\" for disk tiering"
+                        .into());
+                }
+                CacheBackend::Segment => {}
+            }
+        }
+
         Ok(())
     }
 
@@ -1392,6 +1417,55 @@ mod tests {
         });
         let err = config.validate().unwrap_err();
         assert!(err.to_string().contains("TLS"));
+    }
+
+    fn disk_config(enabled: bool) -> DiskConfig {
+        DiskConfig {
+            enabled,
+            io_backend: DiskIoBackendConfig::default(),
+            nvme_device: None,
+            nvme_nsid: None,
+            path: default_disk_path(),
+            size: default_disk_size(),
+            promotion_threshold: default_promotion_threshold(),
+            demotion_threshold: 0,
+            sync_mode: DiskSyncMode::default(),
+            recover_on_startup: true,
+        }
+    }
+
+    #[test]
+    fn test_validate_disk_tier_with_slab_rejected() {
+        let mut config = minimal_config();
+        config.cache.backend = CacheBackend::Slab;
+        config.cache.policy = None;
+        config.cache.disk = Some(disk_config(true));
+        let msg = config.validate().unwrap_err().to_string();
+        assert!(msg.contains("backend = \"slab\""), "{msg}");
+        assert!(msg.contains("[cache.disk]"), "{msg}");
+        assert!(msg.contains("segment"), "{msg}");
+    }
+
+    #[test]
+    fn test_validate_disk_tier_with_heap_rejected() {
+        let mut config = minimal_config();
+        config.cache.backend = CacheBackend::Heap;
+        config.cache.policy = None;
+        config.cache.disk = Some(disk_config(true));
+        let msg = config.validate().unwrap_err().to_string();
+        assert!(msg.contains("backend = \"heap\""), "{msg}");
+        assert!(msg.contains("[cache.disk]"), "{msg}");
+    }
+
+    #[test]
+    fn test_validate_disabled_disk_tier_accepted() {
+        for backend in [CacheBackend::Slab, CacheBackend::Heap] {
+            let mut config = minimal_config();
+            config.cache.backend = backend;
+            config.cache.policy = None;
+            config.cache.disk = Some(disk_config(false));
+            assert!(config.validate().is_ok(), "{backend:?}");
+        }
     }
 
     #[test]
