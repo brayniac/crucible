@@ -1030,6 +1030,22 @@ impl Config {
         Ok(())
     }
 
+    /// The segment backend's disk `io_backend`, or `None` for any other
+    /// backend or without an enabled disk tier.
+    ///
+    /// The slab backend maps its disk file and sizes it when the cache is
+    /// built, whatever `io_backend` says, so the server must not resize it.
+    pub fn worker_disk_io_backend(&self) -> Option<DiskIoBackendConfig> {
+        if self.cache.backend != CacheBackend::Segment {
+            return None;
+        }
+        self.cache
+            .disk
+            .as_ref()
+            .filter(|disk| disk.enabled)
+            .map(|disk| disk.io_backend)
+    }
+
     /// Get the number of worker threads.
     pub fn threads(&self) -> usize {
         if let Some(threads) = self.workers.threads {
@@ -1526,5 +1542,37 @@ mod tests {
                 "{cache_toml:?}: error {err:?} must name {expected}"
             );
         }
+    }
+
+    #[test]
+    fn only_the_segment_backend_uses_worker_disk_io() {
+        for (backend, disk, expected) in [
+            ("segment", "", Some(DiskIoBackendConfig::DirectIo)),
+            (
+                "segment",
+                "io_backend = \"mmap\"",
+                Some(DiskIoBackendConfig::Mmap),
+            ),
+            ("segment", "enabled = false", None),
+            ("slab", "", None),
+            ("slab", "io_backend = \"directio\"", None),
+        ] {
+            let enabled = if disk.contains("enabled") {
+                ""
+            } else {
+                "enabled = true"
+            };
+            let mut config = minimal_config();
+            config.cache = toml::from_str(&format!(
+                "backend = \"{backend}\"\n[disk]\n{enabled}\n{disk}\n"
+            ))
+            .unwrap();
+            assert_eq!(
+                config.worker_disk_io_backend(),
+                expected,
+                "backend {backend}, disk {disk:?}"
+            );
+        }
+        assert_eq!(minimal_config().worker_disk_io_backend(), None);
     }
 }
