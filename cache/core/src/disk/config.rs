@@ -22,8 +22,9 @@ pub struct DiskConfig {
     /// Synchronization mode for disk writes.
     pub sync_mode: SyncMode,
 
-    /// Whether to attempt recovery from existing disk cache on startup.
-    /// Default: true
+    /// Recovery is not implemented: the disk tier always starts empty and the
+    /// contents of an existing file are discarded. `true` logs a warning.
+    /// Default: false
     pub recover_on_startup: bool,
 
     /// Segment size in bytes (inherited from RAM tier if not specified).
@@ -39,7 +40,7 @@ impl Default for DiskConfig {
             size: 10 * 1024 * 1024 * 1024, // 10GB
             promotion_threshold: 2,
             sync_mode: SyncMode::default(),
-            recover_on_startup: true,
+            recover_on_startup: false,
             segment_size: None,
         }
     }
@@ -83,7 +84,7 @@ impl DiskConfig {
         self
     }
 
-    /// Set whether to recover from existing disk cache on startup.
+    /// No effect except that `true` logs a warning: recovery is not implemented.
     pub fn recover_on_startup(mut self, recover: bool) -> Self {
         self.recover_on_startup = recover;
         self
@@ -171,7 +172,7 @@ mod tests {
         assert!(!config.enabled);
         assert_eq!(config.promotion_threshold, 2);
         assert_eq!(config.sync_mode, SyncMode::Async);
-        assert!(config.recover_on_startup);
+        assert!(!config.recover_on_startup);
     }
 
     #[test]

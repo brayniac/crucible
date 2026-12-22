@@ -2,6 +2,8 @@
 //!
 //! Provides functionality to recover items from a disk cache file
 //! after a restart and rebuild the hashtable index.
+//!
+//! Not called by the cache: recovery is not implemented.
 
 use crate::disk::file_pool::FilePool;
 use crate::disk::file_segment::FileSegment;
