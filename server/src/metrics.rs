@@ -41,6 +41,7 @@ pub mod error {
     pub const SET_ERRORS: usize = 0;
     pub const PROTOCOL_ERRORS: usize = 1;
     pub const SET_RETRIES: usize = 2;
+    pub const HASHTABLE_FULL: usize = 3;
 }
 
 // Connection metrics
@@ -122,7 +123,7 @@ pub static DISK_KEY_READS: Counter = Counter::new(&CACHE, cache::DISK_KEY_READS)
 // Errors
 #[metric(
     name = "cache_set_errors",
-    description = "Total SET errors (cache full)"
+    description = "Total SET requests the cache refused, whatever the cause; see cache_hashtable_full for one cause"
 )]
 pub static SET_ERRORS: Counter = Counter::new(&ERROR, error::SET_ERRORS);
 
@@ -134,6 +135,23 @@ pub static PROTOCOL_ERRORS: Counter = Counter::new(&ERROR, error::PROTOCOL_ERROR
     description = "Total SET retry attempts (async handler eviction retry)"
 )]
 pub static SET_RETRIES: Counter = Counter::new(&ERROR, error::SET_RETRIES);
+
+#[metric(
+    name = "cache_hashtable_full",
+    description = "Write attempts refused because every slot in the key's candidate hashtable buckets held a live entry (HashTableFull); each retry counts again"
+)]
+pub static HASHTABLE_FULL: Counter = Counter::new(&ERROR, error::HASHTABLE_FULL);
+
+/// Count a refused write attempt under its cause, beside `SET_ERRORS`,
+/// which counts refused requests whatever the cause.
+///
+/// Only `HashTableFull` has its own counter: it means the hashtable, not
+/// the heap, is too small for the item count.
+pub fn count_write_error_cause(error: &cache_core::CacheError) {
+    if matches!(error, cache_core::CacheError::HashTableFull) {
+        HASHTABLE_FULL.increment();
+    }
+}
 
 /// Reason for closing a connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -365,5 +383,21 @@ impl WorkerStatsSnapshot {
                 .closes_error_event
                 .saturating_sub(prev.closes_error_event),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The counter is registered under the name the admin endpoint exports.
+    #[test]
+    fn the_hashtable_full_counter_is_registered() {
+        let names: Vec<String> = metriken::metrics()
+            .iter()
+            .map(|metric| metric.name().to_string())
+            .collect();
+        assert!(
+            names.iter().any(|name| name == "cache_hashtable_full"),
+            "registered: {names:?}"
+        );
     }
 }

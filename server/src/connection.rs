@@ -391,10 +391,13 @@ impl Connection {
             }
             // The handler reads the key the memo names before retrying.
             Err(
-                cache_core::CacheError::OutOfMemory
+                e @ (cache_core::CacheError::OutOfMemory
                 | cache_core::CacheError::HashTableFull
-                | cache_core::CacheError::KeyUnresolved(_),
-            ) => false,
+                | cache_core::CacheError::KeyUnresolved(_)),
+            ) => {
+                crate::metrics::count_write_error_cause(&e);
+                false
+            }
             Err(e) => {
                 // Non-retryable error, give up
                 self.abandon_retry_with_error(e);
@@ -421,6 +424,7 @@ impl Connection {
         use crate::metrics::SET_ERRORS;
         self.key_memo.clear();
         SET_ERRORS.increment();
+        crate::metrics::count_write_error_cause(&error);
         if error.is_client_error() {
             self.write_set_error_response(&error);
         } else {
@@ -661,6 +665,7 @@ impl Connection {
         use crate::metrics::{SET_ERRORS, SETS};
         if let Err(e) = &result {
             SET_ERRORS.increment();
+            crate::metrics::count_write_error_cause(e);
             tracing::warn!(error = %e, "commit_segment_set failed");
         } else {
             SETS.increment();
@@ -882,6 +887,7 @@ impl Connection {
                         Err(e) => {
                             use crate::metrics::SET_ERRORS;
                             SET_ERRORS.increment();
+                            crate::metrics::count_write_error_cause(&e);
                             if e.is_client_error() {
                                 self.write_buf.extend_from_slice(b"-ERR ");
                                 self.write_buf.extend_from_slice(e.to_string().as_bytes());
@@ -1090,6 +1096,7 @@ impl Connection {
                     use crate::metrics::{SET_ERRORS, SETS};
                     if let Err(e) = cache.commit_set(reservation) {
                         SET_ERRORS.increment();
+                        crate::metrics::count_write_error_cause(&e);
                         tracing::warn!(error = %e, "commit_set failed");
                         self.write_buf
                             .extend_from_slice(b"-ERR Failed to store value\r\n");
@@ -1278,6 +1285,7 @@ impl Connection {
                         Err(e) => {
                             use crate::metrics::SET_ERRORS;
                             SET_ERRORS.increment();
+                            crate::metrics::count_write_error_cause(&e);
                             if e.is_client_error() {
                                 self.write_buf.extend_from_slice(b"CLIENT_ERROR ");
                                 self.write_buf.extend_from_slice(e.to_string().as_bytes());
@@ -1449,6 +1457,7 @@ impl Connection {
                         }
                         Err(e) => {
                             SET_ERRORS.increment();
+                            crate::metrics::count_write_error_cause(&e);
                             tracing::warn!(error = %e, "commit_set failed");
                             if !noreply_val {
                                 self.write_buf.extend_from_slice(b"NOT_STORED\r\n");
@@ -1715,6 +1724,7 @@ impl Connection {
                             use crate::metrics::SET_ERRORS;
                             use memcache_proto::binary::BinaryResponse;
                             SET_ERRORS.increment();
+                            crate::metrics::count_write_error_cause(&e);
                             push_binary_reply(&mut self.write_buf, |out| {
                                 if e.is_client_error() {
                                     BinaryResponse::encode_invalid_arguments(out, opcode, opaque)
@@ -1844,6 +1854,7 @@ impl Connection {
                         }
                         Err(e) => {
                             SET_ERRORS.increment();
+                            crate::metrics::count_write_error_cause(&e);
                             tracing::warn!(error = %e, "commit_set failed");
                             if !opcode_val.is_quiet() {
                                 use memcache_proto::binary::Status;
@@ -3234,6 +3245,37 @@ mod tests {
             "Expected silent STORED for OutOfMemory, got: {:?}",
             String::from_utf8_lossy(response)
         );
+    }
+
+    /// A SET refused with `HashTableFull` counts in `cache_hashtable_full`
+    /// as well as `cache_set_errors`, and one refused with `OutOfMemory`
+    /// counts only in the latter. The only test that produces
+    /// `HashTableFull`, so the counter's global value moves only here.
+    #[test]
+    fn a_set_refused_by_a_full_hashtable_has_its_own_counter() {
+        use crate::metrics::{HASHTABLE_FULL, SET_ERRORS};
+
+        let full = FailingSetCache {
+            error: cache_core::CacheError::HashTableFull,
+        };
+        let oom = FailingSetCache {
+            error: cache_core::CacheError::OutOfMemory,
+        };
+        let before = HASHTABLE_FULL.value();
+        let errors_before = SET_ERRORS.value();
+
+        for cache in [&full, &oom] {
+            let mut conn = Connection::default();
+            let mut buf = TestRecvBuf::new(&build_resp_set(b"foo", b"bar"));
+            conn.process_from(&mut buf, cache);
+            let mut conn = Connection::default();
+            let mut buf = TestRecvBuf::new(b"set foo 0 0 3\r\nbar\r\n");
+            conn.process_from(&mut buf, cache);
+        }
+
+        assert_eq!(HASHTABLE_FULL.value() - before, 2);
+        // Other tests count set errors concurrently, so only a lower bound.
+        assert!(SET_ERRORS.value() - errors_before >= 4);
     }
 
     // --- Memcache ASCII zero-copy tests ---
