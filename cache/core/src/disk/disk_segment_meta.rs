@@ -1281,12 +1281,7 @@ mod tests {
         (seg, pool, injector)
     }
 
-    /// Appends must stride by the pool's alignment, and a scan must agree.
-    ///
-    /// If appends pad to 512 and scans still advance by `header.padded_size()`
-    /// (which rounds to 8), the walk desyncs after the first item and silently
-    /// reads garbage. Offsets must also be representable: an unaligned offset
-    /// is truncated by `LocationLayout::pack` in release.
+    /// Item sizes that wrap when rounded in 32 bits.
     #[test]
     fn begin_append_refuses_an_item_larger_than_32_bits() {
         let (meta, _pool, _injector) = segment_with_alignment(4096, 512);
@@ -1301,6 +1296,12 @@ mod tests {
         }
     }
 
+    /// Appends must stride by the pool's alignment, and a scan must agree.
+    ///
+    /// If appends pad to 512 and scans still advance by `header.padded_size()`
+    /// (which rounds to 8), the walk desyncs after the first item and silently
+    /// reads garbage. Offsets must also be representable: an unaligned offset
+    /// is truncated by `LocationLayout::pack` in release.
     #[test]
     fn test_disk_appends_stride_by_the_pools_alignment() {
         let (meta, _pool, _injector) = segment_with_alignment(64 * 1024, 512);

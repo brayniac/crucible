@@ -108,7 +108,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   v0.4.1
 - `max_value_size` was not applied to a memcache-binary SET of 64 KiB or more,
   and the slab and heap backends allocated the stated length, up to 4 GiB. A
-  larger value is now refused with the status "Value too large"
+  larger value is now refused with the status "Value too large". Affects
+  v0.4.1
 
 ### Fixed
 - Commands that followed a memcache-binary SET of 64 KiB or more in the same

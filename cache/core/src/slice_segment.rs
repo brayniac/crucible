@@ -2415,17 +2415,7 @@ mod tests {
         }
     }
 
-    /// The production header-decode path, end to end, over an allocation Miri
-    /// can reason about.
-    ///
-    /// This is the sequence #88 was about: publish an item, decode its header
-    /// (which reads the flags byte through an `AtomicU8`), delete-mark it —
-    /// the one header write that happens after publication — and decode again.
-    /// While the decoders took `&[u8]`, running this under Miri reported a
-    /// `SharedReadWrite` retag of `&AtomicU8` from a `SharedReadOnly` parent.
-    ///
-    /// Deliberately clock-free: `clocksource` issues a syscall Miri does not
-    /// support, so anything touching expiry cannot be checked this way.
+    /// Item sizes that wrap when rounded in 32 bits.
     #[test]
     fn begin_append_refuses_an_item_larger_than_32_bits() {
         for per_item_ttl in [false, true] {
@@ -2448,6 +2438,17 @@ mod tests {
         }
     }
 
+    /// The production header-decode path, end to end, over an allocation Miri
+    /// can reason about.
+    ///
+    /// This is the sequence #88 was about: publish an item, decode its header
+    /// (which reads the flags byte through an `AtomicU8`), delete-mark it —
+    /// the one header write that happens after publication — and decode again.
+    /// While the decoders took `&[u8]`, running this under Miri reported a
+    /// `SharedReadWrite` retag of `&AtomicU8` from a `SharedReadOnly` parent.
+    ///
+    /// Deliberately clock-free: `clocksource` issues a syscall Miri does not
+    /// support, so anything touching expiry cannot be checked this way.
     #[test]
     fn decoding_a_published_header_does_not_alias_segment_memory() {
         let (segment, ptr, layout) = create_test_segment(0, false, 0, 4096);
