@@ -281,6 +281,9 @@ pub(crate) mod interpose {
     /// `TieredCache::set`: after the item is written to its segment, before
     /// its hashtable entry is published.
     pub(crate) const SET_BEFORE_PUBLISH: u8 = 9;
+    /// `TtlLayer::try_free_empty_segment`: after the segment passed its
+    /// checks and was seen as its bucket's head, before it is detached.
+    pub(crate) const FREE_EMPTY_BEFORE_DETACH: u8 = 10;
 
     /// What a test installs: called with the phase.
     pub(crate) type Hook = Box<dyn FnMut(u8)>;

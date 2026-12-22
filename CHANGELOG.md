@@ -18,6 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that compacted the segment, or a `merge` eviction pass, ran between the SET writing its item and
   indexing it, and freed the item. The SET now holds its segment until the item is indexed, and
   neither pass moves a segment that is held. Affects v0.4.1 and v0.5.0
+- With the segment backend, a DELETE could free a segment of live items, which no read then found.
+  The DELETE emptied the oldest segment in a TTL bucket while another DELETE compacted that
+  segment into a new one, and the first DELETE then freed the new segment. Affects v0.4.1 and v0.5.0
 
 ## [0.5.0] - 2026-12-22
 

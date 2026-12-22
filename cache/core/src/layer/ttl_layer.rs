@@ -835,9 +835,14 @@ impl TtlLayer {
             return false;
         }
 
-        // Try to remove from chain (handles head vs non-head)
+        // Try to remove from chain (handles head vs non-head). The head is
+        // checked again under the chain mutex: after the check here, a
+        // compaction can replace this segment with its spare, and the spare
+        // holds live items that nothing below would sweep.
         let removed_id = if bucket.head() == Some(segment_id) {
-            bucket.evict_head_segment(&self.pool).ok()
+            #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+            crate::segment::interpose::fire(crate::segment::interpose::FREE_EMPTY_BEFORE_DETACH);
+            bucket.evict_head_segment_if(&self.pool, segment_id).ok()
         } else {
             bucket.remove_segment(segment_id, &self.pool).ok()
         };

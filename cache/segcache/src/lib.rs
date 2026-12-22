@@ -2250,8 +2250,10 @@ mod tests {
             .expect("cache");
         const WRITERS: u32 = 4;
         const PER_WRITER: u32 = 2560;
-        // Key `i` of a writer is deleted when the writer reaches `i + 8`.
-        let deleted = |i: u32| i + 8 < PER_WRITER && (i + 8) % 5 == 0;
+        // Key `i` of a writer is deleted when the writer reaches `i + 8`,
+        // unless `i + 8` is a multiple of 5. Four keys in five are deleted,
+        // so sealed segments are sparse enough to compact.
+        let deleted = |i: u32| i + 8 < PER_WRITER && (i + 8) % 5 != 0;
         let stored: Vec<Vec<bool>> = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..WRITERS)
                 .map(|w| {
@@ -2267,7 +2269,7 @@ mod tests {
                             if i >= 8 {
                                 let old = format!("k{:07}", w * PER_WRITER + i - 8);
                                 let _ = cache.get(old.as_bytes());
-                                if i % 5 == 0 {
+                                if i % 5 != 0 {
                                     cache.delete(old.as_bytes());
                                 }
                             }

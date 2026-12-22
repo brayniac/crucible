@@ -5796,5 +5796,69 @@ mod tests {
             assert_eq!(cache.get(b"parked").as_deref(), Some(&[b'p'; 512][..]));
             assert!(cache.contains(b"fill34"), "the held segment is not merged");
         }
+
+        /// A DELETE that empties the head segment must not free the spare a
+        /// compaction put in its place.
+        ///
+        /// The DELETE of `s1`'s last item passes `try_free_empty_segment`'s
+        /// checks. Before it detaches `s1`, a DELETE in `s2` compacts the
+        /// pair, and the spare holding `s2`'s survivor becomes the head.
+        /// Before the fix the first DELETE then evicted whatever was the
+        /// head, and freed the spare without removing its items' entries.
+        #[test]
+        fn freeing_an_empty_head_does_not_free_the_spare_that_replaced_it() {
+            let cache = single_ttl_layer_cache();
+            let value = vec![b'v'; 4096];
+            let keys: Vec<String> = (0..20).map(|i| format!("fill{i:02}")).collect();
+            for key in &keys {
+                cache.set(key.as_bytes(), &value, b"", TTL).expect("set");
+            }
+            let s1 = segment_of(&cache, keys[0].as_bytes()).expect("first key");
+            let s2 = segment_of(&cache, keys[19].as_bytes()).expect("last key");
+            assert_ne!(s1, s2, "the fill must span two segments");
+            let (in_s1, in_s2): (Vec<_>, Vec<_>) = keys
+                .iter()
+                .partition(|k| segment_of(&cache, k.as_bytes()) == Some(s1));
+            // `s2` is live and the bucket holds two segments, so none of
+            // these deletes compacts.
+            for key in in_s1[1..].iter().chain(&in_s2[2..]) {
+                assert!(cache.delete(key.as_bytes()));
+            }
+            cache
+                .set(b"big", &vec![b'b'; SEGMENT - 1024], b"", TTL)
+                .expect("big set");
+            assert_ne!(segment_of(&cache, b"big"), Some(s2));
+
+            let ran = Rc::new(Cell::new(false));
+            let flag = Rc::clone(&ran);
+            let cache_ptr: *const TieredCache<MultiChoiceHashtable> = &cache;
+            let compacting = in_s2[0].clone();
+            let hook = interpose::install(Box::new(move |phase| {
+                if phase != interpose::FREE_EMPTY_BEFORE_DETACH || flag.get() {
+                    return;
+                }
+                flag.set(true);
+                // SAFETY: `cache` outlives `hook`, which uninstalls this.
+                let cache = unsafe { &*cache_ptr };
+                let before = cache.stats().compactions.load(Ordering::Relaxed);
+                assert!(cache.delete(compacting.as_bytes()));
+                assert_eq!(
+                    cache.stats().compactions.load(Ordering::Relaxed),
+                    before + 1,
+                    "the DELETE in s2 must compact it with s1"
+                );
+            }));
+            assert!(cache.delete(in_s1[0].as_bytes()));
+            drop(hook);
+            assert!(ran.get(), "the hook must have run");
+
+            let survivor = in_s2[1].as_bytes();
+            assert_eq!(
+                cache.get(survivor).map(|v| v.len()),
+                Some(value.len()),
+                "the survivor relocated to the spare must stay readable"
+            );
+            assert_eq!(cache.get(b"big").map(|v| v.len()), Some(SEGMENT - 1024));
+        }
     }
 }

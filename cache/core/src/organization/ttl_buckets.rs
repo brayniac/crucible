@@ -617,6 +617,27 @@ impl TtlBucket {
         self.evict_head_locked(pool, false)
     }
 
+    /// Evict the head segment if it is still `expected`.
+    ///
+    /// For a caller that chose the segment by id and frees it without
+    /// sweeping it. The head is read under the chain mutex: a compaction or
+    /// merge can replace the head with its spare after the caller looked,
+    /// and `evict_head_segment` would detach the spare instead.
+    pub fn evict_head_segment_if<P: RamPool>(
+        &self,
+        pool: &P,
+        expected: u32,
+    ) -> Result<u32, TtlBucketError>
+    where
+        P::Segment: Segment,
+    {
+        let _guard = self.chain_mutex.lock();
+        if self.head.load(Ordering::Acquire) != expected {
+            return Err(TtlBucketError::InvalidState);
+        }
+        self.evict_head_locked(pool, false)
+    }
+
     /// Evict the head segment if its segment-level expiry has passed at
     /// `now`, sealing it first if it is the bucket's only segment.
     ///
