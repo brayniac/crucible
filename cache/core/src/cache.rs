@@ -459,6 +459,8 @@ pub struct CacheStats {
     pub demoted_bytes: AtomicU64,
     /// See [`CacheInternalStats::background_eviction_passes`].
     pub background_eviction_passes: AtomicU64,
+    /// See [`CacheInternalStats::hashtable_evictions`].
+    pub hashtable_evictions: AtomicU64,
 }
 
 impl CacheStats {
@@ -474,6 +476,7 @@ impl CacheStats {
             disk_hits: AtomicU64::new(0),
             demoted_bytes: AtomicU64::new(0),
             background_eviction_passes: AtomicU64::new(0),
+            hashtable_evictions: AtomicU64::new(0),
         }
     }
 
@@ -495,6 +498,7 @@ impl CacheStats {
             disk_hits: self.disk_hits.load(Ordering::Relaxed),
             demoted_bytes: self.demoted_bytes.load(Ordering::Relaxed),
             background_eviction_passes: self.background_eviction_passes.load(Ordering::Relaxed),
+            hashtable_evictions: self.hashtable_evictions.load(Ordering::Relaxed),
             ..Default::default()
         }
     }
@@ -784,9 +788,15 @@ impl<H: Hashtable> TieredCache<H> {
         {
             Ok(displaced) => {
                 // Mark each unlinked entry's item deleted: the entry this
-                // replaced, or a duplicate from a concurrent insert.
+                // replaced, a duplicate from a concurrent insert, or another
+                // key's entry evicted because the key's buckets were full.
                 for old_location in displaced.locations() {
                     self.supersede_at(old_location);
+                }
+                if displaced.evicted().is_some() {
+                    self.stats
+                        .hashtable_evictions
+                        .fetch_add(1, Ordering::Relaxed);
                 }
                 crate::key_memo::clear_unresolved_after_publish();
                 if let Some(unresolved) = displaced.unresolved() {
@@ -794,7 +804,8 @@ impl<H: Hashtable> TieredCache<H> {
                 }
             }
             Err(e) => {
-                // Hashtable full - mark item as deleted
+                // Not indexed: `MultiChoiceHashtable` evicts rather than
+                // refusing, so this is another implementation's refusal.
                 layer.mark_deleted(location);
                 return Err(e);
             }
@@ -904,9 +915,15 @@ impl<H: Hashtable> TieredCache<H> {
         {
             Ok(displaced) => {
                 // Mark each unlinked entry's item deleted: the entry this
-                // replaced, or a duplicate from a concurrent insert.
+                // replaced, a duplicate from a concurrent insert, or another
+                // key's entry evicted because the key's buckets were full.
                 for old_location in displaced.locations() {
                     self.supersede_at(old_location);
+                }
+                if displaced.evicted().is_some() {
+                    self.stats
+                        .hashtable_evictions
+                        .fetch_add(1, Ordering::Relaxed);
                 }
                 crate::key_memo::clear_unresolved_after_publish();
                 if let Some(unresolved) = displaced.unresolved() {
@@ -917,7 +934,8 @@ impl<H: Hashtable> TieredCache<H> {
             // once the key is read, or cancels it.
             Err(e @ CacheError::KeyUnresolved(_)) => return Err(e),
             Err(e) => {
-                // Hashtable full - mark item as deleted
+                // Not indexed: `MultiChoiceHashtable` evicts rather than
+                // refusing, so this is another implementation's refusal.
                 layer.mark_deleted(location);
                 return Err(e);
             }
@@ -1004,11 +1022,19 @@ impl<H: Hashtable> TieredCache<H> {
         let layer = self.layers.first().ok_or(CacheError::OutOfMemory)?;
         let location = layer.write_item(key, value, optional, ttl)?;
 
-        // Insert into hashtable (ADD semantics)
-        match self
-            .hashtable
-            .insert_if_absent(key, location.to_location(), &verifier)
-        {
+        // Insert into hashtable (ADD semantics). A full set of candidate
+        // buckets evicts another key's entry, released here whatever the
+        // ADD's result.
+        let (result, evicted) =
+            self.hashtable
+                .insert_if_absent_pinned(key, location.to_location(), &verifier, |_| ());
+        if let Some((evicted, ())) = evicted {
+            self.supersede_at(evicted);
+            self.stats
+                .hashtable_evictions
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        match result {
             Ok(()) => {
                 // A check after the publish can have met an unknown entry;
                 // it is left in place, as the hashtable documents.

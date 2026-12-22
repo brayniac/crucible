@@ -350,10 +350,14 @@ impl HeapCache {
         // Counted before the entry is published: once it is, a DELETE or a
         // flush can unlink and free it and subtract its size at once.
         self.bytes_used.fetch_add(item_size, Ordering::Relaxed);
-        match self
-            .hashtable
-            .insert_if_absent(key, slot_loc.to_location(), &verifier)
-        {
+        let (result, evicted) =
+            self.hashtable
+                .insert_if_absent_pinned(key, slot_loc.to_location(), &verifier, |_| ());
+        // Another key's entry, evicted to make room in a full hashtable.
+        if let Some((evicted, ())) = evicted {
+            self.deallocate_typed_slot(TypedLocation::from_location(evicted));
+        }
+        match result {
             Ok(()) => {
                 // Record for S3-FIFO tracking
                 self.maybe_record_insert(key);
@@ -509,9 +513,11 @@ impl HeapCache {
         {
             Ok(displaced) => {
                 // Free each unlinked entry's slot: the entry this replaced,
-                // or a duplicate from a concurrent insert, possibly this one.
+                // a duplicate from a concurrent insert, possibly this one, or
+                // another key's entry evicted to make room. Any of them can
+                // be a hash, list or set.
                 for old_loc in displaced.locations() {
-                    self.deallocate_and_track(SlotLocation::from_location(old_loc));
+                    self.deallocate_typed_slot(TypedLocation::from_location(old_loc));
                 }
                 // Record for S3-FIFO tracking
                 self.maybe_record_insert(key);
@@ -1096,7 +1102,8 @@ impl HeapCache {
         {
             Ok(displaced) => {
                 // Free each unlinked entry's slot: the entry this replaced,
-                // or a duplicate from a concurrent create of the same key.
+                // a duplicate from a concurrent create of the same key, or
+                // another key's entry evicted to make room.
                 let mut lost = false;
                 for old_loc in displaced.locations() {
                     lost |= old_loc == typed_loc.to_location();

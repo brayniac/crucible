@@ -825,6 +825,13 @@ pub struct CacheInternalStats {
     /// Read beside `eviction_latency`, which samples only the inline passes:
     /// maintenance is keeping ahead when this grows and that count does not.
     pub background_eviction_passes: u64,
+    /// Items unlinked because a write found every slot in its key's
+    /// candidate hashtable buckets taken by a live entry.
+    ///
+    /// Read beside `evictions`: these are single items chosen by frequency
+    /// within two buckets, and a high count means the hashtable, not the
+    /// heap, limits how many items the cache holds.
+    pub hashtable_evictions: u64,
     /// Segments reclaimed by expiry rather than eviction.
     ///
     /// Read beside [`evictions`](Self::evictions): reclaiming space by

@@ -428,7 +428,16 @@ impl SlabCache {
         let location = SlabLocation::new(class_id, slab_id, slot_index).to_location();
         let verifier = self.tiered_verifier();
 
-        match self.hashtable.insert_if_absent(key, location, &verifier) {
+        let (result, evicted) =
+            self.hashtable
+                .insert_if_absent_pinned(key, location, &verifier, |evicted| {
+                    self.pin_superseded_slot(evicted)
+                });
+        // Another key's entry, evicted to make room in a full hashtable.
+        if let Some((_, superseded)) = evicted {
+            self.retire_superseded(superseded);
+        }
+        match result {
             Ok(()) => {
                 // Release write ref - write is complete and item is visible in hashtable
                 self.allocator.release_write_ref(class_id, slab_id);
@@ -536,11 +545,13 @@ impl SlabCache {
         let location = SlabLocation::new(class_id, slab_id, slot_index).to_location();
         let verifier = self.tiered_verifier();
 
-        match self
-            .hashtable
-            .insert_pinned(key, location, &verifier, |old| {
-                self.pin_superseded(key, old)
-            }) {
+        match self.hashtable.insert_pinned(
+            key,
+            location,
+            &verifier,
+            |old| self.pin_superseded(key, old),
+            |evicted| self.pin_superseded_slot(evicted),
+        ) {
             Ok(displaced) => {
                 // Release write ref - write is complete and item is visible in hashtable
                 self.allocator.release_write_ref(class_id, slab_id);
@@ -794,10 +805,13 @@ impl SlabCache {
         let verifier = self.tiered_verifier();
 
         let key = reservation.key();
-        match self
-            .hashtable
-            .insert_pinned(key, loc, &verifier, |old| self.pin_superseded(key, old))
-        {
+        match self.hashtable.insert_pinned(
+            key,
+            loc,
+            &verifier,
+            |old| self.pin_superseded(key, old),
+            |evicted| self.pin_superseded_slot(evicted),
+        ) {
             Ok(displaced) => {
                 self.allocator.release_write_ref(class_id, slab_id);
                 for (_, superseded) in displaced {

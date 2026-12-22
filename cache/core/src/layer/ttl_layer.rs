@@ -4696,8 +4696,21 @@ mod merge_retention_budget {
             location: Location,
             verifier: &impl KeyVerifier,
             pin: impl FnMut(Location) -> G,
+            pin_evicted: impl FnMut(Location) -> G,
         ) -> CacheResult<crate::Displaced<G>> {
-            self.inner.insert_pinned(key, location, verifier, pin)
+            self.inner
+                .insert_pinned(key, location, verifier, pin, pin_evicted)
+        }
+
+        fn insert_if_absent_pinned<G>(
+            &self,
+            key: &[u8],
+            location: Location,
+            verifier: &impl KeyVerifier,
+            pin_evicted: impl FnMut(Location) -> G,
+        ) -> (CacheResult<()>, Option<(Location, G)>) {
+            self.inner
+                .insert_if_absent_pinned(key, location, verifier, pin_evicted)
         }
 
         fn resolve<G>(
