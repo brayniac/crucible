@@ -54,6 +54,20 @@ pub trait Layer: Send + Sync {
         ttl: Duration,
     ) -> CacheResult<ItemLocation>;
 
+    /// Refuse an item that an empty segment of this layer cannot hold.
+    ///
+    /// Returns `CacheError::ItemTooLarge` when the item's size (header,
+    /// optional data, key and value) exceeds what one empty segment holds.
+    /// `write_item` and `begin_write_item` call this before allocating; a
+    /// caller that evicts to make room calls it before evicting, since no
+    /// eviction can make room for such an item.
+    fn check_item_fits(
+        &self,
+        key_len: usize,
+        value_len: usize,
+        optional_len: usize,
+    ) -> CacheResult<()>;
+
     /// Get an item from this layer.
     ///
     /// Returns a guard that provides access to the item's key, value, and optional data.

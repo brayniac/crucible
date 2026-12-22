@@ -31,8 +31,17 @@ pub enum CacheError {
     /// The key is too long (max 255 bytes).
     KeyTooLong,
 
-    /// The value is too long (max 16MB).
+    /// The value is too long for the backend's largest size class.
     ValueTooLong,
+
+    /// The item (header, optional data, key and value) is larger than an
+    /// empty segment holds, so no amount of eviction makes room for it.
+    ItemTooLarge {
+        /// The item's size in bytes, header included, before padding.
+        size: usize,
+        /// The largest item size in bytes an empty segment holds.
+        max: usize,
+    },
 
     /// The optional data is too long (max 64 bytes).
     OptionalTooLong,
@@ -87,7 +96,11 @@ impl fmt::Display for CacheError {
             Self::ItemExpired => write!(f, "item expired"),
             Self::ItemDeleted => write!(f, "item deleted"),
             Self::KeyTooLong => write!(f, "key too long (max 255 bytes)"),
-            Self::ValueTooLong => write!(f, "value too long (max 16MB)"),
+            Self::ValueTooLong => write!(f, "value too long"),
+            Self::ItemTooLarge { size, max } => write!(
+                f,
+                "item too large ({size} bytes; a segment holds at most {max})"
+            ),
             Self::OptionalTooLong => write!(f, "optional data too long (max 64 bytes)"),
             Self::InvalidTtl => write!(f, "invalid TTL value"),
             Self::Expired => write!(f, "expired"),
@@ -128,6 +141,7 @@ impl CacheError {
             self,
             Self::KeyTooLong
                 | Self::ValueTooLong
+                | Self::ItemTooLarge { .. }
                 | Self::OptionalTooLong
                 | Self::InvalidTtl
                 | Self::WrongType
@@ -161,9 +175,10 @@ mod tests {
             format!("{}", CacheError::KeyTooLong),
             "key too long (max 255 bytes)"
         );
+        assert_eq!(format!("{}", CacheError::ValueTooLong), "value too long");
         assert_eq!(
-            format!("{}", CacheError::ValueTooLong),
-            "value too long (max 16MB)"
+            format!("{}", CacheError::ItemTooLarge { size: 9, max: 8 }),
+            "item too large (9 bytes; a segment holds at most 8)"
         );
         assert_eq!(
             format!("{}", CacheError::OptionalTooLong),
@@ -226,6 +241,7 @@ mod tests {
         // Client errors: should be reported back to the caller
         assert!(CacheError::KeyTooLong.is_client_error());
         assert!(CacheError::ValueTooLong.is_client_error());
+        assert!(CacheError::ItemTooLarge { size: 9, max: 8 }.is_client_error());
         assert!(CacheError::OptionalTooLong.is_client_error());
         assert!(CacheError::InvalidTtl.is_client_error());
         assert!(CacheError::WrongType.is_client_error());

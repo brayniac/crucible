@@ -34,6 +34,37 @@ pub use ttl_layer::{TtlLayer, TtlLayerBuilder};
 use crate::segment::Segment;
 use crate::state::State;
 
+/// Refuse an item that an empty segment of this pool cannot hold.
+///
+/// A layer's write loop appends to its write segment and allocates another
+/// when the append fails. Without this check an item that fits no segment
+/// fails every append, so the loop takes every free segment, leaves each
+/// empty, and ends in `OutOfMemory`.
+///
+/// `segment` is any segment of the pool (they all have the same capacity and
+/// stride); `None`, an empty pool, accepts everything, which leaves the
+/// write loop's `OutOfMemory` as the answer.
+pub(crate) fn check_item_fits<S: Segment>(
+    segment: Option<&S>,
+    header_size: usize,
+    key_len: usize,
+    value_len: usize,
+    optional_len: usize,
+) -> crate::error::CacheResult<()> {
+    let Some(segment) = segment else {
+        return Ok(());
+    };
+    let size = header_size
+        .saturating_add(key_len)
+        .saturating_add(optional_len)
+        .saturating_add(value_len);
+    let max = segment.max_item_size();
+    if size > max {
+        return Err(crate::error::CacheError::ItemTooLarge { size, max });
+    }
+    Ok(())
+}
+
 /// The demoter type for an eviction that demotes nothing.
 pub(crate) type NoDemoter = fn(&[u8], &[u8], &[u8], std::time::Duration, crate::location::Location);
 

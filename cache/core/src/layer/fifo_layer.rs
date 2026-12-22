@@ -363,12 +363,13 @@ impl Layer for FifoLayer {
         ttl: Duration,
     ) -> CacheResult<ItemLocation> {
         // Validate inputs
-        if key.len() > 255 {
+        if key.len() > TtlHeader::MAX_KEY_LEN {
             return Err(CacheError::KeyTooLong);
         }
-        if optional.len() > 64 {
+        if optional.len() > TtlHeader::MAX_OPTIONAL_LEN {
             return Err(CacheError::OptionalTooLong);
         }
+        self.check_item_fits(key.len(), value.len(), optional.len())?;
 
         // Try to append to current write segment
         loop {
@@ -397,6 +398,22 @@ impl Layer for FifoLayer {
             // Allocate a new segment
             self.allocate_segment()?;
         }
+    }
+
+    fn check_item_fits(
+        &self,
+        key_len: usize,
+        value_len: usize,
+        optional_len: usize,
+    ) -> CacheResult<()> {
+        // Every segment of this layer stores per-item TTL headers.
+        super::check_item_fits(
+            self.pool.get(0),
+            TtlHeader::SIZE,
+            key_len,
+            value_len,
+            optional_len,
+        )
     }
 
     fn get_item(&self, location: ItemLocation, key: &[u8]) -> Option<Self::Guard<'_>> {
@@ -507,12 +524,13 @@ impl Layer for FifoLayer {
         ttl: Duration,
     ) -> CacheResult<(ItemLocation, *mut u8, u32, crate::cache_trait::ValueRef)> {
         // Validate inputs
-        if key.len() > 255 {
+        if key.len() > TtlHeader::MAX_KEY_LEN {
             return Err(CacheError::KeyTooLong);
         }
-        if optional.len() > 64 {
+        if optional.len() > TtlHeader::MAX_OPTIONAL_LEN {
             return Err(CacheError::OptionalTooLong);
         }
+        self.check_item_fits(key.len(), value_len, optional.len())?;
 
         // Try to reserve space in current write segment
         loop {
