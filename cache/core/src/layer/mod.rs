@@ -36,10 +36,10 @@ use crate::state::State;
 
 /// Refuse an item that an empty segment of this pool cannot hold.
 ///
-/// A layer's write loop appends to its write segment and allocates another
-/// when the append fails. Without this check an item that fits no segment
-/// fails every append, so the loop takes every free segment, leaves each
-/// empty, and ends in `OutOfMemory`.
+/// Returns `ItemTooLarge` when `header_size + key_len + optional_len +
+/// value_len` exceeds the segment's `max_item_size`. A layer calls this
+/// before its write loop, which appends to the write segment and allocates
+/// another when the append fails.
 ///
 /// `segment` is any segment of the pool (they all have the same capacity and
 /// stride); `None`, an empty pool, accepts everything, which leaves the

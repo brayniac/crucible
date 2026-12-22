@@ -46,7 +46,7 @@ pub enum CacheError {
         max: usize,
     },
 
-    /// The optional data is too long (max 64 bytes).
+    /// The optional data is too long (max 63 bytes).
     OptionalTooLong,
 
     /// Invalid TTL value.
@@ -105,7 +105,7 @@ impl fmt::Display for CacheError {
                 f,
                 "item too large ({size} bytes; a segment holds at most {max})"
             ),
-            Self::OptionalTooLong => write!(f, "optional data too long (max 64 bytes)"),
+            Self::OptionalTooLong => write!(f, "optional data too long (max 63 bytes)"),
             Self::InvalidTtl => write!(f, "invalid TTL value"),
             Self::Expired => write!(f, "expired"),
             Self::InvalidOffset => write!(f, "invalid offset"),
@@ -187,7 +187,7 @@ mod tests {
         );
         assert_eq!(
             format!("{}", CacheError::OptionalTooLong),
-            "optional data too long (max 64 bytes)"
+            "optional data too long (max 63 bytes)"
         );
         assert_eq!(format!("{}", CacheError::InvalidTtl), "invalid TTL value");
         assert_eq!(format!("{}", CacheError::Expired), "expired");

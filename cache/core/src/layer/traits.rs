@@ -40,7 +40,7 @@ pub trait Layer: Send + Sync {
     /// # Arguments
     /// * `key` - Item key (max 255 bytes)
     /// * `value` - Item value
-    /// * `optional` - Optional metadata (max 64 bytes)
+    /// * `optional` - Optional metadata (max 63 bytes)
     /// * `ttl` - Time to live
     ///
     /// # Returns
@@ -171,7 +171,7 @@ pub trait Layer: Send + Sync {
     /// # Arguments
     /// * `key` - Item key (max 255 bytes)
     /// * `value_len` - Size of the value to be written
-    /// * `optional` - Optional metadata (max 64 bytes)
+    /// * `optional` - Optional metadata (max 63 bytes)
     /// * `ttl` - Time to live
     ///
     /// # Returns

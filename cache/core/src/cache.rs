@@ -3050,11 +3050,6 @@ mod tests {
     /// An item one byte larger than an empty segment holds is refused with
     /// `ItemTooLarge`, takes no segment, and leaves the resident item
     /// readable; an item of exactly that size is accepted (CRUCIBLE-21).
-    ///
-    /// Before the size check, the write loop appended, failed, allocated
-    /// another segment and tried again until no segment was free, then
-    /// returned `OutOfMemory`: one refused write left every segment taken
-    /// and empty.
     fn check_oversized_item_is_refused(layer: CacheLayer) {
         let id = layer.layer_id();
         let (max, header) = layer_item_limits(&layer);
