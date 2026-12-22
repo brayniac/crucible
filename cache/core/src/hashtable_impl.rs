@@ -142,6 +142,18 @@ impl BucketStorage {
         }
     }
 
+    /// The bucket at `index`. Panics if `index` is out of range.
+    ///
+    /// This refers to one bucket only. Going through [`Self::as_slice`] would
+    /// make Miri check a reference to the whole table on every access.
+    #[inline]
+    fn bucket(&self, index: usize) -> &Hashbucket {
+        assert!(index < self.len, "bucket index out of range");
+        // SAFETY: `index` is in range, and `as_slice` states why every bucket
+        // in range is valid, initialized and never borrowed mutably.
+        unsafe { self.ptr.add(index).as_ref() }
+    }
+
     #[inline]
     fn as_slice(&self) -> &[Hashbucket] {
         // SAFETY:
@@ -441,7 +453,7 @@ impl MultiChoiceHashtable {
     #[inline]
     fn bucket(&self, index: usize) -> &Hashbucket {
         debug_assert!(index < self.num_buckets);
-        &self.buckets[index]
+        self.buckets.bucket(index)
     }
 
     /// Prefetch a bucket into cache.
@@ -450,7 +462,7 @@ impl MultiChoiceHashtable {
     #[inline]
     fn prefetch_bucket(&self, index: usize) {
         debug_assert!(index < self.num_buckets);
-        let bucket_ptr = &self.buckets[index] as *const Hashbucket as *const i8;
+        let bucket_ptr = std::ptr::from_ref(self.buckets.bucket(index)).cast::<i8>();
 
         #[cfg(all(target_arch = "x86_64", target_feature = "sse"))]
         unsafe {
