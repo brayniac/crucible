@@ -44,8 +44,9 @@ pub const DEFAULT_FREQ_SEED: u64 = 0x2545_F491_4F6C_DD1D;
 /// [`crate::hugepage::allocate_on_node`].
 ///
 /// `ptr` and `len` describe the bucket array in either case, so an access does
-/// not branch on the kind of allocation. `ptr` is the raw pointer the
-/// allocation was made with, so moving the table does not invalidate it.
+/// not branch on the kind of allocation. `ptr` is a raw pointer to the
+/// allocation, not into this struct, so moving the table does not invalidate
+/// it.
 struct BucketStorage {
     ptr: NonNull<Hashbucket>,
     len: usize,
@@ -4011,6 +4012,9 @@ mod tests {
 
     /// `numa_node` must reach `mbind`: the bucket array reports `MPOL_BIND` to
     /// node 0 through `get_mempolicy(MPOL_F_ADDR)`.
+    ///
+    /// A kernel or sandbox that refuses either call skips the test, except on
+    /// GitHub Actions, whose runners allow both.
     #[cfg(all(target_os = "linux", not(miri)))]
     #[test]
     fn numa_node_binds_bucket_memory_with_mpol_bind() {
@@ -4018,8 +4022,10 @@ mod tests {
         const MPOL_F_ADDR: libc::c_ulong = 1 << 1;
         const MASK_WORDS: usize = 16;
 
-        let skippable =
-            |e: &std::io::Error| matches!(e.raw_os_error(), Some(libc::EPERM | libc::ENOSYS));
+        let skippable = |e: &std::io::Error| {
+            matches!(e.raw_os_error(), Some(libc::EPERM | libc::ENOSYS))
+                && std::env::var_os("GITHUB_ACTIONS").is_none()
+        };
 
         let ht = match MultiChoiceHashtable::with_allocation(10, 2, HugepageSize::None, Some(0)) {
             Ok(ht) => ht,
@@ -4061,7 +4067,7 @@ mod tests {
         assert!(mask[1..].iter().all(|&w| w == 0), "bucket memory nodemask");
     }
 
-    /// Exercises `BucketStorage::Hugepage` directly over an anonymous `mmap`
+    /// Exercises `BucketOwner::Hugepage` storage directly over an anonymous `mmap`
     /// allocation so Miri checks alignment, zero-initialization of `AtomicU64`,
     /// moving the table by value, concurrent atomic access, and `Drop` under
     /// both Stacked Borrows and Tree Borrows.
