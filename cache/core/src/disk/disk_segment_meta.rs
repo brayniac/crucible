@@ -886,7 +886,7 @@ impl Segment for DiskSegmentMeta {
 
         let item_size = header_size + optional.len() + key.len() + value.len();
         // `item_stride` returns 32 bits, so a larger size would wrap.
-        if item_size > self.capacity as usize {
+        if item_size.next_multiple_of(self.align_bytes() as usize) > self.capacity as usize {
             return None;
         }
         // The pool's stride, not a hardcoded 8: every scan advances by the same
@@ -965,7 +965,7 @@ impl Segment for DiskSegmentMeta {
 
         let item_size = header_size + optional.len() + key.len() + value_len;
         // `item_stride` returns 32 bits, so a larger size would wrap.
-        if item_size > self.capacity as usize {
+        if item_size.next_multiple_of(self.align_bytes() as usize) > self.capacity as usize {
             return None;
         }
         let padded_size = self.item_stride(item_size) as usize;
@@ -1287,6 +1287,20 @@ mod tests {
     /// (which rounds to 8), the walk desyncs after the first item and silently
     /// reads garbage. Offsets must also be representable: an unaligned offset
     /// is truncated by `LocationLayout::pack` in release.
+    #[test]
+    fn begin_append_refuses_an_item_larger_than_32_bits() {
+        let (meta, _pool, _injector) = segment_with_alignment(4096, 512);
+        assert!(meta.try_reserve());
+        for below_max in [u32::MAX as usize - 4096, 600, 8, 0] {
+            let value_len = u32::MAX as usize - below_max;
+            assert!(
+                meta.begin_append(b"foo", value_len, b"").is_none(),
+                "value of {value_len}"
+            );
+            assert_eq!(meta.write_offset(), 0);
+        }
+    }
+
     #[test]
     fn test_disk_appends_stride_by_the_pools_alignment() {
         let (meta, _pool, _injector) = segment_with_alignment(64 * 1024, 512);

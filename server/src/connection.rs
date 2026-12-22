@@ -1017,6 +1017,10 @@ impl Connection {
                     PROTOCOL_ERRORS.increment();
                     self.write_buf
                         .extend_from_slice(b"-ERR Protocol error: expected CRLF after value\r\n");
+                    // Where the value ends is unknown, so nothing after it is run.
+                    self.should_close = true;
+                    let len = buf.len();
+                    buf.consume(len);
                     // Cancel the segment reservation
                     let state = std::mem::replace(&mut self.streaming_state, StreamingState::None);
                     if let StreamingState::ReceivingSegment { reservation, .. } = state {
@@ -1067,6 +1071,10 @@ impl Connection {
                     PROTOCOL_ERRORS.increment();
                     self.write_buf
                         .extend_from_slice(b"-ERR Protocol error: expected CRLF after value\r\n");
+                    // Where the value ends is unknown, so nothing after it is run.
+                    self.should_close = true;
+                    let len = buf.len();
+                    buf.consume(len);
                     self.streaming_state = StreamingState::None;
                     return true;
                 }
@@ -1360,8 +1368,10 @@ impl Connection {
                     PROTOCOL_ERRORS.increment();
                     self.write_buf
                         .extend_from_slice(b"CLIENT_ERROR bad data chunk\r\n");
-                    // Where the value ends is unknown.
+                    // Where the value ends is unknown, so nothing after it is run.
                     self.should_close = true;
+                    let len = buf.len();
+                    buf.consume(len);
                     let state = std::mem::replace(&mut self.streaming_state, StreamingState::None);
                     if let StreamingState::MemcacheAsciiSegment { reservation, .. } = state {
                         cache.cancel_segment_set(reservation);
@@ -1416,8 +1426,10 @@ impl Connection {
                     PROTOCOL_ERRORS.increment();
                     self.write_buf
                         .extend_from_slice(b"CLIENT_ERROR bad data chunk\r\n");
-                    // Where the value ends is unknown.
+                    // Where the value ends is unknown, so nothing after it is run.
                     self.should_close = true;
+                    let len = buf.len();
+                    buf.consume(len);
                     self.streaming_state = StreamingState::None;
                     return true;
                 }
@@ -1647,6 +1659,21 @@ impl Connection {
                     // Calculate how much of the header we've consumed
                     // total_consumed includes header + value, we only want header for now
                     let header_consumed = total_consumed - value_len;
+
+                    if value_len > self.memcache_parse_options.max_value_len {
+                        use memcache_proto::binary::{BinaryResponse, Status};
+                        crate::metrics::SET_ERRORS.increment();
+                        push_binary_reply(&mut self.write_buf, |out| {
+                            BinaryResponse::encode_error(out, opcode, opaque, Status::ValueTooLarge)
+                        });
+                        buf.consume(header_consumed + prefix_len);
+                        if value_len > prefix_len {
+                            self.streaming_state = StreamingState::Draining {
+                                remaining: value_len - prefix_len,
+                            };
+                        }
+                        continue;
+                    }
 
                     match cache.begin_segment_set(&key, value_len, ttl) {
                         Ok(mut reservation) => {
@@ -3713,28 +3740,74 @@ mod tests {
         }
     }
 
-    /// The item size of this SET is just over 2^32, the range of a segment's
+    /// The item size of this SET rounds up to 2^32, which is 0 in a segment's
     /// 32-bit sizes. The test sends no byte of the value.
     #[test]
     fn binary_set_whose_item_size_exceeds_32_bits_is_not_given_a_reservation() {
         let cache = segment_cache();
-        let key = b"foo";
-        let mut input = binary_set(key, b"");
+        let mut input = binary_set(b"foo", b"");
         input[8..12].copy_from_slice(&u32::MAX.to_be_bytes());
-        let mut conn = Connection::new(1024 * 1024);
-        let mut buf = TestRecvBuf::new(&input);
-        conn.process_from(&mut buf, &cache);
+        // A limit this large leaves the refusal to the cache.
+        let mut conn = Connection::new(u32::MAX as usize);
+        conn.process_from(&mut TestRecvBuf::new(&input), &cache);
         assert!(matches!(
             conn.streaming_state,
             StreamingState::Draining { .. }
         ));
+    }
 
-        let value_len = u32::MAX as usize - 8 - key.len();
-        assert!(
+    #[test]
+    fn binary_streaming_set_above_max_value_size_is_refused_and_stays_in_sync() {
+        fn check<C: Cache>(cache: &C) {
+            let mut input = binary_set(b"foo", &[b'v'; 70_001]);
+            input.extend(binary_noop());
+            input.extend(binary_set(b"foo", &[b'v'; 70_000]));
+            input.extend(binary_noop());
+            for chunk in REFUSED_SET_CHUNKS {
+                let mut conn = Connection::new(70_000);
+                let mut buf = TestRecvBuf::new(b"");
+                let mut out = Vec::new();
+                for part in input.chunks(chunk) {
+                    buf.append(part);
+                    conn.process_from(&mut buf, cache);
+                    out.extend_from_slice(conn.pending_write_data());
+                    conn.advance_write(conn.pending_write_data().len());
+                }
+                assert_eq!(binary_statuses(&out), [0x0003, 0, 0, 0], "chunk {chunk}");
+            }
+        }
+        check(&segment_cache());
+        check(&slab_cache_1mb());
+    }
+
+    #[test]
+    fn commands_after_a_bad_value_terminator_do_not_run() {
+        fn check<C: Cache>(cache: &C, set: &[u8], delete: &[u8]) {
             cache
-                .begin_segment_set(key, value_len, Some(Duration::from_secs(60)))
-                .is_err()
+                .set(b"kept", b"1", Some(Duration::from_secs(60)))
+                .unwrap();
+            let mut input = set.to_vec();
+            input.extend_from_slice(&[b'v'; 70_000]);
+            input.extend_from_slice(delete);
+            let mut conn = Connection::new(1024 * 1024);
+            let mut buf = TestRecvBuf::new(b"");
+            for part in input.chunks(40_000) {
+                buf.append(part);
+                conn.process_from(&mut buf, cache);
+            }
+            assert!(conn.should_close());
+            assert!(buf.is_empty());
+            assert!(cache.contains(b"kept"));
+        }
+        let ascii = (&b"set foo 0 0 70000\r\n"[..], &b"delete kept\r\n"[..]);
+        let resp = (
+            &b"*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n$70000\r\n"[..],
+            &b"*2\r\n$3\r\nDEL\r\n$4\r\nkept\r\n"[..],
         );
+        for (set, delete) in [ascii, resp] {
+            check(&segment_cache(), set, delete);
+            check(&slab_cache_1mb(), set, delete);
+        }
     }
 
     #[test]
