@@ -55,7 +55,8 @@ heap_size = "1GB"
 # Segment size (not used by heap backend)
 segment_size = "8MB"
 
-# Maximum value size (must be less than segment_size)
+# Maximum value size. For the segment backend, max_value_size plus the item
+# header and longest key (at most 268 bytes) must fit in segment_size.
 max_value_size = "1MB"
 
 # Hashtable power (2^power buckets)
