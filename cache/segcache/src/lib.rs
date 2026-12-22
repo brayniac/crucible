@@ -2335,9 +2335,11 @@ mod tests {
             write_distinct(&cache, 0..writes);
 
             // Measured when this test was written: zero segment evictions
-            // for all four policies, since every segment the hashtable
-            // emptied was reclaimed without an eviction pass. Not asserted;
-            // the bound on lost live items below holds either way.
+            // for all four policies. Each evicted item is marked deleted
+            // through `TtlLayer::mark_deleted`, which tries to free its
+            // segment once the segment is sealed and holds no live item.
+            // Not asserted; the bound on lost live items below holds either
+            // way.
             let stats = Cache::internal_stats(&cache).expect("stats");
 
             let recent = SMALL_TABLE_SLOTS / 20;
@@ -2362,5 +2364,47 @@ mod tests {
                 "{label}: the table stays full: {indexed} entries"
             );
         }
+    }
+
+    /// Concurrent writers into a full hashtable, with reads and deletes of
+    /// their recent keys, leave every live item indexed and nothing live
+    /// once every indexed key is deleted.
+    #[test]
+    fn concurrent_writes_into_a_full_hashtable_leak_nothing() {
+        const SLOTS: u32 = SMALL_TABLE_SLOTS;
+        let cache = small_table_cache(EvictionPolicy::default());
+        let writers = 4u32;
+        let per_writer = 5 * SLOTS / writers;
+        std::thread::scope(|scope| {
+            for w in 0..writers {
+                let cache = &cache;
+                scope.spawn(move || {
+                    let value = [0x5Au8; 100];
+                    for i in 0..per_writer {
+                        let key = format!("k{:07}", w * per_writer + i);
+                        cache
+                            .set(key.as_bytes(), &value, Duration::from_secs(3600))
+                            .expect("set");
+                        // Read and delete recent keys, so evictions race
+                        // reads that pin the item and deletes that unlink it.
+                        if i >= 8 {
+                            let old = format!("k{:07}", w * per_writer + i - 8);
+                            let _ = cache.get(old.as_bytes());
+                            if i % 5 == 0 {
+                                cache.delete(old.as_bytes());
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let written = writers * per_writer;
+        let indexed = readable(&cache, 0..written);
+        assert_eq!(cache.inner.resident_items(), indexed);
+        for i in 0..written {
+            cache.delete(format!("k{i:07}").as_bytes());
+        }
+        assert_eq!(cache.inner.resident_items(), 0, "live items leaked");
     }
 }

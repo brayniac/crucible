@@ -2510,4 +2510,58 @@ mod tests {
         }
         assert_eq!(items(), 0, "slab slots leaked");
     }
+
+    /// Concurrent writers into a full hashtable, with reads and deletes of
+    /// their recent keys, leave every slab item indexed and none once every
+    /// indexed key is deleted.
+    #[test]
+    fn concurrent_writes_into_a_full_hashtable_leak_nothing() {
+        const SLOTS: u32 = (1 << 8) * 8;
+        let cache = SlabCacheBuilder::new()
+            .heap_size(16 * 1024 * 1024)
+            .slab_size(1024 * 1024)
+            .hashtable_power(8)
+            .build()
+            .expect("cache");
+        let writers = 4u32;
+        let per_writer = 5 * SLOTS / writers;
+        std::thread::scope(|scope| {
+            for w in 0..writers {
+                let cache = &cache;
+                scope.spawn(move || {
+                    let value = [0x5Au8; 100];
+                    for i in 0..per_writer {
+                        let key = format!("k{:07}", w * per_writer + i);
+                        cache
+                            .set_item(key.as_bytes(), &value, Duration::from_secs(3600))
+                            .expect("set");
+                        // Read and delete recent keys, so evictions race
+                        // reads that pin the item and deletes that unlink it.
+                        if i >= 8 {
+                            let old = format!("k{:07}", w * per_writer + i - 8);
+                            let _ = cache.get_item(old.as_bytes());
+                            if i % 5 == 0 {
+                                cache.delete_item(old.as_bytes());
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let items = || -> u64 {
+            (0..cache.allocator.num_classes())
+                .filter_map(|class| cache.class_stats(class as u8))
+                .map(|stats| stats.item_count)
+                .sum()
+        };
+        let indexed: Vec<u32> = (0..writers * per_writer)
+            .filter(|i| cache.contains_key(format!("k{i:07}").as_bytes()))
+            .collect();
+        assert_eq!(items(), indexed.len() as u64);
+        for i in indexed {
+            assert!(cache.delete_item(format!("k{i:07}").as_bytes()));
+        }
+        assert_eq!(items(), 0, "slab slots leaked");
+    }
 }

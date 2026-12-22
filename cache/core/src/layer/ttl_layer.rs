@@ -701,8 +701,13 @@ impl TtlLayer {
                                     new_loc.to_location(),
                                     true,
                                 ) {
-                                    // CAS failed, mark spare copy as deleted
-                                    spare.mark_deleted_at_offset(new_offset);
+                                    // The entry was unlinked or replaced
+                                    // since the copy: delete the copy and
+                                    // uncount it. `mark_deleted_at_offset`
+                                    // sets the flag but leaves the copy in
+                                    // `live_items`, which `append_item`
+                                    // counted it in.
+                                    let _ = spare.mark_deleted(new_offset, key);
                                 }
                             }
                             // If spare is full, just stop (partial copy is fine)
@@ -1482,8 +1487,11 @@ impl TtlLayer {
                         new_loc.to_location(),
                         true,
                     ) {
-                        // CAS failed (concurrent overwrite), mark spare copy as deleted
-                        spare.mark_deleted_at_offset(new_offset);
+                        // The entry was unlinked or replaced since the copy
+                        // (an overwrite, a delete, or an insert evicting it
+                        // from a full bucket): delete the copy and uncount
+                        // it, as in `try_compact_segment`.
+                        let _ = spare.mark_deleted(new_offset, key);
                     }
                     continue;
                 }

@@ -3733,4 +3733,51 @@ mod tests {
             assert_eq!(cache.bytes_used(), 0, "{policy:?}: bytes leaked");
         }
     }
+
+    /// Concurrent writers into a full hashtable, with reads and deletes of
+    /// their recent keys, leave every occupied slot indexed and no slot or
+    /// byte accounted once every indexed key is deleted.
+    #[test]
+    fn concurrent_writes_into_a_full_hashtable_leak_nothing() {
+        const SLOTS: u32 = (1 << 8) * 8;
+        let cache = HeapCache::builder()
+            .eviction_policy(EvictionPolicy::Lfu)
+            .hashtable_power(8)
+            .memory_limit(64 * 1024 * 1024)
+            .build()
+            .expect("cache");
+        let writers = 4u32;
+        let per_writer = 5 * SLOTS / writers;
+        std::thread::scope(|scope| {
+            for w in 0..writers {
+                let cache = &cache;
+                scope.spawn(move || {
+                    let value = [0x5Au8; 100];
+                    for i in 0..per_writer {
+                        let key = format!("k{:07}", w * per_writer + i);
+                        Cache::set(cache, key.as_bytes(), &value, None).expect("set");
+                        // Read and delete recent keys, so evictions race
+                        // reads that pin the item and deletes that unlink it.
+                        if i >= 8 {
+                            let old = format!("k{:07}", w * per_writer + i - 8);
+                            let _ = cache.get_item(old.as_bytes());
+                            if i % 5 == 0 {
+                                cache.delete_item(old.as_bytes());
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let indexed: Vec<u32> = (0..writers * per_writer)
+            .filter(|i| cache.contains_key(format!("k{i:07}").as_bytes()))
+            .collect();
+        assert_eq!(cache.len(), indexed.len());
+        for i in indexed {
+            assert!(cache.delete_item(format!("k{i:07}").as_bytes()));
+        }
+        assert_eq!(cache.len(), 0, "slots leaked");
+        assert_eq!(cache.bytes_used(), 0, "bytes leaked");
+    }
 }
