@@ -30,8 +30,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `check` answers from `verify`, so existing verifiers are unchanged
 - `cache_core::clock::deadline(now, ttl)`: a TTL converted to a deadline in
   seconds, saturating at `u32::MAX`
+- Server metric `cache_hashtable_full`: write attempts refused with
+  `HashTableFull`, counted per attempt including retries. Before, such a
+  refusal counted only in `cache_set_errors`, indistinguishable from a full
+  heap. The admin endpoint also exports `cache_hashtable_evictions`, from
+  the new `CacheInternalStats::hashtable_evictions`
 
 ### Changed
+- `Hashtable::insert_pinned` takes a second closure, `pin_evicted`, called
+  for another key's entry the insert evicts; the evicted entry is in the
+  returned `Displaced` and named by `Displaced::evicted`. New
+  `Hashtable::insert_if_absent_pinned` is ADD that evicts the same way and
+  returns the evicted entry with the result. `insert_if_absent` still
+  refuses with `HashTableFull`
 - **Key checks on flushed io_uring disk segments compare the real key, not
   a RAM hash.** The per-segment table of key hashes recorded at flush
   (12 bytes per item in RAM) is gone. A check on a flushed item answers
@@ -112,6 +123,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   v0.4.1
 
 ### Fixed
+- Once a key's candidate hashtable buckets held only live entries, SET and
+  ADD of a new key failed with `HashTableFull` on segcache, slab and heap.
+  With `hashtable_power = 16` (524,288 entries) and a 1 GiB segcache heap,
+  writes of 100-byte values were refused after the first 524,288 keys, and
+  each refused write still used segment space, so the heap filled and
+  segment eviction discarded live items. The server answered these SETs
+  with success. A write now evicts the lowest-frequency entry in the key's
+  candidate buckets and frees that item's storage
 - Commands that followed a memcache-binary SET of 64 KiB or more in the same
   read were not answered until the client sent more bytes
 - `IoUringDiskLayer::prepare_read` pinned a segment without checking the
