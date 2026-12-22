@@ -386,6 +386,10 @@ impl<'a> SliceSegment<'a> {
         header_size: usize,
     ) -> Option<u32> {
         let item_size = header_size + optional.len() + key.len() + value.len();
+        // `item_stride` returns 32 bits, so a larger size would wrap.
+        if item_size.next_multiple_of(self.align_bytes() as usize) > self.capacity as usize {
+            return None;
+        }
         // The pool's stride, not a hardcoded 8: every scan advances by the same
         // quantity, and a `Location` cannot name a finer offset.
         let padded_size = self.item_stride(item_size) as usize;
@@ -1364,6 +1368,10 @@ impl Segment for SliceSegment<'_> {
         header_bytes[1] |= 0x40;
 
         let item_size = TtlHeader::SIZE + optional.len() + key.len() + value_len;
+        // `item_stride` returns 32 bits, so a larger size would wrap.
+        if item_size.next_multiple_of(self.align_bytes() as usize) > self.capacity as usize {
+            return None;
+        }
         let padded_size = self.item_stride(item_size) as usize;
 
         let offset = self.reserve_space(padded_size as u32)?;
@@ -1414,6 +1422,10 @@ impl Segment for SliceSegment<'_> {
         header_bytes[1] |= 0x40;
 
         let item_size = BasicHeader::SIZE + optional.len() + key.len() + value_len;
+        // `item_stride` returns 32 bits, so a larger size would wrap.
+        if item_size.next_multiple_of(self.align_bytes() as usize) > self.capacity as usize {
+            return None;
+        }
         let padded_size = self.item_stride(item_size) as usize;
 
         let offset = self.reserve_space(padded_size as u32)?;
@@ -2400,6 +2412,29 @@ mod tests {
     unsafe fn free_test_segment(ptr: *mut u8, layout: Layout) {
         unsafe {
             dealloc(ptr, layout);
+        }
+    }
+
+    /// Item sizes that wrap when rounded in 32 bits.
+    #[test]
+    fn begin_append_refuses_an_item_larger_than_32_bits() {
+        for per_item_ttl in [false, true] {
+            let (segment, ptr, layout) = create_test_segment(0, per_item_ttl, 0, 4096);
+            assert!(segment.try_reserve());
+            for below_max in [u32::MAX as usize - 4096, 20, 11, 0] {
+                let value_len = u32::MAX as usize - below_max;
+                let reserved = if per_item_ttl {
+                    segment.begin_append_with_ttl(b"foo", value_len, b"", 0)
+                } else {
+                    segment.begin_append(b"foo", value_len, b"")
+                };
+                assert!(
+                    reserved.is_none(),
+                    "ttl {per_item_ttl}, value of {value_len}"
+                );
+                assert_eq!(segment.write_offset(), 0);
+            }
+            unsafe { free_test_segment(ptr, layout) };
         }
     }
 

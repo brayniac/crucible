@@ -363,6 +363,9 @@ impl Layer for FifoLayer {
         ttl: Duration,
     ) -> CacheResult<ItemLocation> {
         // Validate inputs
+        if key.is_empty() {
+            return Err(CacheError::EmptyKey);
+        }
         if key.len() > 255 {
             return Err(CacheError::KeyTooLong);
         }
@@ -507,6 +510,9 @@ impl Layer for FifoLayer {
         ttl: Duration,
     ) -> CacheResult<(ItemLocation, *mut u8, u32, crate::cache_trait::ValueRef)> {
         // Validate inputs
+        if key.is_empty() {
+            return Err(CacheError::EmptyKey);
+        }
         if key.len() > 255 {
             return Err(CacheError::KeyTooLong);
         }
@@ -1559,6 +1565,17 @@ mod tests {
         let guard = guard.unwrap();
         assert_eq!(guard.key(), key);
         assert_eq!(guard.value(), value);
+    }
+
+    #[test]
+    fn test_empty_key_is_refused() {
+        let layer = create_test_layer();
+        let ttl = Duration::from_secs(60);
+
+        let result = layer.write_item(b"", b"value", b"", ttl);
+        assert!(matches!(result, Err(CacheError::EmptyKey)));
+        let result = layer.begin_write_item(b"", 5, b"", ttl);
+        assert!(matches!(result, Err(CacheError::EmptyKey)));
     }
 
     #[test]

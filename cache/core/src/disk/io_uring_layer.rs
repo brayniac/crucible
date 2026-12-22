@@ -162,6 +162,9 @@ impl IoUringDiskLayer {
         optional: &[u8],
         ttl: Duration,
     ) -> CacheResult<ItemLocation> {
+        if key.is_empty() {
+            return Err(CacheError::EmptyKey);
+        }
         if key.len() > BasicHeader::MAX_KEY_LEN {
             return Err(CacheError::KeyTooLong);
         }
@@ -2013,6 +2016,13 @@ mod tests {
             Some(freq),
             "a cold item must become a ghost, carrying its frequency with it"
         );
+    }
+
+    #[test]
+    fn test_empty_key_is_refused() {
+        let layer = test_layer();
+        let result = layer.write_item_with_buffers(b"", b"value", b"", Duration::from_secs(60));
+        assert!(matches!(result, Err(CacheError::EmptyKey)));
     }
 
     /// A layer must accept writes again after `reset()`, with nothing left

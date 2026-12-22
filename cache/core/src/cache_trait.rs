@@ -398,6 +398,9 @@ pub trait Cache: Send + Sync + 'static {
     ///
     /// `ttl` specifies the time-to-live for the entry. If `None`, a default
     /// TTL is used (implementation-dependent).
+    ///
+    /// Segment storage refuses an empty key with `EmptyKey`. Slab and heap
+    /// storage accept one.
     fn set(&self, key: &[u8], value: &[u8], ttl: Option<Duration>) -> Result<(), CacheError>;
 
     /// Begin a two-phase SET operation for zero-copy receive.
