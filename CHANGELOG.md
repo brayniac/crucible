@@ -32,6 +32,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   seconds, saturating at `u32::MAX`
 
 ### Changed
+- **The server refuses to start when a segment cannot hold an item of
+  `max_value_size`.** With the segment backend, `max_value_size` plus 265
+  bytes of item header and key (268 with the `validation` feature) must fit
+  in `segment_size` rounded down to a multiple of 8. Before, it only had to
+  be less than `segment_size`. The default and shipped configs pass
+- ADD, REPLACE, CAS, APPEND, PREPEND, INCR, DECR and the data-structure
+  commands answer a client error, such as an item larger than a segment,
+  with the error's text (RESP `-ERR <text>`, memcache `CLIENT_ERROR <text>`,
+  memcache binary "invalid arguments"). They answered `SERVER_ERROR out of
+  memory`, `SERVER_ERROR` or `-ERR cache error`
+- `cache_core::Layer` has a new required method, `check_item_fits`.
+  `CacheError` has a new variant, `ItemTooLarge { size, max }`, which
+  `is_client_error` reports as a client error. `ValueTooLong` displays as
+  "value too long", without the "(max 16MB)" that no backend enforced. The
+  FIFO layer refuses 64 bytes of optional data with `OptionalTooLong`; it
+  panicked
 - **Key checks on flushed io_uring disk segments compare the real key, not
   a RAM hash.** The per-segment table of key hashes recorded at flush
   (12 bytes per item in RAM) is gone. A check on a flushed item answers
@@ -112,6 +128,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   v0.4.1
 
 ### Fixed
+- With the segment backend, a write of an item larger than a segment (its
+  header, key and value together) could run an eviction pass, then took
+  every free segment and left each empty, then failed with `OutOfMemory`,
+  which the server answered as a stored SET or with `SERVER_ERROR out of
+  memory` for ADD, REPLACE and CAS. It is now refused before anything is evicted or allocated, with
+  `CacheError::ItemTooLarge`, which states the item's size and the limit.
+  RESP and memcache APPEND reach this with any config, by growing a value
+  past a segment; SET reaches it when `max_value_size` plus the item header
+  and key exceeds `segment_size`. Affects v0.4.1
 - Commands that followed a memcache-binary SET of 64 KiB or more in the same
   read were not answered until the client sent more bytes
 - `IoUringDiskLayer::prepare_read` pinned a segment without checking the

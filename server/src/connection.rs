@@ -3934,6 +3934,35 @@ mod tests {
         assert_eq!(free_segments(&cache), free);
     }
 
+    /// APPEND makes an item larger than a segment from two values that each
+    /// fit one, so `max_value_size` does not keep a client from reaching the
+    /// size check.
+    #[test]
+    fn append_that_grows_an_item_past_a_segment_is_refused_without_taking_segments() {
+        let cache = small_segment_cache();
+        cache
+            .set(b"grown", &[b'v'; 30_000], Duration::from_secs(60))
+            .unwrap();
+        let free = free_segments(&cache);
+        let mut resp = b"*3\r\n$6\r\nAPPEND\r\n$5\r\ngrown\r\n$5000\r\n".to_vec();
+        resp.extend([b'v'; 5000]);
+        resp.extend_from_slice(b"\r\n");
+        let mut ascii = b"append grown 0 0 5000\r\n".to_vec();
+        ascii.extend([b'v'; 5000]);
+        ascii.extend_from_slice(b"\r\n");
+        for (input, expected) in [
+            (resp, "-ERR item too large"),
+            (ascii, "CLIENT_ERROR item too large"),
+        ] {
+            let out = replies_in_chunks(&cache, &input, input.len());
+            let out = String::from_utf8_lossy(&out);
+            assert!(out.starts_with(expected), "{out}");
+        }
+        assert_eq!(free_segments(&cache), free);
+        assert_eq!(cache.get(b"grown").map(|v| v.len()), Some(30_000));
+        assert!(cache.contains(b"kept"));
+    }
+
     #[test]
     fn ascii_storage_commands_larger_than_a_segment_are_refused_without_taking_segments() {
         for len in LARGER_THAN_A_SEGMENT {
