@@ -176,20 +176,22 @@ static UNSUPPORTED_LOGGED: std::sync::Mutex<Option<std::collections::HashSet<Str
     std::sync::Mutex::new(None);
 
 /// Log a metric whose value type `/metrics` cannot render, once per name.
-fn warn_unsupported(name: &str) {
+/// Returns whether this call logged.
+fn warn_unsupported(name: &str) -> bool {
     let mut guard = UNSUPPORTED_LOGGED.lock().unwrap_or_else(|e| e.into_inner());
-    if guard
+    let first = guard
         .get_or_insert_with(Default::default)
-        .insert(name.to_string())
-    {
+        .insert(name.to_string());
+    if first {
         tracing::warn!(
             metric = name,
             "metric value type not supported by /metrics; skipped"
         );
     }
+    first
 }
 
-/// Replace characters that are invalid in a Prometheus metric name with `_`.
+/// Replace every character except ASCII letters, digits and `_` with `_`.
 fn sanitize(name: &str) -> String {
     name.chars()
         .map(|c| {
@@ -202,8 +204,8 @@ fn sanitize(name: &str) -> String {
         .collect()
 }
 
-/// Names that v0.4.1 exposed for ringline counters that ringline 0.6 moved
-/// to a different group. Maps the group-derived name to the v0.4.1 name.
+/// Output names for ringline counters that are not named `<group>_<op>`.
+/// Maps the `<group>_<op>` name to the name `/metrics` prints.
 const LEGACY_NAMES: &[(&str, &str)] = &[
     ("ringline_ring_cqe_processed", "ringline_cqe_processed"),
     (
@@ -214,9 +216,9 @@ const LEGACY_NAMES: &[(&str, &str)] = &[
 
 /// Name and label string for one entry of a metric group.
 ///
-/// An entry with an `op` label becomes `<group>_<op>` (the v0.4.1 naming);
-/// other labels are written as Prometheus labels. An entry with no `op`
-/// keeps the group name and gets an `idx` label.
+/// An entry with an `op` label is named `<group>_<op>`, or its `LEGACY_NAMES`
+/// replacement; other labels are written as Prometheus labels. An entry with
+/// no `op` keeps the group name and gets an `idx` label.
 fn entry_name(
     group: &str,
     idx: usize,
@@ -234,7 +236,7 @@ fn entry_name(
         .filter(|(k, _)| k.as_str() != "op")
         .map(|(k, v)| (sanitize(k), v.clone()))
         .collect();
-    if !meta.contains_key("op") {
+    if !meta.contains_key("op") && !meta.contains_key("idx") {
         pairs.push(("idx".to_string(), idx.to_string()));
     }
     pairs.sort();
@@ -243,9 +245,28 @@ fn entry_name(
     }
     let body: Vec<String> = pairs
         .iter()
-        .map(|(k, v)| format!("{}=\"{}\"", k, v.replace('\\', "\\\\").replace('"', "\\\"")))
+        .map(|(k, v)| format!("{}=\"{}\"", k, escape_label(v)))
         .collect();
     (name, format!("{{{}}}", body.join(",")))
+}
+
+/// Escape a label value for the Prometheus text format.
+fn escape_label(v: &str) -> String {
+    v.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+}
+
+/// Write a `# TYPE` line unless `name` already has one.
+fn write_type(
+    output: &mut String,
+    typed: &mut std::collections::HashSet<String>,
+    name: &str,
+    kind: &str,
+) {
+    if typed.insert(name.to_string()) {
+        output.push_str(&format!("# TYPE {} {}\n", name, kind));
+    }
 }
 
 /// Write a histogram as quantiles plus `_count` and `_sum`.
@@ -253,11 +274,12 @@ fn entry_name(
 /// `labels` is empty or a `{k="v"}` string from `entry_name`.
 fn write_histogram(
     output: &mut String,
+    typed: &mut std::collections::HashSet<String>,
     name: &str,
     labels: &str,
     snapshot: &metriken::histogram::Histogram,
 ) {
-    output.push_str(&format!("# TYPE {} histogram\n", name));
+    write_type(output, typed, name, "summary");
     let inner = labels.trim_start_matches('{').trim_end_matches('}');
     let sep = if inner.is_empty() { "" } else { "," };
     let quantiles = [0.5, 0.9, 0.95, 0.99, 0.999, 0.9999];
@@ -274,12 +296,12 @@ fn write_histogram(
         }
     }
     let mut count = 0u64;
-    let mut sum = 0u64;
+    let mut sum = 0u128;
     for bucket in snapshot.into_iter() {
         let c = bucket.count();
         count += c;
         // Midpoint of the bucket approximates the sum.
-        sum += c * ((bucket.start() + bucket.end()) / 2);
+        sum += c as u128 * bucket.start().midpoint(bucket.end()) as u128;
     }
     output.push_str(&format!("{}_count{} {}\n", name, labels, count));
     output.push_str(&format!("{}_sum{} {}\n", name, labels, sum));
@@ -288,6 +310,7 @@ fn write_histogram(
 /// Generate Prometheus-formatted metrics output.
 fn generate_prometheus_output(cache_stats_fn: &CacheStatsFn) -> String {
     let mut output = String::with_capacity(4096);
+    let mut typed = std::collections::HashSet::new();
 
     // Iterate over all registered metrics
     for metric in metriken::metrics().iter() {
@@ -307,26 +330,29 @@ fn generate_prometheus_output(cache_stats_fn: &CacheStatsFn) -> String {
 
         match value {
             metriken::Value::Counter(v) => {
-                output.push_str(&format!("# TYPE {} counter\n", prom_name));
+                write_type(&mut output, &mut typed, &prom_name, "counter");
                 output.push_str(&format!("{} {}\n", prom_name, v));
             }
             metriken::Value::Gauge(v) => {
-                output.push_str(&format!("# TYPE {} gauge\n", prom_name));
+                write_type(&mut output, &mut typed, &prom_name, "gauge");
                 output.push_str(&format!("{} {}\n", prom_name, v));
             }
             metriken::Value::Histogram(h) => {
                 if let Some(snapshot) = h.load() {
-                    write_histogram(&mut output, &prom_name, "", &snapshot);
+                    write_histogram(&mut output, &mut typed, &prom_name, "", &snapshot);
                 }
             }
             metriken::Value::CounterGroup(g) => {
                 for idx in 0..g.entries() {
-                    let Some(v) = g.counter_value(idx) else {
+                    let meta = g.load_metadata(idx);
+                    // A counter group has no values until its first write. An
+                    // entry that has metadata is written as 0 until then.
+                    let Some(v) = g.counter_value(idx).or(meta.as_ref().map(|_| 0)) else {
                         continue;
                     };
-                    let meta = g.load_metadata(idx).unwrap_or_default();
+                    let meta = meta.unwrap_or_default();
                     let (n, labels) = entry_name(&prom_name, idx, &meta);
-                    output.push_str(&format!("# TYPE {} counter\n", n));
+                    write_type(&mut output, &mut typed, &n, "counter");
                     output.push_str(&format!("{}{} {}\n", n, labels, v));
                 }
             }
@@ -337,7 +363,7 @@ fn generate_prometheus_output(cache_stats_fn: &CacheStatsFn) -> String {
                     };
                     let meta = g.load_metadata(idx).unwrap_or_default();
                     let (n, labels) = entry_name(&prom_name, idx, &meta);
-                    output.push_str(&format!("# TYPE {} gauge\n", n));
+                    write_type(&mut output, &mut typed, &n, "gauge");
                     output.push_str(&format!("{}{} {}\n", n, labels, v));
                 }
             }
@@ -348,7 +374,7 @@ fn generate_prometheus_output(cache_stats_fn: &CacheStatsFn) -> String {
                     };
                     let meta = g.load_metadata(idx).unwrap_or_default();
                     let (n, labels) = entry_name(&prom_name, idx, &meta);
-                    write_histogram(&mut output, &n, &labels, &snapshot);
+                    write_histogram(&mut output, &mut typed, &n, &labels, &snapshot);
                 }
             }
             _ => {
@@ -435,20 +461,82 @@ mod tests {
             TEST_HIST.increment(v).unwrap();
         }
         let out = generate_prometheus_output(&None);
-        assert!(
-            out.contains("# TYPE crucibletest_hist histogram\n"),
-            "{out}"
-        );
+        assert!(out.contains("# TYPE crucibletest_hist summary\n"), "{out}");
         assert!(out.contains("crucibletest_hist{quantile=\"0.5\"}"), "{out}");
         assert!(out.contains("crucibletest_hist_count 4\n"), "{out}");
         assert!(out.contains("crucibletest_hist_sum "), "{out}");
     }
 
+    struct OtherMetric;
+
+    impl metriken::Metric for OtherMetric {
+        fn as_any(&self) -> Option<&dyn std::any::Any> {
+            Some(self)
+        }
+        fn value(&self) -> Option<metriken::Value<'_>> {
+            Some(metriken::Value::Other(self))
+        }
+    }
+
+    #[metric(name = "crucibletest/other")]
+    static TEST_OTHER: OtherMetric = OtherMetric;
+
     #[test]
     fn unsupported_is_recorded_once() {
-        warn_unsupported("crucibletest/unsupported");
-        warn_unsupported("crucibletest/unsupported");
+        assert!(warn_unsupported("crucibletest/unsupported"));
+        assert!(!warn_unsupported("crucibletest/unsupported"));
+        let _ = generate_prometheus_output(&None);
         let g = UNSUPPORTED_LOGGED.lock().unwrap();
-        assert!(g.as_ref().unwrap().contains("crucibletest/unsupported"));
+        assert!(g.as_ref().unwrap().contains("crucibletest/other"));
+        drop(g);
+        assert!(!warn_unsupported("crucibletest/other"));
+    }
+
+    #[test]
+    fn ringline_counters_present_before_first_event() {
+        ringline::metrics::init_metadata();
+        let out = generate_prometheus_output(&None);
+        for name in [
+            "ringline_connections_accepted",
+            "ringline_connections_closed",
+            "ringline_bytes_received",
+            "ringline_bytes_sent",
+            "ringline_cqe_processed",
+            "ringline_sqe_submit_failures",
+            "ringline_pool_send_exhausted",
+            "ringline_pool_timer_exhausted",
+            "ringline_pool_buffer_ring_empty",
+            "ringline_udp_datagrams_received",
+            "ringline_udp_datagrams_sent",
+        ] {
+            let want = format!("# TYPE {name} counter\n{name} ");
+            assert!(out.contains(&want), "missing {name}\n{out}");
+        }
+    }
+
+    #[metric(name = "crucibletest/wide")]
+    static TEST_WIDE: AtomicHistogram = AtomicHistogram::new(4, 64);
+
+    #[test]
+    fn histogram_sum_does_not_overflow() {
+        TEST_WIDE.increment(u64::MAX - 1).unwrap();
+        TEST_WIDE.increment(u64::MAX - 1).unwrap();
+        let out = generate_prometheus_output(&None);
+        assert!(out.contains("# TYPE crucibletest_wide summary\n"), "{out}");
+        assert!(out.contains("crucibletest_wide_count 2\n"), "{out}");
+        assert!(out.contains("crucibletest_wide_sum "), "{out}");
+    }
+
+    #[test]
+    fn label_escape_idx_and_type_lines() {
+        assert_eq!(escape_label("a\nb\"c\\"), "a\\nb\\\"c\\\\");
+        let meta = [("idx".to_string(), "5".to_string())].into();
+        let (_, labels) = entry_name("g", 0, &meta);
+        assert_eq!(labels, "{idx=\"5\"}");
+        let mut out = String::new();
+        let mut typed = Default::default();
+        write_type(&mut out, &mut typed, "x", "counter");
+        write_type(&mut out, &mut typed, "x", "counter");
+        assert_eq!(out, "# TYPE x counter\n");
     }
 }
