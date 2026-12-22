@@ -28,6 +28,9 @@ pub enum CacheError {
     /// Item was deleted before the operation could complete.
     ItemDeleted,
 
+    /// The key is empty, which segment storage does not support.
+    EmptyKey,
+
     /// The key is too long (max 255 bytes).
     KeyTooLong,
 
@@ -86,6 +89,7 @@ impl fmt::Display for CacheError {
             Self::CasMismatch => write!(f, "CAS token mismatch"),
             Self::ItemExpired => write!(f, "item expired"),
             Self::ItemDeleted => write!(f, "item deleted"),
+            Self::EmptyKey => write!(f, "key is empty"),
             Self::KeyTooLong => write!(f, "key too long (max 255 bytes)"),
             Self::ValueTooLong => write!(f, "value too long (max 16MB)"),
             Self::OptionalTooLong => write!(f, "optional data too long (max 64 bytes)"),
@@ -126,7 +130,8 @@ impl CacheError {
     pub fn is_client_error(&self) -> bool {
         matches!(
             self,
-            Self::KeyTooLong
+            Self::EmptyKey
+                | Self::KeyTooLong
                 | Self::ValueTooLong
                 | Self::OptionalTooLong
                 | Self::InvalidTtl
@@ -224,6 +229,7 @@ mod tests {
     #[test]
     fn test_is_client_error() {
         // Client errors: should be reported back to the caller
+        assert!(CacheError::EmptyKey.is_client_error());
         assert!(CacheError::KeyTooLong.is_client_error());
         assert!(CacheError::ValueTooLong.is_client_error());
         assert!(CacheError::OptionalTooLong.is_client_error());

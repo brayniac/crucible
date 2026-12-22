@@ -277,6 +277,21 @@ pub struct Connection {
     retry_on_eviction: bool,
 }
 
+/// Whether `line` starts with a memcache ASCII command that a value follows.
+fn starts_with_storage_command(line: &[u8]) -> bool {
+    let verb = line.split(|&b| b == b' ').next().unwrap_or_default();
+    [
+        &b"set"[..],
+        b"add",
+        b"replace",
+        b"append",
+        b"prepend",
+        b"cas",
+    ]
+    .iter()
+    .any(|v| verb.eq_ignore_ascii_case(v))
+}
+
 /// Append one memcache-binary reply that carries no value, encoded by `encode`.
 ///
 /// `encode` gets a buffer that holds a header and any status message, and
@@ -423,18 +438,10 @@ impl Connection {
                     && !retry.quiet
                 {
                     use memcache_proto::binary::{BinaryResponse, Opcode};
-                    let start = self.write_buf.len();
-                    self.write_buf.reserve(32);
-                    unsafe {
-                        self.write_buf.set_len(start + 32);
-                    }
-                    let len = BinaryResponse::encode_stored(
-                        &mut self.write_buf[start..],
-                        Opcode::Set,
-                        retry.opaque,
-                        0,
-                    );
-                    self.write_buf.truncate(start + len);
+                    let opaque = retry.opaque;
+                    push_binary_reply(&mut self.write_buf, |out| {
+                        BinaryResponse::encode_stored(out, Opcode::Set, opaque, 0)
+                    });
                 }
             }
         }
@@ -458,17 +465,10 @@ impl Connection {
             DetectedProtocol::MemcacheBinary => {
                 if let Some(retry) = &self.pending_retry {
                     use memcache_proto::binary::{BinaryResponse, Opcode};
-                    let start = self.write_buf.len();
-                    self.write_buf.reserve(24);
-                    unsafe {
-                        self.write_buf.set_len(start + 24);
-                    }
-                    let len = BinaryResponse::encode_invalid_arguments(
-                        &mut self.write_buf[start..],
-                        Opcode::Set,
-                        retry.opaque,
-                    );
-                    self.write_buf.truncate(start + len);
+                    let opaque = retry.opaque;
+                    push_binary_reply(&mut self.write_buf, |out| {
+                        BinaryResponse::encode_invalid_arguments(out, Opcode::Set, opaque)
+                    });
                 }
             }
         }
@@ -1294,6 +1294,12 @@ impl Connection {
                 Ok(MemcacheParseProgress::Incomplete) => break,
                 Err(e) => {
                     PROTOCOL_ERRORS.increment();
+                    // The value of a storage command follows its line. The parser
+                    // does not say how long it is, so it cannot be skipped, and
+                    // reading on would parse it as commands.
+                    if starts_with_storage_command(buf.as_slice()) {
+                        self.should_close = true;
+                    }
                     self.write_buf.extend_from_slice(b"ERROR ");
                     self.write_buf.extend_from_slice(e.to_string().as_bytes());
                     self.write_buf.extend_from_slice(b"\r\n");
@@ -3522,7 +3528,7 @@ mod tests {
         );
     }
 
-    /// The replies to `request` followed by `next`, fed `chunk` bytes at a time.
+    /// The replies to `input`, fed `chunk` bytes at a time.
     fn replies_in_chunks<C: Cache>(cache: &C, input: &[u8], chunk: usize) -> Vec<u8> {
         let mut conn = Connection::with_options(8 * 1024 * 1024, false);
         let mut buf = TestRecvBuf::new(b"");
@@ -3642,6 +3648,58 @@ mod tests {
         assert_eq!(binary_statuses(&out), [0, 0], "segment");
         let out = replies_in_chunks(&slab_cache_1mb(), &input, input.len());
         assert_eq!(binary_statuses(&out), [0, 0], "slab");
+    }
+
+    #[test]
+    fn ascii_storage_command_that_does_not_parse_closes_the_connection() {
+        let cache = segment_cache();
+        cache.set(b"kept", b"1", Duration::from_secs(60)).unwrap();
+        let value = b"\r\ndelete kept\r\n";
+        let mut input = format!("set {} 0 0 {}\r\n", "k".repeat(251), value.len()).into_bytes();
+        input.extend_from_slice(value);
+        let mut conn = Connection::new(1024 * 1024);
+        conn.process_from(&mut TestRecvBuf::new(&input), &cache);
+        assert!(conn.pending_write_data().starts_with(b"ERROR "));
+        assert!(conn.should_close());
+        assert!(cache.contains(b"kept"));
+
+        // No value follows any other command, so the connection stays open.
+        let mut conn = Connection::new(1024 * 1024);
+        conn.process_from(&mut TestRecvBuf::new(b"nonsense\r\n"), &cache);
+        assert!(conn.pending_write_data().starts_with(b"ERROR "));
+        assert!(!conn.should_close());
+    }
+
+    #[test]
+    fn set_with_an_empty_key_is_refused_by_a_segment_cache() {
+        let cache = segment_cache();
+        let mut conn = Connection::new(1024 * 1024);
+        let input = b"*3\r\n$3\r\nSET\r\n$0\r\n\r\n$1\r\nv\r\n*1\r\n$4\r\nPING\r\n";
+        conn.process_from(&mut TestRecvBuf::new(input), &cache);
+        assert_eq!(conn.pending_write_data(), b"-ERR key is empty\r\n+PONG\r\n");
+
+        for len in [10, 70_000] {
+            let mut input = binary_set(b"", &vec![b'v'; len]);
+            input.extend(binary_noop());
+            let out = replies_in_chunks(&cache, &input, input.len());
+            assert_eq!(binary_statuses(&out), [0x0004, 0], "value of {len}");
+        }
+    }
+
+    #[test]
+    fn binary_set_refused_on_retry_gets_an_error_reply() {
+        let cache = segment_cache();
+        let mut conn = Connection::new(1024 * 1024);
+        conn.protocol = DetectedProtocol::MemcacheBinary;
+        conn.pending_retry = Some(PendingSetRetry {
+            key: vec![b'k'; 300],
+            value: b"v".to_vec(),
+            ttl: None,
+            opaque: 7,
+            quiet: false,
+        });
+        assert!(conn.retry_set(&cache));
+        assert_eq!(binary_statuses(conn.pending_write_data()), [0x0004]);
     }
 
     #[test]
