@@ -9,7 +9,7 @@ use crate::location_layout::LocationLayout;
 use crate::pool::RamPool;
 use crate::segment::Segment;
 use memmap2::{MmapMut, MmapOptions};
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
 use std::path::Path;
 
@@ -33,7 +33,8 @@ const DEFAULT_ALIGN_BYTES: usize = 512;
 
 /// Header stored at the beginning of the disk cache file.
 ///
-/// The header contains metadata needed to validate and recover the cache.
+/// The header describes the file's layout. It is written at startup and not read back from an
+/// earlier run.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct FilePoolHeader {
@@ -354,7 +355,6 @@ pub struct FilePoolBuilder {
     path: std::path::PathBuf,
     size: usize,
     sync_mode: SyncMode,
-    create_new: bool,
     align_bytes: usize,
 }
 
@@ -371,7 +371,6 @@ impl FilePoolBuilder {
             path: std::path::PathBuf::from("cache.dat"),
             size: 1024 * 1024 * 1024, // 1GB default
             sync_mode: SyncMode::default(),
-            create_new: true,
             align_bytes: DEFAULT_ALIGN_BYTES,
         }
     }
@@ -423,12 +422,6 @@ impl FilePoolBuilder {
         self
     }
 
-    /// Set whether to create a new file or try to open an existing one.
-    pub fn create_new(mut self, create: bool) -> Self {
-        self.create_new = create;
-        self
-    }
-
     /// Build from disk config.
     pub fn from_config(pool_id: u8, config: &DiskConfig, default_segment_size: usize) -> Self {
         let segment_size = config.segment_size.unwrap_or(default_segment_size);
@@ -439,7 +432,6 @@ impl FilePoolBuilder {
             path: config.path.clone(),
             size: config.size,
             sync_mode: config.sync_mode,
-            create_new: !config.recover_on_startup,
             align_bytes: DEFAULT_ALIGN_BYTES,
         }
     }
@@ -474,55 +466,42 @@ impl FilePoolBuilder {
             .truncate(false)
             .open(&self.path)?;
 
-        // Check if this is an existing file we should try to recover
-        let file_len = file.metadata()?.len() as usize;
-        let is_new = file_len == 0 || self.create_new;
-
-        if is_new {
-            // Set the file size
-            file.set_len(total_file_size as u64)?;
-        } else if file_len != total_file_size {
-            // Existing file has different size - recreate
-            file.set_len(total_file_size as u64)?;
+        // Two pools on one file would overwrite each other's segments.
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::ResourceBusy,
+                    format!(
+                        "disk cache file {} is in use by another cache",
+                        self.path.display()
+                    ),
+                ));
+            }
+            // Some filesystems do not support locks.
+            Err(TryLockError::Error(e)) => tracing::warn!(
+                path = %self.path.display(),
+                error = %e,
+                "could not lock the disk cache file; make sure no other server uses it"
+            ),
         }
+
+        // Recovery is not implemented: the contents of an existing file are
+        // never used. Resize to the configured geometry, start with every
+        // segment free and rewrite the header. A file made with another
+        // segment size or count is recreated, not refused.
+        file.set_len(total_file_size as u64)?;
 
         // Memory-map the file
         let mut mmap = unsafe { MmapOptions::new().map_mut(&file)? };
 
-        if is_new {
-            // Write the header
-            let header = FilePoolHeader::new(
-                self.pool_id,
-                self.is_per_item_ttl,
-                self.segment_size as u32,
-                num_segments as u32,
-            );
-            let header_bytes = header.to_bytes();
-            mmap[..HEADER_SIZE].copy_from_slice(&header_bytes);
-        } else {
-            // Validate existing header
-            let header = FilePoolHeader::from_bytes(&mmap[..HEADER_SIZE])?;
-
-            // Check configuration matches
-            if header.segment_size != self.segment_size as u32 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "Segment size mismatch: file has {} but config has {}",
-                        header.segment_size, self.segment_size
-                    ),
-                ));
-            }
-            if header.segment_count != num_segments as u32 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "Segment count mismatch: file has {} but config has {}",
-                        header.segment_count, num_segments
-                    ),
-                ));
-            }
-        }
+        let header = FilePoolHeader::new(
+            self.pool_id,
+            self.is_per_item_ttl,
+            self.segment_size as u32,
+            num_segments as u32,
+        );
+        mmap[..HEADER_SIZE].copy_from_slice(&header.to_bytes());
 
         // Initialize free queue first (boxed for stable address)
         let free_queue = std::sync::Arc::new(crossbeam_deque::Injector::new());
@@ -555,11 +534,7 @@ impl FilePoolBuilder {
 
             segments.push(segment);
 
-            // Only add to free queue if this is a new file
-            // For recovery, we'll rebuild the free list after scanning
-            if is_new {
-                free_queue.push(id as u32);
-            }
+            free_queue.push(id as u32);
         }
 
         Ok(FilePool {
@@ -683,7 +658,6 @@ mod tests {
                 .segment_size(64 * 1024)
                 .path(&path)
                 .size(128 * 1024) // 2 segments
-                .create_new(true)
                 .build()
                 .expect("Failed to create pool");
 
@@ -703,7 +677,6 @@ mod tests {
                 .segment_size(64 * 1024)
                 .path(&path)
                 .size(128 * 1024)
-                .create_new(false)
                 .build()
                 .expect("Failed to reopen pool");
 
@@ -711,7 +684,31 @@ mod tests {
             assert_eq!(header.pool_id, 2);
             assert_eq!(header.segment_size, 64 * 1024);
             assert_eq!(header.segment_count, 2);
+            assert_eq!(pool.free_count(), 2);
         }
+    }
+
+    #[test]
+    fn test_file_in_use_is_refused() {
+        let dir = tempdir().expect("Failed to create temp dir");
+        let path = dir.path().join("lock_test.dat");
+        let build = |size| {
+            FilePoolBuilder::new(2)
+                .segment_size(64 * 1024)
+                .path(&path)
+                .size(size)
+                .build()
+        };
+
+        let first = build(128 * 1024).expect("first open");
+        let before = std::fs::read(&path).expect("read file");
+        let err = build(64 * 1024).err().expect("second open must be refused");
+        assert!(err.to_string().contains("in use"), "{err}");
+        // The refused open neither resized nor wrote the file.
+        assert!(std::fs::read(&path).expect("read file") == before);
+
+        drop(first);
+        build(128 * 1024).expect("path opens again after the first pool is dropped");
     }
 
     #[test]
