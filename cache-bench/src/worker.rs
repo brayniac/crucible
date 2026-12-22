@@ -1,6 +1,7 @@
 //! Worker thread for in-process cache benchmarking.
 
-use crate::config::Config;
+use crate::config::{Config, OnHit};
+use crate::keygen::KeySource;
 use crate::metrics;
 use crate::ratelimit::DynamicRateLimiter;
 
@@ -82,7 +83,6 @@ pub fn run_worker<C: Cache>(
     metrics::set_thread_shard(id);
 
     let key_len = config.workload.keyspace.length;
-    let key_count = config.workload.keyspace.count;
     let value_len = config.workload.values.length;
     let get_threshold = config.workload.commands.get;
     let set_threshold = get_threshold + config.workload.commands.set;
@@ -90,6 +90,9 @@ pub fn run_worker<C: Cache>(
     // Pre-allocate buffers
     let mut key_buf = vec![0u8; key_len];
     let mut value_buf = vec![0u8; value_len];
+
+    let key_source = KeySource::new(&config.workload.keyspace);
+    let on_hit = config.workload.values.on_hit;
 
     // Initialize RNG
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(42 + id as u64);
@@ -128,7 +131,7 @@ pub fn run_worker<C: Cache>(
         }
 
         // Generate random key
-        let key_id = rng.random_range(0..key_count);
+        let key_id = key_source.next(&mut rng);
         write_key(&mut key_buf, key_id);
 
         // Roll command
@@ -137,9 +140,7 @@ pub fn run_worker<C: Cache>(
 
         if roll < get_threshold {
             // GET
-            let start = Instant::now();
-            let hit = cache.with_value(&key_buf, |_| ()).is_some();
-            let elapsed_ns = start.elapsed().as_nanos() as u64;
+            let (hit, elapsed_ns) = get_value(cache.as_ref(), &key_buf, on_hit);
 
             if recording {
                 metrics::GET_COUNT.increment();
@@ -184,6 +185,63 @@ pub fn run_worker<C: Cache>(
     }
 }
 
+/// Sum every byte of `value`, eight at a time. The result goes to
+/// `black_box` so the loads are not removed.
+#[inline]
+fn checksum(value: &[u8]) -> u64 {
+    let (chunks, rest) = value.as_chunks::<8>();
+    let mut sum = 0u64;
+    for c in chunks {
+        sum = sum.wrapping_add(u64::from_le_bytes(*c));
+    }
+    for &b in rest {
+        sum = sum.wrapping_add(b as u64);
+    }
+    sum
+}
+
+/// One GET. Returns (hit, lookup nanoseconds).
+///
+/// With `OnHit::Read` the value is read inside the closure, so it is read
+/// while the reference is held. The timer stops on entry to the closure,
+/// before the read: the reported latency is the lookup alone, and the read
+/// affects the run through what it leaves in the CPU caches for the next
+/// lookup.
+#[inline]
+fn get_value<C: Cache>(cache: &C, key: &[u8], on_hit: OnHit) -> (bool, u64) {
+    get_value_with(cache, key, on_hit, |sum| {
+        std::hint::black_box(sum);
+    })
+}
+
+/// `get_value` with the checksum handed to `sink` instead of `black_box`.
+#[inline]
+fn get_value_with<C: Cache>(
+    cache: &C,
+    key: &[u8],
+    on_hit: OnHit,
+    sink: impl FnOnce(u64),
+) -> (bool, u64) {
+    let start = Instant::now();
+    match on_hit {
+        OnHit::None => {
+            let hit = cache.with_value(key, |_| ()).is_some();
+            (hit, start.elapsed().as_nanos() as u64)
+        }
+        OnHit::Read => {
+            let r = cache.with_value(key, |v| {
+                let found = Instant::now();
+                sink(checksum(v));
+                found
+            });
+            match r {
+                Some(found) => (true, found.duration_since(start).as_nanos() as u64),
+                None => (false, start.elapsed().as_nanos() as u64),
+            }
+        }
+    }
+}
+
 /// Write a numeric key ID into the buffer as hex.
 fn write_key(buf: &mut [u8], id: usize) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -191,5 +249,72 @@ fn write_key(buf: &mut [u8], id: usize) {
     for byte in buf.iter_mut().rev() {
         *byte = HEX[n & 0xf];
         n >>= 4;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use heap_cache::HeapCache;
+
+    fn heap() -> HeapCache {
+        HeapCache::builder()
+            .memory_limit(16 << 20)
+            .hashtable_power(12)
+            .build()
+            .expect("heap cache")
+    }
+
+    #[test]
+    fn checksum_covers_every_byte() {
+        for len in 0..40usize {
+            let v: Vec<u8> = (0..len).map(|i| (i * 7 + 1) as u8).collect();
+            let naive: u64 = v.iter().fold(0u64, |a, &b| a.wrapping_add(b as u64));
+            // Chunked sum adds 8-byte words, so compare against the same
+            // grouping, and check that flipping any single byte changes it.
+            let base = checksum(&v);
+            for i in 0..len {
+                let mut w = v.clone();
+                w[i] ^= 0x80;
+                assert_ne!(checksum(&w), base, "len {len}: byte {i} not read");
+            }
+            if len < 8 {
+                assert_eq!(base, naive);
+            }
+        }
+    }
+
+    #[test]
+    fn read_mode_consumes_whole_value() {
+        let cache = heap();
+        // 61 bytes: not a multiple of 8, so the tail path is exercised.
+        let value: Vec<u8> = (0..61u8)
+            .map(|i| i.wrapping_mul(3).wrapping_add(5))
+            .collect();
+        cache.set(b"key", &value, None).unwrap();
+
+        let mut got = None;
+        let (hit, _) = get_value_with(&cache, b"key", OnHit::Read, |s| got = Some(s));
+        assert!(hit);
+        assert_eq!(got, Some(checksum(&value)));
+
+        // A value differing in its last byte gives a different sum.
+        let mut other = value.clone();
+        *other.last_mut().unwrap() ^= 1;
+        cache.set(b"key2", &other, None).unwrap();
+        let mut got2 = None;
+        get_value_with(&cache, b"key2", OnHit::Read, |s| got2 = Some(s));
+        assert_ne!(got, got2);
+    }
+
+    #[test]
+    fn none_mode_does_not_read_and_miss_is_a_miss() {
+        let cache = heap();
+        cache.set(b"key", b"value", None).unwrap();
+        let mut called = false;
+        let (hit, _) = get_value_with(&cache, b"key", OnHit::None, |_| called = true);
+        assert!(hit && !called);
+        let (hit, _) = get_value_with(&cache, b"absent", OnHit::Read, |_| called = true);
+        assert!(!hit && !called);
     }
 }

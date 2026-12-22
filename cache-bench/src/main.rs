@@ -6,6 +6,7 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 mod cachers;
 mod config;
+mod keygen;
 mod metrics;
 mod ratelimit;
 mod replay;
@@ -669,7 +670,15 @@ fn print_config(config: &Config) {
         "  keyspace:   {} keys x {} bytes",
         config.workload.keyspace.count, config.workload.keyspace.length,
     );
+    match config.workload.keyspace.distribution {
+        config::KeyDistribution::Uniform => eprintln!("  key dist:   uniform"),
+        config::KeyDistribution::Zipf => eprintln!(
+            "  key dist:   zipf (exponent {})",
+            config.workload.keyspace.zipf_exponent
+        ),
+    }
     eprintln!("  values:     {} bytes", config.workload.values.length);
+    eprintln!("  on_hit:     {}", config.workload.values.on_hit);
     eprintln!();
 }
 

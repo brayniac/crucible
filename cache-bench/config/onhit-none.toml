@@ -1,0 +1,32 @@
+# Table larger than a last-level cache: 2^24 buckets (about 1 GiB if a bucket
+# is one 64-byte line; check the hashtable size on the machine) and 16M keys.
+# Identical to onhit-read.toml except for on_hit.
+[general]
+duration = "60s"
+warmup = "20s"
+threads = 4
+
+[cache]
+backend = "segment"
+policy = "s3fifo"
+heap_size = "4GB"
+segment_size = "1MB"
+hashtable_power = 24
+
+[workload]
+rate_limit = 0
+prefill = true
+
+[workload.keyspace]
+length = 16
+count = 16000000
+distribution = "uniform"
+
+[workload.commands]
+get = 100
+set = 0
+delete = 0
+
+[workload.values]
+length = 256
+on_hit = "none"
