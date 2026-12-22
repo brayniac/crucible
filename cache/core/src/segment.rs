@@ -274,6 +274,13 @@ pub(crate) mod interpose {
     /// The disk and TTL layers' plain writes: after the write segment was
     /// chosen, before it is pinned and appended to.
     pub(crate) const WRITE_BEFORE_APPEND: u8 = 7;
+    /// `SliceSegment::append_with_header`: after the space was reserved
+    /// (`write_offset` already covers it), before the header is written. A
+    /// scan to `write_offset` from here meets bytes that are not an item.
+    pub(crate) const APPEND_AFTER_RESERVE: u8 = 8;
+    /// `TieredCache::set`: after the item is written to its segment, before
+    /// its hashtable entry is published.
+    pub(crate) const SET_BEFORE_PUBLISH: u8 = 9;
 
     /// What a test installs: called with the phase.
     pub(crate) type Hook = Box<dyn FnMut(u8)>;

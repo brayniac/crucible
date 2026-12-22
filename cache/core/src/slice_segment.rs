@@ -396,6 +396,9 @@ impl<'a> SliceSegment<'a> {
 
         let offset = self.reserve_space(padded_size as u32)?;
 
+        #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+        crate::segment::interpose::fire(crate::segment::interpose::APPEND_AFTER_RESERVE);
+
         // Write the item
         unsafe {
             let mut ptr = self.data.as_ptr().add(offset as usize);

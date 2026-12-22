@@ -774,6 +774,9 @@ impl<H: Hashtable> TieredCache<H> {
         let layer = self.layers.first().ok_or(CacheError::OutOfMemory)?;
         let location = layer.write_item(key, value, optional, ttl)?;
 
+        #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+        crate::segment::interpose::fire(crate::segment::interpose::SET_BEFORE_PUBLISH);
+
         // Create key verifier for hashtable operations
         let verifier = self.create_key_verifier();
 
@@ -5575,5 +5578,134 @@ mod tests {
         let value = cache.get(b"counter").unwrap();
         let value: u64 = std::str::from_utf8(&value).unwrap().parse().unwrap();
         assert_eq!(value, THREADS as u64 * PER_THREAD);
+    }
+
+    /// Races between a writer and a compaction pass, driven by hand through
+    /// `segment::interpose`.
+    #[cfg(not(feature = "shuttle"))]
+    mod compaction_races {
+        use super::*;
+        use crate::segment::interpose;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        const SEGMENT: usize = 64 * 1024;
+        const TTL: Duration = Duration::from_secs(3600);
+
+        /// segcache's default shape: one TTL layer and nothing behind it.
+        fn single_ttl_layer_cache() -> TieredCache<MultiChoiceHashtable> {
+            let ttl = TtlLayerBuilder::new()
+                .layer_id(0)
+                .pool_id(0)
+                .segment_size(SEGMENT)
+                .heap_size(16 * SEGMENT)
+                .spare_capacity(2)
+                .config(LayerConfig::new().with_ghosts(true))
+                .build()
+                .expect("ttl layer");
+            TieredCacheBuilder::new(Arc::new(MultiChoiceHashtable::new(12)))
+                .with_ttl_layer(ttl)
+                .build()
+        }
+
+        fn segment_of(cache: &TieredCache<MultiChoiceHashtable>, key: &[u8]) -> Option<u32> {
+            let verifier = cache.create_key_verifier();
+            let (location, _) = cache.hashtable.lookup(key, &verifier)?;
+            Some(ItemLocation::from_location(location).segment_id(cache.layers[0].layout()))
+        }
+
+        /// Two segments in one bucket: `s1` sealed and `s2` live, each
+        /// holding one live 4 KiB item, so the pair is well under
+        /// compaction's combined-live bound. Returns `s2` and the key of its
+        /// live item.
+        fn two_sparse_segments(cache: &TieredCache<MultiChoiceHashtable>) -> (u32, String) {
+            let value = vec![b'v'; 4096];
+            let keys: Vec<String> = (0..20).map(|i| format!("fill{i:02}")).collect();
+            for key in &keys {
+                cache.set(key.as_bytes(), &value, b"", TTL).expect("set");
+            }
+            let s1 = segment_of(cache, keys[0].as_bytes()).expect("first key");
+            let s2 = segment_of(cache, keys[19].as_bytes()).expect("last key");
+            assert_ne!(s1, s2, "the fill must span two segments");
+            let (in_s1, in_s2): (Vec<_>, Vec<_>) = keys
+                .iter()
+                .partition(|k| segment_of(cache, k.as_bytes()) == Some(s1));
+            assert!(
+                in_s2
+                    .iter()
+                    .all(|k| segment_of(cache, k.as_bytes()) == Some(s2))
+            );
+            // With two segments in the bucket these deletes cannot compact.
+            for key in in_s1[1..].iter().chain(&in_s2[1..]) {
+                assert!(cache.delete(key.as_bytes()));
+            }
+            assert_eq!(segment_of(cache, in_s1[0].as_bytes()), Some(s1));
+            (s2, in_s2[0].clone())
+        }
+
+        /// Seal `s2` with a SET too large for what is left of it, then
+        /// delete its last live item, which compacts it with `s1`.
+        fn seal_and_compact(cache: &TieredCache<MultiChoiceHashtable>, s2: u32, last_in_s2: &str) {
+            cache
+                .set(b"big", &vec![b'b'; SEGMENT - 1024], b"", TTL)
+                .expect("big set");
+            assert_ne!(segment_of(cache, b"big"), Some(s2));
+            assert!(cache.delete(last_in_s2.as_bytes()));
+        }
+
+        /// Run `seal_and_compact` from inside the SET of `parked`, at the
+        /// interpose point `at`.
+        fn compact_under_a_set(at: u8) -> TieredCache<MultiChoiceHashtable> {
+            let cache = single_ttl_layer_cache();
+            let (s2, last_in_s2) = two_sparse_segments(&cache);
+            let ran = Rc::new(Cell::new(false));
+            let flag = Rc::clone(&ran);
+            let cache_ptr: *const TieredCache<MultiChoiceHashtable> = &cache;
+            let hook = interpose::install(Box::new(move |phase| {
+                if phase != at || flag.get() {
+                    return;
+                }
+                flag.set(true);
+                // SAFETY: `cache` outlives `hook`, which uninstalls this.
+                seal_and_compact(unsafe { &*cache_ptr }, s2, &last_in_s2);
+            }));
+            cache
+                .set(b"parked", &[b'p'; 512], b"", TTL)
+                .expect("parked set");
+            drop(hook);
+            assert!(ran.get(), "the hook must have run");
+            assert_eq!(cache.get(b"big").map(|v| v.len()), Some(SEGMENT - 1024));
+            cache
+        }
+
+        /// A DELETE that compacts the segment a SET has reserved space in,
+        /// before the SET has written its header, must not copy the
+        /// unwritten bytes.
+        ///
+        /// The SET of `parked` is stopped between `reserve_space` and the
+        /// header write. Meanwhile a large SET seals its segment and a DELETE
+        /// of the segment's other item compacts it with its sealed
+        /// predecessor. The compaction scans to `write_offset`, which covers
+        /// the reservation. Before the fix it read the zeroed header there
+        /// as an item with an empty key and failed `append_item`'s
+        /// assertion, which aborts a release build.
+        #[test]
+        fn delete_does_not_compact_a_segment_with_a_reservation_unwritten() {
+            let cache = compact_under_a_set(interpose::APPEND_AFTER_RESERVE);
+            assert_eq!(cache.get(b"parked").as_deref(), Some(&[b'p'; 512][..]));
+        }
+
+        /// A DELETE that compacts the segment a SET has written to, before
+        /// the SET has published its hashtable entry, must not lose the item.
+        ///
+        /// The compaction finds no entry for `parked`, so it does not carry
+        /// it to the spare, and frees the segment. Before the fix the SET
+        /// then published an entry into the freed segment, and returned
+        /// `Ok` for a key no read could find.
+        #[test]
+        fn delete_does_not_compact_away_an_item_not_yet_published() {
+            let cache = compact_under_a_set(interpose::SET_BEFORE_PUBLISH);
+            assert_eq!(cache.get(b"parked").as_deref(), Some(&[b'p'; 512][..]));
+        }
     }
 }
