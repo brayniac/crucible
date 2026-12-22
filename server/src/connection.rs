@@ -3167,8 +3167,34 @@ mod tests {
         let response = conn.pending_write_data();
         assert_eq!(
             response,
-            b"-ERR value too long (max 16MB)\r\n",
+            b"-ERR value too long\r\n",
             "Expected RESP error for ValueTooLong, got: {:?}",
+            String::from_utf8_lossy(response)
+        );
+    }
+
+    /// An item larger than a segment is reported to the client and is not
+    /// queued for retry: no eviction makes room for it (CRUCIBLE-21). Each
+    /// retry of an `OutOfMemory` set runs the cache's eviction pass again.
+    #[test]
+    fn test_resp_set_item_too_large_returns_error_without_retry() {
+        let cache = FailingSetCache {
+            error: cache_core::CacheError::ItemTooLarge {
+                size: 1_048_600,
+                max: 1_048_576,
+            },
+        };
+        let mut conn = Connection::with_retry(16 * 1024 * 1024, false);
+
+        let mut buf = TestRecvBuf::new(&build_resp_set(b"foo", b"bar"));
+        conn.process_from(&mut buf, &cache);
+
+        assert!(!conn.has_pending_retry());
+        let response = conn.pending_write_data();
+        assert_eq!(
+            response,
+            b"-ERR item too large (1048600 bytes; a segment holds at most 1048576)\r\n",
+            "Expected RESP error for ItemTooLarge, got: {:?}",
             String::from_utf8_lossy(response)
         );
     }

@@ -3144,7 +3144,12 @@ mod tests {
         check_oversized_item_is_refused(CacheLayer::Disk(layer));
     }
 
+    /// Not run under Miri, like the `disk::io_uring` modules CI skips there.
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "builds an IoUringPool; disk::io_uring is skipped under Miri"
+    )]
     fn test_io_uring_disk_layer_refuses_item_larger_than_a_segment() {
         let layer = crate::disk::IoUringDiskLayerBuilder::new()
             .layer_id(3)
