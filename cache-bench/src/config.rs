@@ -211,6 +211,15 @@ impl TraceFormatConfig {
     pub fn insert_on_miss(&self) -> bool {
         !matches!(self, TraceFormatConfig::Twitter)
     }
+
+    /// Whether this trace layout carries per-record timestamps and TTLs.
+    ///
+    /// Twitter traces carry both and rely on the cache's expiry clock
+    /// following trace time. The `oracleGeneral` layouts carry no TTLs
+    /// (`ttl_secs = 0`) and no real timestamps (`timestamp_secs = None`).
+    pub fn has_ttls(&self) -> bool {
+        matches!(self, TraceFormatConfig::Twitter)
+    }
 }
 
 impl From<TraceFormatConfig> for crate::trace::TraceFormat {
@@ -265,6 +274,18 @@ pub enum CacheBackend {
     /// pelikan-io/cache-rs, for engine-vs-engine ranking.
     #[serde(rename = "cachers")]
     CacheRs,
+}
+
+impl CacheBackend {
+    /// Whether this backend's expiry clock follows `cache_core::clock` (or a
+    /// virtual clock driven alongside it in `replay::run_replay`).
+    ///
+    /// `Slab` (`cache/slab/src/item.rs`) and `Heap` (`cache/heap/src/entry.rs`)
+    /// read `clocksource::coarse::UnixInstant::now()` directly; `Slab` also
+    /// subtracts a 2024 base epoch that replayed trace timestamps saturate.
+    pub fn supports_virtual_clock(&self) -> bool {
+        matches!(self, CacheBackend::Segment | CacheBackend::CacheRs)
+    }
 }
 
 impl std::fmt::Display for CacheBackend {
@@ -429,19 +450,119 @@ impl Config {
         }
         Self::validate_main_cache(&config)?;
         Self::validate_s3fifo(&config)?;
-        if config.workload.trace.as_ref().is_some_and(|t| t.oracle)
-            && !cfg!(feature = "virtual-clock")
-        {
+        Self::validate_backend_knobs(&config)?;
+        Self::validate_trace(&config)?;
+        Ok(config)
+    }
+
+    /// Reject trace/backend combinations where the replay harness cannot
+    /// honour the trace's semantics.
+    fn validate_trace(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
+        let Some(trace) = config.workload.trace.as_ref() else {
+            return Ok(());
+        };
+        if trace.format.has_ttls() && !config.cache.backend.supports_virtual_clock() {
+            return Err(format!(
+                "backend = \"{}\" cannot replay TTL-bearing traces (format = \"twitter\"): \
+                 its expiry clock reads wall time directly rather than cache_core::clock \
+                 (use backend = \"segment\" or \"cachers\", or a non-TTL trace format)",
+                config.cache.backend
+            )
+            .into());
+        }
+        if trace.oracle && !trace.format.has_ttls() {
+            return Err(
+                "oracle = true requires a timestamped trace format (twitter): \
+                 oracleGeneral records carry no timestamps so the oracle would \
+                 silently classify nothing"
+                    .into(),
+            );
+        }
+        if trace.oracle && !cfg!(feature = "virtual-clock") {
             // On wall time the replay cannot say what was within its TTL.
             return Err("oracle = true needs the trace clock: build with \
                         --features virtual-clock"
                 .into());
         }
-        Ok(config)
+        Ok(())
     }
 
-    /// Reject a merge chain length that cannot mean what it says.
+    /// Reject backend-specific knobs on backends that would silently drop them.
+    fn validate_backend_knobs(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
+        if config.cache.overwrite_reclaim.is_some() && config.cache.backend != CacheBackend::Segment
+        {
+            return Err(format!(
+                "overwrite_reclaim is only supported by backend = \"segment\", not \"{}\"",
+                config.cache.backend
+            )
+            .into());
+        }
+        if config.cache.disk.as_ref().is_some_and(|d| d.enabled)
+            && config.cache.backend == CacheBackend::CacheRs
+        {
+            return Err("backend = \"cachers\" does not support a disk tier; set \
+                 [cache.disk] enabled = false or use backend = \"segment\""
+                .into());
+        }
+        // `create_slab` builds its disk tier without a demotion threshold, so
+        // a nonzero one would be accepted and never applied.
+        if config.cache.backend == CacheBackend::Slab
+            && config
+                .cache
+                .disk
+                .as_ref()
+                .is_some_and(|d| d.enabled && d.demotion_threshold != 0)
+        {
+            return Err(
+                "[cache.disk] demotion_threshold is not applied by backend = \
+                 \"slab\"; remove it or use backend = \"segment\""
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Reject a merge chain length or merge knob that cannot mean what it says.
     fn validate_main_cache(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
+        if config.cache.main_policy.is_some() {
+            if config.cache.backend != CacheBackend::Segment {
+                return Err(format!(
+                    "main_policy is only supported by backend = \"segment\", not \"{}\"",
+                    config.cache.backend
+                )
+                .into());
+            }
+            if config.cache.policy != EvictionPolicy::S3Fifo {
+                return Err("main_policy applies only to policy = \"s3fifo\"; the \
+                            single-layer policies configure their own layer directly"
+                    .into());
+            }
+        }
+        let merge_knob_set = config.cache.main_merge_segments.is_some()
+            || config.cache.main_target_ratio.is_some()
+            || config.cache.main_cost_exponent.is_some();
+        if merge_knob_set {
+            if config.cache.backend != CacheBackend::Segment {
+                return Err(format!(
+                    "main_merge_segments, main_target_ratio and main_cost_exponent \
+                     apply only to backend = \"segment\", not \"{}\"",
+                    config.cache.backend
+                )
+                .into());
+            }
+            if !matches!(
+                config.cache.policy,
+                EvictionPolicy::Merge | EvictionPolicy::S3Fifo
+            ) {
+                return Err(format!(
+                    "main_merge_segments, main_target_ratio and main_cost_exponent \
+                     apply only to merge eviction (policy = \"merge\" or \"s3fifo\"), \
+                     not policy = \"{}\"",
+                    config.cache.policy
+                )
+                .into());
+            }
+        }
         if let Some(n) = config.cache.main_merge_segments {
             if n == 0 {
                 // `select_merge_candidates(_, 0, _)` returns nothing, merge
@@ -455,6 +576,13 @@ impl Config {
                             one segment by definition"
                     .into());
             }
+        }
+        if (config.cache.main_target_ratio.is_some() || config.cache.main_cost_exponent.is_some())
+            && config.cache.main_policy == Some(MainPolicy::Clock)
+        {
+            return Err("main_target_ratio and main_cost_exponent do not apply to \
+                 main_policy = \"clock\""
+                .into());
         }
         if let Some(r) = config.cache.main_target_ratio
             && !(r > 0.0 && r <= 1.0)
@@ -761,6 +889,180 @@ warmup_records = 1000
             Config::from_toml(&toml).is_err(),
             "an unknown reclaim policy should be rejected, not defaulted"
         );
+    }
+
+    #[test]
+    fn ttl_bearing_trace_replays_are_rejected_for_slab_and_heap_backends() {
+        for backend in ["slab", "heap"] {
+            let policy = if backend == "slab" { "lra" } else { "s3fifo" };
+            let toml = TRACE_TOML
+                .replace("backend = \"segment\"", &format!("backend = \"{backend}\""))
+                .replace("policy = \"s3fifo\"", &format!("policy = \"{policy}\""));
+            let err = match Config::from_toml(&toml) {
+                Ok(_) => panic!("{backend} must be rejected on TTL-bearing twitter traces"),
+                Err(e) => e.to_string(),
+            };
+            assert!(
+                err.contains(backend) && err.contains("cache_core::clock"),
+                "rejection must name the backend and disconnected clock: {err}"
+            );
+
+            // Non-TTL trace formats (oracleGeneral) remain accepted.
+            for fmt in ["oraclegeneral", "oraclegeneralcsv"] {
+                let non_ttl = toml.replace("format = \"twitter\"", &format!("format = \"{fmt}\""));
+                Config::from_toml(&non_ttl).unwrap_or_else(|e| {
+                    panic!("{backend} should still parse for non-TTL format {fmt}: {e}")
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn a_slab_disk_demotion_threshold_is_rejected_because_it_is_not_applied() {
+        let toml = |backend: &str, policy: &str, demotion: u8| {
+            TRACE_TOML
+                .replace("backend = \"segment\"", &format!("backend = \"{backend}\""))
+                .replace("policy = \"s3fifo\"", &format!("policy = \"{policy}\""))
+                .replace("format = \"twitter\"", "format = \"oraclegeneral\"")
+                + &format!(
+                    "\n[cache.disk]\nenabled = true\npath = \"/tmp/d\"\nsize = \"1GB\"\n\
+                     demotion_threshold = {demotion}\n"
+                )
+        };
+        let err = match Config::from_toml(&toml("slab", "lra", 2)) {
+            Ok(_) => panic!("slab must reject a nonzero demotion_threshold"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.contains("demotion_threshold") && err.contains("slab"),
+            "{err}"
+        );
+        Config::from_toml(&toml("slab", "lra", 0)).expect("zero is the tier's default");
+        Config::from_toml(&toml("segment", "s3fifo", 2)).expect("segment applies it");
+    }
+
+    #[test]
+    fn oracle_is_rejected_on_trace_formats_without_timestamps() {
+        for fmt in ["oraclegeneral", "oraclegeneralcsv"] {
+            let toml = TRACE_TOML
+                .replace("format = \"twitter\"", &format!("format = \"{fmt}\""))
+                .replace(
+                    "warmup_records = 1000",
+                    "warmup_records = 1000\noracle = true",
+                );
+            let err = match Config::from_toml(&toml) {
+                Ok(_) => panic!("oracle = true must be rejected for {fmt}"),
+                Err(e) => e.to_string(),
+            };
+            assert!(
+                err.contains("oracle") && err.contains("timestamp"),
+                "rejection must explain why oracle cannot run on {fmt}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn segment_only_knobs_are_rejected_on_other_backends_and_policies() {
+        // main_policy on cachers.
+        let toml = TRACE_TOML
+            .replace("backend = \"segment\"", "backend = \"cachers\"")
+            .replace(
+                "hashtable_power = 20",
+                "hashtable_power = 20\nmain_policy = \"clock\"",
+            );
+        let err = match Config::from_toml(&toml) {
+            Ok(_) => panic!("main_policy must be rejected for cachers"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("main_policy"), "{err}");
+
+        // merge knobs on cachers.
+        for knob in [
+            "main_merge_segments = 8",
+            "main_target_ratio = 0.8",
+            "main_cost_exponent = 0.5",
+        ] {
+            let toml = TRACE_TOML
+                .replace("backend = \"segment\"", "backend = \"cachers\"")
+                .replace("policy = \"s3fifo\"", "policy = \"merge\"")
+                .replace(
+                    "hashtable_power = 20",
+                    &format!("hashtable_power = 20\n{knob}"),
+                );
+            let err = match Config::from_toml(&toml) {
+                Ok(_) => panic!("{knob} must be rejected for cachers"),
+                Err(e) => e.to_string(),
+            };
+            assert!(err.contains("segment"), "{err}");
+        }
+
+        // merge knobs on a non-merge segment policy (fifo).
+        let toml = TRACE_TOML
+            .replace("policy = \"s3fifo\"", "policy = \"fifo\"")
+            .replace(
+                "hashtable_power = 20",
+                "hashtable_power = 20\nmain_merge_segments = 8",
+            );
+        let err = match Config::from_toml(&toml) {
+            Ok(_) => panic!("main_merge_segments must be rejected for policy = fifo"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("merge"), "{err}");
+
+        // main_policy on non-s3fifo segment policies (merge, fifo).
+        for policy in ["merge", "fifo"] {
+            let toml = TRACE_TOML
+                .replace("policy = \"s3fifo\"", &format!("policy = \"{policy}\""))
+                .replace(
+                    "hashtable_power = 20",
+                    "hashtable_power = 20\nmain_policy = \"clock\"\nmain_merge_segments = 4",
+                );
+            let err = match Config::from_toml(&toml) {
+                Ok(_) => panic!("main_policy must be rejected for policy = {policy}"),
+                Err(e) => e.to_string(),
+            };
+            assert!(
+                err.contains("main_policy") && err.contains("s3fifo"),
+                "rejection must blame main_policy before merge-knob checks: {err}"
+            );
+        }
+
+        // main_target_ratio and main_cost_exponent with main_policy = "clock".
+        for knob in ["main_target_ratio = 0.8", "main_cost_exponent = 0.5"] {
+            let toml = TRACE_TOML.replace(
+                "hashtable_power = 20",
+                &format!("hashtable_power = 20\nmain_policy = \"clock\"\n{knob}"),
+            );
+            let err = match Config::from_toml(&toml) {
+                Ok(_) => panic!("{knob} must be rejected for main_policy = clock"),
+                Err(e) => e.to_string(),
+            };
+            assert!(err.contains("clock"), "{err}");
+        }
+
+        // overwrite_reclaim on cachers.
+        let toml = TRACE_TOML
+            .replace("backend = \"segment\"", "backend = \"cachers\"")
+            .replace(
+                "hashtable_power = 20",
+                "hashtable_power = 20\noverwrite_reclaim = \"compact\"",
+            );
+        let err = match Config::from_toml(&toml) {
+            Ok(_) => panic!("overwrite_reclaim must be rejected for cachers"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("overwrite_reclaim"), "{err}");
+
+        // disk tier on cachers.
+        let toml = format!(
+            "{}\n[cache.disk]\nenabled = true\npath = \"/tmp/disk.dat\"\nsize = \"64MB\"\n",
+            TRACE_TOML.replace("backend = \"segment\"", "backend = \"cachers\"")
+        );
+        let err = match Config::from_toml(&toml) {
+            Ok(_) => panic!("disk tier must be rejected for cachers"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("disk"), "{err}");
     }
 
     #[test]

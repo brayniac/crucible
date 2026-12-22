@@ -103,6 +103,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --all
+      # virtual-clock and cache-rs are off by default and gate the replay's
+      # trace-clock and oracle tests.
+      - run: cargo test -p cache-bench --all-features
 
   test-release:
     name: Test (release)

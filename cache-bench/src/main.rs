@@ -352,15 +352,15 @@ fn run_trace_replay<C: Cache>(
     );
     eprintln!("  insert on miss: {}", opts.insert_on_miss);
     // A result that does not say whether expiry was live is not comparable
-    // with one that does: with the clock on wall time, a TTL shorter than
-    // the run never fires, and every policy that consults expiry is
+    // with one that does: with the clock on wall time, a TTL longer than the
+    // replay's wall time never fires, and every policy that consults expiry is
     // measured against a mechanism that was effectively switched off.
     eprintln!(
         "  clock:      {}",
         if cfg!(feature = "virtual-clock") {
             "trace time (TTLs fire as recorded)"
         } else {
-            "wall clock (TTLs shorter than the run never fire)"
+            "wall clock (a TTL longer than the replay takes never fires)"
         }
     );
     eprintln!();
@@ -377,12 +377,25 @@ fn run_trace_replay<C: Cache>(
         println!("note: {note}");
     }
 
-    // The envelope check is a hard gate, not a warning: a point that measured
-    // no eviction is not a weaker result, it is a different measurement.
-    match replay::envelope_verdict(&outcome.measured, internal) {
-        Ok(()) => Ok(()),
-        Err(reason) => Err(format!("run rejected: {reason}").into()),
+    // The envelope check is a hard gate, not a warning: a point that served
+    // expired/unknown hits, refused writes, or never filled is not a weaker
+    // result, it is an invalid measurement. Check warmup's oracle invariants
+    // too so past-TTL or unknown hits during warmup cannot silently pass.
+    replay_gate_verdict(&outcome, internal)
+        .map_err(|reason| format!("run rejected: {reason}").into())
+}
+
+fn replay_gate_verdict(
+    outcome: &replay::ReplayOutcome,
+    internal: Option<cache_core::CacheInternalStats>,
+) -> Result<(), String> {
+    if let Err(reason) = replay::check_oracle_invariants(&outcome.warmup.oracle) {
+        return Err(format!("warmup: {reason}"));
     }
+    if let Err(reason) = replay::check_trace_order(&outcome.warmup) {
+        return Err(format!("warmup: {reason}"));
+    }
+    replay::envelope_verdict(&outcome.measured, internal)
 }
 
 fn print_replay_report(
@@ -397,11 +410,27 @@ fn print_replay_report(
     eprintln!("  records read:   {}", outcome.records_read);
     eprintln!("  elapsed:        {elapsed:?}");
     eprintln!(
-        "  warmup:         {} gets ({} miss), {} sets",
+        "  warmup:         {} gets ({} miss), {} sets (errors: {})",
         w.hits + w.misses,
         w.misses,
-        w.sets
+        w.sets,
+        w.set_errors
     );
+    let m_back = (m.backwards_records, m.max_backwards_secs);
+    let w_back = (w.backwards_records, w.max_backwards_secs);
+    if m_back.0 + w_back.0 > 0 {
+        eprintln!(
+            "  out of order:   {} records, by up to {} s",
+            m_back.0 + w_back.0,
+            m_back.1.max(w_back.1)
+        );
+    }
+    if w.oracle.hit_past_ttl > 0 || w.oracle.hit_unknown > 0 {
+        eprintln!(
+            "  WARMUP ORACLE:  hits past_ttl {} unknown {}",
+            w.oracle.hit_past_ttl, w.oracle.hit_unknown
+        );
+    }
     eprintln!();
     eprintln!("=== Measured window ===");
     eprintln!("  gets:           {}", m.hits + m.misses);
@@ -1168,6 +1197,7 @@ warmup_records = 0
     #[cfg(feature = "cache-rs")]
     #[test]
     fn an_eviction_seed_makes_the_cachers_arm_reproducible() {
+        let _guard = crate::cachers::test_lock();
         let toml = |extra: &str| {
             let text = format!(
                 "[general]\nduration = \"1s\"\nwarmup = \"0s\"\nthreads = 1\n\n\
@@ -1295,5 +1325,135 @@ warmup_records = 0
         let config = crate::config::Config::from_toml(toml).expect("parse");
         let builder = apply_reproducibility_seeds(segcache::SegCache::builder(), &config.cache);
         assert_eq!(builder.configured_eviction_seed(), None);
+    }
+
+    #[test]
+    fn a_warmup_only_past_ttl_hit_is_rejected_by_replay_gate_verdict() {
+        let outcome = replay::ReplayOutcome {
+            warmup: replay::ReplayStats {
+                hits: 1,
+                oracle: replay::OracleCounts {
+                    hit_past_ttl: 1,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            measured: replay::ReplayStats {
+                hits: 10,
+                misses: 5,
+                sets: 5,
+                ..Default::default()
+            },
+            records_read: 16,
+            intervals: Vec::new(),
+            read_latency: None,
+            write_latency: None,
+            retained_sizes: None,
+        };
+
+        let err = replay_gate_verdict(&outcome, None)
+            .expect_err("a past-TTL hit during warmup must fail the replay gate");
+        assert!(
+            err.contains("warmup") && err.contains("past TTL"),
+            "rejection must name warmup and past-TTL cause: {err}"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "virtual-clock")]
+    fn a_warmup_far_out_of_order_is_rejected_by_replay_gate_verdict() {
+        let outcome = replay::ReplayOutcome {
+            warmup: replay::ReplayStats {
+                backwards_records: 1,
+                max_backwards_secs: replay::MAX_BACKWARDS_SECS + 1,
+                ..Default::default()
+            },
+            measured: replay::ReplayStats {
+                misses: 1,
+                ..Default::default()
+            },
+            records_read: 2,
+            read_latency: None,
+            write_latency: None,
+            intervals: Vec::new(),
+            retained_sizes: None,
+        };
+        let err = replay_gate_verdict(&outcome, None).expect_err("warmup is out of order");
+        assert!(
+            err.contains("warmup") && err.contains("stamped earlier"),
+            "{err}"
+        );
+    }
+
+    fn replay_config(path: &std::path::Path, warmup_records: u64) -> crate::config::Config {
+        let toml = r#"
+[general]
+duration = "1s"
+warmup = "0s"
+threads = 1
+
+[cache]
+backend = "segment"
+policy = "s3fifo"
+heap_size = "16MB"
+segment_size = "256KB"
+hashtable_power = 16
+
+[workload.trace]
+path = "/tmp/t.bin"
+format = "twitter"
+warmup_records = 0
+"#;
+        let mut config = crate::config::Config::from_toml(toml).expect("parse");
+        let trace = config.workload.trace.as_mut().expect("trace");
+        trace.path = path.to_path_buf();
+        trace.warmup_records = warmup_records;
+        // `from_toml` refuses `oracle = true` without `virtual-clock`; the
+        // oracle itself reads trace stamps, so the gate under test does not
+        // need the feature.
+        trace.oracle = true;
+        config
+    }
+
+    fn run_gate(records: &[[u8; 20]], warmup_records: u64) -> Result<(), String> {
+        use crate::replay::tests::NoExpiryCache;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.bin");
+        std::fs::write(&path, records.concat()).unwrap();
+        let config = replay_config(&path, warmup_records);
+        run_trace_replay(config, Arc::new(NoExpiryCache::new())).map_err(|e| e.to_string())
+    }
+
+    fn rec(key: u64, op: trace::Op, ttl: u32, at: u32) -> [u8; 20] {
+        crate::replay::tests::twitter_bytes_at(key, 64, op, ttl, at)
+    }
+
+    /// A cache that ignores TTLs serves key 1 after its TTL. The same trace
+    /// is rejected whichever window the stale hit falls in, and a trace with
+    /// no stale hit passes.
+    #[test]
+    fn run_trace_replay_rejects_an_oracle_violation_in_either_window() {
+        use trace::Op;
+        let stale = [
+            rec(1, Op::Set, 60, 100),
+            rec(1, Op::Get, 0, 200),
+            rec(2, Op::Set, 0, 300),
+            rec(2, Op::Get, 0, 301),
+        ];
+
+        let err = run_gate(&stale, 2).expect_err("stale hit in warmup");
+        assert!(err.contains("warmup") && err.contains("past TTL"), "{err}");
+
+        let err = run_gate(&stale, 1).expect_err("stale hit in the measured window");
+        assert!(err.contains("past TTL") && !err.contains("warmup"), "{err}");
+
+        let live = [
+            rec(1, Op::Set, 600, 100),
+            rec(1, Op::Get, 0, 200),
+            rec(2, Op::Set, 0, 300),
+            rec(2, Op::Get, 0, 301),
+        ];
+        run_gate(&live, 2).expect("no violation in either window");
+        run_gate(&live, 1).expect("no violation in either window");
     }
 }
