@@ -51,7 +51,7 @@ fn the_server_leaves_the_slab_disk_file_at_its_mapped_length() {
     let shutdown = Arc::new(AtomicBool::new(false));
     let flag = shutdown.clone();
     let handle = thread::spawn(move || {
-        server::async_native::run(&config, cache, flag, Duration::from_secs(2)).unwrap();
+        server::async_native::run(&config, cache, flag, Duration::from_secs(30)).unwrap();
     });
     let started = (0..200).any(|_| {
         thread::sleep(Duration::from_millis(50));
