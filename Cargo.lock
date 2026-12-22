@@ -191,7 +191,7 @@ checksum = "1e748733b7cbc798e1434b6ac524f0c1ff2ab456fe201501e6497c8417a4fc33"
 
 [[package]]
 name = "cache-bench"
-version = "0.4.2-alpha.0"
+version = "0.5.0"
 dependencies = [
  "cache-core",
  "clap",
@@ -203,8 +203,8 @@ dependencies = [
  "metriken",
  "rand 0.9.2",
  "rand_xoshiro",
- "segcache 0.4.2-alpha.0",
  "segcache 0.4.5",
+ "segcache 0.5.0",
  "serde",
  "slab-cache",
  "tempfile",
@@ -215,7 +215,7 @@ dependencies = [
 
 [[package]]
 name = "cache-core"
-version = "0.4.2-alpha.0"
+version = "0.5.0"
 dependencies = [
  "ahash",
  "bytes",
@@ -684,7 +684,7 @@ checksum = "841d1cc9bed7f9236f321df977030373f4a4163ae1a7dbfe1a51a2c1a51d9100"
 
 [[package]]
 name = "heap-cache"
-version = "0.4.2-alpha.0"
+version = "0.5.0"
 dependencies = [
  "cache-core",
  "clocksource 1.0.0",
@@ -1025,7 +1025,7 @@ dependencies = [
 
 [[package]]
 name = "metrics"
-version = "0.4.2-alpha.0"
+version = "0.5.0"
 dependencies = [
  "metriken",
 ]
@@ -1329,7 +1329,7 @@ dependencies = [
 
 [[package]]
 name = "protocol-momento"
-version = "0.4.2-alpha.0"
+version = "0.5.0"
 dependencies = [
  "bytes",
  "grpc-proto",
@@ -1340,14 +1340,14 @@ dependencies = [
 
 [[package]]
 name = "protocol-ping"
-version = "0.4.2-alpha.0"
+version = "0.5.0"
 dependencies = [
  "thiserror 2.0.18",
 ]
 
 [[package]]
 name = "proxy"
-version = "0.4.2-alpha.0"
+version = "0.5.0"
 dependencies = [
  "ahash",
  "axum",
@@ -1362,7 +1362,7 @@ dependencies = [
  "resp-proto",
  "ringline",
  "ringline-redis",
- "segcache 0.4.2-alpha.0",
+ "segcache 0.5.0",
  "serde",
  "slab",
  "tikv-jemallocator",
@@ -1708,15 +1708,6 @@ checksum = "490dcfcbfef26be6800d11870ff2df8774fa6e86d047e3e8c8a76b25655e41ca"
 
 [[package]]
 name = "segcache"
-version = "0.4.2-alpha.0"
-dependencies = [
- "cache-core",
- "clocksource 1.0.0",
- "tempfile",
-]
-
-[[package]]
-name = "segcache"
 version = "0.4.5"
 source = "git+https://github.com/pelikan-io/cache-rs?rev=53d2e9a0fae421a67c3522088dc8dfd1ad05d1ba#53d2e9a0fae421a67c3522088dc8dfd1ad05d1ba"
 dependencies = [
@@ -1730,6 +1721,15 @@ dependencies = [
  "metriken",
  "rand 0.10.2",
  "thiserror 2.0.18",
+]
+
+[[package]]
+name = "segcache"
+version = "0.5.0"
+dependencies = [
+ "cache-core",
+ "clocksource 1.0.0",
+ "tempfile",
 ]
 
 [[package]]
@@ -1835,7 +1835,7 @@ dependencies = [
 
 [[package]]
 name = "server"
-version = "0.4.2-alpha.0"
+version = "0.5.0"
 dependencies = [
  "axum",
  "bytes",
@@ -1854,7 +1854,7 @@ dependencies = [
  "resp-proto",
  "ringline",
  "rustls",
- "segcache 0.4.2-alpha.0",
+ "segcache 0.5.0",
  "serde",
  "serial_test",
  "slab-cache",
@@ -1963,7 +1963,7 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "slab-cache"
-version = "0.4.2-alpha.0"
+version = "0.5.0"
 dependencies = [
  "cache-core",
  "clocksource 1.0.0",
