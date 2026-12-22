@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- With the segment backend, a DELETE could abort the server when another client's SET was writing
+  to the same segment. The DELETE compacted the segment and copied the SET's space before its item
+  was written. Compaction now skips a segment that a write or a read holds. Affects v0.4.1 and
+  v0.5.0
+
+### Fixed
+- With the segment backend, a SET could return success for a key that no read then found. A DELETE
+  that compacted the segment, or a `merge` eviction pass, ran between the SET writing its item and
+  indexing it, and freed the item. The SET now holds its segment until the item is indexed, and
+  neither pass moves a segment that is held. Affects v0.4.1 and v0.5.0
+
 ## [0.5.0] - 2026-12-22
 
 ### Upgrading

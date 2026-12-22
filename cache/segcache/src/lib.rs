@@ -2232,4 +2232,102 @@ mod tests {
             assert!(cache.contains(key.as_bytes()));
         }
     }
+
+    /// One run of four writers on a 2^16-bucket table, each reading and
+    /// deleting its recent keys, so DELETEs compact segments that other
+    /// writers are still writing to. Returns the number of keys that were
+    /// stored, not deleted, and cannot be read, and the number of segments
+    /// evicted.
+    fn writes_and_deletes_on_a_large_table() -> (u64, u64) {
+        // About 1.3 MB of items. An 8 MiB heap of 16 segments still evicts
+        // whole segments now and then, while freed segments wait for their
+        // readers; 32 MiB does not.
+        let cache = SegCacheBuilder::new()
+            .heap_size(32 * 1024 * 1024)
+            .segment_size(512 * 1024)
+            .hashtable_power(16)
+            .build()
+            .expect("cache");
+        const WRITERS: u32 = 4;
+        const PER_WRITER: u32 = 2560;
+        // Key `i` of a writer is deleted when the writer reaches `i + 8`.
+        let deleted = |i: u32| i + 8 < PER_WRITER && (i + 8) % 5 == 0;
+        let stored: Vec<Vec<bool>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..WRITERS)
+                .map(|w| {
+                    let cache = &cache;
+                    scope.spawn(move || {
+                        let value = [0x5Au8; 100];
+                        let mut stored = vec![false; PER_WRITER as usize];
+                        for i in 0..PER_WRITER {
+                            let key = format!("k{:07}", w * PER_WRITER + i);
+                            stored[i as usize] = cache
+                                .set(key.as_bytes(), &value, Duration::from_secs(3600))
+                                .is_ok();
+                            if i >= 8 {
+                                let old = format!("k{:07}", w * PER_WRITER + i - 8);
+                                let _ = cache.get(old.as_bytes());
+                                if i % 5 == 0 {
+                                    cache.delete(old.as_bytes());
+                                }
+                            }
+                        }
+                        stored
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let mut lost = 0;
+        for (w, stored) in stored.iter().enumerate() {
+            for i in 0..PER_WRITER {
+                let key = format!("k{:07}", w as u32 * PER_WRITER + i);
+                if stored[i as usize] && !deleted(i) && !cache.contains(key.as_bytes()) {
+                    lost += 1;
+                }
+            }
+        }
+        let evicted = cache
+            .inner
+            .stats()
+            .evictions
+            .load(std::sync::atomic::Ordering::Relaxed);
+        (lost, evicted)
+    }
+
+    /// Concurrent writes and deletes on a table where nothing is evicted
+    /// neither panic nor lose a stored key.
+    ///
+    /// A DELETE compacted segments that a SET had reserved space in but not
+    /// written, or written but not indexed: the first failed an assertion in
+    /// `append_item`, the second lost the key. Each is a narrow window, so
+    /// one run rarely meets it; set `CRUCIBLE_STRESS_RUNS` to repeat it.
+    #[test]
+    fn concurrent_writes_and_deletes_lose_no_key() {
+        let runs: u32 = std::env::var("CRUCIBLE_STRESS_RUNS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1);
+        let (mut panicked, mut lossy, mut lost, mut evicting) = (0u32, 0u32, 0u64, 0u32);
+        for _ in 0..runs {
+            match std::panic::catch_unwind(writes_and_deletes_on_a_large_table) {
+                Ok((n, evicted)) => {
+                    if n > 0 {
+                        lossy += 1;
+                        lost += n;
+                    }
+                    if evicted > 0 {
+                        evicting += 1;
+                    }
+                }
+                Err(_) => panicked += 1,
+            }
+        }
+        eprintln!("{runs} runs: {panicked} panicked, {lossy} lost {lost} keys, {evicting} evicted");
+        assert_eq!(
+            evicting, 0,
+            "a run evicted, so its losses are not this test's"
+        );
+        assert_eq!((panicked, lossy), (0, 0), "{runs} runs, {lost} keys lost");
+    }
 }

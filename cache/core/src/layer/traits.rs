@@ -54,6 +54,27 @@ pub trait Layer: Send + Sync {
         ttl: Duration,
     ) -> CacheResult<ItemLocation>;
 
+    /// Write an item, and return with its location the reference the write
+    /// holds on its segment, if the layer takes one.
+    ///
+    /// A caller that publishes the location in the hashtable holds the
+    /// reference until it has. A pass that relocates a segment's items
+    /// (compaction, merge eviction) backs out of a segment with references,
+    /// so it cannot scan the item before its entry exists and drop it.
+    ///
+    /// The default takes no reference: only layers that relocate items need
+    /// one.
+    fn write_item_pinned(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        optional: &[u8],
+        ttl: Duration,
+    ) -> CacheResult<(ItemLocation, Option<crate::cache_trait::ValueRef>)> {
+        self.write_item(key, value, optional, ttl)
+            .map(|location| (location, None))
+    }
+
     /// Get an item from this layer.
     ///
     /// Returns a guard that provides access to the item's key, value, and optional data.

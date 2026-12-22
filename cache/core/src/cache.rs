@@ -97,6 +97,18 @@ impl CacheLayer {
         dispatch!(self, write_item(key, value, optional, ttl))
     }
 
+    /// Write an item to this layer, keeping the write's reference on its
+    /// segment. See [`Layer::write_item_pinned`].
+    pub fn write_item_pinned(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        optional: &[u8],
+        ttl: Duration,
+    ) -> CacheResult<(ItemLocation, Option<crate::cache_trait::ValueRef>)> {
+        dispatch!(self, write_item_pinned(key, value, optional, ttl))
+    }
+
     /// Get an item from this layer and call the provided function with it.
     ///
     /// Returns the result of the function, or None if item not found.
@@ -772,7 +784,10 @@ impl<H: Hashtable> TieredCache<H> {
 
         // Write to Layer 0
         let layer = self.layers.first().ok_or(CacheError::OutOfMemory)?;
-        let location = layer.write_item(key, value, optional, ttl)?;
+        // `pin` is held until the entry is published, which keeps a
+        // compaction or merge pass from relocating the segment's items before
+        // the entry exists (see `Layer::write_item_pinned`).
+        let (location, pin) = layer.write_item_pinned(key, value, optional, ttl)?;
 
         #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
         crate::segment::interpose::fire(crate::segment::interpose::SET_BEFORE_PUBLISH);
@@ -781,10 +796,11 @@ impl<H: Hashtable> TieredCache<H> {
         let verifier = self.create_key_verifier();
 
         // Insert into hashtable (preserves ghost frequency if present)
-        match self
+        let inserted = self
             .hashtable
-            .insert(key, location.to_location(), &verifier)
-        {
+            .insert(key, location.to_location(), &verifier);
+        drop(pin);
+        match inserted {
             Ok(displaced) => {
                 // Mark each unlinked entry's item deleted: the entry this
                 // replaced, or a duplicate from a concurrent insert.
@@ -1005,13 +1021,15 @@ impl<H: Hashtable> TieredCache<H> {
 
         // Write to Layer 0
         let layer = self.layers.first().ok_or(CacheError::OutOfMemory)?;
-        let location = layer.write_item(key, value, optional, ttl)?;
+        let (location, pin) = layer.write_item_pinned(key, value, optional, ttl)?;
 
-        // Insert into hashtable (ADD semantics)
-        match self
+        // Insert into hashtable (ADD semantics). `pin` is held until the
+        // entry is published; see `set`.
+        let inserted = self
             .hashtable
-            .insert_if_absent(key, location.to_location(), &verifier)
-        {
+            .insert_if_absent(key, location.to_location(), &verifier);
+        drop(pin);
+        match inserted {
             Ok(()) => {
                 // A check after the publish can have met an unknown entry;
                 // it is left in place, as the hashtable documents.
@@ -1059,13 +1077,15 @@ impl<H: Hashtable> TieredCache<H> {
 
         // Write to Layer 0
         let layer = self.layers.first().ok_or(CacheError::OutOfMemory)?;
-        let location = layer.write_item(key, value, optional, ttl)?;
+        let (location, pin) = layer.write_item_pinned(key, value, optional, ttl)?;
 
-        // Update in hashtable
-        match self
+        // Update in hashtable. `pin` is held until the entry is published;
+        // see `set`.
+        let updated = self
             .hashtable
-            .update_if_present(key, location.to_location(), &verifier)
-        {
+            .update_if_present(key, location.to_location(), &verifier);
+        drop(pin);
+        match updated {
             Ok(old_location) => {
                 self.supersede_at(old_location);
                 Ok(())
@@ -1390,17 +1410,19 @@ impl<H: Hashtable> TieredCache<H> {
 
         // Write to Layer 0
         let write_layer = self.layers.first().ok_or(CacheError::OutOfMemory)?;
-        let new_location = write_layer.write_item(key, value, optional, ttl)?;
+        let (new_location, pin) = write_layer.write_item_pinned(key, value, optional, ttl)?;
 
         // Publish by swapping the slot only if it still holds the location we
         // checked the token against — this is the linearization point. A
         // plain replace (update_if_present) would overwrite whatever entry is
         // current, silently losing a write that raced in between the token
         // check and the publish.
-        if self
-            .hashtable
-            .cas_location(key, current_location, new_location.to_location(), true)
-        {
+        // `pin` is held until the entry is published; see `set`.
+        let published =
+            self.hashtable
+                .cas_location(key, current_location, new_location.to_location(), true);
+        drop(pin);
+        if published {
             self.supersede_at(current_location);
             return Ok(true);
         }
@@ -2016,10 +2038,14 @@ impl<H: Hashtable> TieredCache<H> {
                            ttl: Duration,
                            old_location: Location| {
                 // Write item to target layer
-                if let Ok(new_location) = target_layer.write_item(key, value, optional, ttl) {
+                if let Ok((new_location, pin)) =
+                    target_layer.write_item_pinned(key, value, optional, ttl)
+                {
                     // Atomically update hashtable to point to new location
-                    // preserve_freq=true to keep the frequency counter
+                    // preserve_freq=true to keep the frequency counter.
+                    // `pin` is held until the entry is published; see `set`.
                     hashtable.cas_location(key, old_location, new_location.to_location(), true);
+                    drop(pin);
                     stats.demotions.fetch_add(1, Ordering::Relaxed);
                     stats.demoted_bytes.fetch_add(
                         (key.len() + value.len() + optional.len()) as u64,
@@ -5706,6 +5732,69 @@ mod tests {
         fn delete_does_not_compact_away_an_item_not_yet_published() {
             let cache = compact_under_a_set(interpose::SET_BEFORE_PUBLISH);
             assert_eq!(cache.get(b"parked").as_deref(), Some(&[b'p'; 512][..]));
+        }
+
+        /// A `merge` eviction pass that reaches a segment holding an item
+        /// whose SET has not indexed it yet must not lose the item.
+        ///
+        /// Three sealed segments are the merge candidates, the last holding
+        /// `parked`. The pass finds no entry for `parked`, so before the fix
+        /// it did not carry it to the spare and freed its segment; the SET
+        /// then indexed an item in a freed segment. Now the pass merges the
+        /// first two candidates and leaves the held one in place.
+        #[test]
+        fn merge_eviction_does_not_drop_an_item_not_yet_published() {
+            let ttl = TtlLayerBuilder::new()
+                .layer_id(0)
+                .pool_id(0)
+                .segment_size(SEGMENT)
+                .heap_size(16 * SEGMENT)
+                .spare_capacity(2)
+                .config(
+                    LayerConfig::new().with_ghosts(true).with_eviction_strategy(
+                        EvictionStrategy::Merge(
+                            MergeConfig::new()
+                                .with_target_ratio(0.1)
+                                .with_min_segments(3),
+                        ),
+                    ),
+                )
+                .build()
+                .expect("ttl layer");
+            let cache = TieredCacheBuilder::new(Arc::new(MultiChoiceHashtable::new(12)))
+                .with_ttl_layer(ttl)
+                .build();
+            let value = vec![b'v'; 4096];
+            for i in 0..35 {
+                let key = format!("fill{i:02}");
+                cache.set(key.as_bytes(), &value, b"", TTL).expect("set");
+            }
+            let s2 = segment_of(&cache, b"fill34").expect("last key");
+            assert_ne!(segment_of(&cache, b"fill15"), Some(s2));
+
+            let ran = Rc::new(Cell::new(false));
+            let flag = Rc::clone(&ran);
+            let cache_ptr: *const TieredCache<MultiChoiceHashtable> = &cache;
+            let hook = interpose::install(Box::new(move |phase| {
+                if phase != interpose::SET_BEFORE_PUBLISH || flag.get() {
+                    return;
+                }
+                flag.set(true);
+                // SAFETY: `cache` outlives `hook`, which uninstalls this.
+                let cache = unsafe { &*cache_ptr };
+                cache
+                    .set(b"big", &vec![b'b'; SEGMENT - 1024], b"", TTL)
+                    .expect("big set");
+                assert_ne!(segment_of(cache, b"big"), Some(s2));
+                assert!(cache.evict_from_layer(0), "the merge pass must run");
+            }));
+            cache
+                .set(b"parked", &[b'p'; 512], b"", TTL)
+                .expect("parked set");
+            drop(hook);
+            assert!(ran.get(), "the hook must have run");
+            assert_eq!(cache.get(b"parked").as_deref(), Some(&[b'p'; 512][..]));
+            assert!(cache.contains(b"fill34"), "the held segment is not merged");
         }
     }
 }

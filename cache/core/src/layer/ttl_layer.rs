@@ -650,6 +650,25 @@ impl TtlLayer {
         // commit sees this state change and writes the item again.
         crate::sync::fence(std::sync::atomic::Ordering::SeqCst);
 
+        // A writer pins a segment while it is `Live` and holds the pin until
+        // its item's hashtable entry is published (`write_item_pinned`), so
+        // a source sealed under a writer can still hold a reservation whose
+        // header is unwritten, or an item no entry names yet. The scan below
+        // would copy the first as an item with an empty key and drop the
+        // second. Readers hold the same count and cannot be told apart, so
+        // any reference backs the pass out; compaction is opportunistic and
+        // the next delete retries it.
+        //
+        // The other half of a Dekker pair with `try_acquire_pin`: a pin taken
+        // before the seal is seen here, and a pin released before this load
+        // published its entry first.
+        if src_a.ref_count_seqcst() > 0 || src_b.ref_count_seqcst() > 0 {
+            src_a.cas_metadata(State::Relinking, State::Sealed, None, None);
+            src_b.cas_metadata(State::Relinking, State::Sealed, None, None);
+            self.pool.release(spare_id);
+            return false;
+        }
+
         // Helper to copy items from a source segment to the spare
         let copy_items = |src: &SliceSegment<'static>, src_id: u32| {
             let header_size = BasicHeader::SIZE;
@@ -1139,7 +1158,7 @@ impl TtlLayer {
         };
 
         // Get N candidates from the head of the bucket
-        let candidates =
+        let mut candidates =
             self.buckets
                 .select_merge_candidates(bucket_idx, merge_config.min_segments, &self.pool);
 
@@ -1208,6 +1227,42 @@ impl TtlLayer {
         // the item reads below see a streamed item that commit published, or
         // commit sees this state change and writes the item again.
         crate::sync::fence(std::sync::atomic::Ordering::SeqCst);
+
+        // A referenced candidate may hold a writer's reservation or an item
+        // whose entry is not published yet, which the scan below would
+        // misparse or drop (see `try_compact_segment`). Only the prefix
+        // before the first one is merged; the rest go back to `Sealed`.
+        // A prefix keeps the run contiguous, which `replace_segments` needs.
+        let pinned = candidates
+            .iter()
+            .position(|&id| self.pool.get(id).is_some_and(|s| s.ref_count_seqcst() > 0))
+            .unwrap_or(candidates.len());
+        if pinned < candidates.len() {
+            for &cand_id in &candidates[pinned..] {
+                if let Some(seg) = self.pool.get(cand_id) {
+                    seg.cas_metadata(State::Relinking, State::Sealed, None, None);
+                }
+            }
+            candidates.truncate(pinned);
+            if candidates.len() < merge_config.min_segments.min(2) {
+                for &cand_id in &candidates {
+                    if let Some(seg) = self.pool.get(cand_id) {
+                        seg.cas_metadata(State::Relinking, State::Sealed, None, None);
+                    }
+                }
+                self.pool.release(spare_id);
+                return self.evict_selected_or_demote(hashtable, demoter);
+            }
+            // The spare's deadline was taken over every candidate; a dropped
+            // one may have been the earliest.
+            let min_expire = candidates
+                .iter()
+                .filter_map(|&id| self.pool.get(id))
+                .map(|seg| seg.expire_at())
+                .min()
+                .unwrap_or(u32::MAX);
+            spare.set_expire_at(min_expire);
+        }
 
         // ---- Phase A: scan the chain once, memoizing every live item.
         //
@@ -1578,6 +1633,17 @@ impl Layer for TtlLayer {
         optional: &[u8],
         ttl: Duration,
     ) -> CacheResult<ItemLocation> {
+        self.write_item_pinned(key, value, optional, ttl)
+            .map(|(location, _pin)| location)
+    }
+
+    fn write_item_pinned(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        optional: &[u8],
+        ttl: Duration,
+    ) -> CacheResult<(ItemLocation, Option<crate::cache_trait::ValueRef>)> {
         // Validate inputs
         if key.is_empty() {
             return Err(CacheError::EmptyKey);
@@ -1605,20 +1671,28 @@ impl Layer for TtlLayer {
                     let appended = (segment.bucket_id() == Some(bucket_index as u16)
                         && Self::is_writable(segment, Self::now_secs()))
                     .then(|| segment.append_item(key, value, optional))
-                    .flatten()
-                    .map(|offset| {
-                        ItemLocation::new(
+                    .flatten();
+                    if let Some(offset) = appended {
+                        let location = ItemLocation::new(
                             self.pool.layout(),
                             self.pool.pool_id(),
                             segment_id,
                             segment.incarnation(),
                             offset,
-                        )
-                    });
-                    segment.unpin_for_append();
-                    if let Some(location) = appended {
-                        return Ok(location);
+                        );
+                        // Kept, not released: until the caller publishes the
+                        // location, a pass that relocates this segment's
+                        // items would find no entry for this one and drop
+                        // it. The pin makes such a pass back out.
+                        // SAFETY: `append_item` returned `offset`, so it lies
+                        // in this segment; the pin taken above is handed over.
+                        let pin = unsafe {
+                            let item = segment.data_ptr().add(offset as usize);
+                            segment.value_ref_for_append(item, 0)
+                        };
+                        return Ok((location, Some(pin)));
                     }
+                    segment.unpin_for_append();
                 }
 
                 // Full, or no longer this bucket's writable segment: clear
