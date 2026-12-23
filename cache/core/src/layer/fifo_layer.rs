@@ -2101,4 +2101,113 @@ mod tests {
         let guard = layer.get_item(location, key);
         assert!(guard.is_none());
     }
+
+    /// A layer of ten 64 KiB segments with `spares` spare segments.
+    fn pin_test_layer(spares: u32) -> FifoLayer {
+        FifoLayerBuilder::new()
+            .layer_id(0)
+            .pool_id(0)
+            .segment_size(64 * 1024)
+            .heap_size(640 * 1024)
+            .config(LayerConfig::new())
+            .spare_capacity(spares)
+            .build()
+            .expect("Failed to create test layer")
+    }
+
+    /// A value too large for two to share a 64 KiB segment, so each
+    /// two-phase write pins a segment of its own.
+    const PIN_VALUE_LEN: usize = 40 * 1024;
+
+    /// Begin two-phase writes until one is refused, and return the writes
+    /// that were given space, still open, and the refusal.
+    fn pin_until_refused(
+        layer: &FifoLayer,
+    ) -> (
+        Vec<(ItemLocation, *mut u8, u32, crate::cache_trait::ValueRef)>,
+        CacheError,
+    ) {
+        let ttl = Duration::from_secs(60);
+        let mut open = Vec::new();
+        loop {
+            let key = format!("pinned{}", open.len());
+            match layer.begin_write_item(key.as_bytes(), PIN_VALUE_LEN, b"", ttl) {
+                Ok(write) => open.push(write),
+                Err(e) => return (open, e),
+            }
+            assert!(
+                open.len() <= 10,
+                "more writes than segments were given space"
+            );
+        }
+    }
+
+    /// Open two-phase writes leave `MIN_UNPINNED_SEGMENTS` segments without a
+    /// pin besides the spares, which no write can use: of ten segments with
+    /// two spares, five can be pinned; with none, seven.
+    #[test]
+    fn open_writes_leave_three_segments_besides_the_spares() {
+        for (spares, pinned) in [(0, 7), (2, 5)] {
+            let layer = pin_test_layer(spares);
+            let (open, refusal) = pin_until_refused(&layer);
+            assert!(
+                matches!(refusal, CacheError::Unsupported),
+                "spares {spares}: {refusal:?}"
+            );
+            assert_eq!(open.len(), pinned, "spares {spares}");
+            for (location, ..) in open {
+                layer.cancel_write_item(location);
+            }
+        }
+    }
+
+    /// Writers racing to begin two-phase writes cannot together leave fewer
+    /// than `MIN_UNPINNED_SEGMENTS` segments without a pin: each counts after
+    /// taking its own pin, so of two racing for the last segments at least
+    /// one sees the other's.
+    #[cfg(not(feature = "shuttle"))]
+    #[test]
+    fn racing_writes_leave_three_segments_without_a_pin() {
+        use std::sync::{Arc, Barrier};
+        const THREADS: usize = 8;
+        for round in 0..200 {
+            let layer = Arc::new(pin_test_layer(0));
+            let barrier = Arc::new(Barrier::new(THREADS));
+            let handles: Vec<_> = (0..THREADS)
+                .map(|t| {
+                    let layer = Arc::clone(&layer);
+                    let barrier = Arc::clone(&barrier);
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        let key = format!("racer{t}");
+                        layer
+                            .begin_write_item(
+                                key.as_bytes(),
+                                PIN_VALUE_LEN,
+                                b"",
+                                Duration::from_secs(60),
+                            )
+                            .ok()
+                            .map(|(location, _, _, pin)| (location, pin))
+                    })
+                })
+                .collect();
+            let open: Vec<_> = handles
+                .into_iter()
+                .filter_map(|h| h.join().unwrap())
+                .collect();
+            let unpinned = (0..layer.pool.segment_count() as u32)
+                .filter_map(|id| layer.pool.get(id))
+                .filter(|segment| segment.append_pins_seqcst() == 0)
+                .count();
+            assert!(
+                unpinned >= MIN_UNPINNED_SEGMENTS,
+                "round {round}: {} writes left {unpinned} segments without a pin",
+                open.len()
+            );
+            for (location, _) in open {
+                layer.cancel_write_item(location);
+            }
+        }
+    }
 }
