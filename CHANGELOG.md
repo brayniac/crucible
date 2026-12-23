@@ -7,19 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-22
+
 ### Upgrading
 
 - **`backend = "slab"` with `[cache.disk] enabled = true` no longer starts.** In v0.5.0 the slab
   backend wrote evicted items to disk, but GET, MGET, TYPE and memcache gets did not look there, so
   those items read as misses, and RESP APPEND replaced such a value with the appended bytes. Remove
-  the `[cache.disk]` section, or use `backend = "segment"` to keep the disk tier
+  the `[cache.disk]` section, or use `backend = "segment"` with a `policy` it supports to keep the
+  disk tier
 - With `[cache.disk] io_backend = "mmap"`, a server does not start if another server that uses mmap
   has the file at `path` open, including one that is still shutting down. Give each server its own
-  `path`. The check does not detect v0.5.0 and earlier, or a server that uses `directio`
+  `path`. The check does not detect v0.5.0 and earlier, or a server that uses `directio`. On a
+  filesystem without file locks the server logs a warning and starts
+- From v0.4.1, read the 0.5.0 upgrade notes as well. Three of the problems they list no longer
+  apply: the server refuses a slab disk tier, an mmap file does not have to be deleted before each
+  start, and the `ringline_*` counters are back
+- Not fixed: with `policy = "s3fifo"`, clients that start a SET of 64 KiB or more and do not finish
+  it can make other SETs fail. Use `merge` if clients are not trusted
 
 ### Added
-- `/metrics` has 11 more ringline counters, including `ringline_bytes_fallback_received`,
-  `ringline_pool_send_eagain`, `ringline_pool_recv_parked` and `ringline_udp_send_errors`
+- `/metrics` has 11 ringline counters that v0.4.1 did not have, including
+  `ringline_bytes_fallback_received`, `ringline_pool_send_eagain`, `ringline_pool_recv_parked` and
+  `ringline_udp_send_errors`. The 11 that v0.4.1 had are also back; see Fixed
 
 ### Changed
 - `[cache.disk] recover_on_startup` defaults to `false`. Recovery is not implemented; `true` logs a
@@ -27,32 +37,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Library: `FilePoolBuilder::create_new` is removed. An existing file is always overwritten
 
 ### Security
-- With the segment backend, a DELETE could abort the server when another client's SET was writing
-  to the same segment. The DELETE compacted the segment and copied the SET's space before its item
-  was written. Compaction now skips a segment that a write holds. Affects v0.4.1 and v0.5.0
+- With the segment backend, a DELETE that ran while another client's SET was in progress could abort
+  the server. The proxy could also abort when its cache is enabled, which is the default: SET, DEL
+  and the other commands that write a key delete it from the cache, and this could happen while the
+  response to another client's GET was being stored. Affects v0.4.1 and v0.5.0
 
 ### Fixed
+The first four entries also apply to the proxy's cache, which uses the segment backend. An item lost
+there is read from the backend again.
+
 - With the segment backend, a SET could return success for a key that no read then found. A DELETE
   that compacted the segment, or a `merge` eviction pass, ran between the SET writing its item and
   indexing it, and freed the item. Neither pass now moves a segment that a SET is still writing to
   or indexing. Eviction of a whole segment can still remove an item that was just stored. Affects
   v0.4.1 and v0.5.0
-- With the segment backend, a DELETE could free a segment of live items, which no read then found.
-  The DELETE emptied the oldest segment in a TTL bucket while another DELETE compacted that
-  segment into a new one, and the first DELETE then freed the new segment. Affects v0.4.1 and v0.5.0
-- With the segment backend, a DELETE that compacted two segments could make the keys of both
-  unreadable. A concurrent change to a neighbouring segment could leave its link to a freed segment
-  in place, or the neighbour could be freed and reused before the compaction claimed it, and the
-  compaction then discarded the items it had already moved. A write that finished just before the
-  compaction could also leave more items than fit in the new segment, and those left over were lost.
-  Affects v0.4.1 and v0.5.0
+- With the segment backend, a DELETE or an overwrite could free a segment of live items, which no
+  read then found. It emptied the oldest segment in a TTL bucket while an eviction or a compaction
+  was removing that segment, and then freed the segment that took its place. This could happen
+  without any DELETE. Affects v0.4.1 and v0.5.0
+- With the segment backend, a DELETE that compacted two segments could make some or all of their
+  keys unreadable, if another client's write, or a change to a neighbouring segment, happened at the
+  same moment. Affects v0.4.1 and v0.5.0
 - With the segment backend, items could still be read after their TTL. A DELETE that compacted two
   segments, or a `merge` eviction pass, could give the new segment a later expiry than its items
   had, if one of the old segments was freed and reused at that moment. Affects v0.4.1 and v0.5.0
-- With `[cache.disk] io_backend = "mmap"`, the disk tier stored almost nothing after a restart,
-  because a file that already existed at `path` was opened with no free space. The tier now starts
-  empty and uses the whole file. Any existing file at `path` is overwritten; before, one with
-  another segment size or count, or not made by crucible, was refused. Affects v0.4.1 and v0.5.0
+- With `[cache.disk] io_backend = "mmap"`, the disk tier stored nothing after a restart, because a
+  file that already existed at `path` was opened with no free space. The tier now starts empty and
+  uses the whole file, so the file no longer has to be deleted before each start. Any existing file
+  at `path` is overwritten; before, one with another segment size or count, or not made by crucible,
+  was refused. Affects v0.4.1 and v0.5.0
 - `/metrics` did not have the `ringline_*` counters that v0.4.1 had, such as
   `ringline_connections_accepted`, `ringline_bytes_received` and `ringline_pool_send_exhausted`.
   They are back under the same names and read 0 until the first event. On the mio backend,
