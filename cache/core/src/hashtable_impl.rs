@@ -1210,8 +1210,9 @@ impl MultiChoiceHashtable {
         None
     }
 
-    /// `insert`'s pass 1: replace this key's live entry, if this bucket holds
-    /// it.
+    /// `insert`'s pass 1 in one bucket: replace a live entry of the key
+    /// here with `new_packed`, keeping its frequency. Returns the replaced
+    /// entry's location with the guard `pin` returned.
     ///
     /// A key has at most one live entry across all of its choice buckets, so
     /// `insert` must run this pass over EVERY choice bucket before any bucket
@@ -1219,6 +1220,15 @@ impl MultiChoiceHashtable {
     /// entries: a freed slot in the first-choice bucket was taken while the
     /// key's entry sat in the second-choice bucket, and the caller was told it
     /// had made a fresh entry so the superseded item was never delete-marked.
+    ///
+    /// `placed` says that the write has already placed its entry and
+    /// withdrawn it. An entry whose check answers `Unknown` is then recorded
+    /// in `unresolved` and skipped; otherwise it stops the pass with
+    /// [`PassOne::Unresolved`].
+    /// `allow_deleted` is passed to
+    /// the key check: a SET replaces an entry whose item is marked deleted,
+    /// a REPLACE does not.
+    #[allow(clippy::too_many_arguments)]
     fn try_replace_existing_in_bucket<G>(
         &self,
         bucket_index: usize,
@@ -1227,12 +1237,13 @@ impl MultiChoiceHashtable {
         new_packed: u64,
         verifier: &impl KeyVerifier,
         pin: &mut impl FnMut(Location) -> G,
-    ) -> Option<CacheResult<Option<(Location, G)>>> {
+        allow_deleted: bool,
+        placed: bool,
+        unresolved: &mut Option<Location>,
+    ) -> PassOne<G> {
         let bucket = self.bucket(bucket_index);
 
-        for slot_index in 0..Hashbucket::NUM_ITEM_SLOTS {
-            let slot = &bucket.items[slot_index];
-
+        for (slot_index, slot) in bucket.items.iter().enumerate() {
             // Speculative Relaxed load to check tag.
             if Hashbucket::tag(slot.load(Ordering::Relaxed)) != tag {
                 continue;
@@ -1253,7 +1264,7 @@ impl MultiChoiceHashtable {
             loop {
                 let packed = slot.load(Ordering::Acquire);
 
-                if Hashbucket::tag(packed) != tag || Hashbucket::is_ghost(packed) {
+                if packed == 0 || Hashbucket::tag(packed) != tag || Hashbucket::is_ghost(packed) {
                     break;
                 }
 
@@ -1262,14 +1273,22 @@ impl MultiChoiceHashtable {
                 // me" — a bare `verify` cannot tell those apart, and reading a
                 // relocation as a mismatch is what makes this pass miss a live
                 // entry and fall through to claiming a second slot.
-                let (packed, location) =
-                    match self.verify_slot(bucket, slot_index, key, verifier, true, packed) {
-                        Ok(Some(found)) => found,
-                        Ok(None) => break,
-                        Err(location) => {
-                            return Some(Err(CacheError::KeyUnresolved(location)));
-                        }
-                    };
+                let (packed, location) = match self.verify_slot(
+                    bucket,
+                    slot_index,
+                    key,
+                    verifier,
+                    allow_deleted,
+                    packed,
+                ) {
+                    Ok(Some(found)) => found,
+                    Ok(None) => break,
+                    Err(location) if !placed => return PassOne::Unresolved(location),
+                    Err(location) => {
+                        *unresolved = Some(location);
+                        break;
+                    }
+                };
                 let guard = pin(location);
 
                 let new_with_freq = Hashbucket::with_freq(new_packed, Hashbucket::freq(packed));
@@ -1277,13 +1296,13 @@ impl MultiChoiceHashtable {
                     .compare_exchange(packed, new_with_freq, Ordering::Release, Ordering::Relaxed)
                     .is_ok()
                 {
-                    return Some(Ok(Some((location, guard))));
+                    return PassOne::Replaced { location, guard };
                 }
                 spin_loop();
             }
         }
 
-        None
+        PassOne::None
     }
 
     /// `insert`'s pass 2: take over a ghost left by this key's own eviction,
@@ -1510,23 +1529,31 @@ impl MultiChoiceHashtable {
     /// the key absent, withdraw the ADD's.
     ///
     /// The `SeqCst` fence between the publish and the scan pairs with the
-    /// one every writer runs after publishing: of two writers that each
-    /// publish, at least one sees the other's entry.
+    /// one every SET, REPLACE and CAS runs after publishing (a relocation
+    /// runs none; see [`Self::settle_insert`]): of two writers that each
+    /// publish, at least one sees the other's entry. The ADD withdraws on
+    /// seeing any other entry, wherever it is: of two ADDs, one can see
+    /// nothing and return `Ok`, so the other must yield.
     ///
-    /// An ADD and a SET can each remove their own entry: the ADD because it
-    /// saw the SET's, the SET because its scan kept the ADD's, at a higher
-    /// slot (see [`Self::resolve_duplicates`]). So after withdrawing, the
-    /// ADD fences again and checks that an entry for the key is left, and
-    /// the SET does the same after unlinking its own. Of two writers that
-    /// each removed their own entry, at least one sees that none is left and
-    /// publishes again; here that is [`Settle::Again`]. This holds for two
-    /// writers only: with a second SET, the ADD can withdraw the entry one
-    /// SET kept after that SET unlinked the other's, and no entry is left.
+    /// Two ADDs can each see the other and both withdraw, and an ADD can
+    /// withdraw on seeing a SET's entry that the SET withdraws because the
+    /// ADD's is higher (see [`Self::settle_insert`]). So after withdrawing,
+    /// the ADD fences again and checks that an entry for the key is left;
+    /// of two writers that each removed their own entry, at least one sees
+    /// that none is. Here that is [`Settle::Again`]: the ADD runs again. A
+    /// SET never removes another entry in favour of the ADD's, so no SET's
+    /// result rests on the ADD's entry staying.
     ///
-    /// `published` is the bucket and slot the ADD published in. If that slot
-    /// holds the key at another location, a REPLACE, a CAS or an overwriting
-    /// SET replaced the ADD's entry in place, or a compaction moved its item:
-    /// the ADD created the key, so it keeps its result.
+    /// `published` is the bucket and slot the ADD published in. If no slot
+    /// holds `location`, another write replaced the ADD's entry in place (a
+    /// REPLACE, a CAS, a SET's pass 1) or unlinked it (a SET whose entry is
+    /// higher, a DELETE, an eviction), and that write retires the item. The
+    /// ADD then created the key, and returns `Ok`, unless the scan saw an
+    /// entry for the key outside its slot: then another write had published
+    /// the key too, and the ADD reports `KeyExists` ([`Settle::Taken`]).
+    /// One exception remains: a write that replaced the ADD's entry in
+    /// place and then unlinked another ADD's lower entry, which had already
+    /// returned `Ok`, before this scan leaves both ADDs `Ok`.
     fn settle_add(
         &self,
         key: &[u8],
@@ -1540,7 +1567,6 @@ impl MultiChoiceHashtable {
             fence(Ordering::SeqCst);
             let mut own = None;
             let mut other = false;
-            let mut replaced = false;
             for &bucket_index in choices {
                 let bucket = self.bucket(bucket_index);
                 for slot_index in 0..Hashbucket::NUM_ITEM_SLOTS {
@@ -1555,29 +1581,26 @@ impl MultiChoiceHashtable {
                     }
                     // An `Unknown` entry is left alone: `verify_slot` has
                     // reported it through `KeyVerifier::unresolved`.
-                    if let Ok(Some(_)) =
-                        self.verify_slot(bucket, slot_index, key, verifier, false, packed)
+                    // An entry in the ADD's own slot replaced it in place.
+                    if (bucket_index, slot_index) != published
+                        && let Ok(Some(_)) =
+                            self.verify_slot(bucket, slot_index, key, verifier, false, packed)
                     {
-                        if (bucket_index, slot_index) == published {
-                            replaced = true;
-                        } else {
-                            other = true;
-                        }
+                        other = true;
                     }
                 }
             }
             let Some((bucket_index, slot_index)) = own else {
                 // Another thread replaced or unlinked the entry and retires
-                // the item. Unlinked: a SET's scan that kept another entry
-                // for the key, a DELETE or an eviction.
-                return if other && !replaced {
-                    Settle::Taken
-                } else {
-                    Settle::Kept
-                };
+                // the item.
+                return if other { Settle::Taken } else { Settle::Kept };
             };
             if !other {
                 return Settle::Kept;
+            }
+            if verifier.holds_other_key(key, location) {
+                // Another key's entry; see `settle_insert`.
+                return Settle::Taken;
             }
             if self.withdraw_at(bucket_index, slot_index, location) {
                 break;
@@ -1593,15 +1616,38 @@ impl MultiChoiceHashtable {
         }
     }
 
-    /// After an insert published its entry for `key` at `location`, run
-    /// [`Self::resolve_duplicates`] and add what it unlinked to `displaced`.
+    /// After a write put its entry for `key` at `location` into a slot (a
+    /// SET's or REPLACE's publish, or a replacement of an entry in place),
+    /// remove the duplicates a racing write of the key can have published,
+    /// and add the entries this unlinked to `displaced`.
     ///
-    /// Returns `false` if the insert must publish again: the scan kept
-    /// another entry for the key, at a higher slot, and unlinked this one,
-    /// and then no entry for the key was left. That happens when the kept
-    /// entry was an ADD's that the ADD withdrew on seeing this one (see
-    /// [`Self::settle_add`]); without publishing again, the insert would
-    /// return Ok and leave the key without an entry.
+    /// Positions are ordered by bucket index, then slot, over the choice
+    /// buckets. The scan, after a `SeqCst` fence, finds the slot holding
+    /// `location` and the other entries for the key:
+    ///
+    /// - No slot holds `location`, or the item there is another key's:
+    ///   another write unlinked the entry (a write whose own entry is
+    ///   higher, a DELETE, an eviction) or replaced it in place and settles
+    ///   in turn. That write retires the item. Done. A relocation also
+    ///   replaces the entry in place but does not settle, so a duplicate
+    ///   only this scan saw is left.
+    /// - An entry for the key is higher: withdraw this one, and return
+    ///   `false`. The caller still owns the item and runs the write again,
+    ///   replacing an entry in place or publishing a new one if none is
+    ///   left.
+    /// - This entry is the highest: unlink every lower one. Done.
+    ///
+    /// So a write never removes another entry in favour of one that is not
+    /// its own, and removes its own only to place it again; an entry it
+    /// leaves can only be removed by a DELETE, an eviction, a higher write
+    /// that keeps its own, or a replacement in place. The ADD, which can
+    /// withdraw an entry without placing another (see [`Self::settle_add`]),
+    /// withdraws only its own, which no write here relies on.
+    ///
+    /// Of two writes that each put an entry in a slot, the fences make at
+    /// least one scan see the other's, and each case above then removes
+    /// one of the two. An entry whose check answers `Unknown` is left in
+    /// place and reported through [`Displaced::set_unresolved`].
     #[allow(clippy::too_many_arguments)]
     fn settle_insert<G>(
         &self,
@@ -1613,22 +1659,108 @@ impl MultiChoiceHashtable {
         pin: &mut impl FnMut(Location) -> G,
         displaced: &mut Displaced<G>,
     ) -> bool {
-        let mut resolved = self.resolve_duplicates(key, tag, choices, verifier, pin);
-        let own = resolved.take(location);
-        displaced.append(resolved);
-        if let Some(guard) = own {
+        loop {
             fence(Ordering::SeqCst);
-            if !self.key_is_live(key, tag, choices, verifier) {
-                drop(guard);
-                return false;
+            // Usually no slot but this write's own has the key's tag. The
+            // loop has no branch on a slot's contents, and `Relaxed` is
+            // enough after the fence because no item is read.
+            let mut others = 0u32;
+            for &bucket_index in choices {
+                for slot in &self.bucket(bucket_index).items {
+                    let packed = slot.load(Ordering::Relaxed);
+                    others += (Hashbucket::tag(packed) == tag
+                        && Hashbucket::location(packed) != location)
+                        as u32;
+                }
             }
-            displaced.push(location, guard);
+            if others == 0 {
+                return true;
+            }
+
+            let (buckets, count) = Self::ascending(choices);
+            let mut own = None;
+            let mut higher = false;
+            let mut lower: smallvec::SmallVec<[(usize, usize, u64); 2]> = smallvec::SmallVec::new();
+            for &bucket_index in &buckets[..count] {
+                let bucket = self.bucket(bucket_index);
+                for slot_index in 0..Hashbucket::NUM_ITEM_SLOTS {
+                    let packed = bucket.items[slot_index].load(Ordering::Acquire);
+                    if packed == 0 || Hashbucket::is_ghost(packed) || Hashbucket::tag(packed) != tag
+                    {
+                        continue;
+                    }
+                    if Hashbucket::location(packed) == location {
+                        own = Some((bucket_index, slot_index));
+                        continue;
+                    }
+                    match self.verify_slot(bucket, slot_index, key, verifier, false, packed) {
+                        Ok(Some(_)) if own.is_some() => higher = true,
+                        Ok(Some((packed, _))) => lower.push((bucket_index, slot_index, packed)),
+                        Ok(None) => {}
+                        // Left in place; the caller reads its key and
+                        // resolves again.
+                        Err(unresolved) => displaced.set_unresolved(unresolved),
+                    }
+                }
+            }
+            let Some((bucket_index, slot_index)) = own else {
+                return true;
+            };
+            // Another write can have unlinked this entry and freed its
+            // storage, and a location with no generation (the slab's) can
+            // then name another key's item with the same tag. That entry is
+            // not this write's to withdraw or to keep. Checked only beside
+            // another entry for the key, so an overwrite with no concurrent
+            // writer reads no item here.
+            if (higher || !lower.is_empty()) && verifier.holds_other_key(key, location) {
+                return true;
+            }
+            if higher {
+                if self.withdraw_at(bucket_index, slot_index, location) {
+                    return false;
+                }
+                // Replaced or unlinked meanwhile: scan again to tell which.
+                continue;
+            }
+            let mut changed = false;
+            for (bucket_index, slot_index, packed) in lower {
+                let unlinked = Hashbucket::location(packed);
+                let guard = pin(unlinked);
+                if self.bucket(bucket_index).items[slot_index]
+                    .compare_exchange(packed, 0, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    displaced.push(unlinked, guard);
+                } else {
+                    changed = true;
+                }
+            }
+            if !changed {
+                return true;
+            }
         }
-        true
     }
 
-    /// Whether a live entry in `choices` holds `key`. An entry whose key
-    /// must be read from disk counts as holding it.
+    /// `choices` in ascending order, each once: two choices can name the
+    /// same bucket. Returns the array and the number of buckets in it.
+    fn ascending(choices: &[usize]) -> ([usize; MAX_CHOICES as usize], usize) {
+        let mut buckets = [0usize; MAX_CHOICES as usize];
+        let mut count = 0;
+        for &bucket_index in choices {
+            if !buckets[..count].contains(&bucket_index) {
+                buckets[count] = bucket_index;
+                count += 1;
+            }
+        }
+        buckets[..count].sort_unstable();
+        (buckets, count)
+    }
+
+    /// Whether a live entry in `choices` is known to hold `key`. An entry
+    /// whose key must be read from disk does not count, since it can be
+    /// another key's with the same tag, and hides entries after it in its
+    /// bucket. An ADD that finds none runs again, and its presence
+    /// check then reports that entry as `KeyUnresolved`.
     fn key_is_live(
         &self,
         key: &[u8],
@@ -1637,8 +1769,22 @@ impl MultiChoiceHashtable {
         verifier: &impl KeyVerifier,
     ) -> bool {
         choices.iter().any(|&bucket_index| {
-            self.check_key_exists(bucket_index, tag, key, verifier) != Ok(false)
+            self.check_key_exists(bucket_index, tag, key, verifier) == Ok(true)
         })
+    }
+
+    /// Publish an entry for `key` in a free slot without looking for others,
+    /// as a write that found the key absent does before it scans.
+    #[cfg(all(test, not(feature = "loom")))]
+    pub(crate) fn publish_unsettled(&self, key: &[u8], location: Location) {
+        let hash = self.hash_key(key);
+        let packed = Hashbucket::pack(Self::tag_from_hash(hash), 0, location);
+        assert!(
+            self.bucket_indices(hash)[..self.num_choices as usize]
+                .iter()
+                .any(|&b| self.try_claim_empty_in_bucket(b, packed)),
+            "no free slot"
+        );
     }
 
     /// Clear the slot at (`bucket_index`, `slot_index`) while it still holds
@@ -2065,12 +2211,11 @@ impl MultiChoiceHashtable {
     /// one at the highest (bucket, slot) position, returning each unlinked
     /// entry's location with the guard `pin` returned for it.
     ///
-    /// `insert_pinned` calls this after it publishes a new slot. Two inserts
-    /// of an absent key can both pass the presence checks and each publish
-    /// an entry. Each publishes, fences, then scans. With a `SeqCst` fence
-    /// between every publish and the scan that follows it, at least one of
-    /// the two scans sees both entries. Every scan keeps the same entry, the
-    /// highest, so the inserts never unlink each other's survivor.
+    /// [`Hashtable::resolve`] calls this once the caller has read the key of
+    /// an entry an insert reported unresolved. Writes settle with
+    /// [`Self::settle_insert`] instead, which removes another entry only in
+    /// favour of its own: an entry this keeps can be an ADD's that the ADD
+    /// then withdraws.
     ///
     /// An entry is unlinked by compare-exchange on the word that was
     /// verified, so one that changed after the scan is left alone and the
@@ -2083,18 +2228,8 @@ impl MultiChoiceHashtable {
         verifier: &impl KeyVerifier,
         pin: &mut impl FnMut(Location) -> G,
     ) -> Displaced<G> {
-        // The choice buckets in ascending order, each once: two choices can
-        // name the same bucket.
-        let mut buckets = [0usize; MAX_CHOICES as usize];
-        let mut count = 0;
-        for &bucket_index in choices {
-            if !buckets[..count].contains(&bucket_index) {
-                buckets[count] = bucket_index;
-                count += 1;
-            }
-        }
-        let buckets = &mut buckets[..count];
-        buckets.sort_unstable();
+        let (buckets, count) = Self::ascending(choices);
+        let buckets = &buckets[..count];
 
         let mut displaced = Displaced::new();
         loop {
@@ -2173,74 +2308,193 @@ impl MultiChoiceHashtable {
         None
     }
 
-    /// Try to replace existing entry for REPLACE semantics.
-    fn try_replace_existing_for_replace<G>(
+    /// SET, REPLACE, or the rest of a write that already put its entry in a
+    /// slot; see [`Hashtable::insert_pinned`],
+    /// [`Hashtable::update_if_present_pinned`] and [`Hashtable::settle`].
+    ///
+    /// Pass 1 replaces the key's live entry in place; passes 2-5 publish a
+    /// new slot when it has none. Either way the write then settles
+    /// ([`Self::settle_insert`]), and runs again from pass 1 when that
+    /// withdrew its entry. A REPLACE fails only when its first pass 1
+    /// finds no entry; once it has replaced one it has taken effect, and
+    /// runs again as a SET would. [`Write::Placed`] starts by settling.
+    fn write<G>(
         &self,
-        bucket_index: usize,
-        tag: u16,
         key: &[u8],
-        new_location: Location,
+        location: Location,
         verifier: &impl KeyVerifier,
-        pin: &mut impl FnMut(Location) -> G,
-    ) -> Option<CacheResult<(Location, G)>> {
-        let bucket = self.bucket(bucket_index);
+        mut pin: impl FnMut(Location) -> G,
+        mut pin_evicted: impl FnMut(Location) -> Option<G>,
+        kind: Write,
+    ) -> CacheResult<Displaced<G>> {
+        let hash = self.hash_key(key);
+        let tag = Self::tag_from_hash(hash);
+        let buckets = self.bucket_indices(hash);
+        let choices = &buckets[..self.num_choices as usize];
 
-        for slot_index in 0..Hashbucket::NUM_ITEM_SLOTS {
-            let slot = &bucket.items[slot_index];
+        // Frequency 0: a write is not an access. Every threshold compares
+        // against reads, and starting at 1 made an item nobody read pass a
+        // threshold of 1 -- S3-FIFO promoted every write. `packed` stays
+        // nonzero regardless: the tag is never 0 (see `tag_from_hash`).
+        let new_packed = Hashbucket::pack(tag, 0, location);
 
-            // Speculative Relaxed load to check tag
-            let speculative = slot.load(Ordering::Relaxed);
+        // A key has at most ONE live entry across its choice buckets, so every
+        // pass runs over all of them before the next pass begins. Doing all of
+        // a bucket's passes before looking at the next bucket let a freed slot
+        // in one bucket be claimed while the key's live entry sat in another,
+        // publishing a duplicate that a later `remove` could not clear.
 
-            if speculative == 0 || Hashbucket::is_ghost(speculative) {
-                continue;
-            }
-
-            if Hashbucket::tag(speculative) != tag {
-                continue;
-            }
-
-            // Re-read and re-evaluate THIS slot until it stops being our
-            // key's or the exchange lands — the same reasoning as
-            // `try_replace_existing_in_bucket`. A lost exchange means the word
-            // changed (a reader bumping the frequency is enough), not that the
-            // key is elsewhere, and giving up here makes a REPLACE report the
-            // key absent while it is live.
-            loop {
-                // Acquire load to synchronize before the exchange.
-                let packed = slot.load(Ordering::Acquire);
-
-                if packed == 0 || Hashbucket::is_ghost(packed) || Hashbucket::tag(packed) != tag {
-                    break;
-                }
-
-                // `verify_slot` separates "this slot holds another key" from
-                // "the location I read was recycled underneath me"; a bare
-                // `verify` reads a relocation as a mismatch and reports the
-                // live key absent.
-                let (packed, old_location) =
-                    match self.verify_slot(bucket, slot_index, key, verifier, false, packed) {
-                        Ok(Some(found)) => found,
-                        Ok(None) => break,
-                        Err(location) => {
-                            return Some(Err(CacheError::KeyUnresolved(location)));
-                        }
-                    };
-                let guard = pin(old_location);
-
-                let freq = Hashbucket::freq(packed);
-                let new_packed = Hashbucket::pack(tag, freq, new_location);
-
-                if slot
-                    .compare_exchange(packed, new_packed, Ordering::Release, Ordering::Relaxed)
-                    .is_ok()
-                {
-                    return Some(Ok((old_location, guard)));
-                }
-                spin_loop();
+        // Entries unlinked by passes that placed the entry and then ran again.
+        let mut carried = Displaced::new();
+        // Whether this write has placed its entry. After that it no longer
+        // fails: the caller must receive the entries in `carried`.
+        let mut placed = false;
+        if kind == Write::Placed {
+            placed = true;
+            if self.settle_insert(
+                key,
+                tag,
+                choices,
+                location,
+                verifier,
+                &mut pin,
+                &mut carried,
+            ) {
+                return Ok(carried);
             }
         }
+        loop {
+            // Pass 1: replace the key's live entry, wherever it lives. If
+            // there are several, any will do: settling removes the others,
+            // or withdraws this one and runs again with one entry fewer. A
+            // REPLACE's first pass does not take an entry whose item is
+            // marked deleted.
+            let mut replaced = false;
+            for &bucket_index in choices {
+                let mut unresolved = None;
+                let found = self.try_replace_existing_in_bucket(
+                    bucket_index,
+                    tag,
+                    key,
+                    new_packed,
+                    verifier,
+                    &mut pin,
+                    placed || kind != Write::Replace,
+                    placed,
+                    &mut unresolved,
+                );
+                if let Some(unresolved) = unresolved {
+                    carried.set_unresolved(unresolved);
+                }
+                match found {
+                    PassOne::Replaced {
+                        location: old,
+                        guard,
+                    } => {
+                        carried.push(old, guard);
+                        replaced = true;
+                        break;
+                    }
+                    PassOne::Unresolved(unresolved) => {
+                        return Err(CacheError::KeyUnresolved(unresolved));
+                    }
+                    PassOne::None => {}
+                }
+            }
 
-        None
+            if !replaced {
+                if kind == Write::Replace && !placed {
+                    return Err(CacheError::KeyNotFound);
+                }
+                // Passes 2-5 publish a new slot. Another insert of this key can
+                // have found it absent too and published its own; each resolves
+                // that after publishing. The entry pass 5 evicted, if any.
+                let evicted = 'publish: {
+                    // Pass 2: take over a ghost this key left behind.
+                    for &bucket_index in choices {
+                        if self.try_replace_matching_ghost_in_bucket(bucket_index, tag, new_packed)
+                        {
+                            break 'publish None;
+                        }
+                    }
+
+                    // The key is genuinely absent. Claim a slot, least-full
+                    // bucket first. `buckets` is a fixed-size array, so ordering
+                    // it costs no allocation.
+                    let mut sorted = buckets;
+                    let ordered = &mut sorted[..self.num_choices as usize];
+                    ordered.sort_by_key(|&b| self.count_occupied(b));
+
+                    // The choice buckets, each once, for pass 5: two choices can
+                    // name the same bucket, and scanning it twice would double
+                    // its weight.
+                    let mut distinct = [0usize; MAX_CHOICES as usize];
+                    let mut distinct_count = 0;
+                    for &bucket_index in ordered.iter() {
+                        if !distinct[..distinct_count].contains(&bucket_index) {
+                            distinct[distinct_count] = bucket_index;
+                            distinct_count += 1;
+                        }
+                    }
+                    let distinct = &distinct[..distinct_count];
+
+                    // Passes 3-5 repeat until one lands. Pass 5 retries only
+                    // when a slot it looked at was free or changed (another
+                    // thread's write, or a reader's frequency bump), or when
+                    // no entry's storage could be held. The latter lasts until
+                    // the threads freeing that storage unlink its entries.
+                    loop {
+                        // Pass 3: claim an empty slot.
+                        for &bucket_index in ordered.iter() {
+                            if self.try_claim_empty_in_bucket(bucket_index, new_packed) {
+                                break 'publish None;
+                            }
+                        }
+
+                        // Pass 4: evict any ghost to make room.
+                        for &bucket_index in ordered.iter() {
+                            if self.try_evict_any_ghost_in_bucket(bucket_index, new_packed) {
+                                break 'publish None;
+                            }
+                        }
+
+                        // Pass 5: every candidate slot holds a live entry. Evict
+                        // the coldest.
+                        match self.try_evict_lowest(
+                            distinct,
+                            new_packed,
+                            &mut pin_evicted,
+                            None,
+                            verifier,
+                        ) {
+                            Eviction::Evicted {
+                                location, guard, ..
+                            } => {
+                                break 'publish Some((location, guard));
+                            }
+                            Eviction::Retry => spin_loop(),
+                            Eviction::Own(_) => unreachable!("returned only with `own_key` set"),
+                        }
+                    }
+                };
+                if let Some((evicted, guard)) = evicted {
+                    carried.push_evicted(evicted, guard);
+                }
+            }
+
+            placed = true;
+            if self.settle_insert(
+                key,
+                tag,
+                choices,
+                location,
+                verifier,
+                &mut pin,
+                &mut carried,
+            ) {
+                return Ok(carried);
+            }
+        }
     }
 
     /// ADD, evicting another key's entry when `evict` is set and the
@@ -2392,6 +2646,17 @@ impl MultiChoiceHashtable {
     }
 }
 
+/// What [`MultiChoiceHashtable::write`] does before it settles.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Write {
+    /// Replaces the key's entry, or publishes one.
+    Set,
+    /// Replaces the key's entry, or fails with `KeyNotFound`.
+    Replace,
+    /// Nothing: the entry is already in a slot.
+    Placed,
+}
+
 /// The outcome of [`MultiChoiceHashtable::settle_add`].
 enum Settle {
     /// The ADD created the key: its entry is the only one, or was replaced
@@ -2400,12 +2665,22 @@ enum Settle {
     /// The ADD withdrew its entry; another entry holds the key. The caller
     /// frees its item.
     Withdrawn,
-    /// Another write of the key unlinked the ADD's entry and retires its
-    /// item; the key has another entry, in another slot.
+    /// Another write of the key replaced or unlinked the ADD's entry and
+    /// retires its item, and the key had another entry, in another slot.
     Taken,
     /// The ADD withdrew its entry and no entry for the key is left. The ADD
     /// runs again from the start.
     Again,
+}
+
+/// The outcome of [`MultiChoiceHashtable::try_replace_existing_in_bucket`].
+enum PassOne<G> {
+    /// An entry was replaced; `location` is the one it held.
+    Replaced { location: Location, guard: G },
+    /// An entry's key must be read first; nothing changed.
+    Unresolved(Location),
+    /// The bucket holds no live entry for the key.
+    None,
 }
 
 /// The outcome of [`MultiChoiceHashtable::try_evict_lowest`].
@@ -2486,144 +2761,10 @@ impl Hashtable for MultiChoiceHashtable {
         key: &[u8],
         location: Location,
         verifier: &impl KeyVerifier,
-        mut pin: impl FnMut(Location) -> G,
-        mut pin_evicted: impl FnMut(Location) -> Option<G>,
+        pin: impl FnMut(Location) -> G,
+        pin_evicted: impl FnMut(Location) -> Option<G>,
     ) -> CacheResult<Displaced<G>> {
-        let hash = self.hash_key(key);
-        let tag = Self::tag_from_hash(hash);
-        let buckets = self.bucket_indices(hash);
-        let choices = &buckets[..self.num_choices as usize];
-
-        // Frequency 0: a write is not an access. Every threshold compares
-        // against reads, and starting at 1 made an item nobody read pass a
-        // threshold of 1 -- S3-FIFO promoted every write. `packed` stays
-        // nonzero regardless: the tag is never 0 (see `tag_from_hash`).
-        let new_packed = Hashbucket::pack(tag, 0, location);
-
-        // A key has at most ONE live entry across its choice buckets, so every
-        // pass runs over all of them before the next pass begins. Doing all of
-        // a bucket's passes before looking at the next bucket let a freed slot
-        // in one bucket be claimed while the key's live entry sat in another,
-        // publishing a duplicate that a later `remove` could not clear.
-
-        // Entries unlinked by passes that published and then ran again.
-        let mut carried = Displaced::new();
-        let mut published = false;
-        loop {
-            // Pass 1: replace the key's live entry, wherever it lives.
-            for &bucket_index in choices {
-                if let Some(result) = self.try_replace_existing_in_bucket(
-                    bucket_index,
-                    tag,
-                    key,
-                    new_packed,
-                    verifier,
-                    &mut pin,
-                ) {
-                    match result {
-                        Ok(old) => {
-                            if let Some((old, guard)) = old {
-                                carried.push(old, guard);
-                            }
-                            return Ok(carried);
-                        }
-                        // After a publish the insert no longer fails: the
-                        // caller must receive the entries in `carried`.
-                        Err(CacheError::KeyUnresolved(unresolved)) if published => {
-                            carried.set_unresolved(unresolved);
-                        }
-                        Err(e) => return Err(e),
-                    }
-                }
-            }
-
-            // Passes 2-5 publish a new slot. Another insert of this key can
-            // have found it absent too and published its own; each resolves
-            // that after publishing. The entry pass 5 evicted, if any.
-            let evicted = 'publish: {
-                // Pass 2: take over a ghost this key left behind.
-                for &bucket_index in choices {
-                    if self.try_replace_matching_ghost_in_bucket(bucket_index, tag, new_packed) {
-                        break 'publish None;
-                    }
-                }
-
-                // The key is genuinely absent. Claim a slot, least-full
-                // bucket first. `buckets` is a fixed-size array, so ordering
-                // it costs no allocation.
-                let mut sorted = buckets;
-                let ordered = &mut sorted[..self.num_choices as usize];
-                ordered.sort_by_key(|&b| self.count_occupied(b));
-
-                // The choice buckets, each once, for pass 5: two choices can
-                // name the same bucket, and scanning it twice would double
-                // its weight.
-                let mut distinct = [0usize; MAX_CHOICES as usize];
-                let mut distinct_count = 0;
-                for &bucket_index in ordered.iter() {
-                    if !distinct[..distinct_count].contains(&bucket_index) {
-                        distinct[distinct_count] = bucket_index;
-                        distinct_count += 1;
-                    }
-                }
-                let distinct = &distinct[..distinct_count];
-
-                // Passes 3-5 repeat until one lands. Pass 5 retries only
-                // when a slot it looked at was free or changed (another
-                // thread's write, or a reader's frequency bump), or when
-                // no entry's storage could be held. The latter lasts until
-                // the threads freeing that storage unlink its entries.
-                loop {
-                    // Pass 3: claim an empty slot.
-                    for &bucket_index in ordered.iter() {
-                        if self.try_claim_empty_in_bucket(bucket_index, new_packed) {
-                            break 'publish None;
-                        }
-                    }
-
-                    // Pass 4: evict any ghost to make room.
-                    for &bucket_index in ordered.iter() {
-                        if self.try_evict_any_ghost_in_bucket(bucket_index, new_packed) {
-                            break 'publish None;
-                        }
-                    }
-
-                    // Pass 5: every candidate slot holds a live entry. Evict
-                    // the coldest.
-                    match self.try_evict_lowest(
-                        distinct,
-                        new_packed,
-                        &mut pin_evicted,
-                        None,
-                        verifier,
-                    ) {
-                        Eviction::Evicted {
-                            location, guard, ..
-                        } => {
-                            break 'publish Some((location, guard));
-                        }
-                        Eviction::Retry => spin_loop(),
-                        Eviction::Own(_) => unreachable!("returned only with `own_key` set"),
-                    }
-                }
-            };
-
-            published = true;
-            if let Some((evicted, guard)) = evicted {
-                carried.push_evicted(evicted, guard);
-            }
-            if self.settle_insert(
-                key,
-                tag,
-                choices,
-                location,
-                verifier,
-                &mut pin,
-                &mut carried,
-            ) {
-                return Ok(carried);
-            }
-        }
+        self.write(key, location, verifier, pin, pin_evicted, Write::Set)
     }
 
     fn insert_if_absent(
@@ -2669,26 +2810,15 @@ impl Hashtable for MultiChoiceHashtable {
         key: &[u8],
         location: Location,
         verifier: &impl KeyVerifier,
-        mut pin: impl FnMut(Location) -> G,
-    ) -> CacheResult<(Location, G)> {
-        let hash = self.hash_key(key);
-        let tag = Self::tag_from_hash(hash);
-        let buckets = self.bucket_indices(hash);
+        pin: impl FnMut(Location) -> G,
+        pin_evicted: impl FnMut(Location) -> Option<G>,
+    ) -> CacheResult<Displaced<G>> {
+        self.write(key, location, verifier, pin, pin_evicted, Write::Replace)
+    }
 
-        for &bucket_index in &buckets[..self.num_choices as usize] {
-            if let Some(result) = self.try_replace_existing_for_replace(
-                bucket_index,
-                tag,
-                key,
-                location,
-                verifier,
-                &mut pin,
-            ) {
-                return result;
-            }
-        }
-
-        Err(CacheError::KeyNotFound)
+    fn settle(&self, key: &[u8], location: Location, verifier: &impl KeyVerifier) -> Displaced<()> {
+        self.write(key, location, verifier, |_| (), |_| Some(()), Write::Placed)
+            .unwrap_or_else(|e| unreachable!("a write that placed its entry failed: {e}"))
     }
 
     fn remove(&self, key: &[u8], expected: Location) -> bool {
@@ -3562,9 +3692,16 @@ mod tests {
         // key is evicted or deleted.
         ht.bucket(first).items[0].store(0, Ordering::Release);
 
-        // A new SET for the subject. This must REPLACE the live entry.
-        let _ = <MultiChoiceHashtable as Hashtable>::insert(&ht, key, new_location, &verifier)
-            .expect("insert must succeed");
+        // A new SET for the subject. This must REPLACE the live entry, and
+        // return it for the caller to retire.
+        let displaced =
+            <MultiChoiceHashtable as Hashtable>::insert(&ht, key, new_location, &verifier)
+                .expect("insert must succeed");
+        assert_eq!(
+            displaced.locations().collect::<Vec<_>>(),
+            [old_location],
+            "the insert must return the entry it replaced"
+        );
 
         let live = choices[..2]
             .iter()
@@ -3703,9 +3840,16 @@ mod tests {
         assert!(published, "insert_pinned pinned after replacing the entry");
 
         let (old, published) = ht
-            .update_if_present_pinned(b"k", c, &verifier, |old| {
-                ht.get_item_frequency(b"k", old).is_some()
-            })
+            .update_if_present_pinned(
+                b"k",
+                c,
+                &verifier,
+                |old| ht.get_item_frequency(b"k", old).is_some(),
+                |_| Some(false),
+            )
+            .unwrap()
+            .into_iter()
+            .next()
             .unwrap();
         assert_eq!(old, b);
         assert!(
@@ -3750,8 +3894,7 @@ mod tests {
 
         // Now update should work
         let result = ht.update_if_present(b"test", location2, &verifier);
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap(), location1);
+        assert_eq!(result.unwrap().locations().collect::<Vec<_>>(), [location1]);
     }
 
     #[test]
@@ -4183,7 +4326,13 @@ mod tests {
         // The ADD's entry overwritten in its slot, by a REPLACE say.
         slots[0].store(0, Ordering::Relaxed);
         slots[1].store(Hashbucket::pack(tag, 0, add), Ordering::Relaxed);
-        assert_eq!(ht.update_if_present(key, replacer, &verifier), Ok(add));
+        assert_eq!(
+            ht.update_if_present(key, replacer, &verifier)
+                .unwrap()
+                .locations()
+                .collect::<Vec<_>>(),
+            [add]
+        );
         assert!(matches!(settle(), Settle::Kept));
         assert_ne!(slots[1].load(Ordering::Relaxed), 0);
     }
@@ -4245,17 +4394,6 @@ mod tests {
                 }
             }
         }
-        /// Dropped when the SET gives up its unlinked entry to publish
-        /// again: another write's entry, already on disk, appears.
-        struct PublishUnread<'a>(&'a AtomicU64, u64);
-        impl Drop for PublishUnread<'_> {
-            fn drop(&mut self) {
-                let _ = self
-                    .0
-                    .compare_exchange(0, self.1, Ordering::AcqRel, Ordering::Relaxed);
-            }
-        }
-
         let ht = MultiChoiceHashtable::with_choices(4, 1);
         let keys = keys_in_one_bucket(&ht, 9);
         let (ht, mut mock) = full_bucket(&keys);
@@ -4268,30 +4406,38 @@ mod tests {
         let verifier = UnreadVerifier(mock);
         let tag = MultiChoiceHashtable::tag_from_hash(ht.hash_key(key));
         let last = &ht.bucket(ht.bucket_indices(ht.hash_key(key))[0]).items[7];
-        let guard = || PublishUnread(last, Hashbucket::pack(tag, 0, Location::new(UNREAD)));
 
         let displaced = ht
             .insert_pinned(
                 key,
                 own,
                 &verifier,
-                // The SET unlinks its own entry in favour of the ADD's,
-                // which the ADD then withdraws.
+                // The SET withdrew its entry, below the ADD's, and runs
+                // again to replace the ADD's in place. Before it does, the
+                // ADD withdraws and another write's entry, already on disk,
+                // takes the slot.
                 |location| {
-                    if location == own {
-                        last.store(0, Ordering::Release);
+                    if location == add {
+                        last.store(
+                            Hashbucket::pack(tag, 0, Location::new(UNREAD)),
+                            Ordering::Release,
+                        );
                     }
-                    guard()
                 },
                 // While the SET evicts, an ADD publishes in the last slot.
                 |_| {
                     last.store(Hashbucket::pack(tag, 0, add), Ordering::Release);
-                    Some(guard())
+                    Some(())
                 },
             )
             .expect("the SET published");
         assert_eq!(displaced.unresolved(), Some(Location::new(UNREAD)));
-        assert!(displaced.locations().any(|l| l == Location::new(1)));
+        assert_eq!(displaced.evicted(), Some(Location::new(1)));
+        assert_eq!(
+            displaced.locations().collect::<Vec<_>>(),
+            [Location::new(1)]
+        );
+        assert!(ht.remove(key, own), "the SET's entry is published");
     }
 
     #[test]
@@ -4888,6 +5034,433 @@ mod tests {
         reader.join().unwrap();
         ht.clear();
         drop(ht);
+    }
+
+    /// Steps of concurrent writers of one key in a one-choice table, with
+    /// each writer's publish done by hand and its settle called directly.
+    mod writer_steps {
+        use super::*;
+        use crate::hashtable::Verdict;
+
+        /// A one-choice table, a key, its bucket and tag, and a verifier
+        /// that matches the key at locations 1 to 4.
+        fn setup() -> (MultiChoiceHashtable, Vec<u8>, usize, u16, MockVerifier) {
+            let ht = MultiChoiceHashtable::with_choices(4, 1);
+            let key = keys_in_one_bucket(&ht, 1).remove(0);
+            let hash = ht.hash_key(&key);
+            let bucket = ht.bucket_indices(hash)[0];
+            let tag = MultiChoiceHashtable::tag_from_hash(hash);
+            let mut verifier = MockVerifier::new();
+            for raw in 1..=4 {
+                verifier.add(&key, Location::new(raw), false);
+            }
+            (ht, key, bucket, tag, verifier)
+        }
+
+        fn live(ht: &MultiChoiceHashtable, bucket: usize, tag: u16) -> Vec<Location> {
+            ht.bucket(bucket)
+                .items
+                .iter()
+                .map(|s| s.load(Ordering::Acquire))
+                .filter(|&p| p != 0 && !Hashbucket::is_ghost(p) && Hashbucket::tag(p) == tag)
+                .map(Hashbucket::location)
+                .collect()
+        }
+
+        fn add_result(settle: Settle) -> &'static str {
+            match settle {
+                Settle::Kept => "Kept",
+                Settle::Withdrawn => "Withdrawn",
+                Settle::Taken => "Taken",
+                Settle::Again => "Again",
+            }
+        }
+
+        /// SET1 publishes A in slot 0 and SET2 B in slot 1; SET2 settles,
+        /// keeping B and unlinking A; the ADD publishes C in slot 2; SET1
+        /// settles, and the ADD settles at the point SET1 is about to unlink
+        /// an entry (its `pin`), or after SET1 if SET1 unlinks nothing.
+        ///
+        /// If SET1 kept C, the highest entry, and unlinked B, the ADD would
+        /// withdraw C on seeing B, and both SETs would return Ok with no
+        /// entry left.
+        #[test]
+        fn two_sets_and_an_add_leave_the_key_an_entry() {
+            let (ht, key, bucket, tag, verifier) = setup();
+            let (a, b, c) = (Location::new(1), Location::new(2), Location::new(3));
+            let slots = &ht.bucket(bucket).items;
+            slots[0].store(Hashbucket::pack(tag, 0, a), Ordering::Release);
+            slots[1].store(Hashbucket::pack(tag, 0, b), Ordering::Release);
+
+            let mut set2 = Displaced::new();
+            assert!(ht.settle_insert(&key, tag, &[bucket], b, &verifier, &mut |_| (), &mut set2));
+            assert_eq!(set2.locations().collect::<Vec<_>>(), [a]);
+
+            slots[2].store(Hashbucket::pack(tag, 0, c), Ordering::Release);
+            let add_settle = || ht.settle_add(&key, tag, &[bucket], (bucket, 2), c, &verifier);
+            let mut add = None;
+            let mut set1 = Displaced::new();
+            let set1_done = ht.settle_insert(
+                &key,
+                tag,
+                &[bucket],
+                a,
+                &verifier,
+                &mut |_| {
+                    if add.is_none() {
+                        add = Some(add_settle());
+                    }
+                },
+                &mut set1,
+            );
+            let add = add.unwrap_or_else(add_settle);
+
+            // SET1 returns Ok or runs again; either way the key keeps an entry.
+            assert!(set1_done, "SET1 has nothing of its own left to place");
+            assert_eq!(
+                live(&ht, bucket, tag).len(),
+                1,
+                "SET1 unlinked {:?}, ADD {}",
+                set1.locations().collect::<Vec<_>>(),
+                add_result(add)
+            );
+        }
+
+        /// SET1 publishes S1 in slot 1 (slot 0 is another key's) and
+        /// settles alone. Slot 0 frees; an ADD that found the key absent
+        /// before S1 was published publishes C there. SET2 replaces one of
+        /// the two entries in place; then the ADD settles.
+        ///
+        /// If SET2 replaced C in place and did not scan, the ADD, finding
+        /// its slot replaced, would remove nothing: two entries.
+        #[test]
+        fn a_set_that_replaces_one_of_two_entries_leaves_one() {
+            let (ht, key, bucket, tag, verifier) = setup();
+            let (s1, c, s2) = (Location::new(1), Location::new(2), Location::new(3));
+            let slots = &ht.bucket(bucket).items;
+            slots[0].store(
+                Hashbucket::pack(tag ^ 0xFFF, 0, Location::new(9)),
+                Ordering::Release,
+            );
+            slots[1].store(Hashbucket::pack(tag, 0, s1), Ordering::Release);
+            let mut set1 = Displaced::new();
+            assert!(ht.settle_insert(&key, tag, &[bucket], s1, &verifier, &mut |_| (), &mut set1));
+
+            slots[0].store(Hashbucket::pack(tag, 0, c), Ordering::Release);
+            let set2 = ht.insert(&key, s2, &verifier).expect("SET2");
+            let add = ht.settle_add(&key, tag, &[bucket], (bucket, 0), c, &verifier);
+
+            assert_eq!(
+                live(&ht, bucket, tag),
+                [s2],
+                "SET2 displaced {:?}, ADD {}",
+                set2.locations().collect::<Vec<_>>(),
+                add_result(add)
+            );
+        }
+
+        /// As above with a REPLACE in place of SET2: a SET publishes S in
+        /// slot 1 and finishes its scan, an ADD publishes C in slot 0, a
+        /// REPLACE replaces one of the two, then the ADD settles.
+        ///
+        /// If the REPLACE replaced C and did not scan, the ADD would see both
+        /// entries and remove neither. A later DELETE would remove one and
+        /// the other value come back.
+        #[test]
+        fn a_replace_beside_an_adds_duplicate_leaves_one_entry() {
+            let (ht, key, bucket, tag, verifier) = setup();
+            let (s, c, r) = (Location::new(1), Location::new(2), Location::new(3));
+            let slots = &ht.bucket(bucket).items;
+            slots[0].store(
+                Hashbucket::pack(tag ^ 0xFFF, 0, Location::new(9)),
+                Ordering::Release,
+            );
+            slots[1].store(Hashbucket::pack(tag, 0, s), Ordering::Release);
+            let mut set = Displaced::new();
+            assert!(ht.settle_insert(&key, tag, &[bucket], s, &verifier, &mut |_| (), &mut set));
+
+            slots[0].store(Hashbucket::pack(tag, 0, c), Ordering::Release);
+            assert!(ht.update_if_present(&key, r, &verifier).is_ok());
+            let add = ht.settle_add(&key, tag, &[bucket], (bucket, 0), c, &verifier);
+
+            assert_eq!(live(&ht, bucket, tag), [r], "ADD {}", add_result(add));
+            assert!(ht.remove(&key, r));
+            assert!(
+                ht.lookup(&key, &verifier).is_none(),
+                "a deleted key came back"
+            );
+        }
+
+        /// Matches the key at its locations, and answers `Unknown` for an
+        /// entry of another key with the same tag whose key is on disk.
+        struct UnreadForeign(MockVerifier);
+
+        const FOREIGN_RAW: u64 = 60;
+
+        impl KeyVerifier for UnreadForeign {
+            fn verify(&self, key: &[u8], location: Location, allow_deleted: bool) -> bool {
+                self.0.verify(key, location, allow_deleted)
+            }
+
+            fn check(&self, key: &[u8], location: Location, allow_deleted: bool) -> Verdict {
+                if location == Location::new(FOREIGN_RAW) {
+                    Verdict::Unknown
+                } else if self.0.verify(key, location, allow_deleted) {
+                    Verdict::Match
+                } else {
+                    Verdict::Mismatch
+                }
+            }
+        }
+
+        /// An entry of another key with the key's tag, unread on disk, in
+        /// slot 0; a SET's entry S in slot 1 and an ADD's C in slot 2. The
+        /// SET settles, and the ADD settles at the point the SET is about to
+        /// unlink an entry, or after the SET if it unlinks nothing.
+        ///
+        /// If the SET kept C and unlinked S, the ADD would withdraw C on
+        /// seeing S, and the SET would return Ok with no entry.
+        #[test]
+        fn an_unread_entry_of_another_key_does_not_count_as_the_keys() {
+            let (ht, key, bucket, tag, verifier) = setup();
+            let verifier = UnreadForeign(verifier);
+            let (s, c) = (Location::new(1), Location::new(2));
+            let slots = &ht.bucket(bucket).items;
+            slots[0].store(
+                Hashbucket::pack(tag, 0, Location::new(FOREIGN_RAW)),
+                Ordering::Release,
+            );
+            slots[1].store(Hashbucket::pack(tag, 0, s), Ordering::Release);
+            slots[2].store(Hashbucket::pack(tag, 0, c), Ordering::Release);
+
+            let add_settle = || ht.settle_add(&key, tag, &[bucket], (bucket, 2), c, &verifier);
+            let mut add = None;
+            let mut set = Displaced::new();
+            let set_done = ht.settle_insert(
+                &key,
+                tag,
+                &[bucket],
+                s,
+                &verifier,
+                &mut |_| {
+                    if add.is_none() {
+                        add = Some(add_settle());
+                    }
+                },
+                &mut set,
+            );
+            let add = add.unwrap_or_else(add_settle);
+
+            let left = live(&ht, bucket, tag)
+                .into_iter()
+                .filter(|&l| l != Location::new(FOREIGN_RAW))
+                .count();
+            if set_done {
+                assert_eq!(left, 1, "the SET returned Ok, ADD {}", add_result(add));
+            } else {
+                // The SET still holds its item and runs again.
+                assert!(left <= 1);
+            }
+        }
+
+        /// A SET or REPLACE that finds two entries replaces one in place and
+        /// unlinks the other.
+        #[test]
+        fn a_write_that_replaces_in_place_unlinks_the_lower_entry() {
+            for replace in [false, true] {
+                let (ht, key, bucket, tag, verifier) = setup();
+                let (a, b, w) = (Location::new(1), Location::new(2), Location::new(3));
+                let slots = &ht.bucket(bucket).items;
+                slots[0].store(Hashbucket::pack(tag, 0, a), Ordering::Release);
+                slots[1].store(Hashbucket::pack(tag, 0, b), Ordering::Release);
+                let displaced = if replace {
+                    ht.update_if_present(&key, w, &verifier)
+                } else {
+                    ht.insert(&key, w, &verifier)
+                }
+                .unwrap();
+                assert_eq!(live(&ht, bucket, tag), [w], "replace={replace}");
+                let mut displaced: Vec<_> = displaced.locations().map(|l| l.as_raw()).collect();
+                displaced.sort_unstable();
+                assert_eq!(displaced, [a.as_raw(), b.as_raw()]);
+            }
+        }
+
+        /// Runs `hook` at the first check of the entry at `at`.
+        struct Hook<'a, V> {
+            inner: &'a V,
+            at: Location,
+            hook: std::sync::Mutex<Option<Box<dyn FnOnce() + Send + 'a>>>,
+        }
+
+        impl<V: KeyVerifier> KeyVerifier for Hook<'_, V> {
+            fn verify(&self, key: &[u8], location: Location, allow_deleted: bool) -> bool {
+                self.check(key, location, allow_deleted) == Verdict::Match
+            }
+
+            fn check(&self, key: &[u8], location: Location, allow_deleted: bool) -> Verdict {
+                let hook = (location == self.at)
+                    .then(|| self.hook.lock().unwrap().take())
+                    .flatten();
+                if let Some(hook) = hook {
+                    hook();
+                }
+                self.inner.check(key, location, allow_deleted)
+            }
+        }
+
+        /// Two ADDs see each other and both withdraw, beside an unread entry
+        /// of another key with the same tag. The second to withdraw runs
+        /// again: the unread entry does not count as the key's.
+        #[test]
+        fn an_add_beside_an_unread_entry_runs_again_when_no_entry_is_left() {
+            let (ht, key, bucket, tag, verifier) = setup();
+            let verifier = UnreadForeign(verifier);
+            let (a, c) = (Location::new(1), Location::new(2));
+            let slots = &ht.bucket(bucket).items;
+            slots[1].store(Hashbucket::pack(tag, 0, a), Ordering::Release);
+            slots[2].store(Hashbucket::pack(tag, 0, c), Ordering::Release);
+            slots[7].store(
+                Hashbucket::pack(tag, 0, Location::new(FOREIGN_RAW)),
+                Ordering::Release,
+            );
+            let hook = Hook {
+                inner: &verifier,
+                at: c,
+                hook: std::sync::Mutex::new(Some(Box::new(|| {
+                    let other = ht.settle_add(&key, tag, &[bucket], (bucket, 2), c, &verifier);
+                    assert_eq!(add_result(other), "Withdrawn");
+                }))),
+            };
+            let settled = ht.settle_add(&key, tag, &[bucket], (bucket, 1), a, &hook);
+            assert_eq!(add_result(settled), "Again");
+        }
+
+        /// X has settled in slot 1. A SET or an ADD publishes W in slot 0,
+        /// and a CAS replaces W before that write scans. The CAS settles, so
+        /// one entry is left whether it does so before or after the scan.
+        #[test]
+        fn a_cas_of_an_unsettled_entry_leaves_one_entry() {
+            for (add, cas_first) in [(false, false), (false, true), (true, false), (true, true)] {
+                let (ht, key, bucket, tag, verifier) = setup();
+                let (x, w, c) = (Location::new(1), Location::new(2), Location::new(3));
+                let slots = &ht.bucket(bucket).items;
+                slots[1].store(Hashbucket::pack(tag, 0, x), Ordering::Release);
+                slots[0].store(Hashbucket::pack(tag, 0, w), Ordering::Release);
+                assert!(ht.cas_location(&key, w, c, true));
+
+                let scan = || {
+                    if add {
+                        let _ = ht.settle_add(&key, tag, &[bucket], (bucket, 0), w, &verifier);
+                    } else {
+                        let mut set = Displaced::new();
+                        let done = ht.settle_insert(
+                            &key,
+                            tag,
+                            &[bucket],
+                            w,
+                            &verifier,
+                            &mut |_| (),
+                            &mut set,
+                        );
+                        assert!(done && set.is_empty());
+                    }
+                };
+                if !cas_first {
+                    scan();
+                }
+                let displaced = ht.settle(&key, c, &verifier);
+                if cas_first {
+                    scan();
+                }
+                assert_eq!(
+                    live(&ht, bucket, tag),
+                    [c],
+                    "add={add} cas_first={cas_first}"
+                );
+                assert_eq!(displaced.locations().collect::<Vec<_>>(), [x]);
+            }
+        }
+
+        /// A write whose own item cannot be read, as while its slab drains,
+        /// still settles: a drain can be abandoned, and the entry then stays.
+        #[test]
+        fn a_write_whose_item_is_unreadable_leaves_one_entry() {
+            struct Unreadable(MockVerifier, Location);
+            impl KeyVerifier for Unreadable {
+                fn verify(&self, key: &[u8], location: Location, allow_deleted: bool) -> bool {
+                    location != self.1 && self.0.verify(key, location, allow_deleted)
+                }
+            }
+
+            let (e, a) = (Location::new(1), Location::new(2));
+            for add in [false, true] {
+                let (ht, key, bucket, tag, verifier) = setup();
+                let verifier = Unreadable(verifier, a);
+                let slots = &ht.bucket(bucket).items;
+                slots[0].store(Hashbucket::pack(tag, 0, e), Ordering::Release);
+                slots[1].store(Hashbucket::pack(tag, 0, a), Ordering::Release);
+                if add {
+                    let settled = ht.settle_add(&key, tag, &[bucket], (bucket, 1), a, &verifier);
+                    assert_eq!(add_result(settled), "Withdrawn");
+                    assert_eq!(live(&ht, bucket, tag), [e]);
+                } else {
+                    let mut set = Displaced::new();
+                    assert!(ht.settle_insert(
+                        &key,
+                        tag,
+                        &[bucket],
+                        a,
+                        &verifier,
+                        &mut |_| (),
+                        &mut set,
+                    ));
+                    assert_eq!(live(&ht, bucket, tag), [a]);
+                }
+            }
+        }
+
+        /// A write's entry at `a` was unlinked by the SET at `e`, and `a`'s
+        /// storage was reused for another key with the same tag. The write
+        /// leaves both entries alone, whichever is higher.
+        #[test]
+        fn a_reused_location_is_not_taken_for_the_writes_own() {
+            struct Reused(MockVerifier, Location);
+            impl KeyVerifier for Reused {
+                fn verify(&self, key: &[u8], location: Location, allow_deleted: bool) -> bool {
+                    self.0.verify(key, location, allow_deleted)
+                }
+
+                fn holds_other_key(&self, _key: &[u8], location: Location) -> bool {
+                    location == self.1
+                }
+            }
+
+            // The mock matches the key at 1 to 4 only.
+            let (e, a) = (Location::new(1), Location::new(40));
+            for (e_slot, a_slot) in [(1, 2), (2, 1)] {
+                let (ht, key, bucket, tag, verifier) = setup();
+                let verifier = Reused(verifier, a);
+                let slots = &ht.bucket(bucket).items;
+                slots[e_slot].store(Hashbucket::pack(tag, 0, e), Ordering::Release);
+                slots[a_slot].store(Hashbucket::pack(tag, 0, a), Ordering::Release);
+
+                let mut set = Displaced::new();
+                assert!(ht.settle_insert(
+                    &key,
+                    tag,
+                    &[bucket],
+                    a,
+                    &verifier,
+                    &mut |_| (),
+                    &mut set,
+                ));
+                assert!(set.is_empty());
+                let add = ht.settle_add(&key, tag, &[bucket], (bucket, 0), a, &verifier);
+                assert_eq!(add_result(add), "Taken");
+                assert_eq!(live(&ht, bucket, tag).len(), 2);
+            }
+        }
     }
 }
 
@@ -6128,8 +6701,9 @@ mod loom_tests {
     /// a SET that returned Ok is never left without one.
     ///
     /// Each publishes and then scans. When the ADD's slot is above the
-    /// SET's, the SET's scan keeps the ADD's entry and unlinks its own, so
-    /// the ADD must not withdraw too.
+    /// SET's, the SET withdraws its own and replaces the ADD's in place,
+    /// while the ADD can withdraw on seeing the SET's; a writer that then
+    /// finds no entry runs again.
     #[test]
     fn loom_a_set_racing_an_add_leaves_an_entry() {
         loom::model(|| {
@@ -6169,10 +6743,10 @@ mod loom_tests {
     /// with the SET's entry in slot 0 and the ADD's in slot 1 of one bucket:
     /// the order the full paths reach when the ADD's presence check runs
     /// before the SET publishes and its claim after. Each scan can see the
-    /// other's entry; the SET's keeps the higher slot, the ADD's, and
-    /// unlinks its own, while the ADD withdraws its own. A writer that then
-    /// finds no entry left publishes again, here by running its whole
-    /// operation. Without that check, the SET returns Ok with no entry.
+    /// other's entry; the SET withdraws its own, below the ADD's, and the
+    /// ADD withdraws its own. A writer told to run again does, here by
+    /// running its whole operation. Without that, the SET returns Ok with
+    /// no entry.
     #[test]
     fn loom_a_set_and_an_add_that_see_each_other_keep_one_entry() {
         loom::model(|| {
@@ -6191,7 +6765,7 @@ mod loom_tests {
                 ht1.bucket(bucket).items[0]
                     .store(Hashbucket::pack(tag, 0, set_loc), Ordering::Release);
                 let mut displaced = Displaced::new();
-                if !ht1.settle_insert(
+                let done = ht1.settle_insert(
                     KEY,
                     tag,
                     &[bucket],
@@ -6199,13 +6773,16 @@ mod loom_tests {
                     &*o1,
                     &mut |_| (),
                     &mut displaced,
-                ) {
-                    displaced.append(
+                );
+                let mut unlinked = displaced.locations().collect::<Vec<_>>();
+                if !done {
+                    unlinked.extend(
                         <MultiChoiceHashtable as Hashtable>::insert(&ht1, KEY, set_loc, &*o1)
-                            .expect("insert"),
+                            .expect("insert")
+                            .locations(),
                     );
                 }
-                displaced.locations().collect::<Vec<_>>()
+                unlinked
             });
             ht.bucket(bucket).items[1].store(Hashbucket::pack(tag, 0, add_loc), Ordering::Release);
             let add = match ht.settle_add(KEY, tag, &[bucket], (bucket, 1), add_loc, &*oracle) {
@@ -6385,5 +6962,407 @@ mod loom_tests {
             );
         });
         witness.assert_reached();
+    }
+
+    // ---------------------------------------------------------------------
+    // Writers of one key: SET, ADD and REPLACE in combination. CAS, DELETE
+    // and relocation are not modelled here.
+    //
+    // Each model asserts, after every interleaving: at most one live entry
+    // for the key; an entry is left if a SET returned Ok (nothing deletes);
+    // at most one ADD returns Ok. They go through the public operations, so
+    // they compile against any version of the protocol.
+    // ---------------------------------------------------------------------
+
+    fn bound() -> usize {
+        std::env::var("CRUCIBLE_LOOM_BOUND")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(3)
+    }
+
+    /// What one write returned: whether it succeeded, and the locations
+    /// its caller retires, the ones it unlinked and its own if it was not
+    /// indexed.
+    struct Outcome {
+        ok: bool,
+        freed: Vec<Location>,
+    }
+
+    fn set(ht: &MultiChoiceHashtable, cell: usize, verifier: &impl KeyVerifier) -> Outcome {
+        let own = KeyOracle::location(cell);
+        match <MultiChoiceHashtable as Hashtable>::insert(ht, KEY, own, verifier) {
+            Ok(displaced) => Outcome {
+                ok: true,
+                freed: displaced.locations().collect(),
+            },
+            Err(_) => Outcome {
+                ok: false,
+                freed: vec![own],
+            },
+        }
+    }
+
+    fn add(ht: &MultiChoiceHashtable, cell: usize, verifier: &impl KeyVerifier) -> Outcome {
+        let own = KeyOracle::location(cell);
+        let (result, displaced) = <MultiChoiceHashtable as Hashtable>::insert_if_absent_pinned(
+            ht,
+            KEY,
+            own,
+            verifier,
+            |_| Some(()),
+        );
+        let mut freed: Vec<Location> = displaced.locations().collect();
+        if result.is_err() && !displaced.own_taken() {
+            freed.push(own);
+        }
+        Outcome {
+            ok: result.is_ok(),
+            freed,
+        }
+    }
+
+    fn replace(ht: &MultiChoiceHashtable, cell: usize, verifier: &impl KeyVerifier) -> Outcome {
+        let own = KeyOracle::location(cell);
+        match <MultiChoiceHashtable as Hashtable>::update_if_present(ht, KEY, own, verifier) {
+            Ok(displaced) => Outcome {
+                ok: true,
+                freed: displaced.locations().collect(),
+            },
+            Err(_) => Outcome {
+                ok: false,
+                freed: vec![own],
+            },
+        }
+    }
+
+    /// Unlink and return every live entry for [`KEY`] at the cells' locations.
+    fn drain_live(ht: &MultiChoiceHashtable) -> Vec<Location> {
+        let mut live = Vec::new();
+        for cell in [SRC, MID, DST, NEW] {
+            let location = KeyOracle::location(cell);
+            while ht.remove(KEY, location) {
+                live.push(location);
+            }
+        }
+        live
+    }
+
+    /// Each of `cells`' items is either still indexed or retired by exactly
+    /// one caller.
+    fn assert_freed_once(cells: &[usize], outcomes: &[&Outcome], live: &[Location]) {
+        for &cell in cells {
+            let location = KeyOracle::location(cell);
+            let freed = outcomes
+                .iter()
+                .flat_map(|o| o.freed.iter())
+                .filter(|&&l| l == location)
+                .count();
+            let indexed = live.iter().filter(|&&l| l == location).count();
+            assert_eq!(
+                freed + indexed,
+                1,
+                "item at cell {cell}: retired {freed} times, indexed {indexed} times"
+            );
+        }
+    }
+
+    /// A one-choice table, so every writer's slot is in one bucket and the
+    /// scans are eight slots. With `ghost`, the bucket's last slot holds a
+    /// ghost [`KEY`] left behind, which the first writer to reach its ghost
+    /// pass takes over.
+    fn one_bucket(ghost: bool) -> Arc<MultiChoiceHashtable> {
+        let ht = MultiChoiceHashtable::with_choices(4, 1);
+        if ghost {
+            let hash = ht.hash_key(KEY);
+            let tag = MultiChoiceHashtable::tag_from_hash(hash);
+            let bucket = ht.bucket_indices(hash)[0];
+            ht.bucket(bucket).items[Hashbucket::NUM_ITEM_SLOTS - 1]
+                .store(Hashbucket::pack_ghost(tag, 2), Ordering::Release);
+        }
+        Arc::new(ht)
+    }
+
+    /// Two SETs and an ADD of an absent key.
+    ///
+    /// The interleaving that would leave no entry if a SET kept the highest
+    /// entry whoever wrote it (SET1 publishes A, SET2 publishes B
+    /// and unlinks A, the ADD publishes C above both, SET1 keeps C and
+    /// unlinks B, the ADD withdraws C on seeing B) needs more preemptions
+    /// than the default bound. `tests::writer_steps::two_sets_and_an_add_leave_the_key_an_entry`
+    /// drives it directly.
+    fn two_sets_and_an_add(ghost: bool) {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(bound());
+        builder.check(move || {
+            let ht = one_bucket(ghost);
+            let oracle = Arc::new(KeyOracle::new());
+            for cell in [SRC, MID, DST] {
+                oracle.place(cell, KEY);
+            }
+
+            let (ht1, o1) = (ht.clone(), oracle.clone());
+            let set1 = thread::spawn(move || set(&ht1, SRC, &*o1));
+            let (ht2, o2) = (ht.clone(), oracle.clone());
+            let set2 = thread::spawn(move || set(&ht2, MID, &*o2));
+            let added = add(&ht, DST, &*oracle);
+            let (set1, set2) = (set1.join().unwrap(), set2.join().unwrap());
+
+            assert!(set1.ok && set2.ok, "a SET of a key with room was refused");
+            let live = drain_live(&ht);
+            assert_eq!(
+                live.len(),
+                1,
+                "two SETs and an ADD (ADD Ok: {}) left no entry or two",
+                added.ok
+            );
+            assert_freed_once(&[SRC, MID, DST], &[&set1, &set2, &added], &live);
+        });
+    }
+
+    #[test]
+    fn loom_two_sets_and_an_add_of_an_absent_key_leave_one_entry() {
+        two_sets_and_an_add(false);
+    }
+
+    #[test]
+    fn loom_two_sets_and_an_add_of_a_ghost_key_leave_one_entry() {
+        two_sets_and_an_add(true);
+    }
+
+    /// A SET, an ADD and a REPLACE of an absent key. The default bound does
+    /// not reach the interleaving that would leave two entries if a REPLACE
+    /// did not scan (the SET publishes and finishes its scan before the ADD
+    /// publishes, the REPLACE overwrites the ADD's entry in its slot, and
+    /// the ADD's settle sees both and removes neither), so
+    /// `tests::writer_steps::a_write_that_replaces_in_place_unlinks_the_lower_entry`
+    /// tests the scan and
+    /// `tests::writer_steps::a_replace_beside_an_adds_duplicate_leaves_one_entry` drives those
+    /// steps.
+    #[test]
+    fn loom_a_set_an_add_and_a_replace_leave_one_entry() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(bound());
+        builder.check(|| {
+            let ht = one_bucket(false);
+            let oracle = Arc::new(KeyOracle::new());
+            for cell in [SRC, MID, DST] {
+                oracle.place(cell, KEY);
+            }
+
+            let (ht1, o1) = (ht.clone(), oracle.clone());
+            let setter = thread::spawn(move || set(&ht1, SRC, &*o1));
+            let (ht2, o2) = (ht.clone(), oracle.clone());
+            let adder = thread::spawn(move || add(&ht2, MID, &*o2));
+            let replaced = replace(&ht, DST, &*oracle);
+            let (setter, added) = (setter.join().unwrap(), adder.join().unwrap());
+
+            assert!(setter.ok, "a SET of a key with room was refused");
+            let live = drain_live(&ht);
+            assert_eq!(
+                live.len(),
+                1,
+                "ADD Ok: {}, REPLACE Ok: {}",
+                added.ok,
+                replaced.ok
+            );
+            assert_freed_once(&[SRC, MID, DST], &[&setter, &added, &replaced], &live);
+        });
+    }
+
+    /// A SET and an ADD of an absent key that both return Ok leave the
+    /// SET's value: the ADD's can only come first. A SET that sees the ADD's
+    /// entry above its own must not give way to it.
+    #[test]
+    fn loom_a_set_and_an_add_that_both_succeed_leave_the_sets_value() {
+        loom::model(|| {
+            // The ghost puts the ADD's entry above the SET's when the ADD
+            // takes it.
+            let ht = one_bucket(true);
+            let oracle = Arc::new(KeyOracle::new());
+            oracle.place(SRC, KEY);
+            oracle.place(DST, KEY);
+
+            let (ht1, o1) = (ht.clone(), oracle.clone());
+            let setter = thread::spawn(move || set(&ht1, SRC, &*o1));
+            let added = add(&ht, DST, &*oracle);
+            let setter = setter.join().unwrap();
+
+            assert!(setter.ok, "a SET of a key with room was refused");
+            let live = drain_live(&ht);
+            assert_eq!(live.len(), 1, "ADD Ok: {}", added.ok);
+            if added.ok {
+                assert_eq!(
+                    live,
+                    [KeyOracle::location(SRC)],
+                    "both returned Ok and the ADD's value was kept"
+                );
+            }
+            assert_freed_once(&[SRC, DST], &[&setter, &added], &live);
+        });
+    }
+
+    /// Answers `Unknown` for [`FOREIGN`], an entry of another key with
+    /// [`KEY`]'s tag whose key is on disk, and asks the oracle otherwise.
+    struct UnreadForeign(Arc<KeyOracle>);
+
+    const FOREIGN: u64 = 0x3F00;
+
+    impl KeyVerifier for UnreadForeign {
+        fn verify(&self, key: &[u8], location: Location, allow_deleted: bool) -> bool {
+            self.check(key, location, allow_deleted) == Verdict::Match
+        }
+
+        fn check(&self, key: &[u8], location: Location, allow_deleted: bool) -> Verdict {
+            if location == Location::new(FOREIGN) {
+                Verdict::Unknown
+            } else if self.0.verify(key, location, allow_deleted) {
+                Verdict::Match
+            } else {
+                Verdict::Mismatch
+            }
+        }
+    }
+
+    /// A SET and an ADD of an absent key while another key with the same
+    /// tag, on disk, is written into the bucket. This model does not
+    /// fail when the unread entry counts as the key's;
+    /// `tests::writer_steps::an_add_beside_an_unread_entry_runs_again_when_no_entry_is_left`
+    /// tests that rule.
+    #[test]
+    fn loom_an_unread_entry_of_another_key_does_not_stand_in_for_the_key() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(bound());
+        builder.check(|| {
+            let ht = one_bucket(false);
+            let oracle = Arc::new(KeyOracle::new());
+            oracle.place(SRC, KEY);
+            oracle.place(DST, KEY);
+            let hash = ht.hash_key(KEY);
+            let tag = MultiChoiceHashtable::tag_from_hash(hash);
+            let bucket = ht.bucket_indices(hash)[0];
+
+            let (ht1, o1) = (ht.clone(), oracle.clone());
+            let setter = thread::spawn(move || {
+                <MultiChoiceHashtable as Hashtable>::insert(
+                    &ht1,
+                    KEY,
+                    KeyOracle::location(SRC),
+                    &UnreadForeign(o1),
+                )
+            });
+            let ht2 = ht.clone();
+            let foreign = thread::spawn(move || {
+                let _ = ht2.bucket(bucket).items[Hashbucket::NUM_ITEM_SLOTS - 1].compare_exchange(
+                    0,
+                    Hashbucket::pack(tag, 0, Location::new(FOREIGN)),
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                );
+            });
+            let added = ht_insert(
+                &ht,
+                KEY,
+                KeyOracle::location(DST),
+                &UnreadForeign(oracle.clone()),
+            );
+            let setter = setter.join().unwrap();
+            foreign.join().unwrap();
+
+            let left = KeyOracle::drain_live_entries(&ht);
+            assert!(left <= 1, "two entries (SET {setter:?}, ADD {added:?})");
+            if setter.is_ok() {
+                assert_eq!(left, 1, "the SET returned Ok with no entry (ADD {added:?})");
+            }
+        });
+    }
+
+    /// Two SETs of a key that left two ghosts, as two entries a race left
+    /// do when both are evicted: each SET can take a ghost's slot, so each
+    /// must scan after taking it. With one ghost this cannot fail: the
+    /// writer that does not get the ghost runs its own ghost pass before it
+    /// claims a slot, so its scan always sees the other's entry.
+    #[test]
+    fn loom_two_sets_of_a_key_with_two_ghosts_leave_one_entry() {
+        writers_of_a_key_with_two_ghosts(false);
+    }
+
+    /// As above with an ADD in place of one SET.
+    #[test]
+    fn loom_a_set_and_an_add_of_a_key_with_two_ghosts_leave_one_entry() {
+        writers_of_a_key_with_two_ghosts(true);
+    }
+
+    fn writers_of_a_key_with_two_ghosts(second_is_add: bool) {
+        loom::model(move || {
+            let ht = one_bucket(true);
+            let hash = ht.hash_key(KEY);
+            let tag = MultiChoiceHashtable::tag_from_hash(hash);
+            let bucket = ht.bucket_indices(hash)[0];
+            ht.bucket(bucket).items[Hashbucket::NUM_ITEM_SLOTS - 2]
+                .store(Hashbucket::pack_ghost(tag, 1), Ordering::Release);
+            let oracle = Arc::new(KeyOracle::new());
+            oracle.place(SRC, KEY);
+            oracle.place(DST, KEY);
+
+            let (ht1, o1) = (ht.clone(), oracle.clone());
+            let first = thread::spawn(move || set(&ht1, SRC, &*o1));
+            let second = if second_is_add {
+                add(&ht, DST, &*oracle)
+            } else {
+                set(&ht, DST, &*oracle)
+            };
+            let first = first.join().unwrap();
+
+            assert!(first.ok, "a SET of a key with room was refused");
+            assert!(second.ok || second_is_add);
+            let live = drain_live(&ht);
+            assert_eq!(live.len(), 1);
+            assert_freed_once(&[SRC, DST], &[&first, &second], &live);
+        });
+    }
+
+    /// Two ADDs of an absent key while another key's entry in slot 0 is
+    /// deleted: one ADD can claim slot 1 while slot 0 is taken and the
+    /// other slot 0 once it frees, so they publish in different slots, and
+    /// each can see the other's entry and withdraw its own. The one that
+    /// then finds no entry left runs again ([`Settle::Again`]); without
+    /// that, both returned `KeyExists` and the key had no entry.
+    #[test]
+    fn loom_two_adds_with_a_slot_freeing_between_them_leave_one_entry() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(bound());
+        builder.check(|| {
+            let ht = one_bucket(false);
+            let oracle = Arc::new(KeyOracle::new());
+            oracle.place(SRC, KEY);
+            oracle.place(DST, KEY);
+            oracle.place(MID, OTHER);
+            let other = KeyOracle::location(MID);
+            let bucket = ht.bucket_indices(ht.hash_key(KEY))[0];
+            let other_tag = MultiChoiceHashtable::tag_from_hash(ht.hash_key(KEY)) ^ 0xFFF;
+            ht.bucket(bucket).items[0]
+                .store(Hashbucket::pack(other_tag, 0, other), Ordering::Release);
+
+            let (ht1, o1) = (ht.clone(), oracle.clone());
+            let first = thread::spawn(move || add(&ht1, SRC, &*o1));
+            let ht2 = ht.clone();
+            let delete = thread::spawn(move || {
+                let _ = ht2.bucket(bucket).items[0].compare_exchange(
+                    Hashbucket::pack(other_tag, 0, other),
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                );
+            });
+            let second = add(&ht, DST, &*oracle);
+            let first = first.join().unwrap();
+            delete.join().unwrap();
+
+            assert!(!(first.ok && second.ok), "both ADDs returned Ok");
+            let live = drain_live(&ht);
+            assert_eq!(live.len(), 1, "ADDs: {}, {}", first.ok, second.ok);
+            assert_freed_once(&[SRC, DST], &[&first, &second], &live);
+        });
     }
 }

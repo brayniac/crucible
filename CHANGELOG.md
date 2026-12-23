@@ -73,7 +73,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   required method `insert_if_absent_pinned` is ADD that evicts the same way; it returns the result
   with the `Displaced` entries, whose storage the caller must free whatever the result, and
   `Displaced::own_taken` tells the caller that a concurrent write took the ADD's entry and frees
-  its item. `insert_if_absent` still refuses with `HashTableFull`
+  its item. `insert_if_absent` still refuses with `HashTableFull`. `update_if_present` returns
+  `Displaced<()>` and `update_if_present_pinned` returns `Displaced<G>` and takes `pin_evicted`: a
+  REPLACE also unlinks a duplicate entry of its key, and after a race can publish its entry again,
+  evicting another key's to make room. The caller retires every entry returned. The new required
+  method `settle` finishes a write made with `cas_location`, as CAS does: it removes duplicate
+  entries of the key and returns them for the caller to retire. An implementor of `KeyVerifier`
+  whose locations do not change when their storage is reused should override the new method
+  `holds_other_key`
 
 ### Fixed
 - With more items than hashtable slots, most SETs and ADDs of new keys failed once the table had
@@ -104,9 +111,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   v0.5.0 and v0.5.1
 - A SET that returned success while one ADD of the same absent key ran could leave no entry for the
   key, so the value it stored was not readable. Affects v0.5.0 and v0.5.1
+- Writes of one key at the same moment could leave two entries for it, so a DELETE removed one and
+  a read then found the other, older value. In v0.5.0 and v0.5.1 it took an ADD racing a SET,
+  REPLACE, CAS or INCR; in v0.4.1 two SETs of an absent key were enough. Affects v0.4.1, v0.5.0 and
+  v0.5.1
+- A SET and an ADD of the same absent key that both succeeded could leave the ADD's value, so a
+  read after both had returned did not find the SET's. Affects v0.5.0 and v0.5.1
 - With the segment backend, an overwrite or DELETE that was delayed after removing an item's entry
-  could, if the item's segment was evicted and refilled meanwhile, delete another key's item. Items
-  on an mmap disk tier still have this. Affects v0.4.1, v0.5.0 and v0.5.1
+  could, if the item's segment was evicted and refilled meanwhile, delete another key's item.
+  Affects v0.4.1, v0.5.0 and v0.5.1
 - Memcache binary: a SET of 64 KiB or more got no reply until the client sent more bytes, with every
   backend, when its last bytes arrived without the server parsing them (the io_uring receive path) or
   when it arrived alone in one read. Affects v0.4.1, v0.5.0 and v0.5.1

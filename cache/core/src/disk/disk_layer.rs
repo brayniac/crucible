@@ -530,17 +530,25 @@ impl Layer for DiskLayer {
             return;
         }
 
-        let (_, segment_id, _, offset) = location.unpack(self.pool.layout());
-        if let Some(segment) = self.pool.get(segment_id)
-            && let Some(data) = segment.header_ptr(offset, BasicHeader::SIZE)
-            && let Some(header) = unsafe { BasicHeader::try_from_ptr(data) }
-        {
-            let key_start = offset as usize + BasicHeader::SIZE + header.optional_len() as usize;
-            let key_len = header.key_len() as usize;
-            if let Some(key) = segment.data_slice(key_start as u32, key_len) {
-                let _ = segment.mark_deleted(offset, key);
+        // A location from an earlier incarnation of the segment names
+        // whatever item the refilled segment now holds at that offset,
+        // likely another key's; marking it would delete that item.
+        let (_, segment_id, incarnation, offset) = location.unpack(self.pool.layout());
+        let Some(segment) = self.pool.get(segment_id) else {
+            return;
+        };
+        crate::layer::mark_if_current(segment, incarnation, || {
+            if let Some(data) = segment.header_ptr(offset, BasicHeader::SIZE)
+                && let Some(header) = unsafe { BasicHeader::try_from_ptr(data) }
+            {
+                let key_start =
+                    offset as usize + BasicHeader::SIZE + header.optional_len() as usize;
+                let key_len = header.key_len() as usize;
+                if let Some(key) = segment.data_slice(key_start as u32, key_len) {
+                    let _ = segment.mark_deleted(offset, key);
+                }
             }
-        }
+        });
     }
 
     fn item_ttl(&self, location: ItemLocation) -> Option<Duration> {
@@ -1420,6 +1428,40 @@ mod tests {
             !verifier.verify(b"key", stale.to_location(), false),
             "a location from a previous incarnation must not resolve"
         );
+    }
+
+    /// `mark_deleted` with a location from a previous incarnation leaves the
+    /// item now at that offset alone. A writer marks the old item deleted
+    /// after unlinking its entry; by then the segment can have been evicted
+    /// and refilled, and the item at that offset is another write's.
+    #[test]
+    fn mark_deleted_ignores_a_stale_incarnation() {
+        let (_dir, layer) = create_test_layer();
+        let pool = &layer.pool;
+        let ids: Vec<u32> = (0..pool.segment_count())
+            .map(|_| pool.reserve().expect("pool must have a free segment"))
+            .collect();
+        for &id in &ids {
+            let segment = pool.get(id).expect("segment id came from the pool");
+            assert!(segment.cas_metadata(State::Reserved, State::Locked, None, None));
+            pool.release(id);
+        }
+
+        let live = layer
+            .write_item(b"key", b"value", b"", Duration::from_secs(3600))
+            .expect("write");
+        let layout = pool.layout();
+        let (pool_id, segment_id, tag, offset) = live.unpack(layout);
+        assert_ne!(tag, 0, "the segment must be past its first incarnation");
+        let stale = ItemLocation::new(layout, pool_id, segment_id, tag - 1, offset);
+
+        layer.mark_deleted(stale);
+        assert!(
+            layer.get_item(live, b"key").is_some(),
+            "a stale location deleted the current item"
+        );
+        layer.mark_deleted(live);
+        assert!(layer.get_item(live, b"key").is_none());
     }
 
     #[test]
