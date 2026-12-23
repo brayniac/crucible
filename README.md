@@ -216,7 +216,7 @@ policy = "s3fifo"
 # Memory allocation
 heap_size = "1GB"
 segment_size = "8MB"      # segment/slab only
-max_value_size = "1MB"    # segment only
+max_value_size = "1MB"    # all backends
 
 # Hashtable sizing: 2^power buckets
 # Size for ~50% load factor of expected item count

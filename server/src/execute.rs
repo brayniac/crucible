@@ -35,6 +35,50 @@ const RESP_ERR_OVERFLOW: &[u8] = b"-ERR increment or decrement would overflow\r\
 const MC_SERVER_ERROR: &[u8] = b"SERVER_ERROR\r\n";
 const MC_SERVER_ERROR_OOM: &[u8] = b"SERVER_ERROR out of memory\r\n";
 
+/// Write the RESP reply for a failed cache operation: the error's text for a
+/// client error, such as an item larger than a segment, and
+/// `-ERR cache error` for any other error.
+fn write_resp_cache_error(write_buf: &mut BytesMut, e: &cache_core::CacheError) {
+    if matches!(e, cache_core::CacheError::WrongType) {
+        write_buf.extend_from_slice(RESP_ERR_WRONGTYPE);
+    } else if e.is_client_error() {
+        write_buf.extend_from_slice(b"-ERR ");
+        write_buf.extend_from_slice(e.to_string().as_bytes());
+        write_buf.extend_from_slice(b"\r\n");
+    } else {
+        write_buf.extend_from_slice(RESP_ERR_CACHE);
+    }
+}
+
+/// Write the memcache ASCII reply for a failed cache operation:
+/// `CLIENT_ERROR` with the error's text for a client error, and
+/// `server_error` for any other error.
+fn write_mc_cache_error(write_buf: &mut BytesMut, e: &cache_core::CacheError, server_error: &[u8]) {
+    if e.is_client_error() {
+        write_buf.extend_from_slice(b"CLIENT_ERROR ");
+        write_buf.extend_from_slice(e.to_string().as_bytes());
+        write_buf.extend_from_slice(b"\r\n");
+    } else {
+        write_buf.extend_from_slice(server_error);
+    }
+}
+
+/// Encode the memcache binary reply for a failed cache operation: "invalid
+/// arguments" for a client error and "out of memory" for any other error.
+/// Returns the number of bytes written to `buf`.
+fn encode_binary_cache_error(
+    buf: &mut [u8],
+    e: &cache_core::CacheError,
+    opcode: Opcode,
+    opaque: u32,
+) -> usize {
+    if e.is_client_error() {
+        BinaryResponse::encode_invalid_arguments(buf, opcode, opaque)
+    } else {
+        BinaryResponse::encode_out_of_memory(buf, opcode, opaque)
+    }
+}
+
 /// RESP protocol version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RespVersion {
@@ -296,8 +340,8 @@ pub fn execute_resp<C: Cache>(
                 Err(cache_core::CacheError::Overflow) => {
                     write_buf.extend_from_slice(RESP_ERR_OVERFLOW);
                 }
-                Err(_) => {
-                    write_buf.extend_from_slice(RESP_ERR_CACHE);
+                Err(e) => {
+                    write_resp_cache_error(write_buf, &e);
                 }
             }
         }
@@ -313,8 +357,8 @@ pub fn execute_resp<C: Cache>(
                 Err(cache_core::CacheError::NotNumeric) => {
                     write_buf.extend_from_slice(RESP_ERR_NOT_INTEGER);
                 }
-                Err(_) => {
-                    write_buf.extend_from_slice(RESP_ERR_CACHE);
+                Err(e) => {
+                    write_resp_cache_error(write_buf, &e);
                 }
             }
         }
@@ -338,8 +382,8 @@ pub fn execute_resp<C: Cache>(
                 Err(cache_core::CacheError::Overflow) => {
                     write_buf.extend_from_slice(RESP_ERR_OVERFLOW);
                 }
-                Err(_) => {
-                    write_buf.extend_from_slice(RESP_ERR_CACHE);
+                Err(e) => {
+                    write_resp_cache_error(write_buf, &e);
                 }
             }
         }
@@ -360,8 +404,8 @@ pub fn execute_resp<C: Cache>(
                 Err(cache_core::CacheError::NotNumeric) => {
                     write_buf.extend_from_slice(RESP_ERR_NOT_INTEGER);
                 }
-                Err(_) => {
-                    write_buf.extend_from_slice(RESP_ERR_CACHE);
+                Err(e) => {
+                    write_resp_cache_error(write_buf, &e);
                 }
             }
         }
@@ -377,8 +421,8 @@ pub fn execute_resp<C: Cache>(
                         write_buf.extend_from_slice(buf.format(value.len()).as_bytes());
                         write_buf.extend_from_slice(b"\r\n");
                     }
-                    Err(_) => {
-                        write_buf.extend_from_slice(RESP_ERR_CACHE);
+                    Err(e) => {
+                        write_resp_cache_error(write_buf, &e);
                     }
                 }
             } else {
@@ -400,13 +444,13 @@ pub fn execute_resp<C: Cache>(
                                 write_buf.extend_from_slice(buf.format(value.len()).as_bytes());
                                 write_buf.extend_from_slice(b"\r\n");
                             }
-                            Err(_) => {
-                                write_buf.extend_from_slice(RESP_ERR_CACHE);
+                            Err(e) => {
+                                write_resp_cache_error(write_buf, &e);
                             }
                         }
                     }
-                    Err(_) => {
-                        write_buf.extend_from_slice(RESP_ERR_CACHE);
+                    Err(e) => {
+                        write_resp_cache_error(write_buf, &e);
                     }
                 }
             }
@@ -535,8 +579,8 @@ pub fn execute_resp_data_structures<C: Cache + HashCache + ListCache + SetCache>
                 Err(cache_core::CacheError::WrongType) => {
                     write_buf.extend_from_slice(RESP_ERR_WRONGTYPE);
                 }
-                Err(_) => {
-                    write_buf.extend_from_slice(RESP_ERR_CACHE);
+                Err(e) => {
+                    write_resp_cache_error(write_buf, &e);
                 }
             }
         }
@@ -563,8 +607,8 @@ pub fn execute_resp_data_structures<C: Cache + HashCache + ListCache + SetCache>
                 Err(cache_core::CacheError::WrongType) => {
                     write_buf.extend_from_slice(RESP_ERR_WRONGTYPE);
                 }
-                Err(_) => {
-                    write_buf.extend_from_slice(RESP_ERR_CACHE);
+                Err(e) => {
+                    write_resp_cache_error(write_buf, &e);
                 }
             }
         }
@@ -594,8 +638,8 @@ pub fn execute_resp_data_structures<C: Cache + HashCache + ListCache + SetCache>
                 Err(cache_core::CacheError::WrongType) => {
                     write_buf.extend_from_slice(RESP_ERR_WRONGTYPE);
                 }
-                Err(_) => {
-                    write_buf.extend_from_slice(RESP_ERR_CACHE);
+                Err(e) => {
+                    write_resp_cache_error(write_buf, &e);
                 }
             }
         }
@@ -624,8 +668,8 @@ pub fn execute_resp_data_structures<C: Cache + HashCache + ListCache + SetCache>
                 Err(cache_core::CacheError::WrongType) => {
                     write_buf.extend_from_slice(RESP_ERR_WRONGTYPE);
                 }
-                Err(_) => {
-                    write_buf.extend_from_slice(RESP_ERR_CACHE);
+                Err(e) => {
+                    write_resp_cache_error(write_buf, &e);
                 }
             }
         }
@@ -642,8 +686,8 @@ pub fn execute_resp_data_structures<C: Cache + HashCache + ListCache + SetCache>
                 Err(cache_core::CacheError::WrongType) => {
                     write_buf.extend_from_slice(RESP_ERR_WRONGTYPE);
                 }
-                Err(_) => {
-                    write_buf.extend_from_slice(RESP_ERR_CACHE);
+                Err(e) => {
+                    write_resp_cache_error(write_buf, &e);
                 }
             }
         }
@@ -654,8 +698,8 @@ pub fn execute_resp_data_structures<C: Cache + HashCache + ListCache + SetCache>
             Err(cache_core::CacheError::WrongType) => {
                 write_buf.extend_from_slice(RESP_ERR_WRONGTYPE);
             }
-            Err(_) => {
-                write_buf.extend_from_slice(RESP_ERR_CACHE);
+            Err(e) => {
+                write_resp_cache_error(write_buf, &e);
             }
         },
         RespCommand::HLen { key } => match cache.hlen(key) {
@@ -668,8 +712,8 @@ pub fn execute_resp_data_structures<C: Cache + HashCache + ListCache + SetCache>
             Err(cache_core::CacheError::WrongType) => {
                 write_buf.extend_from_slice(RESP_ERR_WRONGTYPE);
             }
-            Err(_) => {
-                write_buf.extend_from_slice(RESP_ERR_CACHE);
+            Err(e) => {
+                write_resp_cache_error(write_buf, &e);
             }
         },
         RespCommand::HKeys { key } => match cache.hkeys(key) {
@@ -689,8 +733,8 @@ pub fn execute_resp_data_structures<C: Cache + HashCache + ListCache + SetCache>
             Err(cache_core::CacheError::WrongType) => {
                 write_buf.extend_from_slice(RESP_ERR_WRONGTYPE);
             }
-            Err(_) => {
-                write_buf.extend_from_slice(RESP_ERR_CACHE);
+            Err(e) => {
+                write_resp_cache_error(write_buf, &e);
             }
         },
         RespCommand::HVals { key } => match cache.hvals(key) {
@@ -710,8 +754,8 @@ pub fn execute_resp_data_structures<C: Cache + HashCache + ListCache + SetCache>
             Err(cache_core::CacheError::WrongType) => {
                 write_buf.extend_from_slice(RESP_ERR_WRONGTYPE);
             }
-            Err(_) => {
-                write_buf.extend_from_slice(RESP_ERR_CACHE);
+            Err(e) => {
+                write_resp_cache_error(write_buf, &e);
             }
         },
         RespCommand::HSetNx { key, field, value } => {
@@ -723,8 +767,8 @@ pub fn execute_resp_data_structures<C: Cache + HashCache + ListCache + SetCache>
                 Err(cache_core::CacheError::WrongType) => {
                     write_buf.extend_from_slice(RESP_ERR_WRONGTYPE);
                 }
-                Err(_) => {
-                    write_buf.extend_from_slice(RESP_ERR_CACHE);
+                Err(e) => {
+                    write_resp_cache_error(write_buf, &e);
                 }
             }
         }
@@ -744,8 +788,8 @@ pub fn execute_resp_data_structures<C: Cache + HashCache + ListCache + SetCache>
             Err(cache_core::CacheError::Overflow) => {
                 write_buf.extend_from_slice(RESP_ERR_OVERFLOW);
             }
-            Err(_) => {
-                write_buf.extend_from_slice(RESP_ERR_CACHE);
+            Err(e) => {
+                write_resp_cache_error(write_buf, &e);
             }
         },
 
@@ -765,8 +809,8 @@ pub fn execute_resp_data_structures<C: Cache + HashCache + ListCache + SetCache>
                 Err(cache_core::CacheError::WrongType) => {
                     write_buf.extend_from_slice(RESP_ERR_WRONGTYPE);
                 }
-                Err(_) => {
-                    write_buf.extend_from_slice(RESP_ERR_CACHE);
+                Err(e) => {
+                    write_resp_cache_error(write_buf, &e);
                 }
             }
         }
@@ -783,8 +827,8 @@ pub fn execute_resp_data_structures<C: Cache + HashCache + ListCache + SetCache>
                 Err(cache_core::CacheError::WrongType) => {
                     write_buf.extend_from_slice(RESP_ERR_WRONGTYPE);
                 }
-                Err(_) => {
-                    write_buf.extend_from_slice(RESP_ERR_CACHE);
+                Err(e) => {
+                    write_resp_cache_error(write_buf, &e);
                 }
             }
         }
@@ -808,8 +852,8 @@ pub fn execute_resp_data_structures<C: Cache + HashCache + ListCache + SetCache>
                     Err(cache_core::CacheError::WrongType) => {
                         write_buf.extend_from_slice(RESP_ERR_WRONGTYPE);
                     }
-                    Err(_) => {
-                        write_buf.extend_from_slice(RESP_ERR_CACHE);
+                    Err(e) => {
+                        write_resp_cache_error(write_buf, &e);
                     }
                 },
                 None => match cache.lpop(key) {
@@ -833,8 +877,8 @@ pub fn execute_resp_data_structures<C: Cache + HashCache + ListCache + SetCache>
                     Err(cache_core::CacheError::WrongType) => {
                         write_buf.extend_from_slice(RESP_ERR_WRONGTYPE);
                     }
-                    Err(_) => {
-                        write_buf.extend_from_slice(RESP_ERR_CACHE);
+                    Err(e) => {
+                        write_resp_cache_error(write_buf, &e);
                     }
                 },
             }
@@ -859,8 +903,8 @@ pub fn execute_resp_data_structures<C: Cache + HashCache + ListCache + SetCache>
                     Err(cache_core::CacheError::WrongType) => {
                         write_buf.extend_from_slice(RESP_ERR_WRONGTYPE);
                     }
-                    Err(_) => {
-                        write_buf.extend_from_slice(RESP_ERR_CACHE);
+                    Err(e) => {
+                        write_resp_cache_error(write_buf, &e);
                     }
                 },
                 None => match cache.rpop(key) {
@@ -884,8 +928,8 @@ pub fn execute_resp_data_structures<C: Cache + HashCache + ListCache + SetCache>
                     Err(cache_core::CacheError::WrongType) => {
                         write_buf.extend_from_slice(RESP_ERR_WRONGTYPE);
                     }
-                    Err(_) => {
-                        write_buf.extend_from_slice(RESP_ERR_CACHE);
+                    Err(e) => {
+                        write_resp_cache_error(write_buf, &e);
                     }
                 },
             }
@@ -909,8 +953,8 @@ pub fn execute_resp_data_structures<C: Cache + HashCache + ListCache + SetCache>
                 Err(cache_core::CacheError::WrongType) => {
                     write_buf.extend_from_slice(RESP_ERR_WRONGTYPE);
                 }
-                Err(_) => {
-                    write_buf.extend_from_slice(RESP_ERR_CACHE);
+                Err(e) => {
+                    write_resp_cache_error(write_buf, &e);
                 }
             }
         }
@@ -924,8 +968,8 @@ pub fn execute_resp_data_structures<C: Cache + HashCache + ListCache + SetCache>
             Err(cache_core::CacheError::WrongType) => {
                 write_buf.extend_from_slice(RESP_ERR_WRONGTYPE);
             }
-            Err(_) => {
-                write_buf.extend_from_slice(RESP_ERR_CACHE);
+            Err(e) => {
+                write_resp_cache_error(write_buf, &e);
             }
         },
         RespCommand::LIndex { key, index } => {
@@ -951,8 +995,8 @@ pub fn execute_resp_data_structures<C: Cache + HashCache + ListCache + SetCache>
                 Err(cache_core::CacheError::WrongType) => {
                     write_buf.extend_from_slice(RESP_ERR_WRONGTYPE);
                 }
-                Err(_) => {
-                    write_buf.extend_from_slice(RESP_ERR_CACHE);
+                Err(e) => {
+                    write_resp_cache_error(write_buf, &e);
                 }
             }
         }
@@ -971,8 +1015,8 @@ pub fn execute_resp_data_structures<C: Cache + HashCache + ListCache + SetCache>
                 Err(cache_core::CacheError::WrongType) => {
                     write_buf.extend_from_slice(RESP_ERR_WRONGTYPE);
                 }
-                Err(_) => {
-                    write_buf.extend_from_slice(RESP_ERR_CACHE);
+                Err(e) => {
+                    write_resp_cache_error(write_buf, &e);
                 }
             }
         }
@@ -983,8 +1027,8 @@ pub fn execute_resp_data_structures<C: Cache + HashCache + ListCache + SetCache>
             Err(cache_core::CacheError::WrongType) => {
                 write_buf.extend_from_slice(RESP_ERR_WRONGTYPE);
             }
-            Err(_) => {
-                write_buf.extend_from_slice(RESP_ERR_CACHE);
+            Err(e) => {
+                write_resp_cache_error(write_buf, &e);
             }
         },
         RespCommand::LPushX { key, values } => {
@@ -1000,8 +1044,8 @@ pub fn execute_resp_data_structures<C: Cache + HashCache + ListCache + SetCache>
                 Err(cache_core::CacheError::WrongType) => {
                     write_buf.extend_from_slice(RESP_ERR_WRONGTYPE);
                 }
-                Err(_) => {
-                    write_buf.extend_from_slice(RESP_ERR_CACHE);
+                Err(e) => {
+                    write_resp_cache_error(write_buf, &e);
                 }
             }
         }
@@ -1018,8 +1062,8 @@ pub fn execute_resp_data_structures<C: Cache + HashCache + ListCache + SetCache>
                 Err(cache_core::CacheError::WrongType) => {
                     write_buf.extend_from_slice(RESP_ERR_WRONGTYPE);
                 }
-                Err(_) => {
-                    write_buf.extend_from_slice(RESP_ERR_CACHE);
+                Err(e) => {
+                    write_resp_cache_error(write_buf, &e);
                 }
             }
         }
@@ -1040,8 +1084,8 @@ pub fn execute_resp_data_structures<C: Cache + HashCache + ListCache + SetCache>
                 Err(cache_core::CacheError::WrongType) => {
                     write_buf.extend_from_slice(RESP_ERR_WRONGTYPE);
                 }
-                Err(_) => {
-                    write_buf.extend_from_slice(RESP_ERR_CACHE);
+                Err(e) => {
+                    write_resp_cache_error(write_buf, &e);
                 }
             }
         }
@@ -1058,8 +1102,8 @@ pub fn execute_resp_data_structures<C: Cache + HashCache + ListCache + SetCache>
                 Err(cache_core::CacheError::WrongType) => {
                     write_buf.extend_from_slice(RESP_ERR_WRONGTYPE);
                 }
-                Err(_) => {
-                    write_buf.extend_from_slice(RESP_ERR_CACHE);
+                Err(e) => {
+                    write_resp_cache_error(write_buf, &e);
                 }
             }
         }
@@ -1082,8 +1126,8 @@ pub fn execute_resp_data_structures<C: Cache + HashCache + ListCache + SetCache>
                 Err(cache_core::CacheError::WrongType) => {
                     write_buf.extend_from_slice(RESP_ERR_WRONGTYPE);
                 }
-                Err(_) => {
-                    write_buf.extend_from_slice(RESP_ERR_CACHE);
+                Err(e) => {
+                    write_resp_cache_error(write_buf, &e);
                 }
             }
         }
@@ -1094,8 +1138,8 @@ pub fn execute_resp_data_structures<C: Cache + HashCache + ListCache + SetCache>
             Err(cache_core::CacheError::WrongType) => {
                 write_buf.extend_from_slice(RESP_ERR_WRONGTYPE);
             }
-            Err(_) => {
-                write_buf.extend_from_slice(RESP_ERR_CACHE);
+            Err(e) => {
+                write_resp_cache_error(write_buf, &e);
             }
         },
         RespCommand::SMisMember { key, members } => {
@@ -1113,8 +1157,8 @@ pub fn execute_resp_data_structures<C: Cache + HashCache + ListCache + SetCache>
                 Err(cache_core::CacheError::WrongType) => {
                     write_buf.extend_from_slice(RESP_ERR_WRONGTYPE);
                 }
-                Err(_) => {
-                    write_buf.extend_from_slice(RESP_ERR_CACHE);
+                Err(e) => {
+                    write_resp_cache_error(write_buf, &e);
                 }
             }
         }
@@ -1128,8 +1172,8 @@ pub fn execute_resp_data_structures<C: Cache + HashCache + ListCache + SetCache>
             Err(cache_core::CacheError::WrongType) => {
                 write_buf.extend_from_slice(RESP_ERR_WRONGTYPE);
             }
-            Err(_) => {
-                write_buf.extend_from_slice(RESP_ERR_CACHE);
+            Err(e) => {
+                write_resp_cache_error(write_buf, &e);
             }
         },
         RespCommand::SPop { key, count } => {
@@ -1152,8 +1196,8 @@ pub fn execute_resp_data_structures<C: Cache + HashCache + ListCache + SetCache>
                     Err(cache_core::CacheError::WrongType) => {
                         write_buf.extend_from_slice(RESP_ERR_WRONGTYPE);
                     }
-                    Err(_) => {
-                        write_buf.extend_from_slice(RESP_ERR_CACHE);
+                    Err(e) => {
+                        write_resp_cache_error(write_buf, &e);
                     }
                 },
                 None => match cache.spop(key) {
@@ -1177,8 +1221,8 @@ pub fn execute_resp_data_structures<C: Cache + HashCache + ListCache + SetCache>
                     Err(cache_core::CacheError::WrongType) => {
                         write_buf.extend_from_slice(RESP_ERR_WRONGTYPE);
                     }
-                    Err(_) => {
-                        write_buf.extend_from_slice(RESP_ERR_CACHE);
+                    Err(e) => {
+                        write_resp_cache_error(write_buf, &e);
                     }
                 },
             }
@@ -1203,8 +1247,8 @@ pub fn execute_resp_data_structures<C: Cache + HashCache + ListCache + SetCache>
                     Err(cache_core::CacheError::WrongType) => {
                         write_buf.extend_from_slice(RESP_ERR_WRONGTYPE);
                     }
-                    Err(_) => {
-                        write_buf.extend_from_slice(RESP_ERR_CACHE);
+                    Err(e) => {
+                        write_resp_cache_error(write_buf, &e);
                     }
                 },
                 None => match cache.srandmember(key) {
@@ -1228,8 +1272,8 @@ pub fn execute_resp_data_structures<C: Cache + HashCache + ListCache + SetCache>
                     Err(cache_core::CacheError::WrongType) => {
                         write_buf.extend_from_slice(RESP_ERR_WRONGTYPE);
                     }
-                    Err(_) => {
-                        write_buf.extend_from_slice(RESP_ERR_CACHE);
+                    Err(e) => {
+                        write_resp_cache_error(write_buf, &e);
                     }
                 },
             }
@@ -1364,9 +1408,9 @@ pub fn execute_memcache<C: Cache>(
                 Err(cache_core::CacheError::KeyExists) => {
                     write_buf.extend_from_slice(b"NOT_STORED\r\n");
                 }
-                Err(_) => {
+                Err(e) => {
                     count_set_error();
-                    write_buf.extend_from_slice(MC_SERVER_ERROR_OOM);
+                    write_mc_cache_error(write_buf, &e, MC_SERVER_ERROR_OOM);
                 }
             }
             false
@@ -1388,9 +1432,9 @@ pub fn execute_memcache<C: Cache>(
                 Err(cache_core::CacheError::KeyNotFound) => {
                     write_buf.extend_from_slice(b"NOT_STORED\r\n");
                 }
-                Err(_) => {
+                Err(e) => {
                     count_set_error();
-                    write_buf.extend_from_slice(MC_SERVER_ERROR_OOM);
+                    write_mc_cache_error(write_buf, &e, MC_SERVER_ERROR_OOM);
                 }
             }
             false
@@ -1422,10 +1466,9 @@ pub fn execute_memcache<C: Cache>(
                     // Key doesn't exist
                     write_buf.extend_from_slice(b"NOT_FOUND\r\n");
                 }
-                Err(_) => {
-                    // Other error (e.g., out of memory)
+                Err(e) => {
                     count_set_error();
-                    write_buf.extend_from_slice(MC_SERVER_ERROR_OOM);
+                    write_mc_cache_error(write_buf, &e, MC_SERVER_ERROR_OOM);
                 }
             }
             false
@@ -1479,8 +1522,8 @@ pub fn execute_memcache<C: Cache>(
                     write_buf
                         .extend_from_slice(b"CLIENT_ERROR cannot increment non-numeric value\r\n");
                 }
-                Err(_) => {
-                    write_buf.extend_from_slice(MC_SERVER_ERROR);
+                Err(e) => {
+                    write_mc_cache_error(write_buf, &e, MC_SERVER_ERROR);
                 }
             }
             false
@@ -1508,8 +1551,8 @@ pub fn execute_memcache<C: Cache>(
                     write_buf
                         .extend_from_slice(b"CLIENT_ERROR cannot decrement non-numeric value\r\n");
                 }
-                Err(_) => {
-                    write_buf.extend_from_slice(MC_SERVER_ERROR);
+                Err(e) => {
+                    write_mc_cache_error(write_buf, &e, MC_SERVER_ERROR);
                 }
             }
             false
@@ -1527,8 +1570,8 @@ pub fn execute_memcache<C: Cache>(
                         write_buf.extend_from_slice(b"NOT_STORED\r\n");
                     }
                 }
-                Err(_) => {
-                    write_buf.extend_from_slice(MC_SERVER_ERROR);
+                Err(e) => {
+                    write_mc_cache_error(write_buf, &e, MC_SERVER_ERROR);
                 }
             }
             false
@@ -1546,8 +1589,8 @@ pub fn execute_memcache<C: Cache>(
                         write_buf.extend_from_slice(b"NOT_STORED\r\n");
                     }
                 }
-                Err(_) => {
-                    write_buf.extend_from_slice(MC_SERVER_ERROR);
+                Err(e) => {
+                    write_mc_cache_error(write_buf, &e, MC_SERVER_ERROR);
                 }
             }
             false
@@ -1734,9 +1777,9 @@ pub fn execute_memcache_binary<C: Cache>(
                 Err(cache_core::CacheError::KeyExists) => {
                     BinaryResponse::encode_exists(buf, Opcode::Add, *opaque)
                 }
-                Err(_) => {
+                Err(e) => {
                     count_set_error();
-                    BinaryResponse::encode_out_of_memory(buf, Opcode::Add, *opaque)
+                    encode_binary_cache_error(buf, &e, Opcode::Add, *opaque)
                 }
             }
         }
@@ -1759,9 +1802,9 @@ pub fn execute_memcache_binary<C: Cache>(
                 Err(cache_core::CacheError::KeyNotFound) => {
                     BinaryResponse::encode_not_found(buf, Opcode::Replace, *opaque)
                 }
-                Err(_) => {
+                Err(e) => {
                     count_set_error();
-                    BinaryResponse::encode_out_of_memory(buf, Opcode::Replace, *opaque)
+                    encode_binary_cache_error(buf, &e, Opcode::Replace, *opaque)
                 }
             }
         }
@@ -1821,7 +1864,7 @@ pub fn execute_memcache_binary<C: Cache>(
                 Err(cache_core::CacheError::NotNumeric) => {
                     BinaryResponse::encode_non_numeric(buf, Opcode::Increment, *opaque)
                 }
-                Err(_) => BinaryResponse::encode_out_of_memory(buf, Opcode::Increment, *opaque),
+                Err(e) => encode_binary_cache_error(buf, &e, Opcode::Increment, *opaque),
             }
         }
         BinaryCommand::Decrement {
@@ -1849,7 +1892,7 @@ pub fn execute_memcache_binary<C: Cache>(
                 Err(cache_core::CacheError::NotNumeric) => {
                     BinaryResponse::encode_non_numeric(buf, Opcode::Decrement, *opaque)
                 }
-                Err(_) => BinaryResponse::encode_out_of_memory(buf, Opcode::Decrement, *opaque),
+                Err(e) => encode_binary_cache_error(buf, &e, Opcode::Decrement, *opaque),
             }
         }
         _ => {

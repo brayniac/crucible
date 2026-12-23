@@ -16,9 +16,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   path is a positional argument: `crucible-server <path>`
 
 ### Changed
+- **The server refuses to start when a segment cannot hold an item of `max_value_size`.** With the
+  segment backend, `max_value_size` plus 265 bytes of item header and key (268 with the `validation`
+  feature) must fit in `segment_size` rounded down to a multiple of 8. Before, it only had to be less
+  than `segment_size`. The default and shipped configs pass
+- A write that the cache refuses because of the request, such as a value too long for the backend,
+  is answered with the reason: RESP `-ERR <text>`, memcache ASCII `CLIENT_ERROR <text>`, memcache
+  binary "invalid arguments". The replies this replaces:
+  - RESP INCR, DECR, INCRBY, DECRBY and APPEND: `-ERR cache error`
+  - Memcache ASCII: `SERVER_ERROR out of memory` for ADD, REPLACE and CAS, and `SERVER_ERROR` for
+    APPEND, PREPEND, INCR and DECR
+  - Memcache binary Add, Replace, Increment and Decrement: "out of memory"
+  - A SET of 64 KiB or more that is refused once its value has arrived, which the slab and heap
+    backends do: RESP `-ERR Failed to store value`, memcache ASCII `NOT_STORED`, memcache binary
+    "not stored"
 - Releases have `.deb` and `.rpm` packages for x86_64 and ARM64 attached, with `SHA256SUMS`. They
   are not signed. The apt and yum repositories that the install instructions named do not exist; see
   `docs/INSTALL.md`
+- Library: `cache_core::Layer` has a new required method, `check_item_fits`, and `CacheError` has a
+  new variant, `ItemTooLarge { size, max }`, which `is_client_error` reports as a client error.
+  `ValueTooLong` displays as "value too long", without the "(max 16MB)" that no backend enforced.
+  `FifoLayer` refuses 64 bytes of optional data with `OptionalTooLong`; it panicked
+
+### Fixed
+- With the segment backend, one write of an item larger than a segment (its header, key and value
+  together) took every free segment and left each empty, and could evict items first. It then failed
+  as if memory were full. It is now refused before anything is evicted or allocated. APPEND and
+  PREPEND reach this with any config, by growing a value past a segment, and answered
+  `-ERR cache error` or `SERVER_ERROR`. SET reaches it when `max_value_size` plus the item header and
+  key exceeds `segment_size`, and answered `OK` or `STORED`; in v0.4.1 a SET of 64 KiB or more
+  answered with an out-of-memory error. The proxy's cache reaches it with a response larger than
+  `cache.segment_size`. Affects v0.4.1, v0.5.0 and v0.5.1
 
 ## [0.5.1] - 2026-12-22
 

@@ -367,12 +367,13 @@ impl Layer for FifoLayer {
         if key.is_empty() {
             return Err(CacheError::EmptyKey);
         }
-        if key.len() > 255 {
+        if key.len() > TtlHeader::MAX_KEY_LEN {
             return Err(CacheError::KeyTooLong);
         }
-        if optional.len() > 64 {
+        if optional.len() > TtlHeader::MAX_OPTIONAL_LEN {
             return Err(CacheError::OptionalTooLong);
         }
+        self.check_item_fits(key.len(), value.len(), optional.len())?;
 
         // Try to append to current write segment
         loop {
@@ -401,6 +402,22 @@ impl Layer for FifoLayer {
             // Allocate a new segment
             self.allocate_segment()?;
         }
+    }
+
+    fn check_item_fits(
+        &self,
+        key_len: usize,
+        value_len: usize,
+        optional_len: usize,
+    ) -> CacheResult<()> {
+        // Every segment of this layer stores per-item TTL headers.
+        super::check_item_fits(
+            self.pool.get(0),
+            TtlHeader::SIZE,
+            key_len,
+            value_len,
+            optional_len,
+        )
     }
 
     fn get_item(&self, location: ItemLocation, key: &[u8]) -> Option<Self::Guard<'_>> {
@@ -514,12 +531,13 @@ impl Layer for FifoLayer {
         if key.is_empty() {
             return Err(CacheError::EmptyKey);
         }
-        if key.len() > 255 {
+        if key.len() > TtlHeader::MAX_KEY_LEN {
             return Err(CacheError::KeyTooLong);
         }
-        if optional.len() > 64 {
+        if optional.len() > TtlHeader::MAX_OPTIONAL_LEN {
             return Err(CacheError::OptionalTooLong);
         }
+        self.check_item_fits(key.len(), value_len, optional.len())?;
 
         // Try to reserve space in current write segment
         loop {
@@ -1738,14 +1756,42 @@ mod tests {
         layer.mark_deleted(wrong_location);
     }
 
+    /// A segment whose size is not a multiple of the item alignment holds an
+    /// item of at most its size rounded down.
+    #[test]
+    fn test_item_between_the_stride_and_the_capacity_is_refused() {
+        let max = 64 * 1024;
+        let layer = FifoLayerBuilder::new()
+            .layer_id(0)
+            .pool_id(0)
+            .segment_size(max + 7)
+            .heap_size(10 * (max + 7))
+            .spare_capacity(0)
+            .build()
+            .expect("Failed to create test layer");
+        let free = layer.free_segment_count();
+        let ttl = Duration::from_secs(60);
+        let value = vec![b'v'; max - TtlHeader::SIZE];
+
+        assert_eq!(
+            layer.write_item(b"k", &value, b"", ttl),
+            Err(CacheError::ItemTooLarge { size: max + 1, max })
+        );
+        assert_eq!(layer.free_segment_count(), free);
+        assert!(layer.write_item(b"k", &value[1..], b"", ttl).is_ok());
+    }
+
     #[test]
     fn test_optional_too_long() {
         let layer = create_test_layer();
 
-        let optional = vec![0u8; 65]; // 65 bytes, exceeds 64 limit
-        let result = layer.write_item(b"key", b"value", &optional, Duration::from_secs(60));
-
+        let ttl = Duration::from_secs(60);
+        let result = layer.write_item(b"key", b"value", &[0; 64], ttl);
         assert!(matches!(result, Err(CacheError::OptionalTooLong)));
+        let result = layer.begin_write_item(b"key", 5, &[0; 64], ttl);
+        assert!(matches!(result, Err(CacheError::OptionalTooLong)));
+
+        assert!(layer.write_item(b"key", b"value", &[0; 63], ttl).is_ok());
     }
 
     #[test]
