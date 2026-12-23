@@ -2383,8 +2383,9 @@ enum Eviction<G> {
     Evicted { location: Location, guard: G },
     /// Nothing changed: a candidate slot was empty or a ghost, which the
     /// claim passes can take, or the chosen entry changed before the
-    /// exchange (a reader bumped its frequency, or a writer replaced or
-    /// removed it). The caller runs the claim passes again.
+    /// exchange (a reader bumped its frequency, another eviction aged it,
+    /// or a writer replaced or removed it), or `pin_evicted` returned
+    /// `None`. The caller runs the claim passes again.
     Retry,
     /// Nothing changed: the chosen entry holds the ADD's own key, or one
     /// whose key must be read first.
