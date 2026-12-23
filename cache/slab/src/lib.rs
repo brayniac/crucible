@@ -795,9 +795,8 @@ impl SlabCache {
     ///
     /// # Cancellation
     ///
-    /// If the reservation is dropped without committing (e.g., connection
-    /// closed during receive), call `cancel_slab_set` to return the slot
-    /// to the free list.
+    /// If the value cannot be received (e.g., the connection closed), pass the
+    /// reservation to `cancel_slab_set`. Dropping it does not free its slot.
     pub fn begin_slab_set(
         &self,
         key: &[u8],
