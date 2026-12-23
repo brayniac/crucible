@@ -572,7 +572,7 @@ impl HeapCache {
         &self,
         key: &[u8],
         f: impl FnOnce(&HeapEntry) -> R,
-    ) -> Option<(cache_core::Location, R)> {
+    ) -> Option<(cache_core::Location, u64, R)> {
         let verifier = HeapCacheVerifier::new(&self.storage);
         let mut f = Some(f);
         loop {
@@ -580,9 +580,10 @@ impl HeapCache {
             let slot_loc = SlotLocation::from_location(location);
             let slot = self.storage.get(slot_loc.slot_index())?;
             if let Some(entry) = slot.get(slot_loc.generation(), false) {
+                let token = entry.cas_token();
                 let result = (f.take().expect("read once"))(entry);
                 slot.release_read();
-                return Some((location, result));
+                return Some((location, token, result));
             }
             if self.hashtable.remove(key, location) {
                 self.deallocate_and_track(slot_loc);
@@ -592,13 +593,20 @@ impl HeapCache {
     }
 
     /// Store `value` for `key` only if the key's entry still names
-    /// `expected`, the item a read-modify-write read. Returns `Ok(false)`,
-    /// storing nothing, if another write replaced or removed that entry
-    /// first.
+    /// `expected`, the item a read-modify-write read, whose CAS token was
+    /// `expected_token`. Returns `Ok(false)`, storing nothing, if another
+    /// write replaced or removed that entry first.
+    ///
+    /// A location's generation has 9 bits, so after 512 reuses of its slot
+    /// a location can name a newer item of the same key. The swap is made
+    /// while holding a read of the slot whose item has `expected_token`:
+    /// the slot cannot be cleared and reused while it is held, so if the
+    /// entry names `expected` it names the item that was read.
     fn replace_at(
         &self,
         key: &[u8],
         expected: cache_core::Location,
+        expected_token: u64,
         value: &[u8],
         ttl: Duration,
     ) -> CacheResult<bool> {
@@ -607,7 +615,23 @@ impl HeapCache {
 
         // Counted before the entry is published, as in `set_item`.
         self.bytes_used.fetch_add(item_size, Ordering::Relaxed);
-        if !self.hashtable.cas_location(key, expected, location, true) {
+        let old = SlotLocation::from_location(expected);
+        let held = self.storage.get(old.slot_index()).filter(|slot| {
+            match slot.get_with_flags(old.generation(), true, false) {
+                Some(entry) if entry.cas_token() == expected_token => true,
+                Some(_) => {
+                    slot.release_read();
+                    false
+                }
+                None => false,
+            }
+        });
+        let swapped = held.is_some() && self.hashtable.cas_location(key, expected, location, true);
+        // Released before `expected` is freed below, which waits for readers.
+        if let Some(slot) = held {
+            slot.release_read();
+        }
+        if !swapped {
             self.bytes_used.fetch_sub(item_size, Ordering::Relaxed);
             self.storage.deallocate(slot_loc);
             return Ok(false);
@@ -639,9 +663,9 @@ impl HeapCache {
     ) -> CacheResult<R> {
         loop {
             match self.read_for_update(key, |entry| update(Some(entry.value()))) {
-                Some((location, result)) => {
+                Some((location, token, result)) => {
                     let (value, out) = result?;
-                    if self.replace_at(key, location, &value, ttl)? {
+                    if self.replace_at(key, location, token, &value, ttl)? {
                         return Ok(out);
                     }
                 }
@@ -1458,14 +1482,14 @@ impl Cache for HeapCache {
         expected_cas: u64,
     ) -> Result<bool, CacheError> {
         let ttl = ttl.unwrap_or(self.default_ttl);
-        let (location, current_cas) = self
-            .read_for_update(key, |entry| entry.cas_token())
+        let (location, current_cas, ()) = self
+            .read_for_update(key, |_| ())
             .ok_or(CacheError::KeyNotFound)?;
         if current_cas != expected_cas {
             return Ok(false);
         }
         // Stores only if the entry still names the item whose token matched.
-        self.replace_at(key, location, value, ttl)
+        self.replace_at(key, location, current_cas, value, ttl)
     }
 
     fn increment(
@@ -2793,6 +2817,47 @@ mod tests {
             calls += 1;
         }
         assert_eq!(cache.len(), 0, "live items are tracked by no S3-FIFO queue");
+    }
+
+    /// A read-modify-write whose item was replaced, and whose location then
+    /// names a newer item of the same key again (its slot reused until the
+    /// 9-bit generation wrapped), does not store.
+    #[test]
+    fn a_stale_update_does_not_store_over_a_wrapped_generation() {
+        let cache = create_test_cache();
+        let ttl = Duration::from_secs(3600);
+        cache.set_item(b"counter", b"0", ttl).unwrap();
+
+        let (location, token, ()) = cache.read_for_update(b"counter", |_| ()).unwrap();
+        // Update until the key's entry names the location read above again,
+        // or 100,000 times.
+        let verifier = HeapCacheVerifier::new(&cache.storage);
+        let mut count = 0;
+        let mut wrapped = false;
+        while count < 100_000 {
+            count += 1;
+            assert_eq!(cache.increment(b"counter", 1, None, Some(ttl)), Ok(count));
+            if cache
+                .hashtable
+                .lookup(b"counter", &verifier)
+                .map(|(l, _)| l)
+                == Some(location)
+            {
+                wrapped = true;
+                break;
+            }
+        }
+        assert!(
+            wrapped,
+            "the location was never reused; the test checks nothing"
+        );
+
+        assert_eq!(
+            cache.replace_at(b"counter", location, token, b"1", ttl),
+            Ok(false)
+        );
+        let value = count.to_string();
+        assert_eq!(cache.get_item(b"counter"), Some(value.into_bytes()));
     }
 
     fn create_test_cache() -> HeapCache {

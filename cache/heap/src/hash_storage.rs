@@ -492,6 +492,11 @@ impl HashStorage {
         }
 
         let mut guard = slot.data.write();
+        // Checked again under the lock: the hash may have been deleted and
+        // its slot reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return None;
+        }
         let data = guard.as_mut()?;
 
         let old = data

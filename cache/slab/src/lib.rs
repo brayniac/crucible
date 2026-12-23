@@ -662,9 +662,19 @@ impl SlabCache {
                     return Some((location, result, Superseded::Ram(slab_loc, pin)));
                 }
             } else if pool_id == self.disk_pool_id {
-                let value = self.get_from_disk(key, location)?;
-                let result = (f.take().expect("read once"))(&value);
-                return Some((location, result, Superseded::Disk(location)));
+                if let Some(value) = self.get_from_disk(key, location) {
+                    let result = (f.take().expect("read once"))(&value);
+                    return Some((location, result, Superseded::Disk(location)));
+                }
+                // Expired or unreadable on disk, and still indexed: ADD would
+                // find the entry and refuse. Remove it, matched on its exact
+                // location so a concurrent write is not lost, and the key is
+                // absent; if the entry changed meanwhile, look again.
+                if self.hashtable.remove(key, location) {
+                    self.retire_superseded(Superseded::Disk(location));
+                    return None;
+                }
+                continue;
             } else {
                 return None;
             }
@@ -1510,6 +1520,50 @@ mod tests {
         let cache = create_test_cache();
         Cache::set(&cache, b"k", b"v", Some(Duration::from_secs(1 << 33))).unwrap();
         assert!(Cache::get(&cache, b"k").is_some());
+    }
+
+    /// INCR with an initial value creates a counter whose earlier copy has
+    /// expired on the disk tier, rather than finding the expired entry
+    /// forever.
+    #[test]
+    fn an_increment_of_a_counter_expired_on_disk_creates_it() {
+        use cache_core::{Hashbucket, Hashtable};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = std::sync::Arc::new(disk_cache(&dir.path().join("slab.disk"), 8 * 1024 * 1024));
+        let short = Duration::from_secs(1);
+        for i in 0..50 {
+            cache
+                .set_item(format!("c{i}").as_bytes(), b"7", short)
+                .unwrap();
+        }
+        write_run(&cache, "fill", 400);
+        let on_disk = |key: &[u8]| {
+            cache
+                .hashtable
+                .lookup_for_tracking(key, &cache.tiered_verifier())
+                .is_some_and(|(_, packed)| {
+                    SlabLocation::pool_id_from_location(Hashbucket::location(packed))
+                        == cache.disk_pool_id
+                })
+        };
+        let key = (0..50)
+            .map(|i| format!("c{i}").into_bytes())
+            .find(|k| on_disk(k))
+            .expect("some counter was demoted to disk");
+        std::thread::sleep(Duration::from_millis(2500));
+
+        // Run on another thread, so a loop that never ends fails the test
+        // rather than hanging it.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::sync::Arc::clone(&cache);
+        std::thread::spawn(move || {
+            let _ = tx.send(worker.increment(&key, 1, Some(0), None));
+        });
+        let result = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("increment did not return");
+        assert_eq!(result, Ok(1));
     }
 
     /// A read-modify-write whose item was replaced, and whose slot was then
