@@ -49,8 +49,14 @@ heap_size = "4GB"
 # Recommended: 1MB - 16MB
 segment_size = "8MB"
 
-# Maximum value size (segment backend only)
-# Values larger than this are rejected
+# Maximum value size (all backends)
+# The server refuses a larger value with an error, before storing any of it.
+# Memcache binary commands are checked only when the value is 64 KiB or more.
+# APPEND and PREPEND can grow a stored value past the limit.
+# Must be less than segment_size. For the segment backend,
+# max_value_size plus 265 bytes (the largest item header and a 255-byte key;
+# 268 with the `validation` feature) must fit in segment_size rounded down to
+# a multiple of 8; the server refuses to start otherwise.
 max_value_size = "1MB"
 
 # Hashtable size: 2^power buckets

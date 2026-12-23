@@ -310,6 +310,31 @@ fn push_binary_reply(write_buf: &mut BytesMut, encode: impl FnOnce(&mut [u8]) ->
     write_buf.truncate(start + len);
 }
 
+/// The RESP reply for a streamed SET whose commit failed: the error's text
+/// for a client error, and `-ERR Failed to store value` for any other error.
+fn write_resp_commit_error(write_buf: &mut BytesMut, e: &CacheError) {
+    if e.is_client_error() {
+        write_buf.extend_from_slice(b"-ERR ");
+        write_buf.extend_from_slice(e.to_string().as_bytes());
+        write_buf.extend_from_slice(b"\r\n");
+    } else {
+        write_buf.extend_from_slice(b"-ERR Failed to store value\r\n");
+    }
+}
+
+/// The memcache ASCII reply for a streamed SET whose commit failed:
+/// `CLIENT_ERROR` with the error's text for a client error, and `NOT_STORED`
+/// for any other error.
+fn write_mc_commit_error(write_buf: &mut BytesMut, e: &CacheError) {
+    if e.is_client_error() {
+        write_buf.extend_from_slice(b"CLIENT_ERROR ");
+        write_buf.extend_from_slice(e.to_string().as_bytes());
+        write_buf.extend_from_slice(b"\r\n");
+    } else {
+        write_buf.extend_from_slice(b"NOT_STORED\r\n");
+    }
+}
+
 impl Connection {
     /// Create a new connection with the specified max value size.
     pub fn new(max_value_size: usize) -> Self {
@@ -666,20 +691,16 @@ impl Connection {
             SETS.increment();
         }
         match reply {
-            CommitReply::Resp => {
-                self.write_buf.extend_from_slice(if result.is_ok() {
-                    b"+OK\r\n".as_slice()
-                } else {
-                    b"-ERR Failed to store value\r\n".as_slice()
-                });
-            }
+            CommitReply::Resp => match &result {
+                Ok(()) => self.write_buf.extend_from_slice(b"+OK\r\n"),
+                Err(e) => write_resp_commit_error(&mut self.write_buf, e),
+            },
             CommitReply::MemcacheAscii { noreply } => {
                 if !noreply {
-                    self.write_buf.extend_from_slice(if result.is_ok() {
-                        b"STORED\r\n".as_slice()
-                    } else {
-                        b"NOT_STORED\r\n".as_slice()
-                    });
+                    match &result {
+                        Ok(()) => self.write_buf.extend_from_slice(b"STORED\r\n"),
+                        Err(e) => write_mc_commit_error(&mut self.write_buf, e),
+                    }
                 }
             }
             CommitReply::MemcacheBinary { opcode, opaque } => {
@@ -687,10 +708,12 @@ impl Connection {
                 if opcode.is_quiet() {
                     return;
                 }
-                push_binary_reply(&mut self.write_buf, |out| {
-                    if result.is_ok() {
-                        BinaryResponse::encode_stored(out, *opcode, *opaque, 0)
-                    } else {
+                push_binary_reply(&mut self.write_buf, |out| match &result {
+                    Ok(()) => BinaryResponse::encode_stored(out, *opcode, *opaque, 0),
+                    Err(e) if e.is_client_error() => {
+                        BinaryResponse::encode_invalid_arguments(out, *opcode, *opaque)
+                    }
+                    Err(_) => {
                         BinaryResponse::encode_error(out, *opcode, *opaque, Status::ItemNotStored)
                     }
                 });
@@ -1091,8 +1114,7 @@ impl Connection {
                     if let Err(e) = cache.commit_set(reservation) {
                         SET_ERRORS.increment();
                         tracing::warn!(error = %e, "commit_set failed");
-                        self.write_buf
-                            .extend_from_slice(b"-ERR Failed to store value\r\n");
+                        write_resp_commit_error(&mut self.write_buf, &e);
                     } else {
                         SETS.increment();
                         self.write_buf.extend_from_slice(b"+OK\r\n");
@@ -1451,7 +1473,7 @@ impl Connection {
                             SET_ERRORS.increment();
                             tracing::warn!(error = %e, "commit_set failed");
                             if !noreply_val {
-                                self.write_buf.extend_from_slice(b"NOT_STORED\r\n");
+                                write_mc_commit_error(&mut self.write_buf, &e);
                             }
                         }
                     }
@@ -1848,12 +1870,18 @@ impl Connection {
                             if !opcode_val.is_quiet() {
                                 use memcache_proto::binary::Status;
                                 push_binary_reply(&mut self.write_buf, |out| {
-                                    BinaryResponse::encode_error(
-                                        out,
-                                        opcode_val,
-                                        opaque_val,
-                                        Status::ItemNotStored,
-                                    )
+                                    if e.is_client_error() {
+                                        BinaryResponse::encode_invalid_arguments(
+                                            out, opcode_val, opaque_val,
+                                        )
+                                    } else {
+                                        BinaryResponse::encode_error(
+                                            out,
+                                            opcode_val,
+                                            opaque_val,
+                                            Status::ItemNotStored,
+                                        )
+                                    }
                                 });
                             }
                         }
@@ -3173,8 +3201,34 @@ mod tests {
         let response = conn.pending_write_data();
         assert_eq!(
             response,
-            b"-ERR value too long (max 16MB)\r\n",
+            b"-ERR value too long\r\n",
             "Expected RESP error for ValueTooLong, got: {:?}",
+            String::from_utf8_lossy(response)
+        );
+    }
+
+    /// An item larger than a segment is reported to the client and is not
+    /// queued for retry: no eviction makes room for it. Each
+    /// retry of an `OutOfMemory` set runs the cache's eviction pass again.
+    #[test]
+    fn test_resp_set_item_too_large_returns_error_without_retry() {
+        let cache = FailingSetCache {
+            error: cache_core::CacheError::ItemTooLarge {
+                size: 1_048_600,
+                max: 1_048_576,
+            },
+        };
+        let mut conn = Connection::with_retry(16 * 1024 * 1024, false);
+
+        let mut buf = TestRecvBuf::new(&build_resp_set(b"foo", b"bar"));
+        conn.process_from(&mut buf, &cache);
+
+        assert!(!conn.has_pending_retry());
+        let response = conn.pending_write_data();
+        assert_eq!(
+            response,
+            b"-ERR item too large (1048600 bytes; a segment holds at most 1048576)\r\n",
+            "Expected RESP error for ItemTooLarge, got: {:?}",
             String::from_utf8_lossy(response)
         );
     }
@@ -3824,6 +3878,223 @@ mod tests {
         });
         assert!(conn.retry_set(&cache));
         assert_eq!(binary_statuses(conn.pending_write_data()), [0x0004]);
+    }
+
+    /// A segment cache with 32 KiB segments, holding one item. A value of
+    /// 40,000 bytes takes the small path and one of 70,000 the streaming
+    /// path; neither fits a segment.
+    fn small_segment_cache() -> segcache::SegCache {
+        let cache = segcache::SegCache::builder()
+            .heap_size(16 * 32 * 1024)
+            .segment_size(32 * 1024)
+            .hashtable_power(10)
+            .build()
+            .unwrap();
+        cache.set(b"kept", b"1", Duration::from_secs(60)).unwrap();
+        cache
+    }
+
+    fn free_segments(cache: &segcache::SegCache) -> usize {
+        Cache::internal_stats(cache).unwrap().free_segments as usize
+    }
+
+    /// The value lengths that take the small path and the streaming path.
+    const LARGER_THAN_A_SEGMENT: [usize; 2] = [40_000, 70_000];
+
+    #[test]
+    fn resp_set_larger_than_a_segment_is_refused_without_taking_segments() {
+        for len in LARGER_THAN_A_SEGMENT {
+            let cache = small_segment_cache();
+            let free = free_segments(&cache);
+            let mut input = format!("*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n${len}\r\n").into_bytes();
+            input.extend(vec![b'v'; len]);
+            input.extend_from_slice(b"\r\n*2\r\n$3\r\nGET\r\n$4\r\nkept\r\n");
+            let out = replies_in_chunks(&cache, &input, input.len());
+            let out = String::from_utf8_lossy(&out);
+            let (reply, rest) = out.split_once("\r\n").unwrap();
+            assert!(reply.starts_with("-ERR item too large"), "{len}: {reply}");
+            assert_eq!(rest, "$1\r\n1\r\n", "{len}");
+            assert_eq!(free_segments(&cache), free, "{len}");
+        }
+    }
+
+    #[test]
+    fn resp_append_larger_than_a_segment_is_refused_without_taking_segments() {
+        let cache = small_segment_cache();
+        let free = free_segments(&cache);
+        let len = LARGER_THAN_A_SEGMENT[0];
+        let mut input = format!("*3\r\n$6\r\nAPPEND\r\n$3\r\nfoo\r\n${len}\r\n").into_bytes();
+        input.extend(vec![b'v'; len]);
+        input.extend_from_slice(b"\r\n*2\r\n$3\r\nGET\r\n$4\r\nkept\r\n");
+        let out = replies_in_chunks(&cache, &input, input.len());
+        let out = String::from_utf8_lossy(&out);
+        let (reply, rest) = out.split_once("\r\n").unwrap();
+        assert!(reply.starts_with("-ERR item too large"), "{reply}");
+        assert_eq!(rest, "$1\r\n1\r\n");
+        assert_eq!(free_segments(&cache), free);
+    }
+
+    /// APPEND makes an item larger than a segment from two values that each
+    /// fit one, so `max_value_size` does not keep a client from reaching the
+    /// size check.
+    #[test]
+    fn append_that_grows_an_item_past_a_segment_is_refused_without_taking_segments() {
+        let cache = small_segment_cache();
+        cache
+            .set(b"grown", &[b'v'; 30_000], Duration::from_secs(60))
+            .unwrap();
+        let free = free_segments(&cache);
+        let mut resp = b"*3\r\n$6\r\nAPPEND\r\n$5\r\ngrown\r\n$5000\r\n".to_vec();
+        resp.extend([b'v'; 5000]);
+        resp.extend_from_slice(b"\r\n");
+        let mut ascii = b"append grown 0 0 5000\r\n".to_vec();
+        ascii.extend([b'v'; 5000]);
+        ascii.extend_from_slice(b"\r\n");
+        for (input, expected) in [
+            (resp, "-ERR item too large"),
+            (ascii, "CLIENT_ERROR item too large"),
+        ] {
+            let out = replies_in_chunks(&cache, &input, input.len());
+            let out = String::from_utf8_lossy(&out);
+            assert!(out.starts_with(expected), "{out}");
+        }
+        assert_eq!(free_segments(&cache), free);
+        assert_eq!(cache.get(b"grown").map(|v| v.len()), Some(30_000));
+        assert!(cache.contains(b"kept"));
+    }
+
+    #[test]
+    fn ascii_storage_commands_larger_than_a_segment_are_refused_without_taking_segments() {
+        for len in LARGER_THAN_A_SEGMENT {
+            for verb in ["set", "add", "replace", "cas", "append", "prepend"] {
+                let cache = small_segment_cache();
+                let free = free_segments(&cache);
+                // Each command names `kept`, so replace, cas, append and
+                // prepend find the key and reach the write.
+                let cas = if verb == "cas" {
+                    let out = replies_in_chunks(&cache, b"gets kept\r\n", 64);
+                    let out = String::from_utf8(out).unwrap();
+                    let line = out.lines().next().unwrap();
+                    format!(" {}", line.rsplit(' ').next().unwrap())
+                } else {
+                    String::new()
+                };
+                let key = if verb == "add" || verb == "set" {
+                    "foo"
+                } else {
+                    "kept"
+                };
+                let mut input = format!("{verb} {key} 0 0 {len}{cas}\r\n").into_bytes();
+                input.extend(vec![b'v'; len]);
+                input.extend_from_slice(b"\r\nget kept\r\n");
+                let out = replies_in_chunks(&cache, &input, input.len());
+                let out = String::from_utf8_lossy(&out);
+                let (reply, rest) = out.split_once("\r\n").unwrap();
+                assert!(
+                    reply.starts_with("CLIENT_ERROR item too large"),
+                    "{verb} {len}: {reply}"
+                );
+                assert_eq!(rest, "VALUE kept 0 1\r\n1\r\nEND\r\n", "{verb} {len}");
+                assert_eq!(free_segments(&cache), free, "{verb} {len}");
+            }
+        }
+    }
+
+    #[test]
+    fn binary_storage_commands_larger_than_a_segment_are_refused_without_taking_segments() {
+        for len in LARGER_THAN_A_SEGMENT {
+            // Set, Add and Replace.
+            for (opcode, key) in [(0x01, &b"foo"[..]), (0x02, b"foo"), (0x03, b"kept")] {
+                let cache = small_segment_cache();
+                let free = free_segments(&cache);
+                let mut input = binary_set(key, &vec![b'v'; len]);
+                input[1] = opcode;
+                input.extend(binary_noop());
+                let out = replies_in_chunks(&cache, &input, input.len());
+                assert_eq!(
+                    binary_statuses(&out),
+                    [0x0004, 0],
+                    "opcode {opcode:#x}, {len}"
+                );
+                assert_eq!(free_segments(&cache), free, "opcode {opcode:#x}, {len}");
+                assert!(cache.contains(b"kept"), "opcode {opcode:#x}, {len}");
+            }
+        }
+    }
+
+    /// The slab cache takes a streamed value into a buffer and refuses it at
+    /// the commit, when no size class holds the item.
+    #[test]
+    fn streamed_set_refused_at_commit_gets_the_errors_text() {
+        let cache = slab_cache::SlabCache::builder()
+            .heap_size(16 * 64 * 1024)
+            .slab_size(64 * 1024)
+            .hashtable_power(10)
+            .build()
+            .unwrap();
+        let value = vec![b'v'; 70_000];
+        let text = |header: &[u8], next: &[u8]| [header, &value, b"\r\n", next].concat();
+
+        for chunk in REFUSED_SET_CHUNKS {
+            let input = text(
+                b"*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n$70000\r\n",
+                b"*1\r\n$4\r\nPING\r\n",
+            );
+            let out = replies_in_chunks(&cache, &input, chunk);
+            assert_eq!(out, b"-ERR value too long\r\n+PONG\r\n", "chunk {chunk}");
+
+            let input = text(b"set foo 0 0 70000\r\n", b"get foo\r\n");
+            let out = replies_in_chunks(&cache, &input, chunk);
+            assert_eq!(
+                out, b"CLIENT_ERROR value too long\r\nEND\r\n",
+                "chunk {chunk}"
+            );
+
+            let input = text(b"set foo 0 0 70000 noreply\r\n", b"get foo\r\n");
+            let out = replies_in_chunks(&cache, &input, chunk);
+            assert_eq!(out, b"END\r\n", "chunk {chunk}");
+
+            let mut input = binary_set(b"foo", &value);
+            input.extend(binary_noop());
+            let out = replies_in_chunks(&cache, &input, chunk);
+            assert_eq!(binary_statuses(&out), [0x0004, 0], "chunk {chunk}");
+        }
+    }
+
+    /// The replies for a value received straight into a segment, which
+    /// `commit_streamed` writes.
+    #[test]
+    fn a_failed_segment_commit_reports_a_client_error_with_its_text() {
+        use memcache_proto::binary::Opcode;
+        let reply = |reply: CommitReply, error: CacheError| {
+            let mut conn = Connection::new(1024 * 1024);
+            conn.write_commit_reply(&reply, Err(error));
+            conn.pending_write_data().to_vec()
+        };
+        let ascii = |noreply| CommitReply::MemcacheAscii { noreply };
+        let binary = |opcode| CommitReply::MemcacheBinary { opcode, opaque: 7 };
+        let (client, other) = (CacheError::ValueTooLong, CacheError::OutOfMemory);
+
+        assert_eq!(reply(CommitReply::Resp, client), b"-ERR value too long\r\n");
+        assert_eq!(
+            reply(CommitReply::Resp, other),
+            b"-ERR Failed to store value\r\n"
+        );
+        assert_eq!(
+            reply(ascii(false), client),
+            b"CLIENT_ERROR value too long\r\n"
+        );
+        assert_eq!(reply(ascii(false), other), b"NOT_STORED\r\n");
+        assert_eq!(reply(ascii(true), client), b"");
+        assert_eq!(
+            binary_statuses(&reply(binary(Opcode::Set), client)),
+            [0x0004]
+        );
+        assert_eq!(
+            binary_statuses(&reply(binary(Opcode::Set), other)),
+            [0x0005]
+        );
+        assert_eq!(reply(binary(Opcode::SetQ), client), b"");
     }
 
     #[test]
