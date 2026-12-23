@@ -31,15 +31,22 @@ use std::time::Duration;
 /// Segments a two-phase write leaves free of append pins.
 ///
 /// A pinned segment cannot be reused until the write ends, and evicting it
-/// only condemns it. Eviction keeps working while three segments are free of
-/// append pins and of readers that hold on (readers are not counted here): the `Live` tail, a `Sealed` head that eviction can free
-/// (`FifoChain::pop` refuses when head and tail are the same segment), and a
-/// free segment, so that freeing the head lifts the free count above
-/// `TieredCache`'s default eviction threshold of one; a cache built with a
-/// higher `TieredCacheBuilder::eviction_threshold` needs that many more. With fewer, every SET
+/// only condemns it. One writer leaves eviction working with three segments
+/// free of append pins: the `Live` tail, a `Sealed` head that eviction can
+/// free (`FifoChain::pop` refuses when head and tail are the same segment),
+/// and a free segment, so that freeing the head lifts the free count above
+/// `TieredCache`'s default eviction threshold of one. With fewer, every SET
 /// fails until a write ends, so `begin_write_item` refuses a pin that would
 /// leave fewer with `CacheError::Unsupported`, which callers answer by
 /// receiving the value into their own buffer and calling `set`.
+///
+/// The count has limits:
+///
+/// - Readers that hold a segment are not counted.
+/// - Concurrent writers that fill the tail together can still briefly find
+///   no free segment.
+/// - A higher `TieredCacheBuilder::eviction_threshold`, or
+///   `TieredCache::maintain` with a target above one, needs that many more.
 const MIN_UNPINNED_SEGMENTS: usize = 3;
 
 /// A FIFO-organized layer for admission filtering.
@@ -805,12 +812,9 @@ impl FifoLayerBuilder {
             builder = builder.numa_node(node);
         }
 
-        // No spares unless asked for. The spare queue is for compaction,
-        // which this layer never does, and `MemoryPool::reserve` does not
-        // draw on it: the pool's default of 4 spares took up to that many segments
-        // out of a small queue for good. An S3-FIFO small queue of 6 had 3
-        // segments to cycle through, so one streamed SET holding a segment
-        // left too few for eviction to free any.
+        // No spares unless asked for: only compaction draws on the spare
+        // queue, this layer never compacts, and `MemoryPool::reserve` does
+        // not use it, so a spare here is a segment no write can use.
         builder = builder.spare_capacity(self.spare_capacity.unwrap_or(0));
 
         let pool = builder.build()?;

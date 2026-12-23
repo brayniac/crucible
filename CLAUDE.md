@@ -30,7 +30,7 @@ Tokio is an excellent general-purpose async runtime, but it abstracts away platf
    - **Dedicated acceptor thread**: A separate thread runs blocking `accept4()` and distributes connections round-robin to workers via channels
 
 3. **End-to-end zero-copy data paths**: The server minimizes copies across the full request/response lifecycle:
-   - **Writes (SET)**: Large values are streamed directly into cache segment memory via `SegmentReservation` — data goes from the kernel recv buffer straight into the cache with a single copy, no intermediate application buffers
+   - **Writes (SET)**: Large values are streamed directly into cache segment memory via `SegmentReservation` — data goes from the kernel recv buffer straight into the cache with a single copy, no intermediate application buffers. The exception is `policy = "s3fifo"` while too many large SETs are open at once: the cache then gives no segment, and the server receives the value into a buffer and stores it with `set`
    - **Reads (GET)**: Values are read from cache segments via `ValueRef` (reference-counted, no copy), converted to `Bytes`, and sent via `SendMsgZc` with `SendGuard` — zero copies from cache to kernel
    - **Buffer lifecycle**: `SendGuard` references pin cache memory until the kernel signals send completion via the ZC notification CQE
 
