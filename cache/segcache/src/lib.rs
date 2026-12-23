@@ -277,7 +277,8 @@ pub struct DiskTierConfig {
     pub promotion_threshold: u8,
     /// Synchronization mode for disk writes.
     pub sync_mode: SyncMode,
-    /// Whether to recover from existing disk cache on startup.
+    /// Recovery is not implemented: the tier starts empty and an existing
+    /// file's contents are discarded. `true` logs a warning.
     pub recover_on_startup: bool,
     /// Reads an item evicted from RAM needs to be demoted here rather than
     /// discarded. 0 (the default) demotes every evicted item, which is how
@@ -334,7 +335,7 @@ impl DiskTierConfig {
             promotion_threshold: 2,
             demotion_threshold: 0,
             sync_mode: SyncMode::default(),
-            recover_on_startup: true,
+            recover_on_startup: false,
         }
     }
 
@@ -356,7 +357,7 @@ impl DiskTierConfig {
         self
     }
 
-    /// Set whether to recover on startup.
+    /// No effect except that `true` logs a warning: recovery is not implemented.
     pub fn recover_on_startup(mut self, recover: bool) -> Self {
         self.recover_on_startup = recover;
         self
@@ -863,6 +864,7 @@ impl SegCacheBuilder {
                 .path(disk_config.path)
                 .size(disk_config.size)
                 .sync_mode(disk_config.sync_mode)
+                .recover_on_startup(disk_config.recover_on_startup)
                 .build()?;
 
             builder = builder.with_disk_layer(disk_layer);
@@ -982,6 +984,7 @@ impl SegCacheBuilder {
                 .path(disk_config.path)
                 .size(disk_config.size)
                 .sync_mode(disk_config.sync_mode)
+                .recover_on_startup(disk_config.recover_on_startup)
                 .build()?;
 
             builder = builder.with_disk_layer(disk_layer);
@@ -1174,6 +1177,67 @@ impl Cache for SegCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn disk_cache(path: &std::path::Path, segment_size: usize, disk: usize) -> SegCache {
+        SegCacheBuilder::new()
+            .heap_size(4 * 1024 * 1024)
+            .segment_size(segment_size)
+            .hashtable_power(14)
+            .disk_tier(DiskTierConfig::new(path, disk))
+            .build()
+            .expect("cache with disk tier")
+    }
+
+    fn write_run(cache: &SegCache, prefix: &str, n: usize) {
+        let ttl = Duration::from_secs(3600);
+        let value = [b'v'; 4000];
+        for i in 0..n {
+            cache
+                .set(format!("{prefix}:{i}").as_bytes(), &value, ttl)
+                .unwrap();
+        }
+    }
+
+    fn readable(cache: &SegCache, prefix: &str, n: usize) -> usize {
+        (0..n)
+            .filter(|i| cache.get(format!("{prefix}:{i}").as_bytes()).is_some())
+            .count()
+    }
+
+    /// An existing mmap disk file starts with every segment free: a second
+    /// start stores as much as the first, and nothing from the first run is
+    /// readable.
+    #[test]
+    fn an_existing_disk_file_starts_empty_and_takes_writes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("disk.dat");
+        let n = 4000; // 16 MB of values into 4 MB of RAM and a 32 MB disk tier
+        {
+            let cache = disk_cache(&path, 1024 * 1024, 32 * 1024 * 1024);
+            write_run(&cache, "a", n);
+            assert_eq!(readable(&cache, "a", n), n, "first run");
+        }
+        let cache = disk_cache(&path, 1024 * 1024, 32 * 1024 * 1024);
+        assert_eq!(readable(&cache, "a", n), 0, "no key of the first run");
+        write_run(&cache, "b", n);
+        assert_eq!(readable(&cache, "b", n), n, "second run");
+    }
+
+    /// A file made with another segment size is recreated, not refused.
+    #[test]
+    fn a_disk_file_with_another_segment_size_is_recreated() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("disk.dat");
+        let n = 2000;
+        {
+            let cache = disk_cache(&path, 512 * 1024, 32 * 1024 * 1024);
+            write_run(&cache, "a", n);
+        }
+        let cache = disk_cache(&path, 1024 * 1024, 32 * 1024 * 1024);
+        write_run(&cache, "b", n);
+        assert_eq!(readable(&cache, "b", n), n);
+        assert_eq!(readable(&cache, "a", n), 0);
+    }
 
     /// An S3-FIFO cache whose small-queue percentage gives fewer than three
     /// segments still accepts writes: the small queue is raised to three.
@@ -2246,7 +2310,7 @@ mod tests {
     }
 
     /// How many of `range`'s keys are readable.
-    fn readable(cache: &SegCache, range: std::ops::Range<u32>) -> u64 {
+    fn readable_range(cache: &SegCache, range: std::ops::Range<u32>) -> u64 {
         range
             .filter(|i| cache.contains(format!("k{i:07}").as_bytes()))
             .count() as u64
@@ -2292,14 +2356,14 @@ mod tests {
         // An entry survives about one table's worth of later writes on
         // average, so nearly all of the last 5% of a table are present.
         let recent = SMALL_TABLE_SLOTS / 20;
-        let found = readable(&cache, writes - recent..writes);
+        let found = readable_range(&cache, writes - recent..writes);
         assert!(
             found * 10 >= u64::from(recent) * 9,
             "{found} of the last {recent} keys readable"
         );
 
         // No item is live without an entry, and none is indexed twice.
-        let indexed = readable(&cache, 0..writes);
+        let indexed = readable_range(&cache, 0..writes);
         assert_eq!(cache.inner.resident_items(), indexed);
         assert_eq!(
             indexed + stats.hashtable_evictions,
@@ -2343,13 +2407,13 @@ mod tests {
             let stats = Cache::internal_stats(&cache).expect("stats");
 
             let recent = SMALL_TABLE_SLOTS / 20;
-            let found = readable(&cache, writes - recent..writes);
+            let found = readable_range(&cache, writes - recent..writes);
             assert!(
                 found * 10 >= u64::from(recent) * 9,
                 "{label}: {found} of the last {recent} keys readable"
             );
 
-            let indexed = readable(&cache, 0..writes);
+            let indexed = readable_range(&cache, 0..writes);
             assert_eq!(cache.inner.resident_items(), indexed, "{label}");
 
             // Every write is indexed, evicted from the table, or lost to
@@ -2404,11 +2468,110 @@ mod tests {
         });
 
         let written = writers * per_writer;
-        let indexed = readable(&cache, 0..written);
+        let indexed = readable_range(&cache, 0..written);
         assert_eq!(cache.inner.resident_items(), indexed);
         for i in 0..written {
             cache.delete(format!("k{i:07}").as_bytes());
         }
         assert_eq!(cache.inner.resident_items(), 0, "live items leaked");
+    }
+
+    /// One run of four writers on a 2^16-bucket table, each reading and
+    /// deleting its recent keys, so DELETEs compact segments that other
+    /// writers are still writing to. Returns the number of keys that were
+    /// stored, not deleted, and cannot be read, and the number of segments
+    /// evicted.
+    fn writes_and_deletes_on_a_large_table() -> (u64, u64) {
+        // About 1.3 MB of items. An 8 MiB heap of 16 segments evicts now and
+        // then, because each writer that finds a segment full allocates its
+        // own replacement; 32 MiB does not.
+        let cache = SegCacheBuilder::new()
+            .heap_size(32 * 1024 * 1024)
+            .segment_size(512 * 1024)
+            .hashtable_power(16)
+            .build()
+            .expect("cache");
+        const WRITERS: u32 = 4;
+        const PER_WRITER: u32 = 2560;
+        // Key `i` of a writer is deleted when the writer reaches `i + 8`,
+        // unless `i + 8` is a multiple of 5. Four keys in five are deleted,
+        // so sealed segments are sparse enough to compact.
+        let deleted = |i: u32| i + 8 < PER_WRITER && !(i + 8).is_multiple_of(5);
+        let stored: Vec<Vec<bool>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..WRITERS)
+                .map(|w| {
+                    let cache = &cache;
+                    scope.spawn(move || {
+                        let value = [0x5Au8; 100];
+                        let mut stored = vec![false; PER_WRITER as usize];
+                        for i in 0..PER_WRITER {
+                            let key = format!("k{:07}", w * PER_WRITER + i);
+                            stored[i as usize] = cache
+                                .set(key.as_bytes(), &value, Duration::from_secs(3600))
+                                .is_ok();
+                            if i >= 8 {
+                                let old = format!("k{:07}", w * PER_WRITER + i - 8);
+                                let _ = cache.get(old.as_bytes());
+                                if !i.is_multiple_of(5) {
+                                    cache.delete(old.as_bytes());
+                                }
+                            }
+                        }
+                        stored
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let mut lost = 0;
+        for (w, stored) in stored.iter().enumerate() {
+            for i in 0..PER_WRITER {
+                let key = format!("k{:07}", w as u32 * PER_WRITER + i);
+                if stored[i as usize] && !deleted(i) && !cache.contains(key.as_bytes()) {
+                    lost += 1;
+                }
+            }
+        }
+        let evicted = cache
+            .inner
+            .stats()
+            .evictions
+            .load(std::sync::atomic::Ordering::Relaxed);
+        (lost, evicted)
+    }
+
+    /// Concurrent writes and deletes on a table where nothing is evicted
+    /// neither panic nor lose a stored key.
+    ///
+    /// The DELETEs compact segments while SETs are between reserving space in
+    /// them and indexing the item. The window is narrow, so one run rarely
+    /// meets it; set `CRUCIBLE_STRESS_RUNS` to repeat it.
+    #[test]
+    fn concurrent_writes_and_deletes_lose_no_key() {
+        let runs: u32 = std::env::var("CRUCIBLE_STRESS_RUNS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1);
+        let (mut panicked, mut lossy, mut lost, mut evicting) = (0u32, 0u32, 0u64, 0u32);
+        for _ in 0..runs {
+            match std::panic::catch_unwind(writes_and_deletes_on_a_large_table) {
+                Ok((n, evicted)) => {
+                    if n > 0 {
+                        lossy += 1;
+                        lost += n;
+                    }
+                    if evicted > 0 {
+                        evicting += 1;
+                    }
+                }
+                Err(_) => panicked += 1,
+            }
+        }
+        eprintln!("{runs} runs: {panicked} panicked, {lossy} lost {lost} keys, {evicting} evicted");
+        assert_eq!(
+            evicting, 0,
+            "a run evicted, so its losses are not this test's"
+        );
+        assert_eq!((panicked, lossy), (0, 0), "{runs} runs, {lost} keys lost");
     }
 }

@@ -6,6 +6,7 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 mod cachers;
 mod config;
+mod keygen;
 mod metrics;
 mod ratelimit;
 mod replay;
@@ -196,6 +197,15 @@ fn run_with_cache<C: Cache>(
     } else {
         Phase::Warmup
     };
+    // With a rate, the per-second rows show response time (scheduled start to
+    // end), which includes time a request waited behind a slow one. Without
+    // one there is no schedule and the rows show service time.
+    let scheduled = config.workload.rate_limit > 0;
+    let interval_latency = if scheduled {
+        &metrics::ALL_RESPONSE_LATENCY
+    } else {
+        &metrics::ALL_SERVICE_LATENCY
+    };
     let mut warmup_start: Option<Instant> = if config.workload.prefill {
         None
     } else {
@@ -237,12 +247,12 @@ fn run_with_cache<C: Cache>(
             shared.set_phase(Phase::Running);
             current_phase = Phase::Running;
             eprintln!("running for {:?}...", duration);
-            print_header();
+            print_header(scheduled);
             last_report = Instant::now();
             last_completed = metrics::COMPLETED_COUNT.value();
             last_hits = metrics::CACHE_HITS.value();
             last_misses = metrics::CACHE_MISSES.value();
-            last_histogram = metrics::RESPONSE_LATENCY.load();
+            last_histogram = interval_latency.load();
         }
 
         // Skip reporting during warmup
@@ -274,7 +284,7 @@ fn run_with_cache<C: Cache>(
             last_misses = misses;
 
             // Interval percentiles via wrapping_sub
-            let current_histogram = metrics::RESPONSE_LATENCY.load();
+            let current_histogram = interval_latency.load();
             let (p50, p90, p99, p999, max) = match (&current_histogram, &last_histogram) {
                 (Some(current), Some(previous)) => {
                     if let Ok(delta) = current.wrapping_sub(previous) {
@@ -669,11 +679,29 @@ fn print_config(config: &Config) {
         "  keyspace:   {} keys x {} bytes",
         config.workload.keyspace.count, config.workload.keyspace.length,
     );
+    match config.workload.keyspace.distribution {
+        config::KeyDistribution::Uniform => eprintln!("  key dist:   uniform"),
+        config::KeyDistribution::Zipf => eprintln!(
+            "  key dist:   zipf (exponent {})",
+            config.workload.keyspace.zipf_exponent
+        ),
+    }
     eprintln!("  values:     {} bytes", config.workload.values.length);
+    match config.workload.values.on_hit {
+        config::OnHit::None => eprintln!("  on_hit:     none (a GET ends when the call returns)"),
+        config::OnHit::Read => {
+            eprintln!("  on_hit:     read (a GET hit ends at the value, before the read)")
+        }
+    }
     eprintln!();
 }
 
-fn print_header() {
+fn print_header(scheduled: bool) {
+    if scheduled {
+        println!("latency columns: response time, scheduled start to end");
+    } else {
+        println!("latency columns: service time, operation start to end (no rate set)");
+    }
     println!(
         "{:>12} {:>8} {:>10} {:>10} {:>10} {:>10} {:>10}",
         "ops/sec", "hit%", "p50(us)", "p90(us)", "p99(us)", "p999(us)", "max(us)",
@@ -715,15 +743,60 @@ fn print_summary(config: &Config) {
     eprintln!();
 
     // Per-operation latency breakdown
-    print_latency_summary("GET", &metrics::GET_LATENCY);
-    print_latency_summary("SET", &metrics::SET_LATENCY);
-    if deletes > 0 {
-        print_latency_summary("DELETE", &metrics::DELETE_LATENCY);
+    let target = config.workload.rate_limit;
+    if target > 0 {
+        eprintln!("  target ops/sec: {target}");
+        eprintln!(
+            "  largest lag:  {:.1} us (latest any request was issued after its scheduled start)",
+            metrics::MAX_LAG_NS.load(Ordering::Relaxed) as f64 / 1000.0
+        );
+        eprintln!(
+            "  not issued:   {} (due when the run ended; in no latency row)",
+            metrics::NOT_ISSUED.load(Ordering::Relaxed)
+        );
+        eprintln!();
+        eprintln!("  service time:  operation start to end");
+        eprintln!("  response time: scheduled start to end");
+    } else {
+        eprintln!("  service time:  operation start to end");
+        eprintln!(
+            "  response time: not measured; no rate_limit is set, so requests have no scheduled start"
+        );
     }
-    print_latency_summary("ALL", &metrics::RESPONSE_LATENCY);
+    let ops = [
+        (
+            "GET",
+            &metrics::GET_SERVICE_LATENCY,
+            &metrics::GET_RESPONSE_LATENCY,
+        ),
+        (
+            "SET",
+            &metrics::SET_SERVICE_LATENCY,
+            &metrics::SET_RESPONSE_LATENCY,
+        ),
+        (
+            "DELETE",
+            &metrics::DELETE_SERVICE_LATENCY,
+            &metrics::DELETE_RESPONSE_LATENCY,
+        ),
+        (
+            "ALL",
+            &metrics::ALL_SERVICE_LATENCY,
+            &metrics::ALL_RESPONSE_LATENCY,
+        ),
+    ];
+    for (label, service, response) in ops {
+        if label == "DELETE" && deletes == 0 {
+            continue;
+        }
+        print_latency_summary(label, "service", service);
+        if target > 0 {
+            print_latency_summary(label, "response", response);
+        }
+    }
 }
 
-fn print_latency_summary(label: &str, hist: &AtomicHistogram) {
+fn print_latency_summary(label: &str, kind: &str, hist: &AtomicHistogram) {
     let p50 = percentile(hist, 50.0) / 1000.0;
     let p90 = percentile(hist, 90.0) / 1000.0;
     let p99 = percentile(hist, 99.0) / 1000.0;
@@ -731,7 +804,7 @@ fn print_latency_summary(label: &str, hist: &AtomicHistogram) {
     let max = max_percentile(hist) / 1000.0;
 
     eprintln!(
-        "  {label:<6} latency (us): p50={p50:.1}  p90={p90:.1}  p99={p99:.1}  p999={p999:.1}  max={max:.1}",
+        "  {label:<6} {kind:<8} (us): p50={p50:.3}  p90={p90:.3}  p99={p99:.3}  p999={p999:.3}  max={max:.3}",
     );
 }
 

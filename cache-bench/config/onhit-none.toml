@@ -1,0 +1,34 @@
+# GET-only run on a 1 GiB hashtable (2^24 buckets of 64 bytes), larger than a
+# last-level cache. The hit rate must be 100%: no key is written after prefill.
+# The 16M items take 4.5 GB; the 16 GB heap leaves room for the segments that
+# the prefill threads leave partly filled. The process uses about 18 GB.
+# Identical to onhit-read.toml except for on_hit.
+[general]
+duration = "60s"
+warmup = "20s"
+threads = 4
+
+[cache]
+backend = "segment"
+policy = "merge"
+heap_size = "16GB"
+segment_size = "1MB"
+hashtable_power = 24
+
+[workload]
+rate_limit = 0
+prefill = true
+
+[workload.keyspace]
+length = 16
+count = 16000000
+distribution = "uniform"
+
+[workload.commands]
+get = 100
+set = 0
+delete = 0
+
+[workload.values]
+length = 256
+on_hit = "none"

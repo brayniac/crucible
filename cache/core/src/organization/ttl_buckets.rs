@@ -617,6 +617,38 @@ impl TtlBucket {
         self.evict_head_locked(pool, false)
     }
 
+    /// Detach `segment_id` if it is a sealed segment of this bucket with no
+    /// live items and no references.
+    ///
+    /// For a caller that frees the segment without sweeping it. The checks
+    /// are made under the chain mutex, which every link and unlink of the
+    /// bucket's segments takes, so the segment cannot be reused after them.
+    pub fn detach_empty_segment<P: RamPool>(
+        &self,
+        pool: &P,
+        segment_id: u32,
+    ) -> Result<u32, TtlBucketError>
+    where
+        P::Segment: Segment,
+    {
+        let _guard = self.chain_mutex.lock();
+        let segment = pool
+            .get(segment_id)
+            .ok_or(TtlBucketError::InvalidSegmentId)?;
+        if segment.bucket_id() != Some(self.index)
+            || segment.state() != State::Sealed
+            || segment.ref_count_seqcst() > 0
+            || segment.live_items() > 0
+        {
+            return Err(TtlBucketError::InvalidState);
+        }
+        if self.head.load(Ordering::Acquire) == segment_id {
+            self.evict_head_locked(pool, false)
+        } else {
+            self.remove_locked(segment_id, pool)
+        }
+    }
+
     /// Evict the head segment if its segment-level expiry has passed at
     /// `now`, sealing it first if it is the bucket's only segment.
     ///
@@ -691,12 +723,7 @@ impl TtlBucket {
             && let Some(next_segment) = pool.get(next_id)
         {
             // Update next's prev pointer to INVALID (it's now the head)
-            next_segment.cas_metadata(
-                next_segment.state(),
-                next_segment.state(),
-                None,
-                Some(INVALID_SEGMENT_ID),
-            );
+            next_segment.set_chain_ids(None, Some(INVALID_SEGMENT_ID));
         }
 
         self.head.store(next_id, Ordering::Release);
@@ -731,7 +758,14 @@ impl TtlBucket {
         P::Segment: Segment,
     {
         let _guard = self.chain_mutex.lock();
+        self.remove_locked(segment_id, pool)
+    }
 
+    /// [`Self::remove_segment`] with the chain mutex already held.
+    fn remove_locked<P: RamPool>(&self, segment_id: u32, pool: &P) -> Result<u32, TtlBucketError>
+    where
+        P::Segment: Segment,
+    {
         let head = self.head.load(Ordering::Acquire);
         if segment_id == head {
             return Err(TtlBucketError::CannotRemoveHead);
@@ -759,23 +793,13 @@ impl TtlBucket {
         if prev_id != INVALID_SEGMENT_ID
             && let Some(prev_segment) = pool.get(prev_id)
         {
-            prev_segment.cas_metadata(
-                prev_segment.state(),
-                prev_segment.state(),
-                Some(next_id),
-                None,
-            );
+            prev_segment.set_chain_ids(Some(next_id), None);
         }
 
         // Update next's prev pointer
         if next_id != INVALID_SEGMENT_ID {
             if let Some(next_segment) = pool.get(next_id) {
-                next_segment.cas_metadata(
-                    next_segment.state(),
-                    next_segment.state(),
-                    None,
-                    Some(prev_id),
-                );
+                next_segment.set_chain_ids(None, Some(prev_id));
             }
         } else {
             // This was the tail
@@ -871,24 +895,14 @@ impl TtlBucket {
         } else if prev_of_a != INVALID_SEGMENT_ID
             && let Some(prev_segment) = pool.get(prev_of_a)
         {
-            prev_segment.cas_metadata(
-                prev_segment.state(),
-                prev_segment.state(),
-                Some(spare_id),
-                None,
-            );
+            prev_segment.set_chain_ids(Some(spare_id), None);
         }
 
         // Update next segment's prev pointer
         if next_of_b != INVALID_SEGMENT_ID
             && let Some(next_segment) = pool.get(next_of_b)
         {
-            next_segment.cas_metadata(
-                next_segment.state(),
-                next_segment.state(),
-                None,
-                Some(spare_id),
-            );
+            next_segment.set_chain_ids(None, Some(spare_id));
         }
 
         // Transition src_a and src_b to AwaitingRelease
@@ -1023,12 +1037,7 @@ impl TtlBucket {
         if next_of_last != INVALID_SEGMENT_ID
             && let Some(next_segment) = pool.get(next_of_last)
         {
-            next_segment.cas_metadata(
-                next_segment.state(),
-                next_segment.state(),
-                None,
-                Some(spare_id),
-            );
+            next_segment.set_chain_ids(None, Some(spare_id));
         }
 
         // Splice the spare in: either it is the new head, or the segment
@@ -1038,12 +1047,7 @@ impl TtlBucket {
         } else if prev_of_first != INVALID_SEGMENT_ID
             && let Some(prev_segment) = pool.get(prev_of_first)
         {
-            prev_segment.cas_metadata(
-                prev_segment.state(),
-                prev_segment.state(),
-                Some(spare_id),
-                None,
-            );
+            prev_segment.set_chain_ids(Some(spare_id), None);
         }
 
         // Transition all sources to AwaitingRelease with cleared chain pointers
@@ -1744,6 +1748,35 @@ mod tests {
         assert_eq!(backward, expected, "prev pointers disagree with next");
         assert_eq!(bucket.head(), Some(spare));
         assert_eq!(bucket.segment_count(), 4);
+    }
+
+    /// `detach_empty_segment` refuses a live segment, one of another bucket
+    /// and one that is held, at the head and behind it.
+    #[test]
+    fn detach_empty_segment_checks_bucket_state_and_references() {
+        use crate::segment::SegmentKeyVerify;
+        let pool = create_test_pool();
+        let bucket = TtlBucket::new(Duration::from_secs(100), 12);
+        let segs: Vec<u32> = (0..3).map(|_| pool.reserve().unwrap()).collect();
+        for &seg in &segs {
+            pool.get(seg).unwrap().set_bucket_id(12);
+            bucket.append_segment(seg, &pool).unwrap();
+        }
+        let refused = Err(TtlBucketError::InvalidState);
+        assert_eq!(bucket.detach_empty_segment(&pool, segs[2]), refused, "live");
+        for &seg in &segs[..2] {
+            let segment = pool.get(seg).unwrap();
+            segment.set_bucket_id(13);
+            assert_eq!(bucket.detach_empty_segment(&pool, seg), refused, "bucket");
+            segment.set_bucket_id(12);
+            assert!(segment.try_acquire_read());
+            assert_eq!(bucket.detach_empty_segment(&pool, seg), refused, "held");
+            segment.release_read();
+        }
+        assert_eq!(bucket.segment_count(), 3);
+        assert_eq!(bucket.detach_empty_segment(&pool, segs[1]), Ok(segs[1]));
+        assert_eq!(bucket.detach_empty_segment(&pool, segs[0]), Ok(segs[0]));
+        assert_eq!(bucket.head(), Some(segs[2]));
     }
 
     #[test]

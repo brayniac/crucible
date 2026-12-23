@@ -24,6 +24,7 @@ use crate::memory_pool::{MemoryPool, MemoryPoolBuilder};
 use crate::organization::FifoChain;
 use crate::pool::RamPool;
 use crate::segment::{Segment, SegmentGuard, SegmentKeyVerify};
+use crate::slice_segment::MAX_APPEND_PINS;
 use crate::state::State;
 use std::time::Duration;
 
@@ -537,9 +538,10 @@ impl Layer for FifoLayer {
                 let expire_at = crate::clock::deadline(Self::now_secs(), ttl);
 
                 // Try to reserve space for the item
-                if let Some((offset, item_size, value_ptr)) =
-                    segment.begin_append_with_ttl(key, value_len, optional, expire_at)
-                {
+                let reserved = (segment.append_pins_seqcst() <= MAX_APPEND_PINS)
+                    .then(|| segment.begin_append_with_ttl(key, value_len, optional, expire_at))
+                    .flatten();
+                if let Some((offset, item_size, value_ptr)) = reserved {
                     let location = ItemLocation::new(
                         self.pool.layout(),
                         self.pool.pool_id(),

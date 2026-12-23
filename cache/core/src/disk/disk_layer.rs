@@ -16,6 +16,7 @@ use crate::location::Location;
 use crate::organization::TtlBuckets;
 use crate::pool::RamPool;
 use crate::segment::{Segment, SegmentGuard, SegmentKeyVerify};
+use crate::slice_segment::MAX_APPEND_PINS;
 use crate::state::State;
 use std::path::Path;
 use std::time::Duration;
@@ -602,9 +603,10 @@ impl Layer for DiskLayer {
                     continue;
                 }
 
-                if let Some((offset, item_size, value_ptr)) =
-                    segment.begin_append(key, value_len, optional)
-                {
+                let reserved = (segment.inner().append_pins_seqcst() <= MAX_APPEND_PINS)
+                    .then(|| segment.begin_append(key, value_len, optional))
+                    .flatten();
+                if let Some((offset, item_size, value_ptr)) = reserved {
                     let location = ItemLocation::new(
                         self.pool.layout(),
                         self.pool.pool_id(),
@@ -697,7 +699,7 @@ impl DiskLayerBuilder {
             segment_size: 8 * 1024 * 1024, // 8MB
             path: std::path::PathBuf::from("/var/cache/crucible/disk.dat"),
             size: 10 * 1024 * 1024 * 1024, // 10GB
-            recover_on_startup: true,
+            recover_on_startup: false,
             sync_mode: crate::disk::SyncMode::default(),
         }
     }
@@ -738,7 +740,7 @@ impl DiskLayerBuilder {
         self
     }
 
-    /// Set whether to recover from existing disk cache on startup.
+    /// No effect except that `true` logs a warning: recovery is not implemented.
     pub fn recover_on_startup(mut self, recover: bool) -> Self {
         self.recover_on_startup = recover;
         self
@@ -769,12 +771,18 @@ impl DiskLayerBuilder {
 
     /// Build the disk layer.
     pub fn build(self) -> std::io::Result<DiskLayer> {
+        if self.recover_on_startup {
+            tracing::warn!(
+                path = %self.path.display(),
+                "recover_on_startup = true has no effect: disk tier recovery is not implemented, \
+                 so the tier starts empty and the contents of an existing file are discarded"
+            );
+        }
         let pool = FilePoolBuilder::new(self.pool_id)
             .per_item_ttl(false) // Disk layer uses segment-level TTL
             .segment_size(self.segment_size)
             .path(&self.path)
             .size(self.size)
-            .create_new(!self.recover_on_startup)
             .sync_mode(self.sync_mode)
             .build()?;
 
