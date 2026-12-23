@@ -89,6 +89,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   guards, and is provided. An implementor of `KeyVerifier`
   whose locations do not change when their storage is reused should override the new method
   `holds_other_key`
+- With the heap backend, INCR, DECR, APPEND, PREPEND and CAS store the new value before they evict
+  to make room for it, so memory use can exceed `memory_limit` by that value's size until the
+  eviction has run. Before, the eviction ran first
 
 ### Fixed
 - With the slab and heap backends, INCR, DECR, INCRBY, DECRBY, APPEND and PREPEND of one key from
@@ -96,7 +99,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   put back a value computed before a SET that ran at the same moment, undoing the SET. With the heap
   backend, several memcache CAS commands holding the same token could all store, and HINCRBY could
   lose increments. HSET, HMSET, HSETNX, HINCRBY, LPUSH, RPUSH and SADD on a key that did not exist
-  could each create the key, and all but one lose what they wrote. Affects v0.4.1, v0.5.0 and v0.5.1
+  could each create the key, and all but one lose what they wrote. Of several HSETNX of one field,
+  one that returned 0 could still replace the value. Affects v0.4.1, v0.5.0 and v0.5.1
+- With the heap backend, a hash, list or set command that ran while its key was deleted could
+  read or change another key that had just been created. Affects v0.4.1, v0.5.0 and v0.5.1
+- RESP APPEND to a key that did not exist, from several connections at once, could keep only some
+  of the appended values, on every backend. Affects v0.4.1, v0.5.0 and v0.5.1
 - With `policy = "s3fifo"`, SETs could fail with out-of-memory while a large SET was still being
   received, until that SET ended. A large SET that would leave the small queue too few segments to
   evict is now received into a buffer and stored when it completes, as on the slab and heap
