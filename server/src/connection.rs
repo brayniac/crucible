@@ -283,6 +283,13 @@ fn scan_bulk_strings(data: &[u8], count: usize, max_len: usize) -> OptionsScan {
                 OptionsScan::Incomplete
             };
         };
+        // The whole line is waited for before its length is judged, so that
+        // the reply to a bad length does not depend on where a read ends.
+        match digits.get(cr + 1) {
+            None => return OptionsScan::Incomplete,
+            Some(b'\n') => {}
+            Some(_) => return OptionsScan::Malformed,
+        }
         let Some(len) = std::str::from_utf8(&digits[..cr])
             .ok()
             .filter(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
@@ -291,11 +298,6 @@ fn scan_bulk_strings(data: &[u8], count: usize, max_len: usize) -> OptionsScan {
         else {
             return OptionsScan::Malformed;
         };
-        match digits.get(cr + 1) {
-            None => return OptionsScan::Incomplete,
-            Some(b'\n') => {}
-            Some(_) => return OptionsScan::Malformed,
-        }
         pos += 1 + cr + 2 + len;
         match data.get(pos..pos + 2) {
             None => return OptionsScan::Incomplete,
@@ -308,7 +310,8 @@ fn scan_bulk_strings(data: &[u8], count: usize, max_len: usize) -> OptionsScan {
 
 /// Parse the option arguments of a SET, `bytes`, `count` bulk strings, as a
 /// SET with a value under the streaming threshold would be, so that a large
-/// SET gets the same options and the same errors.
+/// SET gets the same options and the same errors, once all of its option
+/// arguments have arrived.
 fn parse_set_options(
     count: usize,
     bytes: &[u8],
@@ -5263,7 +5266,7 @@ mod tests {
     // ── RESP SET options after a large value ───────────────────────────
 
     /// What a SET left behind: its replies, the stored value and the TTL
-    /// left, in seconds.
+    /// left, in tens of seconds.
     #[derive(PartialEq)]
     struct SetOutcome {
         replies: Vec<u8>,
@@ -5445,11 +5448,21 @@ mod tests {
         for (len, max) in [(2 * 1024 * 1024, 8 * 1024 * 1024), (100_000, 80_000)] {
             let mut request = resp_set_with(&value_of(len), &[b"EX", b"60", b"NX"]);
             request.extend_from_slice(RESP_PING);
-            for chunk in [1000, 65_537, request.len() - 3, request.len()] {
+            let mut reads: Vec<Vec<&[u8]>> = [1000, 65_537, request.len()]
+                .map(|chunk| request.chunks(chunk).collect())
+                .to_vec();
+            // Two reads, split at every byte from the end of the value to the
+            // end of the PING.
+            let value_end = resp_set_with(&value_of(len), &[]).len() - 2;
+            reads.extend((value_end - 1..request.len()).map(|split| {
+                let (first, second) = request.split_at(split);
+                vec![first, second]
+            }));
+            for parts in reads {
                 let mut conn = Connection::with_options(max, false);
                 let mut buf = TestRecvBuf::new(b"");
                 let mut replies = Vec::new();
-                for part in request.chunks(chunk) {
+                for part in parts {
                     buf.append(part);
                     conn.process_from(&mut buf, &cache);
                     while conn.has_pending_write() {
@@ -5514,6 +5527,10 @@ mod tests {
                 let memo = conn.key_memo.clone();
                 cache_core::with_key_memo(&memo, || conn.resume(&cache));
                 assert!(conn.suspended.is_none());
+                assert!(
+                    conn.key_memo.is_empty(),
+                    "{options:?}, {len} bytes: the key memo outlived the SET"
+                );
                 process_with_memo(&mut conn, &mut buf, &cache);
 
                 assert_eq!(
@@ -5527,6 +5544,43 @@ mod tests {
                 assert_eq!(stored[0].2, ttl, "{options:?}, {len} bytes");
                 assert!(conn.key_memo.is_empty());
             }
+        }
+    }
+
+    /// A SET with options whose key could not be read is answered with an
+    /// error and stores nothing, whatever the size of its value.
+    #[test]
+    fn resp_set_with_options_whose_key_read_fails_gets_an_error() {
+        for len in [1000, 70_000] {
+            let cache = UnknownOnceCache::default();
+            let mut conn = Connection::default();
+            let request = resp_set_with(&value_of(len), &[b"NX"]);
+            process_with_memo(&mut conn, &mut TestRecvBuf::new(&request), &cache);
+            assert!(conn.suspended.is_some(), "{len} bytes");
+            conn.fail_suspended(&cache);
+            assert!(conn.suspended.is_none(), "{len} bytes");
+            assert!(conn.key_memo.is_empty(), "{len} bytes");
+            assert!(cache.stored.lock().unwrap().is_empty(), "{len} bytes");
+            assert_eq!(
+                String::from_utf8_lossy(conn.pending_write_data()),
+                "-ERR disk read failed\r\n",
+                "{len} bytes"
+            );
+        }
+    }
+
+    /// A SET that `NX` keeps from storing is answered with a RESP3 null on a
+    /// RESP3 connection, whatever the size of its value.
+    #[test]
+    fn resp_set_refused_by_nx_is_answered_in_the_connections_version() {
+        let cache = segment_cache();
+        cache.set(b"k", b"old", Duration::from_secs(3600)).unwrap();
+        for len in [1000, 70_000] {
+            let mut conn = Connection::default();
+            conn.resp_version = RespVersion::Resp3;
+            let request = resp_set_with(&value_of(len), &[b"NX"]);
+            conn.process_from(&mut TestRecvBuf::new(&request), &cache);
+            assert_eq!(conn.pending_write_data(), b"_\r\n", "{len} bytes");
         }
     }
 
@@ -5577,6 +5631,20 @@ mod tests {
             scan_bulk_strings(b"$0\r\n\r\n", 1, 0),
             OptionsScan::Complete(6)
         );
+        let long = [&b"$1000\r\n"[..], &[b'x'; 1000], b"\r\n"].concat();
+        assert_eq!(
+            scan_bulk_strings(&long, 1, 1000),
+            OptionsScan::Complete(long.len())
+        );
+        // A bad length is judged once its line has ended.
+        for unfinished in [&b"$\r"[..], b"$2x\r", b"$101\r"] {
+            assert_eq!(
+                scan_bulk_strings(unfinished, 1, 100),
+                OptionsScan::Incomplete,
+                "{:?}",
+                String::from_utf8_lossy(unfinished)
+            );
+        }
         for malformed in [
             &b"*1\r\n"[..],
             b"$-1\r\n",
@@ -5602,20 +5670,27 @@ mod tests {
     #[test]
     fn large_resp_set_with_malformed_options_is_answered_with_an_error() {
         let cache = segment_cache();
-        let mut request = resp_set_with(&value_of(70_000), &[]);
-        // Claim one option, then send a simple string.
-        request[1] = b'4';
-        request.extend_from_slice(b"+EX\r\n");
-        request.extend_from_slice(RESP_PING);
-        let mut conn = Connection::default();
-        let mut buf = TestRecvBuf::new(&request);
-        conn.process_from(&mut buf, &cache);
-        assert!(buf.is_empty());
-        let replies = String::from_utf8_lossy(conn.pending_write_data()).into_owned();
-        assert!(replies.starts_with("-ERR "), "{replies:?}");
-        assert_eq!(replies.matches("\r\n").count(), 1, "{replies:?}");
-        assert!(!cache.contains(b"k"));
-        assert!(matches!(conn.streaming_state, StreamingState::None));
+        // A simple string, a length over the limit, and no length.
+        for option in [&b"+EX\r\n"[..], b"$99999999\r\n", b"$\r\n"] {
+            let reply = |len: usize| {
+                let mut request = resp_set_with(&value_of(len), &[]);
+                // Claim one option.
+                request[1] = b'4';
+                request.extend_from_slice(option);
+                request.extend_from_slice(RESP_PING);
+                let mut conn = Connection::default();
+                let mut buf = TestRecvBuf::new(&request);
+                conn.process_from(&mut buf, &cache);
+                assert!(buf.is_empty());
+                assert!(!cache.contains(b"k"));
+                assert!(matches!(conn.streaming_state, StreamingState::None));
+                String::from_utf8_lossy(conn.pending_write_data()).into_owned()
+            };
+            let large = reply(70_000);
+            assert!(large.starts_with("-ERR "), "{large:?}");
+            assert_eq!(large.matches("\r\n").count(), 1, "{large:?}");
+            assert_eq!(large, reply(1000));
+        }
     }
 
     /// A SET refused as larger than the configured limit, whose options are
