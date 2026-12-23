@@ -31,8 +31,31 @@ pub use fifo_layer::{EvictResult, FifoLayer, FifoLayerBuilder};
 pub use traits::Layer;
 pub use ttl_layer::{TtlLayer, TtlLayerBuilder};
 
-use crate::segment::Segment;
+use crate::segment::{Segment, SegmentKeyVerify};
 use crate::state::State;
+
+/// Runs `mark` while holding a reference on `segment`, if `segment` is still
+/// in the incarnation a location was issued against. Returns whether it ran.
+///
+/// A writer marks an item deleted after unlinking its entry. By then the
+/// segment can have been evicted and refilled, with another key's item at the
+/// same offset. The reference keeps the segment from being recycled between
+/// the check and the mark.
+pub(crate) fn mark_if_current<S: SegmentKeyVerify>(
+    segment: &S,
+    incarnation: u8,
+    mark: impl FnOnce(),
+) -> bool {
+    if !segment.try_acquire_read() {
+        return false;
+    }
+    let current = segment.incarnation() == incarnation;
+    if current {
+        mark();
+    }
+    segment.release_read();
+    current
+}
 
 /// Refuse an item that an empty segment of this pool cannot hold.
 ///

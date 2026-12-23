@@ -521,7 +521,43 @@ impl TtlBucket {
         P::Segment: Segment,
     {
         let _guard = self.chain_mutex.lock();
+        self.append_locked(segment_id, pool)
+    }
 
+    /// As [`Self::append_segment`], unless the tail is no longer
+    /// `seen_tail` and `writable` accepts it. Then nothing is linked and the
+    /// tail's id is returned; the caller still owns `segment_id`.
+    ///
+    /// For a writer that found `seen_tail` full or unwritable: another
+    /// writer that found the same can have appended a segment since, and
+    /// appending a second one leaves the first nearly empty in the chain.
+    /// The check is made under the chain mutex, so of several such writers
+    /// one appends and the rest use its segment.
+    pub fn append_segment_after<P: RamPool>(
+        &self,
+        segment_id: u32,
+        seen_tail: Option<u32>,
+        pool: &P,
+        writable: impl Fn(&P::Segment) -> bool,
+    ) -> Result<Option<u32>, TtlBucketError>
+    where
+        P::Segment: Segment,
+    {
+        let _guard = self.chain_mutex.lock();
+        if let Some(tail) = self.tail()
+            && Some(tail) != seen_tail
+            && pool.get(tail).is_some_and(&writable)
+        {
+            return Ok(Some(tail));
+        }
+        self.append_locked(segment_id, pool).map(|()| None)
+    }
+
+    /// [`Self::append_segment`]'s body, with the chain mutex held.
+    fn append_locked<P: RamPool>(&self, segment_id: u32, pool: &P) -> Result<(), TtlBucketError>
+    where
+        P::Segment: Segment,
+    {
         let segment = pool
             .get(segment_id)
             .ok_or(TtlBucketError::InvalidSegmentId)?;
@@ -1149,6 +1185,41 @@ mod tests {
         assert!(buckets.get_bucket_index(Duration::from_secs(100)) < 256);
         assert!(buckets.get_bucket_index(Duration::from_secs(2048)) >= 256);
         assert!(buckets.get_bucket_index(Duration::from_secs(2048)) < 512);
+    }
+
+    /// A writer that found `seen_tail` full and reserved a replacement uses
+    /// the tail another writer appended since, rather than appending a
+    /// second segment behind it, which would leave the first nearly empty.
+    #[test]
+    fn append_segment_after_uses_a_tail_appended_since() {
+        let pool = create_test_pool();
+        let bucket = TtlBucket::new(Duration::from_secs(8), 0);
+        let live =
+            |segment: &crate::slice_segment::SliceSegment<'static>| segment.state() == State::Live;
+        let first = pool.reserve().unwrap();
+        bucket.append_segment(first, &pool).unwrap();
+
+        // The first writer to find `first` full appends.
+        let second = pool.reserve().unwrap();
+        assert_eq!(
+            bucket.append_segment_after(second, Some(first), &pool, live),
+            Ok(None)
+        );
+        // Another writer that found `first` full uses `second`.
+        let third = pool.reserve().unwrap();
+        assert_eq!(
+            bucket.append_segment_after(third, Some(first), &pool, live),
+            Ok(Some(second))
+        );
+        assert_eq!(bucket.segment_count(), 2);
+        assert_eq!(bucket.tail(), Some(second));
+
+        // A writer that found `second` itself full appends after it.
+        assert_eq!(
+            bucket.append_segment_after(third, Some(second), &pool, live),
+            Ok(None)
+        );
+        assert_eq!(bucket.tail(), Some(third));
     }
 
     #[test]

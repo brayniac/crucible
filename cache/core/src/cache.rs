@@ -481,6 +481,8 @@ pub struct CacheStats {
     pub demoted_bytes: AtomicU64,
     /// See [`CacheInternalStats::background_eviction_passes`].
     pub background_eviction_passes: AtomicU64,
+    /// See [`CacheInternalStats::hashtable_evictions`].
+    pub hashtable_evictions: AtomicU64,
 }
 
 impl CacheStats {
@@ -496,6 +498,7 @@ impl CacheStats {
             disk_hits: AtomicU64::new(0),
             demoted_bytes: AtomicU64::new(0),
             background_eviction_passes: AtomicU64::new(0),
+            hashtable_evictions: AtomicU64::new(0),
         }
     }
 
@@ -517,6 +520,7 @@ impl CacheStats {
             disk_hits: self.disk_hits.load(Ordering::Relaxed),
             demoted_bytes: self.demoted_bytes.load(Ordering::Relaxed),
             background_eviction_passes: self.background_eviction_passes.load(Ordering::Relaxed),
+            hashtable_evictions: self.hashtable_evictions.load(Ordering::Relaxed),
             ..Default::default()
         }
     }
@@ -813,9 +817,15 @@ impl<H: Hashtable> TieredCache<H> {
         match inserted {
             Ok(displaced) => {
                 // Mark each unlinked entry's item deleted: the entry this
-                // replaced, or a duplicate from a concurrent insert.
+                // replaced, a duplicate from a concurrent insert, or another
+                // key's entry evicted because the key's buckets were full.
                 for old_location in displaced.locations() {
                     self.supersede_at(old_location);
+                }
+                if displaced.evicted().is_some() {
+                    self.stats
+                        .hashtable_evictions
+                        .fetch_add(1, Ordering::Relaxed);
                 }
                 crate::key_memo::clear_unresolved_after_publish();
                 if let Some(unresolved) = displaced.unresolved() {
@@ -823,7 +833,9 @@ impl<H: Hashtable> TieredCache<H> {
                 }
             }
             Err(e) => {
-                // Hashtable full - mark item as deleted
+                // Not indexed: `KeyUnresolved`, or another `Hashtable`
+                // implementation's `HashTableFull`. `MultiChoiceHashtable`
+                // evicts rather than refusing.
                 layer.mark_deleted(location);
                 return Err(e);
             }
@@ -933,9 +945,15 @@ impl<H: Hashtable> TieredCache<H> {
         {
             Ok(displaced) => {
                 // Mark each unlinked entry's item deleted: the entry this
-                // replaced, or a duplicate from a concurrent insert.
+                // replaced, a duplicate from a concurrent insert, or another
+                // key's entry evicted because the key's buckets were full.
                 for old_location in displaced.locations() {
                     self.supersede_at(old_location);
+                }
+                if displaced.evicted().is_some() {
+                    self.stats
+                        .hashtable_evictions
+                        .fetch_add(1, Ordering::Relaxed);
                 }
                 crate::key_memo::clear_unresolved_after_publish();
                 if let Some(unresolved) = displaced.unresolved() {
@@ -946,7 +964,9 @@ impl<H: Hashtable> TieredCache<H> {
             // once the key is read, or cancels it.
             Err(e @ CacheError::KeyUnresolved(_)) => return Err(e),
             Err(e) => {
-                // Hashtable full - mark item as deleted
+                // Not indexed: another `Hashtable` implementation's
+                // `HashTableFull`. `MultiChoiceHashtable` evicts rather than
+                // refusing.
                 layer.mark_deleted(location);
                 return Err(e);
             }
@@ -1038,22 +1058,32 @@ impl<H: Hashtable> TieredCache<H> {
         #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
         crate::segment::interpose::fire(crate::segment::interpose::SET_BEFORE_PUBLISH);
 
-        // Insert into hashtable (ADD semantics). `pin` is held until the
-        // entry is published; see `set`.
-        let inserted = self
-            .hashtable
-            .insert_if_absent(key, location.to_location(), &verifier);
+        // Insert into hashtable (ADD semantics). Every entry the ADD
+        // unlinked to make room is released here whatever its result. `pin`
+        // is held until the entry is published; see `set`.
+        let (result, displaced) =
+            self.hashtable
+                .insert_if_absent_pinned(key, location.to_location(), &verifier, |_| Some(()));
         drop(pin);
-        match inserted {
+        for old_location in displaced.locations() {
+            self.supersede_at(old_location);
+        }
+        if displaced.evicted().is_some() {
+            self.stats
+                .hashtable_evictions
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        match result {
             Ok(()) => {
-                // A check after the publish can have met an unknown entry;
-                // it is left in place, as the hashtable documents.
                 crate::key_memo::clear_unresolved_after_publish();
                 Ok(())
             }
             Err(e) => {
-                // Failed to insert, mark item as deleted
-                layer.mark_deleted(location);
+                // Not indexed. Unless another write unlinked the published
+                // entry and retires the item itself, mark it deleted.
+                if !displaced.own_taken() {
+                    layer.mark_deleted(location);
+                }
                 Err(e)
             }
         }
@@ -2081,8 +2111,15 @@ impl<H: Hashtable> TieredCache<H> {
                     // Atomically update hashtable to point to new location
                     // preserve_freq=true to keep the frequency counter.
                     // `pin` is held until the entry is published; see `set`.
-                    hashtable.cas_location(key, old_location, new_location.to_location(), true);
+                    let moved =
+                        hashtable.cas_location(key, old_location, new_location.to_location(), true);
                     drop(pin);
+                    if !moved {
+                        // The entry was replaced or unlinked since the item
+                        // was read, so the copy is not indexed. Delete and
+                        // uncount it, as the slab disk demoter does.
+                        target_layer.mark_deleted(new_location);
+                    }
                     stats.demotions.fetch_add(1, Ordering::Relaxed);
                     stats.demoted_bytes.fetch_add(
                         (key.len() + value.len() + optional.len()) as u64,
@@ -3493,6 +3530,15 @@ mod tests {
                 .create_key_verifier()
                 .verify(b"key", live.to_location(), false),
             "the current incarnation must still resolve"
+        );
+
+        // Retiring the stale location leaves the item now at its offset.
+        cache.supersede_at(stale_raw);
+        assert!(
+            cache
+                .create_key_verifier()
+                .verify(b"key", live.to_location(), false),
+            "a stale location's delete reached the current item"
         );
     }
 
@@ -6153,6 +6199,67 @@ mod tests {
             assert_eq!(cache.get(b"parked").as_deref(), Some(&[b'p'; 512][..]));
         }
 
+        /// An ADD refused because a SET published the key first frees the
+        /// item it wrote.
+        #[test]
+        fn a_refused_add_leaves_no_live_item() {
+            let cache = single_ttl_layer_cache();
+            let ran = Rc::new(Cell::new(false));
+            let flag = Rc::clone(&ran);
+            let cache_ptr: *const TieredCache<MultiChoiceHashtable> = &cache;
+            let hook = interpose::install(Box::new(move |phase| {
+                if phase != interpose::SET_BEFORE_PUBLISH || flag.replace(true) {
+                    return;
+                }
+                // SAFETY: `cache` outlives `hook`, which uninstalls this.
+                let cache = unsafe { &*cache_ptr };
+                cache.set(b"key", b"set", b"", TTL).expect("set");
+            }));
+            assert_eq!(
+                cache.add(b"key", b"add", b"", TTL),
+                Err(CacheError::KeyExists)
+            );
+            drop(hook);
+            assert!(ran.get(), "the hook must have run");
+            assert_eq!(cache.get(b"key").as_deref(), Some(&b"set"[..]));
+            assert_eq!(cache.resident_items(), 1);
+        }
+
+        /// Retiring a location whose segment has been evicted and refilled
+        /// leaves the item now at its offset, under every reclaim policy.
+        #[test]
+        fn a_stale_location_does_not_delete_the_item_that_reused_its_offset() {
+            let cache = single_ttl_layer_cache();
+            let value = vec![b'v'; 4096];
+            cache.set(b"k000000", &value, b"", TTL).expect("set");
+            let (stale, _) = cache
+                .hashtable
+                .lookup(b"k000000", &cache.create_key_verifier())
+                .expect("present");
+            let CacheLayer::Ttl(layer) = &cache.layers[0] else {
+                unreachable!("layer 0 is the TTL layer");
+            };
+            let item = ItemLocation::from_location(stale);
+            let (_, segment_id, incarnation, offset) = item.unpack(layer.pool().layout());
+            let segment = layer.pool().get(segment_id).expect("segment");
+            // Keys of one length, so items land at the same offsets.
+            let reused_by = (1..10_000)
+                .map(|i| format!("k{i:06}"))
+                .find(|key| {
+                    cache.set(key.as_bytes(), &value, b"", TTL).expect("set");
+                    segment.incarnation() != incarnation
+                        && segment.verify_key_at_offset(offset, key.as_bytes(), false)
+                })
+                .expect("the segment was refilled");
+
+            let resident = cache.resident_items();
+            cache.mark_deleted_at(stale);
+            cache.mark_deleted_at_free_empty(stale);
+            cache.mark_deleted_at_with_compact(stale);
+            assert_eq!(cache.resident_items(), resident);
+            assert!(cache.contains(reused_by.as_bytes()));
+        }
+
         #[test]
         fn delete_does_not_compact_away_an_added_item_not_yet_published() {
             compact_under_a_write(
@@ -6216,7 +6323,7 @@ mod tests {
                     .write_item(key, value, b"", TTL)
                     .expect("write");
                 let verifier = cache.create_key_verifier();
-                cache
+                let _ = cache
                     .hashtable
                     .insert(key, loc.to_location(), &verifier)
                     .expect("insert");
@@ -6431,7 +6538,7 @@ mod tests {
                     if id == s1 {
                         let loc = layer.write_item(b"other", b"value", b"", other_ttl);
                         let verifier = cache.create_key_verifier();
-                        cache
+                        let _ = cache
                             .hashtable
                             .insert(b"other", loc.expect("write").to_location(), &verifier)
                             .expect("insert");
@@ -6934,7 +7041,7 @@ mod tests {
                     if id == recycled {
                         let loc = layer.write_item(b"other", b"value", b"", other_ttl);
                         let verifier = cache.create_key_verifier();
-                        cache
+                        let _ = cache
                             .hashtable
                             .insert(b"other", loc.expect("write").to_location(), &verifier)
                             .expect("insert");
@@ -6950,6 +7057,49 @@ mod tests {
             assert!(ran.get(), "the hook must have run");
             assert_eq!(cache.get(b"other").as_deref(), Some(&b"value"[..]));
             assert!((0..15).any(|i| cache.contains(format!("fill{i:02}").as_bytes())));
+        }
+
+        /// A layer-0 demotion whose key is deleted between the copy into
+        /// layer 1 and the move of its entry leaves no live, unindexed copy.
+        ///
+        /// The demoter's `cas_location` fails because the entry is gone, and
+        /// the demoter marks the copy deleted. Without that, layer 1 counts
+        /// the copy as live and no entry names it.
+        #[test]
+        fn a_demotion_whose_key_is_deleted_meanwhile_leaves_no_live_copy() {
+            let cache = create_test_cache();
+            let value = vec![b'v'; 4096];
+            // 4 KiB items, 15 per 64 KiB segment: two segments' worth, each
+            // read once so that it demotes.
+            for i in 0..30 {
+                let key = format!("fill{i:02}");
+                cache.set(key.as_bytes(), &value, b"", TTL).expect("set");
+                assert!(cache.get(key.as_bytes()).is_some());
+            }
+            assert_eq!(cache.resident_items(), 30);
+
+            // FIFO eviction takes the oldest segment, whose first item is
+            // `fill00`: the first demotion is of that key.
+            let ran = Rc::new(Cell::new(false));
+            let flag = Rc::clone(&ran);
+            let cache_ptr: *const TieredCache<MultiChoiceHashtable> = &cache;
+            let hook = interpose::install(Box::new(move |phase| {
+                if phase != interpose::SET_BEFORE_PUBLISH || flag.replace(true) {
+                    return;
+                }
+                // SAFETY: `cache` outlives `hook`, which uninstalls this.
+                assert!(unsafe { &*cache_ptr }.delete(b"fill00"));
+            }));
+            assert!(cache.evict_from_layer(0), "layer 0 must evict");
+            drop(hook);
+            assert!(ran.get(), "the hook must have run");
+
+            assert!(cache.get(b"fill00").is_none());
+            let readable = (0..30)
+                .filter(|i| cache.contains(format!("fill{i:02}").as_bytes()))
+                .count() as u64;
+            assert_eq!(readable, 29, "only the deleted key is gone");
+            assert_eq!(cache.resident_items(), readable);
         }
     }
 }

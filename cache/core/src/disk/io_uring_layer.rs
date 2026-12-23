@@ -1130,7 +1130,7 @@ impl Layer for IoUringDiskLayer {
             return;
         }
 
-        let (_, segment_id, _, offset) = location.unpack(self.pool.layout());
+        let (_, segment_id, incarnation, offset) = location.unpack(self.pool.layout());
         // Can only mark deleted if write buffer is present. The flag write
         // pins the buffer, which needs a segment reference held around it;
         // see the `buffer_pin` module.
@@ -1138,7 +1138,10 @@ impl Layer for IoUringDiskLayer {
             && segment.has_write_buffer()
             && self.pin_for_read(segment)
         {
-            segment.mark_deleted_at_offset(offset);
+            // The segment can have been rewritten since `location` was read.
+            if segment.incarnation() == incarnation {
+                segment.mark_deleted_at_offset(offset);
+            }
             self.release_segment_ref(segment);
         }
     }
@@ -1407,7 +1410,7 @@ mod tests {
             let location = layer
                 .write_item_with_buffers(key.as_bytes(), b"value", b"", ttl)
                 .expect("write");
-            hashtable
+            let _ = hashtable
                 .insert(key.as_bytes(), location.to_location(), &verifier)
                 .expect("insert");
             let id = location.segment_id(layer.pool.layout());
@@ -1508,7 +1511,7 @@ mod tests {
         let location = layer
             .write_item_with_buffers(&stored, b"value", b"", ttl)
             .expect("write");
-        hashtable
+        let _ = hashtable
             .insert(&stored, location.to_location(), &verifier)
             .expect("insert");
         let segment_id = location.segment_id(layer.pool.layout());
@@ -1668,7 +1671,7 @@ mod tests {
                     Err(e) => panic!("write {i}: {e:?}"),
                 }
             };
-            hashtable
+            let _ = hashtable
                 .insert(key.as_bytes(), location.to_location(), &verifier)
                 .expect("insert");
         }
@@ -1939,7 +1942,7 @@ mod tests {
         let location = layer
             .write_item_with_buffers(key, b"value", b"", Duration::from_secs(3600))
             .expect("write");
-        hashtable
+        let _ = hashtable
             .insert(key, location.to_location(), &verifier)
             .expect("insert");
 

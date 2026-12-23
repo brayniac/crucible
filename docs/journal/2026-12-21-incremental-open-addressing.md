@@ -54,9 +54,10 @@ subtree has an empty slot. The paper has no implementation and no measurements.
 
 - Eviction, expiry and DELETE remove entries, so the insert-only theorems do
   not apply.
-- The table hashes a key to 2 buckets of 8 slots, one cache line each. An
-  insert takes an empty slot in the emptier bucket, else a ghost's slot, else
-  fails with `HashTableFull`. It never moves an entry.
+- The table hashes a key to 2 buckets of 8 slots, one cache line each. When
+  this was measured, an insert took an empty slot in the emptier bucket, else a
+  ghost's slot, else failed with `HashTableFull`. It now evicts the least-read
+  entry in the two buckets instead of failing. It never moves an entry.
 
 ### Replacing entries raises the refusal rate
 

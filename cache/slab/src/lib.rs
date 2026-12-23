@@ -188,6 +188,17 @@ impl SlabCache {
         self.pin_superseded_inner(None, location)
     }
 
+    /// `pin_superseded_slot` for another key's entry that an insert evicts
+    /// from a full hashtable. `None` when the slot holds no live item, so
+    /// the insert leaves the entry and chooses again: the slot can be reused
+    /// for an item whose entry is about to name the same location.
+    fn pin_evicted_slot(&self, location: cache_core::Location) -> Option<Superseded<'_>> {
+        match self.pin_superseded_slot(location) {
+            Superseded::Unpinned => None,
+            pinned => Some(pinned),
+        }
+    }
+
     fn pin_superseded_inner(
         &self,
         key: Option<&[u8]>,
@@ -434,20 +445,35 @@ impl SlabCache {
                 .write_item(class_id, slab_id, slot_index, key, value, ttl);
         }
 
-        // Insert into hashtable using insert_if_absent
+        // Index the item unless the key is present, evicting another key's
+        // entry if the candidate buckets are full.
         let location = SlabLocation::new(class_id, slab_id, slot_index).to_location();
         let verifier = self.tiered_verifier();
 
-        match self.hashtable.insert_if_absent(key, location, &verifier) {
+        let (result, displaced) =
+            self.hashtable
+                .insert_if_absent_pinned(key, location, &verifier, |evicted| {
+                    self.pin_evicted_slot(evicted)
+                });
+        // Every entry the ADD unlinked to make room in a full hashtable.
+        let own_taken = displaced.own_taken();
+        for (_, superseded) in displaced {
+            self.retire_superseded(superseded);
+        }
+        match result {
             Ok(()) => {
                 // Release write ref - write is complete and item is visible in hashtable
                 self.allocator.release_write_ref(class_id, slab_id);
                 Ok(())
             }
             Err(e) => {
-                // The write ref keeps the slab in this class while the slot is freed.
-                self.allocator
-                    .retire_held_item(SlabLocation::new(class_id, slab_id, slot_index));
+                // The write ref keeps the slab in this class while the slot
+                // is freed. A write that unlinked the ADD's published entry
+                // frees the slot itself.
+                if !own_taken {
+                    self.allocator
+                        .retire_held_item(SlabLocation::new(class_id, slab_id, slot_index));
+                }
                 self.allocator.release_write_ref(class_id, slab_id);
                 Err(e)
             }
@@ -552,11 +578,13 @@ impl SlabCache {
         let location = SlabLocation::new(class_id, slab_id, slot_index).to_location();
         let verifier = self.tiered_verifier();
 
-        match self
-            .hashtable
-            .insert_pinned(key, location, &verifier, |old| {
-                self.pin_superseded(key, old)
-            }) {
+        match self.hashtable.insert_pinned(
+            key,
+            location,
+            &verifier,
+            |old| self.pin_superseded(key, old),
+            |evicted| self.pin_evicted_slot(evicted),
+        ) {
             Ok(displaced) => {
                 // Release write ref - write is complete and item is visible in hashtable
                 self.allocator.release_write_ref(class_id, slab_id);
@@ -813,10 +841,13 @@ impl SlabCache {
         let verifier = self.tiered_verifier();
 
         let key = reservation.key();
-        match self
-            .hashtable
-            .insert_pinned(key, loc, &verifier, |old| self.pin_superseded(key, old))
-        {
+        match self.hashtable.insert_pinned(
+            key,
+            loc,
+            &verifier,
+            |old| self.pin_superseded(key, old),
+            |evicted| self.pin_evicted_slot(evicted),
+        ) {
             Ok(displaced) => {
                 self.allocator.release_write_ref(class_id, slab_id);
                 for (_, superseded) in displaced {
@@ -2544,6 +2575,141 @@ mod tests {
                 Some(&b"nv"[..]),
                 "{label}"
             );
+        }
+    }
+
+    /// A write of one new key, named for messages.
+    type Write = (
+        &'static str,
+        fn(&SlabCache, &[u8], &[u8]) -> Result<(), CacheError>,
+    );
+
+    fn set_for_an_hour(cache: &SlabCache, key: &[u8], value: &[u8]) -> Result<(), CacheError> {
+        Cache::set(cache, key, value, Some(Duration::from_secs(3600)))
+    }
+
+    fn add_for_an_hour(cache: &SlabCache, key: &[u8], value: &[u8]) -> Result<(), CacheError> {
+        Cache::add(cache, key, value, Some(Duration::from_secs(3600)))
+    }
+
+    fn stream_for_an_hour(cache: &SlabCache, key: &[u8], value: &[u8]) -> Result<(), CacheError> {
+        let mut reservation = cache.begin_slab_set(key, value.len(), Duration::from_secs(3600))?;
+        reservation.value_mut().copy_from_slice(value);
+        cache.commit_slab_set(reservation)
+    }
+
+    /// The writes of a new key, for the tests that write only absent keys.
+    const WRITES: [Write; 3] = [
+        ("set", set_for_an_hour),
+        ("add", add_for_an_hour),
+        ("streamed set", stream_for_an_hour),
+    ];
+
+    /// Items the slabs hold, over every class.
+    fn slab_items(cache: &SlabCache) -> u64 {
+        (0..cache.allocator.num_classes())
+            .filter_map(|class| cache.class_stats(class as u8))
+            .map(|stats| stats.item_count)
+            .sum()
+    }
+
+    /// With every slot of a key's candidate buckets taken, a write evicts
+    /// the coldest entry there instead of being refused, and the evicted
+    /// item's slab slot is freed.
+    ///
+    /// 2^8 buckets of 8 slots (2,048 entries) over a 16 MiB heap that holds
+    /// about 100,000 of these items. Without pass 5 of the insert, every
+    /// write that finds its candidate buckets full returns `HashTableFull`.
+    #[test]
+    fn a_full_hashtable_evicts_rather_than_refusing_writes() {
+        const SLOTS: u32 = (1 << 8) * 8;
+        for (name, write) in WRITES {
+            let cache = SlabCacheBuilder::new()
+                .heap_size(16 * 1024 * 1024)
+                .slab_size(1024 * 1024)
+                .hashtable_power(8)
+                .build()
+                .expect("cache");
+            let value = [0x5Au8; 100];
+            let writes = 10 * SLOTS;
+            for i in 0..writes {
+                let key = format!("k{i:07}");
+                write(&cache, key.as_bytes(), &value)
+                    .unwrap_or_else(|e| panic!("{name} of key {i} refused: {e}"));
+            }
+
+            let readable = |range: std::ops::Range<u32>| -> Vec<u32> {
+                range
+                    .filter(|i| cache.contains_key(format!("k{i:07}").as_bytes()))
+                    .collect()
+            };
+            let recent = SLOTS / 20;
+            let found = readable(writes - recent..writes).len() as u32;
+            assert!(
+                found * 10 >= recent * 9,
+                "{name}: {found} of the last {recent} keys readable"
+            );
+
+            // Every item a slab holds is indexed, and deleting every indexed
+            // key leaves none.
+            let indexed = readable(0..writes);
+            assert_eq!(slab_items(&cache), indexed.len() as u64, "{name}");
+            for i in indexed {
+                assert!(cache.delete_item(format!("k{i:07}").as_bytes()));
+            }
+            assert_eq!(slab_items(&cache), 0, "{name}: slab slots leaked");
+        }
+    }
+
+    /// Concurrent writers into a full hashtable, with reads and deletes of
+    /// their recent keys, leave every slab item indexed and none once every
+    /// indexed key is deleted.
+    #[test]
+    fn concurrent_writes_into_a_full_hashtable_leak_nothing() {
+        const SLOTS: u32 = (1 << 8) * 8;
+        // Not the streamed SET: `begin_slab_set` can report `OutOfMemory`
+        // when threads race for a free slab.
+        for (name, write) in [WRITES[0], WRITES[1]] {
+            let cache = SlabCacheBuilder::new()
+                .heap_size(16 * 1024 * 1024)
+                .slab_size(1024 * 1024)
+                .hashtable_power(8)
+                .build()
+                .expect("cache");
+            let writers = 4u32;
+            let per_writer = 5 * SLOTS / writers;
+            std::thread::scope(|scope| {
+                for w in 0..writers {
+                    let cache = &cache;
+                    scope.spawn(move || {
+                        let value = [0x5Au8; 100];
+                        for i in 0..per_writer {
+                            let key = format!("k{:07}", w * per_writer + i);
+                            write(cache, key.as_bytes(), &value)
+                                .unwrap_or_else(|e| panic!("{name} refused: {e:?}"));
+                            // Read and delete recent keys, so evictions race
+                            // reads that pin the item and deletes that unlink
+                            // it.
+                            if i >= 8 {
+                                let old = format!("k{:07}", w * per_writer + i - 8);
+                                let _ = cache.get_item(old.as_bytes());
+                                if i % 5 == 0 {
+                                    cache.delete_item(old.as_bytes());
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+
+            let indexed: Vec<u32> = (0..writers * per_writer)
+                .filter(|i| cache.contains_key(format!("k{i:07}").as_bytes()))
+                .collect();
+            assert_eq!(slab_items(&cache), indexed.len() as u64, "{name}");
+            for i in indexed {
+                assert!(cache.delete_item(format!("k{i:07}").as_bytes()));
+            }
+            assert_eq!(slab_items(&cache), 0, "{name}: slab slots leaked");
         }
     }
 }

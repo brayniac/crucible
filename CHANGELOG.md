@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Admin metric `cache_hashtable_evictions` (segment backend only), from the new
+  `CacheInternalStats::hashtable_evictions`: items a write evicted because every slot in its key's
+  candidate hashtable buckets held a live entry. A high count means the hashtable, not the heap,
+  limits how many items the cache holds; raise `hashtable_power`
 - `--version` on `crucible-server`, `crucible-proxy` and `ping-server`
 - `slab-cache` library: `SlabCacheConfig::max_value_len`, the longest value a cache of that
   configuration stores with a key of a given length, and the constants `MAX_KEY_LEN` and
@@ -57,8 +61,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   new variant, `ItemTooLarge { size, max }`, which `is_client_error` reports as a client error.
   `ValueTooLong` displays as "value too long", without the "(max 16MB)" that no backend enforced.
   `FifoLayer` refuses 64 bytes of optional data with `OptionalTooLong`; it panicked
+- Once the hashtable is full, each eviction from it lowers by one the frequency of the other
+  entries in the key's candidate buckets, so keys that are no longer read give up their slots to
+  new ones. Demotion and merge retention read the same frequency, so while
+  `cache_hashtable_evictions` grows, items reach segment eviction with lower frequencies than their
+  reads alone would give them
+- Library: an implementor of `Hashtable` outside this repository must change. `insert_pinned`
+  takes a second closure, `pin_evicted: FnMut(Location) -> Option<G>`, called for another key's
+  entry the insert evicts; returning `None` leaves that entry in place and the insert chooses
+  again. The evicted entry is in the returned `Displaced`, named by `Displaced::evicted`. The new
+  required method `insert_if_absent_pinned` is ADD that evicts the same way; it returns the result
+  with the `Displaced` entries, whose storage the caller must free whatever the result, and
+  `Displaced::own_taken` tells the caller that a concurrent write took the ADD's entry and frees
+  its item. `insert_if_absent` still refuses with `HashTableFull`
 
 ### Fixed
+- With more items than hashtable slots, most SETs and ADDs of new keys failed once the table had
+  filled, on the segment, slab and heap backends. The server answered such a RESP SET with OK
+  after retrying, and counted it in `cache_set_errors`. With the segment backend each refused
+  write, and each retry, still used segment space, so the heap filled with them and segment
+  eviction then discarded live items. With `hashtable_power = 16` (524,288 slots), the value in
+  `server/config/example.toml`, and a 1 GiB heap, 524,288 of the first 6 million distinct keys
+  with 100-byte values were stored. A write now evicts the least-read entry in its key's candidate
+  buckets and frees that item. In the proxy, a response that its cache refused this way was not
+  cached. Affects v0.4.1, v0.5.0 and v0.5.1
+- With the segment backend, concurrent SETs that found their TTL bucket's current segment full each
+  started a new segment, leaving the others partly empty, so the heap filled and eviction began
+  sooner than the data written required. Four writers storing 1.3 MB into 512 KiB segments used 3
+  to 14 segments (median 7) and now use 3 to 10 (median 5). The proxy's cache had this too. Affects
+  v0.4.1, v0.5.0 and v0.5.1
+- With the segment backend, a compaction or merge eviction that moved an item whose key was
+  overwritten or deleted at the same moment left the moved copy counted as live, so
+  its segment was not freed when it emptied, and in v0.5.0 and v0.5.1 `resident_items` stayed one
+  too high for each such race. With `policy = "s3fifo"`, a demotion
+  from the first layer in the same race left its copy live and unreadable. The proxy's cache had
+  this too. Affects v0.4.1, v0.5.0 and v0.5.1
+- An ADD that raced another write of the same key could leave its entry indexed while freeing the
+  item the entry named, so a later read of the key could find a freed item. It happened when a
+  read of the key raised its frequency at the same moment. If a concurrent SET had already
+  displaced the ADD's entry, the item was freed twice. An ADD that reused an evicted
+  key's slot now also answers that the key exists when a concurrent SET stored it. Affects v0.4.1,
+  v0.5.0 and v0.5.1
+- A SET that returned success while one ADD of the same absent key ran could leave no entry for the
+  key, so the value it stored was not readable. Affects v0.5.0 and v0.5.1
+- With the segment backend, an overwrite or DELETE that was delayed after removing an item's entry
+  could, if the item's segment was evicted and refilled meanwhile, delete another key's item. Items
+  on an mmap disk tier still have this. Affects v0.4.1, v0.5.0 and v0.5.1
 - Memcache binary: a SET of 64 KiB or more got no reply until the client sent more bytes, with every
   backend, when its last bytes arrived without the server parsing them (the io_uring receive path) or
   when it arrived alone in one read. Affects v0.4.1, v0.5.0 and v0.5.1

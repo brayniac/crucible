@@ -122,7 +122,7 @@ pub static DISK_KEY_READS: Counter = Counter::new(&CACHE, cache::DISK_KEY_READS)
 // Errors
 #[metric(
     name = "cache_set_errors",
-    description = "Total SET errors (cache full)"
+    description = "Total SET requests the cache refused, whatever the cause"
 )]
 pub static SET_ERRORS: Counter = Counter::new(&ERROR, error::SET_ERRORS);
 

@@ -276,30 +276,58 @@ impl TtlLayer {
         self.pool.reset_all();
     }
 
-    /// Allocate a new segment and add it to the specified bucket.
-    fn allocate_segment_for_bucket(&self, bucket_index: usize, ttl: Duration) -> CacheResult<u32> {
+    /// Make sure the bucket's tail is writable after a writer found
+    /// `seen_tail` full or unwritable, and return the segment to write to:
+    /// a new segment appended to the bucket, or the tail another writer
+    /// appended since `seen_tail` was read.
+    fn allocate_segment_for_bucket(
+        &self,
+        bucket_index: usize,
+        ttl: Duration,
+        seen_tail: Option<u32>,
+    ) -> CacheResult<u32> {
+        let bucket = self.buckets.get_bucket_by_index(bucket_index);
+        let now = Self::now_secs();
+        let writable = |segment: &SliceSegment<'static>| Self::is_writable(segment, now);
+        let cache_write_segment = |segment_id: u32| {
+            if bucket_index < self.current_write_segments.len() {
+                self.current_write_segments[bucket_index]
+                    .store(segment_id, std::sync::atomic::Ordering::Release);
+            }
+        };
+
+        // Checked before reserving too, so a writer that lost the race does
+        // not take a segment from the pool, or fail when it is empty.
+        if let Some(tail) = bucket.tail()
+            && Some(tail) != seen_tail
+            && self.pool.get(tail).is_some_and(writable)
+        {
+            cache_write_segment(tail);
+            return Ok(tail);
+        }
+
         // Reserve a segment from the pool
         let segment_id = self.pool.reserve().ok_or(CacheError::OutOfMemory)?;
 
         let segment = self.pool.get(segment_id).ok_or(CacheError::OutOfMemory)?;
 
         // Set segment expiration time
-        let expire_at = crate::clock::deadline(Self::now_secs(), ttl);
+        let expire_at = crate::clock::deadline(now, ttl);
         segment.set_expire_at(expire_at);
 
         // Track which bucket this segment belongs to
         segment.set_bucket_id(bucket_index as u16);
 
-        // Add to bucket
-        let bucket = self.buckets.get_bucket_by_index(bucket_index);
-        match bucket.append_segment(segment_id, &self.pool) {
-            Ok(()) => {
-                // Update cached write segment for this bucket
-                if bucket_index < self.current_write_segments.len() {
-                    self.current_write_segments[bucket_index]
-                        .store(segment_id, std::sync::atomic::Ordering::Release);
-                }
+        match bucket.append_segment_after(segment_id, seen_tail, &self.pool, writable) {
+            Ok(None) => {
+                cache_write_segment(segment_id);
                 Ok(segment_id)
+            }
+            Ok(Some(tail)) => {
+                // Another writer appended first.
+                self.pool.release(segment_id);
+                cache_write_segment(tail);
+                Ok(tail)
             }
             Err(_) => {
                 // Failed to add to bucket, release the segment
@@ -355,7 +383,7 @@ impl TtlLayer {
         }
 
         // Need to allocate new segment - use bucket's TTL
-        self.allocate_segment_for_bucket(bucket_index, bucket.ttl())
+        self.allocate_segment_for_bucket(bucket_index, bucket.ttl(), bucket.tail())
     }
 
     /// Evict a detached segment: sweep its items out of the hashtable, then
@@ -730,8 +758,13 @@ impl TtlLayer {
                                     new_loc.to_location(),
                                     true,
                                 ) {
-                                    // CAS failed, mark spare copy as deleted
-                                    spare.mark_deleted_at_offset(new_offset);
+                                    // The entry was unlinked or replaced
+                                    // since the copy: delete the copy and
+                                    // uncount it. `mark_deleted_at_offset`
+                                    // sets the flag but leaves the copy in
+                                    // `live_items`, which `append_item`
+                                    // counted it in.
+                                    let _ = spare.mark_deleted(new_offset, key);
                                 }
                             }
                             // If spare is full, just stop (partial copy is fine)
@@ -795,6 +828,30 @@ impl TtlLayer {
         {
             self.process_evicted_segment(spare_id, hashtable);
         }
+    }
+
+    /// Mark the item at `location` deleted. Returns its segment, or `None`
+    /// if `location` is another pool's or from an earlier incarnation of the
+    /// segment.
+    fn mark_item_deleted(&self, location: ItemLocation) -> Option<u32> {
+        if location.pool_id() != self.pool.pool_id() {
+            return None;
+        }
+        let (_, segment_id, incarnation, offset) = location.unpack(self.pool.layout());
+        let segment = self.pool.get(segment_id)?;
+        super::mark_if_current(segment, incarnation, || {
+            if let Some(data) = segment.header_ptr(offset, BasicHeader::SIZE)
+                && let Some(header) = unsafe { BasicHeader::try_from_ptr(data) }
+            {
+                let key_start =
+                    offset as usize + BasicHeader::SIZE + header.optional_len() as usize;
+                let key_len = header.key_len() as usize;
+                if let Some(key) = segment.data_slice(key_start as u32, key_len) {
+                    let _ = segment.mark_deleted(offset, key);
+                }
+            }
+        })
+        .then_some(segment_id)
     }
 
     /// Try to free a segment if it has no live items.
@@ -1556,8 +1613,11 @@ impl TtlLayer {
                         new_loc.to_location(),
                         true,
                     ) {
-                        // CAS failed (concurrent overwrite), mark spare copy as deleted
-                        spare.mark_deleted_at_offset(new_offset);
+                        // The entry was unlinked or replaced since the copy
+                        // (an overwrite, a delete, or an insert evicting it
+                        // from a full bucket): delete the copy and uncount
+                        // it, as in `try_compact_segment`.
+                        let _ = spare.mark_deleted(new_offset, key);
                     }
                     continue;
                 }
@@ -1726,7 +1786,7 @@ impl Layer for TtlLayer {
             // Allocate a new segment (next iteration will use it)
             let bucket_index = self.buckets.get_bucket_index(ttl);
             let bucket = self.buckets.get_bucket_by_index(bucket_index);
-            self.allocate_segment_for_bucket(bucket_index, bucket.ttl())?;
+            self.allocate_segment_for_bucket(bucket_index, bucket.ttl(), Some(segment_id))?;
         }
     }
 
@@ -1776,28 +1836,7 @@ impl Layer for TtlLayer {
     }
 
     fn mark_deleted(&self, location: ItemLocation) {
-        if location.pool_id() != self.pool.pool_id() {
-            return;
-        }
-
-        let (_, segment_id, _, offset) = location.unpack(self.pool.layout());
-        if let Some(segment) = self.pool.get(segment_id) {
-            // We need the key to mark deleted.
-            // Get it from the segment header.
-            if let Some(data) = segment.header_ptr(offset, BasicHeader::SIZE)
-                && let Some(header) = unsafe { BasicHeader::try_from_ptr(data) }
-            {
-                let key_start =
-                    offset as usize + BasicHeader::SIZE + header.optional_len() as usize;
-                let key_len = header.key_len() as usize;
-                if let Some(key) = segment.data_slice(key_start as u32, key_len) {
-                    let _ = segment.mark_deleted(offset, key);
-
-                    // Try to free segment if now empty
-                    self.try_free_empty_segment(segment_id);
-                }
-            }
-        }
+        self.mark_deleted_and_free_empty(location);
     }
 
     fn item_ttl(&self, location: ItemLocation) -> Option<Duration> {
@@ -1917,7 +1956,7 @@ impl Layer for TtlLayer {
             // Allocate a new segment
             let bucket_index = self.buckets.get_bucket_index(ttl);
             let bucket = self.buckets.get_bucket_by_index(bucket_index);
-            self.allocate_segment_for_bucket(bucket_index, bucket.ttl())?;
+            self.allocate_segment_for_bucket(bucket_index, bucket.ttl(), Some(segment_id))?;
         }
     }
 
@@ -1944,24 +1983,11 @@ impl Layer for TtlLayer {
     }
 
     fn mark_deleted_and_free_empty(&self, location: ItemLocation) {
-        if location.pool_id() != self.pool.pool_id() {
-            return;
-        }
-
-        let (_, segment_id, _, offset) = location.unpack(self.pool.layout());
-        if let Some(segment) = self.pool.get(segment_id)
-            && let Some(data) = segment.header_ptr(offset, BasicHeader::SIZE)
-            && let Some(header) = unsafe { BasicHeader::try_from_ptr(data) }
-        {
-            let key_start = offset as usize + BasicHeader::SIZE + header.optional_len() as usize;
-            let key_len = header.key_len() as usize;
-            if let Some(key) = segment.data_slice(key_start as u32, key_len) {
-                let _ = segment.mark_deleted(offset, key);
-                // Whole segments only. Compacting a partly-used segment into
-                // its predecessor is the expensive half and is what
-                // `mark_deleted_and_compact` adds.
-                self.try_free_empty_segment(segment_id);
-            }
+        if let Some(segment_id) = self.mark_item_deleted(location) {
+            // Whole segments only. Compacting a partly-used segment into
+            // its predecessor is the expensive half and is what
+            // `mark_deleted_and_compact` adds.
+            self.try_free_empty_segment(segment_id);
         }
     }
 
@@ -1975,33 +2001,10 @@ impl Layer for TtlLayer {
         location: ItemLocation,
         hashtable: &H,
     ) -> bool {
-        if location.pool_id() != self.pool.pool_id() {
+        let Some(segment_id) = self.mark_item_deleted(location) else {
             return false;
-        }
-
-        let (_, segment_id, _, offset) = location.unpack(self.pool.layout());
-        if let Some(segment) = self.pool.get(segment_id) {
-            // Mark the item as deleted (same as mark_deleted)
-            if let Some(data) = segment.header_ptr(offset, BasicHeader::SIZE)
-                && let Some(header) = unsafe { BasicHeader::try_from_ptr(data) }
-            {
-                let key_start =
-                    offset as usize + BasicHeader::SIZE + header.optional_len() as usize;
-                let key_len = header.key_len() as usize;
-                if let Some(key) = segment.data_slice(key_start as u32, key_len) {
-                    let _ = segment.mark_deleted(offset, key);
-
-                    // Try to free segment if now empty
-                    if self.try_free_empty_segment(segment_id) {
-                        return false;
-                    }
-
-                    // Try compaction with predecessor
-                    return self.try_compact_segment(segment_id, hashtable);
-                }
-            }
-        }
-        false
+        };
+        !self.try_free_empty_segment(segment_id) && self.try_compact_segment(segment_id, hashtable)
     }
 }
 
@@ -2289,7 +2292,7 @@ mod tests {
             let location = layer
                 .write_item(KEY, b"value", b"", Duration::from_secs(3600))
                 .expect("write");
-            hashtable
+            let _ = hashtable
                 .insert(KEY, location.to_location(), &verifier)
                 .expect("insert");
 
@@ -2319,6 +2322,34 @@ mod tests {
                 location,
                 segment_id,
             }
+        }
+
+        /// Two writers that found the same tail full write to one new segment.
+        #[test]
+        fn writers_that_found_the_same_tail_full_share_a_new_segment() {
+            let layer = TtlLayerBuilder::new()
+                .layer_id(0)
+                .pool_id(0)
+                .segment_size(64 * 1024)
+                .heap_size(8 * 64 * 1024)
+                .spare_capacity(0)
+                .build()
+                .expect("layer");
+            let ttl = Duration::from_secs(3600);
+            let bucket = layer.buckets.get_bucket_index(ttl);
+            let first = layer
+                .allocate_segment_for_bucket(bucket, ttl, None)
+                .unwrap();
+            let free = layer.free_segment_count();
+            let second = layer
+                .allocate_segment_for_bucket(bucket, ttl, Some(first))
+                .unwrap();
+            assert_ne!(second, first);
+            assert_eq!(
+                layer.allocate_segment_for_bucket(bucket, ttl, Some(first)),
+                Ok(second)
+            );
+            assert_eq!(layer.free_segment_count(), free - 1);
         }
 
         /// A hot item must be *removed* by the non-demoting path, not ghosted.
@@ -2485,7 +2516,7 @@ mod tests {
                 .write_item(KEY, b"newer", b"", Duration::from_secs(3600))
                 .expect("write");
             let verifier = SinglePoolVerifier { pool: &layer.pool };
-            staged
+            let _ = staged
                 .hashtable
                 .insert(KEY, newer.to_location(), &verifier)
                 .expect("overwrite");
@@ -4220,7 +4251,7 @@ mod clock_eviction {
             let loc = layer
                 .write_item(key.as_bytes(), &value, b"", Duration::from_secs(3600))
                 .expect("write");
-            hashtable
+            let _ = hashtable
                 .insert(key.as_bytes(), loc.to_location(), &verifier)
                 .expect("insert");
         }
@@ -4263,7 +4294,7 @@ mod clock_eviction {
             let loc = layer
                 .write_item(key.as_bytes(), &value, b"", Duration::from_secs(3600))
                 .expect("write");
-            hashtable
+            let _ = hashtable
                 .insert(key.as_bytes(), loc.to_location(), &verifier)
                 .expect("insert");
         }
@@ -4332,7 +4363,7 @@ mod clock_eviction {
             let loc = layer
                 .write_item(key.as_bytes(), &value, b"", Duration::from_secs(3600))
                 .expect("write");
-            hashtable
+            let _ = hashtable
                 .insert(key.as_bytes(), loc.to_location(), &verifier)
                 .expect("insert");
             if i == 0 {
@@ -4423,7 +4454,7 @@ mod merge_retention_budget {
             let loc = layer
                 .write_item(key.as_bytes(), &value, b"", Duration::from_secs(3600))
                 .expect("write");
-            hashtable
+            let _ = hashtable
                 .insert(key.as_bytes(), loc.to_location(), &verifier)
                 .expect("insert");
             out.push(Written {
@@ -4810,8 +4841,21 @@ mod merge_retention_budget {
             location: Location,
             verifier: &impl KeyVerifier,
             pin: impl FnMut(Location) -> G,
+            pin_evicted: impl FnMut(Location) -> Option<G>,
         ) -> CacheResult<crate::Displaced<G>> {
-            self.inner.insert_pinned(key, location, verifier, pin)
+            self.inner
+                .insert_pinned(key, location, verifier, pin, pin_evicted)
+        }
+
+        fn insert_if_absent_pinned<G>(
+            &self,
+            key: &[u8],
+            location: Location,
+            verifier: &impl KeyVerifier,
+            pin_evicted: impl FnMut(Location) -> Option<G>,
+        ) -> (CacheResult<()>, crate::Displaced<G>) {
+            self.inner
+                .insert_if_absent_pinned(key, location, verifier, pin_evicted)
         }
 
         fn resolve<G>(
@@ -5811,7 +5855,7 @@ mod eviction_strategy_selection {
             let loc = layer
                 .write_item(key.as_bytes(), &value, b"", Duration::from_secs(ttl))
                 .expect("write");
-            hashtable
+            let _ = hashtable
                 .insert(key.as_bytes(), loc.to_location(), &verifier)
                 .expect("insert");
         }
@@ -6466,7 +6510,7 @@ mod merge_demotion {
             let loc = layer
                 .write_item(key.as_bytes(), &value, b"", TTL)
                 .expect("write");
-            hashtable
+            let _ = hashtable
                 .insert(key.as_bytes(), loc.to_location(), &verifier)
                 .expect("insert");
             for _ in 0..reads(i) {
@@ -6556,7 +6600,7 @@ mod merge_demotion {
             let loc = layer
                 .write_item(key.as_bytes(), &value, b"", TTL)
                 .expect("write");
-            hashtable
+            let _ = hashtable
                 .insert(key.as_bytes(), loc.to_location(), &verifier)
                 .expect("insert");
             for _ in 0..reads(i) {
@@ -6625,7 +6669,7 @@ mod merge_demotion {
             let loc = layer
                 .write_item(key.as_bytes(), &value, b"", TTL)
                 .expect("write");
-            hashtable
+            let _ = hashtable
                 .insert(key.as_bytes(), loc.to_location(), &verifier)
                 .expect("insert");
             locations.push(loc);
