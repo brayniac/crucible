@@ -2450,6 +2450,56 @@ mod tests {
         }
     }
 
+    /// A new working set displaces an old one that is no longer read, once
+    /// the hashtable is full.
+    ///
+    /// The old set fills the table and is read until its entries reach a
+    /// high frequency. The new set, half a table, is then read in rounds,
+    /// each miss written again as a client of a cache would. Every eviction
+    /// in pass 5 lowers the frequency of the entries it scanned, so the old
+    /// entries fall to the new ones' level and are evicted in turn.
+    ///
+    /// Without that decay the old entries keep their slots, and the new
+    /// keys evict one another: measured at 74 of the 1,024 new keys read in
+    /// the last round, with 1,809 old keys left.
+    #[test]
+    fn a_new_working_set_displaces_an_old_one_in_a_full_hashtable() {
+        let cache = small_table_cache(EvictionPolicy::default());
+        let value = [0x5Au8; 100];
+        let old = 0..SMALL_TABLE_SLOTS;
+        write_distinct(&cache, old.clone(), WRITES[0]);
+        for _ in 0..30 {
+            for i in old.clone() {
+                let _ = cache.get(format!("k{i:07}").as_bytes());
+            }
+        }
+
+        let new = 1_000_000..1_000_000 + SMALL_TABLE_SLOTS / 2;
+        let mut hits = 0;
+        for _ in 0..50 {
+            hits = 0;
+            for i in new.clone() {
+                let key = format!("k{i:07}");
+                if cache.get(key.as_bytes()).is_some() {
+                    hits += 1;
+                } else {
+                    set_for_an_hour(&cache, key.as_bytes(), &value).expect("set");
+                }
+            }
+        }
+        let old_left = readable_range(&cache, old);
+        assert!(
+            hits * 10 >= new.len() * 9,
+            "{hits} of {} new keys read in the last round; {old_left} old keys left",
+            new.len()
+        );
+        // The old keys keep only the slots the new set does not need.
+        assert!(
+            old_left + hits as u64 <= u64::from(SMALL_TABLE_SLOTS),
+            "{old_left} old keys left beside {hits} new ones"
+        );
+    }
+
     /// Concurrent writers into a full hashtable, with reads and deletes of
     /// their recent keys, leave every live item indexed and nothing live
     /// once every indexed key is deleted.

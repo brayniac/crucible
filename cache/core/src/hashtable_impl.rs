@@ -1447,13 +1447,48 @@ impl MultiChoiceHashtable {
             Ordering::AcqRel,
             Ordering::Relaxed,
         ) {
-            Ok(_) => Eviction::Evicted {
-                bucket_index,
-                slot_index,
-                location,
-                guard,
-            },
+            Ok(_) => {
+                self.age_entries(buckets, (bucket_index, slot_index));
+                Eviction::Evicted { location, guard }
+            }
             Err(_) => Eviction::Retry,
+        }
+    }
+
+    /// After pass 5 evicted the entry at `evicted`, lowers by one the
+    /// frequency of every other live entry in `buckets`.
+    ///
+    /// Without it an entry keeps the frequency it reached however long ago,
+    /// and a set of keys that was read often and is read no longer holds its
+    /// slots against every new key. Each eviction ages the entries that
+    /// outranked the one evicted, so an entry that is not read loses one
+    /// unit per eviction in its buckets until it is the lowest.
+    ///
+    /// Best effort: an entry that changed since it was loaded is skipped,
+    /// as a reader's frequency bump is.
+    fn age_entries(&self, buckets: &[usize], evicted: (usize, usize)) {
+        for &bucket_index in buckets {
+            let bucket = self.bucket(bucket_index);
+            for slot_index in 0..Hashbucket::NUM_ITEM_SLOTS {
+                if (bucket_index, slot_index) == evicted {
+                    continue;
+                }
+                let slot = &bucket.items[slot_index];
+                let packed = slot.load(Ordering::Acquire);
+                if packed == 0 || Hashbucket::is_ghost(packed) {
+                    continue;
+                }
+                let freq = Hashbucket::freq(packed);
+                if freq == 0 {
+                    continue;
+                }
+                let _ = slot.compare_exchange(
+                    packed,
+                    Hashbucket::with_freq(packed, freq - 1),
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                );
+            }
         }
     }
 
@@ -2289,7 +2324,6 @@ impl MultiChoiceHashtable {
                     Eviction::Evicted {
                         location: evicted,
                         guard,
-                        ..
                     } => {
                         // The evicted entry is gone whatever the ADD's result.
                         displaced.push_evicted(evicted, guard);
@@ -2340,12 +2374,7 @@ enum Settle {
 /// The outcome of [`MultiChoiceHashtable::try_evict_lowest`].
 enum Eviction<G> {
     /// The chosen entry was replaced by the new one.
-    Evicted {
-        bucket_index: usize,
-        slot_index: usize,
-        location: Location,
-        guard: G,
-    },
+    Evicted { location: Location, guard: G },
     /// Nothing changed: a candidate slot was empty or a ghost, which the
     /// claim passes can take, or the chosen entry changed before the
     /// exchange (a reader bumped its frequency, or a writer replaced or
@@ -2526,9 +2555,9 @@ impl Hashtable for MultiChoiceHashtable {
                         None,
                         verifier,
                     ) {
-                        Eviction::Evicted {
-                            location, guard, ..
-                        } => break 'publish Some((location, guard)),
+                        Eviction::Evicted { location, guard } => {
+                            break 'publish Some((location, guard));
+                        }
                         Eviction::Retry => spin_loop(),
                         // Not returned without `own_key`.
                         Eviction::Own(e) => return Err(e),

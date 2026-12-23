@@ -831,6 +831,12 @@ pub struct CacheInternalStats {
     /// Read beside `evictions`: these are single items chosen by frequency
     /// within two buckets, and a high count means the hashtable, not the
     /// heap, limits how many items the cache holds.
+    ///
+    /// Each of these evictions lowers by one the frequency of the other
+    /// entries in those buckets, so that keys no longer read give up their
+    /// slots to new ones. Demotion and merge retention read the same
+    /// frequency, so while this count grows, items reach segment eviction
+    /// with lower frequencies than their reads alone would give them.
     pub hashtable_evictions: u64,
     /// Segments reclaimed by expiry rather than eviction.
     ///
