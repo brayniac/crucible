@@ -18,7 +18,7 @@ use crate::location::Location;
 /// [`Self::evicted`] names it. The caller releases its storage as for any
 /// other unlinked entry.
 ///
-/// An insert or [`Hashtable::resolve`] that met an entry whose key must be
+/// A write or [`Hashtable::resolve`] that met an entry whose key must be
 /// read from disk also reports it in [`Self::unresolved`].
 #[derive(Debug, PartialEq, Eq)]
 #[must_use = "the storage of each unlinked entry must be released"]
@@ -84,20 +84,6 @@ impl<G> Displaced<G> {
     /// Record an entry whose key must be read; see [`Self::unresolved`].
     pub fn set_unresolved(&mut self, location: Location) {
         self.unresolved = Some(location);
-    }
-
-    /// Remove the entry at `location`, returning its guard.
-    pub(crate) fn take(&mut self, location: Location) -> Option<G> {
-        let index = self.entries.iter().position(|(l, _)| *l == location)?;
-        Some(self.entries.remove(index).1)
-    }
-
-    /// Move `other`'s entries and flags into this one.
-    pub(crate) fn append(&mut self, other: Self) {
-        self.entries.extend(other.entries);
-        self.unresolved = other.unresolved.or(self.unresolved);
-        self.evicted = other.evicted.or(self.evicted);
-        self.own_taken |= other.own_taken;
     }
 
     /// Whether no entry was unlinked.
@@ -215,6 +201,18 @@ pub trait KeyVerifier: Send + Sync {
     #[inline]
     fn unresolved(&self, _location: Location) {}
 
+    /// Whether `location` is known to hold another key's item. `false` when
+    /// the item there cannot be read.
+    ///
+    /// A write asks this about its own location, whose storage can have been
+    /// freed and reused if another write unlinked its entry. Override it when
+    /// a location does not change with reuse. The default, `false`, suits
+    /// locations that carry a generation or an incarnation.
+    #[inline]
+    fn holds_other_key(&self, _key: &[u8], _location: Location) -> bool {
+        false
+    }
+
     /// Prefetch memory at the given location.
     ///
     /// Called by the hashtable after a tag match but before full verification.
@@ -292,13 +290,36 @@ pub trait Hashtable: Send + Sync {
     /// each unlinked entry is returned with its location, so the caller can
     /// retire the old item while the guard is held.
     ///
-    /// A key has at most one entry once every insert of it has returned.
-    /// Concurrent inserts of a key that is absent can each publish an entry;
-    /// each then unlinks every entry for the key except the one at the
-    /// highest slot position, possibly its own. So `location` may be among
-    /// the displaced entries, and an entry published by another insert may be
-    /// too. Two entries can remain when a third write overwrites one of them
-    /// in its slot before the scan that would have unlinked it.
+    /// A key has at most one entry once every write of it has returned.
+    /// Concurrent writes of a key can each put an entry in a slot: an insert
+    /// of an absent key publishes one, and an insert that finds the key
+    /// replaces an entry in place. After either, the insert scans
+    /// the key's slots. If an entry for the key is above its own, it
+    /// withdraws its own and runs again, replacing an entry in place or
+    /// publishing a new one if none is left; otherwise it unlinks every
+    /// entry below its own. An entry published by another write may
+    /// therefore be among the displaced entries.
+    ///
+    /// Remaining exceptions:
+    ///
+    /// - An entry relocated by [`Hashtable::cas_location`] without
+    ///   [`Hashtable::settle`] (compaction, demotion or promotion) between
+    ///   its write and that write's scan is not recognised as the write's
+    ///   own, so a duplicate only that scan saw is left.
+    /// - A write that withdraws its entry leaves the key absent until it
+    ///   runs again if the entry it withdrew for is removed meanwhile, as an
+    ///   ADD removes its own on seeing another. When the write had replaced
+    ///   an entry in place, that is a key whose earlier SET has returned.
+    /// - Two ADDs can both return `Ok` when a third write replaces one's
+    ///   entry in place and unlinks the other's before the first scans.
+    /// - A location that does not change when its storage is reused can come
+    ///   to hold another key's item with the same tag. If that happens after
+    ///   a write's check of its own entry
+    ///   ([`KeyVerifier::holds_other_key`]), or the item cannot be read at
+    ///   that check, the write takes the entry for its own: it can remove
+    ///   it, or keep it and remove its key's other entries.
+    /// - [`Hashtable::resolve`] keeps the highest entry whoever wrote it, so
+    ///   an ADD can withdraw the entry it kept.
     ///
     /// `pin_evicted` is called for the entry evicted to make room. Its key
     /// is usually not `key`, so it must not check the key. The same retry
@@ -322,8 +343,9 @@ pub trait Hashtable: Send + Sync {
     ) -> CacheResult<Displaced<G>>;
 
     /// Unlink every live entry for `key` except the one at the highest slot
-    /// position, as an insert does after publishing its entry, and return
-    /// each with the guard `pin` returned for it. The caller retires each.
+    /// position, whoever wrote it, and return each with the guard `pin`
+    /// returned for it. The caller retires each. A write instead keeps only
+    /// its own entry; see [`Hashtable::insert_pinned`].
     ///
     /// An entry whose check answers [`Verdict::Unknown`] is left in place
     /// and reported in [`Displaced::unresolved`]; the others are resolved
@@ -383,35 +405,39 @@ pub trait Hashtable: Send + Sync {
 
     /// Update a key's location only if it DOES exist (REPLACE semantics).
     ///
-    /// Does not match ghost entries.
+    /// Does not match ghost entries, nor an entry whose item is marked
+    /// deleted.
     ///
     /// # Returns
-    /// - `Ok(old_location)` if the key was found and updated
+    /// - `Ok(displaced)` if the key was found and updated: the entries this
+    ///   call unlinked, the replaced one first, as for
+    ///   [`Hashtable::insert_pinned`]. The caller retires each one.
     /// - `Err(CacheError::KeyNotFound)` if key doesn't exist
     fn update_if_present(
         &self,
         key: &[u8],
         location: Location,
         verifier: &impl KeyVerifier,
-    ) -> CacheResult<Location> {
-        self.update_if_present_pinned(key, location, verifier, |_| ())
-            .map(|(old, ())| old)
+    ) -> CacheResult<Displaced<()>> {
+        self.update_if_present_pinned(key, location, verifier, |_| (), |_| Some(()))
     }
 
-    /// As [`Hashtable::update_if_present`], calling `pin` with the location
-    /// of the entry about to be replaced before replacing it, as
-    /// [`Hashtable::insert_pinned`] does.
+    /// As [`Hashtable::update_if_present`], with `pin` and `pin_evicted`
+    /// as for [`Hashtable::insert_pinned`].
     ///
-    /// # Returns
-    /// - `Ok((old_location, guard))` if the key was found and updated
-    /// - `Err(CacheError::KeyNotFound)` if key doesn't exist
+    /// Once it has replaced an entry, a REPLACE settles as an insert does
+    /// and can publish its entry again, evicting another key's to make
+    /// room; `pin_evicted` is called for that entry. It publishes again even
+    /// if a DELETE removed the key's last entry in between, so a key can be
+    /// present after a DELETE that ran during the REPLACE returned.
     fn update_if_present_pinned<G>(
         &self,
         key: &[u8],
         location: Location,
         verifier: &impl KeyVerifier,
         pin: impl FnMut(Location) -> G,
-    ) -> CacheResult<(Location, G)>;
+        pin_evicted: impl FnMut(Location) -> Option<G>,
+    ) -> CacheResult<Displaced<G>>;
 
     /// Remove a key from the hashtable.
     ///
@@ -431,8 +457,9 @@ pub trait Hashtable: Send + Sync {
 
     /// Update an item's location atomically.
     ///
-    /// Used during compaction and tier migration. The entry must match
-    /// the expected old location for the update to succeed.
+    /// Used during compaction and tier migration, and by CAS, which then
+    /// calls [`Hashtable::settle`]. The entry must match the expected old
+    /// location for the update to succeed.
     ///
     /// # Parameters
     /// - `key`: The item's key
@@ -449,6 +476,17 @@ pub trait Hashtable: Send + Sync {
         new_location: Location,
         preserve_freq: bool,
     ) -> bool;
+
+    /// Finish a write of `key` that put its entry at `location` in place
+    /// with [`Hashtable::cas_location`]: remove duplicate entries for the
+    /// key, as [`Hashtable::insert_pinned`] does after its own write, and
+    /// return the entries unlinked. The caller retires each one.
+    ///
+    /// The caller holds the item's storage until this returns, because the
+    /// entry can be withdrawn and published again. Publishing again can
+    /// evict another key's entry ([`Displaced::evicted`]), and happens even
+    /// if a DELETE removed the key's last entry in between.
+    fn settle(&self, key: &[u8], location: Location, verifier: &impl KeyVerifier) -> Displaced<()>;
 
     /// Get the frequency of an item by key.
     ///

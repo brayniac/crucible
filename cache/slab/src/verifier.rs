@@ -70,6 +70,12 @@ impl KeyVerifier for SlabVerifier<'_> {
         unsafe { header.key() == key }
     }
 
+    /// A slab location does not change when its slot is reused.
+    fn holds_other_key(&self, key: &[u8], location: Location) -> bool {
+        self.allocator
+            .holds_other_key(SlabLocation::from_location(location), key)
+    }
+
     fn prefetch(&self, location: Location) {
         if location.is_ghost() {
             return;
@@ -216,6 +222,15 @@ impl KeyVerifier for SlabTieredVerifier<'_> {
         }
     }
 
+    /// A slab location does not change when its slot is reused. A disk
+    /// location carries its segment's incarnation.
+    fn holds_other_key(&self, key: &[u8], location: Location) -> bool {
+        SlabLocation::pool_id_from_location(location) == self.ram_pool_id
+            && self
+                .allocator
+                .holds_other_key(SlabLocation::from_location(location), key)
+    }
+
     fn prefetch(&self, location: Location) {
         if location.is_ghost() {
             return;
@@ -265,6 +280,40 @@ mod tests {
             hugepage_size: HugepageSize::None,
             ..Default::default()
         }
+    }
+
+    /// `holds_other_key` is true only for a published item of another key: not
+    /// for the key's own item, nor for a slot that cannot be read.
+    #[test]
+    fn holds_other_key_needs_a_readable_item_of_another_key() {
+        let allocator = SlabAllocator::new(&test_config()).unwrap();
+        let class_id = allocator.select_class(64).unwrap();
+        let (slab_id, slot) = allocator.allocate(class_id).unwrap();
+        let location = SlabLocation::new(class_id, slab_id, slot).to_location();
+        let holds_other = |key: &[u8]| {
+            let ram = SlabVerifier::new(&allocator).holds_other_key(key, location);
+            let tiered = SlabTieredVerifier::new(&allocator, 0).holds_other_key(key, location);
+            assert_eq!(ram, tiered);
+            ram
+        };
+
+        assert!(!holds_other(b"other"), "nothing is published yet");
+        unsafe {
+            allocator.write_item(
+                class_id,
+                slab_id,
+                slot,
+                b"key",
+                b"value",
+                Duration::from_secs(3600),
+            );
+        }
+        assert!(holds_other(b"other"));
+        assert!(!holds_other(b"key"));
+        // The same class, slab and slot under the disk pool's id.
+        let on_disk = SlabLocation::with_pool(2, class_id, slab_id, slot).to_location();
+        assert!(!SlabTieredVerifier::new(&allocator, 0).holds_other_key(b"other", on_disk));
+        allocator.release_write_ref(class_id, slab_id);
     }
 
     /// A disk location from a previous incarnation must not resolve, even

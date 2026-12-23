@@ -315,6 +315,16 @@ impl SlabAllocator {
         })
     }
 
+    /// Whether the slot at `location` holds a published item of a key other
+    /// than `key`. `false` if the slot cannot be read; see
+    /// [`Self::pin_slot`].
+    pub fn holds_other_key(&self, location: SlabLocation, key: &[u8]) -> bool {
+        self.pin_slot(location).is_some_and(|pin| {
+            // SAFETY: a pinned slot is published, so its key is fully written.
+            unsafe { pin.header().key() != key }
+        })
+    }
+
     /// Release a slab reference acquired during allocation.
     ///
     /// Must be called after a successful `allocate()` once the write is complete.
