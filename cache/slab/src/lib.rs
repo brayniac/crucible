@@ -187,6 +187,17 @@ impl SlabCache {
         self.pin_superseded_inner(None, location)
     }
 
+    /// `pin_superseded_slot` for another key's entry that an insert evicts
+    /// from a full hashtable. `None` when the slot holds no live item, so
+    /// the insert leaves the entry and chooses again: the slot can be reused
+    /// for an item whose entry is about to name the same location.
+    fn pin_evicted_slot(&self, location: cache_core::Location) -> Option<Superseded<'_>> {
+        match self.pin_superseded_slot(location) {
+            Superseded::Unpinned => None,
+            pinned => Some(pinned),
+        }
+    }
+
     fn pin_superseded_inner(
         &self,
         key: Option<&[u8]>,
@@ -434,13 +445,15 @@ impl SlabCache {
         let location = SlabLocation::new(class_id, slab_id, slot_index).to_location();
         let verifier = self.tiered_verifier();
 
-        let (result, evicted) =
+        let (result, displaced) =
             self.hashtable
                 .insert_if_absent_pinned(key, location, &verifier, |evicted| {
-                    self.pin_superseded_slot(evicted)
+                    self.pin_evicted_slot(evicted)
                 });
-        // Another key's entry, evicted to make room in a full hashtable.
-        if let Some((_, superseded)) = evicted {
+        // Every entry the ADD unlinked: another key's, evicted from a full
+        // hashtable, or a racing write's entry for this key.
+        let own_taken = displaced.own_taken();
+        for (_, superseded) in displaced {
             self.retire_superseded(superseded);
         }
         match result {
@@ -450,9 +463,13 @@ impl SlabCache {
                 Ok(())
             }
             Err(e) => {
-                // The write ref keeps the slab in this class while the slot is freed.
-                self.allocator
-                    .retire_held_item(SlabLocation::new(class_id, slab_id, slot_index));
+                // The write ref keeps the slab in this class while the slot
+                // is freed. A write that unlinked the ADD's published entry
+                // frees the slot itself.
+                if !own_taken {
+                    self.allocator
+                        .retire_held_item(SlabLocation::new(class_id, slab_id, slot_index));
+                }
                 self.allocator.release_write_ref(class_id, slab_id);
                 Err(e)
             }
@@ -556,7 +573,7 @@ impl SlabCache {
             location,
             &verifier,
             |old| self.pin_superseded(key, old),
-            |evicted| self.pin_superseded_slot(evicted),
+            |evicted| self.pin_evicted_slot(evicted),
         ) {
             Ok(displaced) => {
                 // Release write ref - write is complete and item is visible in hashtable
@@ -816,7 +833,7 @@ impl SlabCache {
             loc,
             &verifier,
             |old| self.pin_superseded(key, old),
-            |evicted| self.pin_superseded_slot(evicted),
+            |evicted| self.pin_evicted_slot(evicted),
         ) {
             Ok(displaced) => {
                 self.allocator.release_write_ref(class_id, slab_id);

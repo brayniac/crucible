@@ -1048,30 +1048,37 @@ impl<H: Hashtable> TieredCache<H> {
         #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
         crate::segment::interpose::fire(crate::segment::interpose::SET_BEFORE_PUBLISH);
 
-        // Insert into hashtable (ADD semantics). A full set of candidate
-        // buckets evicts another key's entry, released here whatever the
-        // ADD's result. `pin` is held until the entry is published; see
-        // `set`.
-        let (result, evicted) =
+        // Insert into hashtable (ADD semantics). Every entry the ADD
+        // unlinked is released here whatever its result: another key's,
+        // evicted because the candidate buckets were full, or a racing
+        // write's entry for this key. `pin` is held until the entry is
+        // published; see `set`.
+        let (result, displaced) =
             self.hashtable
-                .insert_if_absent_pinned(key, location.to_location(), &verifier, |_| ());
+                .insert_if_absent_pinned(key, location.to_location(), &verifier, |_| Some(()));
         drop(pin);
-        if let Some((evicted, ())) = evicted {
-            self.supersede_at(evicted);
+        for old_location in displaced.locations() {
+            self.supersede_at(old_location);
+        }
+        if displaced.evicted().is_some() {
             self.stats
                 .hashtable_evictions
                 .fetch_add(1, Ordering::Relaxed);
         }
         match result {
             Ok(()) => {
-                // A check after the publish can have met an unknown entry;
-                // it is left in place, as the hashtable documents.
                 crate::key_memo::clear_unresolved_after_publish();
+                if let Some(unresolved) = displaced.unresolved() {
+                    crate::key_memo::need_resolve(key, unresolved);
+                }
                 Ok(())
             }
             Err(e) => {
-                // Failed to insert, mark item as deleted
-                layer.mark_deleted(location);
+                // Not indexed. Unless another write unlinked the published
+                // entry and retires the item itself, mark it deleted.
+                if !displaced.own_taken() {
+                    layer.mark_deleted(location);
+                }
                 Err(e)
             }
         }

@@ -350,12 +350,14 @@ impl HeapCache {
         // Counted before the entry is published: once it is, a DELETE or a
         // flush can unlink and free it and subtract its size at once.
         self.bytes_used.fetch_add(item_size, Ordering::Relaxed);
-        let (result, evicted) =
+        let (result, displaced) =
             self.hashtable
-                .insert_if_absent_pinned(key, slot_loc.to_location(), &verifier, |_| ());
-        // Another key's entry, evicted to make room in a full hashtable.
-        if let Some((evicted, ())) = evicted {
-            self.deallocate_typed_slot(TypedLocation::from_location(evicted));
+                .insert_if_absent_pinned(key, slot_loc.to_location(), &verifier, |_| Some(()));
+        // Free each entry the ADD unlinked: another key's, evicted from a
+        // full hashtable, or a racing write's entry for this key. Any of
+        // them can be a hash, list or set.
+        for old_loc in displaced.locations() {
+            self.deallocate_typed_slot(TypedLocation::from_location(old_loc));
         }
         match result {
             Ok(()) => {
@@ -363,8 +365,12 @@ impl HeapCache {
                 self.maybe_record_insert(key);
                 Ok(())
             }
+            // A write that unlinked the ADD's published entry frees the
+            // slot and its bytes itself.
+            Err(e) if displaced.own_taken() => Err(e),
             Err(e) => {
-                // Insert failed (key already exists or hashtable full)
+                // Not indexed: the key is present, or its entry must be read
+                // from disk first, or the hashtable is full.
                 self.bytes_used.fetch_sub(item_size, Ordering::Relaxed);
                 self.storage.deallocate(slot_loc);
                 Err(e)

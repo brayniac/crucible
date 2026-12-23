@@ -25,6 +25,7 @@ pub struct Displaced<G> {
     entries: smallvec::SmallVec<[(Location, G); 1]>,
     unresolved: Option<Location>,
     evicted: Option<Location>,
+    own_taken: bool,
 }
 
 impl<G> Displaced<G> {
@@ -34,6 +35,7 @@ impl<G> Displaced<G> {
             entries: smallvec::SmallVec::new(),
             unresolved: None,
             evicted: None,
+            own_taken: false,
         }
     }
 
@@ -62,9 +64,36 @@ impl<G> Displaced<G> {
         self.evicted
     }
 
+    /// Whether an ADD's own entry was published and then unlinked by
+    /// another write of the key, which retires its item. The ADD reports
+    /// `KeyExists`, and its caller must not free the item. See
+    /// [`Hashtable::insert_if_absent_pinned`].
+    pub fn own_taken(&self) -> bool {
+        self.own_taken
+    }
+
+    /// Record that the ADD's own entry was taken; see [`Self::own_taken`].
+    pub fn set_own_taken(&mut self) {
+        self.own_taken = true;
+    }
+
     /// Record an entry whose key must be read; see [`Self::unresolved`].
     pub fn set_unresolved(&mut self, location: Location) {
         self.unresolved = Some(location);
+    }
+
+    /// Remove the entry at `location`, returning its guard.
+    pub(crate) fn take(&mut self, location: Location) -> Option<G> {
+        let index = self.entries.iter().position(|(l, _)| *l == location)?;
+        Some(self.entries.remove(index).1)
+    }
+
+    /// Move `other`'s entries and flags into this one.
+    pub(crate) fn append(&mut self, other: Self) {
+        self.entries.extend(other.entries);
+        self.unresolved = other.unresolved.or(self.unresolved);
+        self.evicted = other.evicted.or(self.evicted);
+        self.own_taken |= other.own_taken;
     }
 
     /// Whether no entry was unlinked.
@@ -243,7 +272,7 @@ pub trait Hashtable: Send + Sync {
         location: Location,
         verifier: &impl KeyVerifier,
     ) -> CacheResult<Displaced<()>> {
-        self.insert_pinned(key, location, verifier, |_| (), |_| ())
+        self.insert_pinned(key, location, verifier, |_| (), |_| Some(()))
     }
 
     /// As [`Hashtable::insert`], calling `pin` with the location of the
@@ -268,7 +297,9 @@ pub trait Hashtable: Send + Sync {
     ///
     /// `pin_evicted` is called for the entry evicted to make room. Its key
     /// is usually not `key`, so it must not check the key. The same retry
-    /// rules apply.
+    /// rules apply. It returns `None` when the entry's storage cannot be
+    /// held, such as a slot already freed for reuse; the entry is then left
+    /// in place and the insert tries again, choosing again.
     ///
     /// # Returns
     /// - `Ok(displaced)`: the entries this call unlinked, each with its
@@ -282,7 +313,7 @@ pub trait Hashtable: Send + Sync {
         location: Location,
         verifier: &impl KeyVerifier,
         pin: impl FnMut(Location) -> G,
-        pin_evicted: impl FnMut(Location) -> G,
+        pin_evicted: impl FnMut(Location) -> Option<G>,
     ) -> CacheResult<Displaced<G>>;
 
     /// Unlink every live entry for `key` except the one at the highest slot
@@ -306,6 +337,11 @@ pub trait Hashtable: Send + Sync {
     /// Never evicts another key's entry; see
     /// [`Hashtable::insert_if_absent_pinned`] for the form that does.
     ///
+    /// With a racing write of the key, a `KeyExists` from this form can
+    /// mean that the racing write replaced or unlinked the ADD's entry and
+    /// retires its item, which this form cannot report; use
+    /// [`Hashtable::insert_if_absent_pinned`] where that matters.
+    ///
     /// # Returns
     /// - `Ok(())` if inserted successfully
     /// - `Err(CacheError::KeyExists)` if key already exists
@@ -320,20 +356,25 @@ pub trait Hashtable: Send + Sync {
     /// As [`Hashtable::insert_if_absent`], but when the key's candidate
     /// buckets have no free slot, evict another key's entry to take its
     /// slot, as [`Hashtable::insert_pinned`] does, calling `pin_evicted`
-    /// with its location first.
+    /// for it under the same rules.
     ///
-    /// Returns the ADD's result and the evicted entry with its guard. An
-    /// entry can be evicted even when the result is an error: a concurrent
-    /// ADD of the same key can publish after the eviction, and this one then
-    /// withdraws its entry and reports `KeyExists`. The caller releases the
-    /// evicted entry's storage in either case.
+    /// Returns the ADD's result and the entries it evicted, each with its
+    /// guard; [`Displaced::evicted`] names the last. The caller retires each
+    /// one whatever the result: a concurrent write of the key can publish
+    /// after the eviction, and the ADD then withdraws its entry and reports
+    /// `KeyExists`.
+    ///
+    /// On `Err(KeyExists)` the caller frees its own item, unless
+    /// [`Displaced::own_taken`] is set: then the ADD's entry was published
+    /// and another write of the key replaced or unlinked it, and that write
+    /// retires the item.
     fn insert_if_absent_pinned<G>(
         &self,
         key: &[u8],
         location: Location,
         verifier: &impl KeyVerifier,
-        pin_evicted: impl FnMut(Location) -> G,
-    ) -> (CacheResult<()>, Option<(Location, G)>);
+        pin_evicted: impl FnMut(Location) -> Option<G>,
+    ) -> (CacheResult<()>, Displaced<G>);
 
     /// Update a key's location only if it DOES exist (REPLACE semantics).
     ///
