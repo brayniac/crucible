@@ -324,8 +324,8 @@ pub struct CommandsConfig {
 pub struct ValuesConfig {
     /// Value length in bytes.
     pub length: usize,
-    /// What a GET hit does with the value. The read is not in the GET
-    /// latency, but its time does lower ops/sec.
+    /// What a GET hit does with the value. The read is not in that GET's
+    /// service or response time, but it delays the worker's next request.
     #[serde(default)]
     pub on_hit: OnHit,
 }

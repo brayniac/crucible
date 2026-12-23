@@ -40,8 +40,9 @@ delete = 0
 [workload.values]
 length = 64
 # What a GET hit does with the value: "none" (default, lookup only) or "read"
-# (read every byte). With "none", GET latency covers the whole call. With
-# "read", a hit is timed up to the point the value is reached: the read and
-# the release of the item are not in the latency. The read does lower
-# ops/sec.
+# (read every byte). With "none", a GET ends when the call returns. With
+# "read", a hit ends at the point the value is reached: its own service and
+# response time leave out the read and the release of the item. Both still
+# delay the worker's next request. Without a rate_limit that lowers ops/sec;
+# with one it adds to the response time of requests that become due meanwhile.
 on_hit = "none"

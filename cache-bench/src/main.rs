@@ -688,9 +688,9 @@ fn print_config(config: &Config) {
     }
     eprintln!("  values:     {} bytes", config.workload.values.length);
     match config.workload.values.on_hit {
-        config::OnHit::None => eprintln!("  on_hit:     none (GET latency: whole call)"),
+        config::OnHit::None => eprintln!("  on_hit:     none (a GET ends when the call returns)"),
         config::OnHit::Read => {
-            eprintln!("  on_hit:     read (GET latency: up to the value, not the read)")
+            eprintln!("  on_hit:     read (a GET hit ends at the value, before the read)")
         }
     }
     eprintln!();
