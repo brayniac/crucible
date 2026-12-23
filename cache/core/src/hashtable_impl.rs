@@ -6704,23 +6704,90 @@ mod loom_tests {
             .unwrap_or(3)
     }
 
-    fn set(ht: &MultiChoiceHashtable, cell: usize, verifier: &impl KeyVerifier) -> bool {
-        <MultiChoiceHashtable as Hashtable>::insert(ht, KEY, KeyOracle::location(cell), verifier)
-            .is_ok()
+    /// What one write returned: whether it succeeded, and the locations
+    /// its caller retires, the ones it unlinked and its own if it was not
+    /// indexed.
+    struct Outcome {
+        ok: bool,
+        freed: Vec<Location>,
     }
 
-    fn add(ht: &MultiChoiceHashtable, cell: usize, verifier: &impl KeyVerifier) -> bool {
-        ht_insert(ht, KEY, KeyOracle::location(cell), verifier).is_ok()
+    fn set(ht: &MultiChoiceHashtable, cell: usize, verifier: &impl KeyVerifier) -> Outcome {
+        let own = KeyOracle::location(cell);
+        match <MultiChoiceHashtable as Hashtable>::insert(ht, KEY, own, verifier) {
+            Ok(displaced) => Outcome {
+                ok: true,
+                freed: displaced.locations().collect(),
+            },
+            Err(_) => Outcome {
+                ok: false,
+                freed: vec![own],
+            },
+        }
     }
 
-    fn replace(ht: &MultiChoiceHashtable, cell: usize, verifier: &impl KeyVerifier) -> bool {
-        <MultiChoiceHashtable as Hashtable>::update_if_present(
+    fn add(ht: &MultiChoiceHashtable, cell: usize, verifier: &impl KeyVerifier) -> Outcome {
+        let own = KeyOracle::location(cell);
+        let (result, displaced) = <MultiChoiceHashtable as Hashtable>::insert_if_absent_pinned(
             ht,
             KEY,
-            KeyOracle::location(cell),
+            own,
             verifier,
-        )
-        .is_ok()
+            |_| Some(()),
+        );
+        let mut freed: Vec<Location> = displaced.locations().collect();
+        if result.is_err() && !displaced.own_taken() {
+            freed.push(own);
+        }
+        Outcome {
+            ok: result.is_ok(),
+            freed,
+        }
+    }
+
+    fn replace(ht: &MultiChoiceHashtable, cell: usize, verifier: &impl KeyVerifier) -> Outcome {
+        let own = KeyOracle::location(cell);
+        match <MultiChoiceHashtable as Hashtable>::update_if_present(ht, KEY, own, verifier) {
+            Ok(displaced) => Outcome {
+                ok: true,
+                freed: displaced.locations().collect(),
+            },
+            Err(_) => Outcome {
+                ok: false,
+                freed: vec![own],
+            },
+        }
+    }
+
+    /// Unlink and return every live entry for [`KEY`] at the cells' locations.
+    fn drain_live(ht: &MultiChoiceHashtable) -> Vec<Location> {
+        let mut live = Vec::new();
+        for cell in [SRC, MID, DST, NEW] {
+            let location = KeyOracle::location(cell);
+            while ht.remove(KEY, location) {
+                live.push(location);
+            }
+        }
+        live
+    }
+
+    /// Each of `cells`' items is either still indexed or retired by exactly
+    /// one caller.
+    fn assert_freed_once(cells: &[usize], outcomes: &[&Outcome], live: &[Location]) {
+        for &cell in cells {
+            let location = KeyOracle::location(cell);
+            let freed = outcomes
+                .iter()
+                .flat_map(|o| o.freed.iter())
+                .filter(|&&l| l == location)
+                .count();
+            let indexed = live.iter().filter(|&&l| l == location).count();
+            assert_eq!(
+                freed + indexed,
+                1,
+                "item at cell {cell}: retired {freed} times, indexed {indexed} times"
+            );
+        }
     }
 
     /// A one-choice table, so every writer's slot is in one bucket and the
@@ -6741,10 +6808,13 @@ mod loom_tests {
 
     /// Two SETs and an ADD of an absent key.
     ///
-    /// On ce79ca2: SET1 publishes A, SET2 publishes B and unlinks A, the ADD
-    /// publishes C above both, SET1 keeps C and unlinks B, the ADD withdraws
-    /// C on seeing B. Both SETs returned Ok and no entry is left. Pass 1 of
-    /// a SET that replaced one of two entries in place also left both.
+    /// With the ghost, this failed on ce79ca2 with two entries left. The
+    /// interleaving that left no entry (SET1 publishes A, SET2 publishes B
+    /// and unlinks A, the ADD publishes C above both, SET1 keeps C and
+    /// unlinks B, the ADD withdraws C on seeing B) needs more preemptions
+    /// than the bound: without the ghost this did not fail on ce79ca2 at a
+    /// bound of 4. `tests::writer_steps::two_sets_and_an_add_leave_the_key_an_entry`
+    /// drives it directly.
     fn two_sets_and_an_add(ghost: bool) {
         let mut builder = loom::model::Builder::new();
         builder.preemption_bound = Some(bound());
@@ -6762,12 +6832,15 @@ mod loom_tests {
             let added = add(&ht, DST, &*oracle);
             let (set1, set2) = (set1.join().unwrap(), set2.join().unwrap());
 
-            assert!(set1 && set2, "a SET of a key with room was refused");
+            assert!(set1.ok && set2.ok, "a SET of a key with room was refused");
+            let live = drain_live(&ht);
             assert_eq!(
-                KeyOracle::drain_live_entries(&ht),
+                live.len(),
                 1,
-                "two SETs and an ADD (ADD Ok: {added}) left no entry or two"
+                "two SETs and an ADD (ADD Ok: {}) left no entry or two",
+                added.ok
             );
+            assert_freed_once(&[SRC, MID, DST], &[&set1, &set2, &added], &live);
         });
     }
 
@@ -6781,10 +6854,12 @@ mod loom_tests {
         two_sets_and_an_add(true);
     }
 
-    /// A SET, an ADD and a REPLACE of an absent key. On ce79ca2 the SET
-    /// publishes and finishes its scan before the ADD publishes; the REPLACE
-    /// overwrites the ADD's entry in its slot; the ADD's settle sees both
-    /// entries, keeps its result and removes neither.
+    /// A SET, an ADD and a REPLACE of an absent key. This did not fail on
+    /// ce79ca2 at a bound of 4; the interleaving that left two entries
+    /// there (the SET publishes and finishes its scan before the ADD
+    /// publishes, the REPLACE overwrites the ADD's entry in its slot, and
+    /// the ADD's settle sees both and removes neither) is driven by
+    /// `tests::writer_steps::a_replace_beside_an_adds_duplicate_leaves_one_entry`.
     #[test]
     fn loom_a_set_an_add_and_a_replace_leave_one_entry() {
         let mut builder = loom::model::Builder::new();
@@ -6803,12 +6878,16 @@ mod loom_tests {
             let replaced = replace(&ht, DST, &*oracle);
             let (setter, added) = (setter.join().unwrap(), adder.join().unwrap());
 
-            assert!(setter, "a SET of a key with room was refused");
+            assert!(setter.ok, "a SET of a key with room was refused");
+            let live = drain_live(&ht);
             assert_eq!(
-                KeyOracle::drain_live_entries(&ht),
+                live.len(),
                 1,
-                "ADD Ok: {added}, REPLACE Ok: {replaced}"
+                "ADD Ok: {}, REPLACE Ok: {}",
+                added.ok,
+                replaced.ok
             );
+            assert_freed_once(&[SRC, MID, DST], &[&setter, &added, &replaced], &live);
         });
     }
 
@@ -6831,13 +6910,17 @@ mod loom_tests {
             let added = add(&ht, DST, &*oracle);
             let setter = setter.join().unwrap();
 
-            assert!(setter, "a SET of a key with room was refused");
-            let sets_value = ht_remove(&ht, KEY, KeyOracle::location(SRC));
-            let left = KeyOracle::drain_live_entries(&ht) + usize::from(sets_value);
-            assert_eq!(left, 1, "ADD Ok: {added}");
-            if added {
-                assert!(sets_value, "both returned Ok and the ADD's value was kept");
+            assert!(setter.ok, "a SET of a key with room was refused");
+            let live = drain_live(&ht);
+            assert_eq!(live.len(), 1, "ADD Ok: {}", added.ok);
+            if added.ok {
+                assert_eq!(
+                    live,
+                    [KeyOracle::location(SRC)],
+                    "both returned Ok and the ADD's value was kept"
+                );
             }
+            assert_freed_once(&[SRC, DST], &[&setter, &added], &live);
         });
     }
 
@@ -6864,10 +6947,12 @@ mod loom_tests {
     }
 
     /// A SET and an ADD of an absent key while another key with the same
-    /// tag, on disk, is written into the bucket. On ce79ca2 the SET kept
-    /// the ADD's entry and unlinked its own, the ADD withdrew, and the SET's
-    /// check for a remaining entry counted the unread entry as the key's:
-    /// the SET returned Ok with no entry.
+    /// tag, on disk, is written into the bucket. This did not fail on
+    /// ce79ca2 at a bound of 4; the interleaving that did (the SET kept the
+    /// ADD's entry and unlinked its own, the ADD withdrew, and the SET's
+    /// check for a remaining entry counted the unread entry as the key's)
+    /// is driven by
+    /// `tests::writer_steps::an_unread_entry_of_another_key_does_not_count_as_the_keys`.
     #[test]
     fn loom_an_unread_entry_of_another_key_does_not_stand_in_for_the_key() {
         let mut builder = loom::model::Builder::new();
@@ -6953,9 +7038,11 @@ mod loom_tests {
             };
             let first = first.join().unwrap();
 
-            assert!(first, "a SET of a key with room was refused");
-            assert!(second || second_is_add);
-            assert_eq!(KeyOracle::drain_live_entries(&ht), 1);
+            assert!(first.ok, "a SET of a key with room was refused");
+            assert!(second.ok || second_is_add);
+            let live = drain_live(&ht);
+            assert_eq!(live.len(), 1);
+            assert_freed_once(&[SRC, DST], &[&first, &second], &live);
         });
     }
 
@@ -6996,12 +7083,10 @@ mod loom_tests {
             let first = first.join().unwrap();
             delete.join().unwrap();
 
-            assert!(!(first && second), "both ADDs returned Ok");
-            assert_eq!(
-                KeyOracle::drain_live_entries(&ht),
-                1,
-                "ADDs: {first}, {second}"
-            );
+            assert!(!(first.ok && second.ok), "both ADDs returned Ok");
+            let live = drain_live(&ht);
+            assert_eq!(live.len(), 1, "ADDs: {}, {}", first.ok, second.ok);
+            assert_freed_once(&[SRC, DST], &[&first, &second], &live);
         });
     }
 }
