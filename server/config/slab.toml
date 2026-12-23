@@ -1,11 +1,9 @@
 # Crucible Server - Slab Backend Configuration
 #
-# The slab backend uses a memcached-style slab allocator with per-object LRU
-# eviction. This is ideal for workloads with:
+# The slab backend uses a memcached-style slab allocator that evicts a whole
+# slab at a time. It suits workloads with:
 # - High churn (frequent inserts/deletes)
-# - Large objects (up to slab_size)
-# - Need for traditional LRU eviction semantics
-
+# - Large objects
 
 [workers]
 threads = 4
@@ -19,9 +17,9 @@ policy = "lra"
 # Total heap size
 heap_size = "4GB"
 
-# Slab size - determines the maximum item size
-# Items up to this size can be stored. Larger slabs = larger max items
-# but fewer slabs available for different size classes.
+# Slab size. The largest item is somewhat smaller than a slab: the largest size
+# class of a 1MB slab holds 896,480 bytes. Larger slabs hold larger items, but
+# leave fewer slabs for the different size classes.
 slab_size = "16MB"
 
 # Hashtable power (2^power buckets)

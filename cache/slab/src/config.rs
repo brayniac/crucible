@@ -1,5 +1,6 @@
 //! Configuration types for the slab cache.
 
+use crate::item::MAX_VALUE_LEN;
 use cache_core::HugepageSize;
 use std::time::Duration;
 
@@ -194,6 +195,17 @@ impl SlabCacheConfig {
     /// approximately `growth_factor` between each class.
     pub fn generate_classes(&self) -> Vec<usize> {
         generate_slab_classes(self.min_slot_size, self.slab_size, self.growth_factor)
+    }
+
+    /// The longest value a cache with this configuration can store under a
+    /// key of `key_len` bytes: the largest class's slot, less the item header
+    /// and key, and at most [`MAX_VALUE_LEN`], the most the item header can
+    /// record.
+    pub fn max_value_len(&self, key_len: usize) -> usize {
+        let largest_slot = self.generate_classes().last().copied().unwrap_or(0);
+        largest_slot
+            .saturating_sub(HEADER_SIZE + key_len)
+            .min(MAX_VALUE_LEN)
     }
 
     /// Calculate the number of slabs that can be allocated.
