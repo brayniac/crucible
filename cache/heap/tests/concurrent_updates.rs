@@ -27,7 +27,12 @@ fn cache() -> HeapCache {
 /// every thread calls `op(thread, key)` at once, then `check(key)` returns
 /// whether the round's result is right. Returns the number of wrong rounds;
 /// a round in which `op` panics is wrong.
+///
+/// Each round's key is deleted after its check, so the cache never holds
+/// more than a few items and never evicts one: an eviction would lose an
+/// update for a reason these tests are not about.
 fn race(
+    cache: &impl Cache,
     setup: impl Fn(&[u8]) + Sync,
     op: impl Fn(usize, &[u8]) + Sync,
     check: impl Fn(&[u8]) -> bool + Sync,
@@ -58,6 +63,7 @@ fn race(
             if panicked.swap(false, Ordering::SeqCst) || !check(&key(round)) {
                 wrong += 1;
             }
+            cache.delete(&key(round));
         }
         wrong
     })
@@ -75,6 +81,7 @@ fn counter(cache: &HeapCache, key: &[u8]) -> Option<u64> {
 fn concurrent_increments_of_an_absent_key_all_count() {
     let cache = cache();
     let wrong = race(
+        &cache,
         |_| {},
         |_, key| {
             cache.increment(key, 1, Some(0), TTL).unwrap();
@@ -88,6 +95,7 @@ fn concurrent_increments_of_an_absent_key_all_count() {
 fn concurrent_increments_of_a_present_key_all_count() {
     let cache = cache();
     let wrong = race(
+        &cache,
         |key| cache.set(key, b"10", TTL).unwrap(),
         |_, key| {
             cache.increment(key, 1, Some(0), TTL).unwrap();
@@ -101,6 +109,7 @@ fn concurrent_increments_of_a_present_key_all_count() {
 fn concurrent_decrements_of_an_absent_key_all_count() {
     let cache = cache();
     let wrong = race(
+        &cache,
         |_| {},
         |_, key| {
             cache.decrement(key, 1, Some(100), TTL).unwrap();
@@ -114,6 +123,7 @@ fn concurrent_decrements_of_an_absent_key_all_count() {
 fn concurrent_decrements_of_a_present_key_all_count() {
     let cache = cache();
     let wrong = race(
+        &cache,
         |key| cache.set(key, b"100", TTL).unwrap(),
         |_, key| {
             cache.decrement(key, 1, Some(0), TTL).unwrap();
@@ -141,6 +151,7 @@ fn holds_each_byte_once(value: Option<Vec<u8>>) -> bool {
 fn concurrent_appends_all_land() {
     let cache = cache();
     let wrong = race(
+        &cache,
         |key| cache.set(key, b"x", TTL).unwrap(),
         |t, key| {
             cache.append(key, &[b'a' + t as u8]).unwrap();
@@ -154,6 +165,7 @@ fn concurrent_appends_all_land() {
 fn concurrent_prepends_all_land() {
     let cache = cache();
     let wrong = race(
+        &cache,
         |key| cache.set(key, b"x", TTL).unwrap(),
         |t, key| {
             cache.prepend(key, &[b'a' + t as u8]).unwrap();
@@ -170,6 +182,7 @@ fn concurrent_prepends_all_land() {
 fn an_increment_racing_a_set_never_undoes_it() {
     let cache = cache();
     let wrong = race(
+        &cache,
         |key| cache.set(key, b"0", TTL).unwrap(),
         |t, key| {
             if t == 0 {
@@ -191,6 +204,7 @@ fn concurrent_cas_with_one_token_stores_once() {
     let stored = AtomicUsize::new(0);
     let token = AtomicU64::new(0);
     let wrong = race(
+        &cache,
         |key| {
             stored.store(0, Ordering::SeqCst);
             cache.set(key, b"0", TTL).unwrap();
@@ -221,6 +235,7 @@ fn field(cache: &HeapCache, key: &[u8]) -> Option<i64> {
 fn concurrent_hincrby_of_an_absent_key_all_count() {
     let cache = cache();
     let wrong = race(
+        &cache,
         |_| {},
         |_, key| {
             cache.hincrby(key, b"f", 1).unwrap();
@@ -234,6 +249,7 @@ fn concurrent_hincrby_of_an_absent_key_all_count() {
 fn concurrent_hincrby_of_a_present_field_all_count() {
     let cache = cache();
     let wrong = race(
+        &cache,
         |key| {
             cache.hset(key, b"f", b"10", TTL).unwrap();
         },

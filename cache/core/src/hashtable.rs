@@ -486,7 +486,21 @@ pub trait Hashtable: Send + Sync {
     /// entry can be withdrawn and published again. Publishing again can
     /// evict another key's entry ([`Displaced::evicted`]), and happens even
     /// if a DELETE removed the key's last entry in between.
-    fn settle(&self, key: &[u8], location: Location, verifier: &impl KeyVerifier) -> Displaced<()>;
+    fn settle(&self, key: &[u8], location: Location, verifier: &impl KeyVerifier) -> Displaced<()> {
+        self.settle_pinned(key, location, verifier, |_| (), |_| Some(()))
+    }
+
+    /// As [`Hashtable::settle`], with `pin` and `pin_evicted` as for
+    /// [`Hashtable::insert_pinned`]: each is called for an entry before it is
+    /// unlinked, and its guard is returned with the entry.
+    fn settle_pinned<G>(
+        &self,
+        key: &[u8],
+        location: Location,
+        verifier: &impl KeyVerifier,
+        pin: impl FnMut(Location) -> G,
+        pin_evicted: impl FnMut(Location) -> Option<G>,
+    ) -> Displaced<G>;
 
     /// Get the frequency of an item by key.
     ///

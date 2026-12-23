@@ -155,6 +155,8 @@ pub struct SlabCache {
     disk_pool_id: u8,
     /// Frequency threshold for promoting items from disk to RAM.
     promotion_threshold: u8,
+    /// Taken by each ADD, so two ADDs of one key never both store.
+    add_locks: cache_core::KeyLocks,
 }
 
 impl SlabCache {
@@ -418,6 +420,9 @@ impl SlabCache {
             return Err(CacheError::ValueTooLong);
         }
 
+        // Held until the ADD has settled; see `KeyLocks`.
+        let _add = self.add_locks.lock(key);
+
         // Check if key already exists
         let verifier = self.tiered_verifier();
         if self.hashtable.contains(key, &verifier) {
@@ -547,8 +552,10 @@ impl SlabCache {
         }
     }
 
-    /// Store an item in the cache.
-    pub fn set_item(&self, key: &[u8], value: &[u8], ttl: Duration) -> CacheResult<()> {
+    /// Allocate a slot for `key` (which can evict) and write the item into
+    /// it. The caller holds the slab's write ref, and indexes the item or
+    /// retires it.
+    fn write_new_item(&self, key: &[u8], value: &[u8], ttl: Duration) -> CacheResult<SlabLocation> {
         // Validate key length
         if key.len() > 255 {
             return Err(CacheError::KeyTooLong);
@@ -577,6 +584,13 @@ impl SlabCache {
             self.allocator
                 .write_item(class_id, slab_id, slot_index, key, value, ttl);
         }
+
+        Ok(SlabLocation::new(class_id, slab_id, slot_index))
+    }
+
+    /// Store an item in the cache.
+    pub fn set_item(&self, key: &[u8], value: &[u8], ttl: Duration) -> CacheResult<()> {
+        let (class_id, slab_id, slot_index) = self.write_new_item(key, value, ttl)?.unpack();
 
         // Insert into hashtable
         let location = SlabLocation::new(class_id, slab_id, slot_index).to_location();
@@ -607,6 +621,138 @@ impl SlabCache {
         }
 
         Ok(())
+    }
+
+    /// Read `key`'s item for a read-modify-write: the location its entry
+    /// names, `f` applied to its value, and the item pinned for
+    /// [`Self::replace_at`]. `None` if the key is absent or its item has
+    /// expired.
+    ///
+    /// A slab location names a slot, not a version of the item in it, so
+    /// the pin is what makes the location identify the item read: until it
+    /// drops, the slot cannot be freed and reused for a newer item of the
+    /// key, which a compare-and-swap on the location would not tell apart.
+    ///
+    /// A lookup can return an entry whose slot another write frees before
+    /// it is pinned. That is not an absent key, and the lookup runs again.
+    /// An entry that still names the same unpinnable item after
+    /// `PIN_ATTEMPTS` lookups is treated as absent, as `get_item` does.
+    fn read_for_update<R>(
+        &self,
+        key: &[u8],
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Option<(cache_core::Location, R, Superseded<'_>)> {
+        let verifier = self.tiered_verifier();
+        let mut f = Some(f);
+        let mut last = None;
+        let mut attempts = 0;
+        loop {
+            let Some((location, _freq)) = self.hashtable.lookup(key, &verifier) else {
+                self.cleanup_expired(key);
+                return None;
+            };
+            let pool_id = SlabLocation::pool_id_from_location(location);
+            if pool_id == self.ram_pool_id {
+                let slab_loc = SlabLocation::from_location(location);
+                if let Some(pin) = self.allocator.pin_item(slab_loc, key) {
+                    // Counts as a read for eviction, as `get_item` does.
+                    self.allocator.touch_slab(slab_loc);
+                    // SAFETY: the pin holds a live item.
+                    let result = (f.take().expect("read once"))(unsafe { pin.header().value() });
+                    return Some((location, result, Superseded::Ram(slab_loc, pin)));
+                }
+            } else if pool_id == self.disk_pool_id {
+                let value = self.get_from_disk(key, location)?;
+                let result = (f.take().expect("read once"))(&value);
+                return Some((location, result, Superseded::Disk(location)));
+            } else {
+                return None;
+            }
+            if last == Some(location) {
+                attempts += 1;
+                if attempts >= PIN_ATTEMPTS {
+                    return None;
+                }
+            } else {
+                last = Some(location);
+                attempts = 1;
+            }
+        }
+    }
+
+    /// Store `value` for `key` only if the key's entry still names
+    /// `expected`, the item a read-modify-write read and `superseded` pins
+    /// (see [`Self::read_for_update`]). Returns `Ok(false)`, storing nothing,
+    /// if another write replaced or removed that entry first.
+    fn replace_at(
+        &self,
+        key: &[u8],
+        expected: cache_core::Location,
+        superseded: Superseded<'_>,
+        value: &[u8],
+        ttl: Duration,
+    ) -> CacheResult<bool> {
+        let slab_loc = self.write_new_item(key, value, ttl)?;
+        let (class_id, slab_id, _) = slab_loc.unpack();
+        let location = slab_loc.to_location();
+
+        if !self.hashtable.cas_location(key, expected, location, true) {
+            drop(superseded);
+            // The write ref keeps the slab in this class while the slot is freed.
+            self.allocator.retire_held_item(slab_loc);
+            self.allocator.release_write_ref(class_id, slab_id);
+            return Ok(false);
+        }
+        // The entry was replaced in place; settle removes any duplicate a
+        // concurrent write of the key published meanwhile. The write ref is
+        // held until then, because settling can publish the entry again.
+        let verifier = self.tiered_verifier();
+        let displaced = self.hashtable.settle_pinned(
+            key,
+            location,
+            &verifier,
+            |old| self.pin_superseded(key, old),
+            |evicted| self.pin_evicted_slot(evicted),
+        );
+        self.allocator.release_write_ref(class_id, slab_id);
+        self.retire_superseded(superseded);
+        for (_, superseded) in displaced {
+            self.retire_superseded(superseded);
+        }
+        Ok(true)
+    }
+
+    /// Apply `update` to `key`'s value and store the result, retrying when
+    /// another write changes the key in between, so no write is lost.
+    ///
+    /// `update` gets the current value, or `None` if the key is absent, and
+    /// returns the new value and what to return to the caller. An absent
+    /// key is created with ADD; if `update` refuses an absent key, it
+    /// returns the error.
+    fn read_modify_write<R>(
+        &self,
+        key: &[u8],
+        ttl: Duration,
+        mut update: impl FnMut(Option<&[u8]>) -> CacheResult<(Vec<u8>, R)>,
+    ) -> CacheResult<R> {
+        loop {
+            match self.read_for_update(key, |value| update(Some(value))) {
+                Some((location, result, superseded)) => {
+                    let (value, out) = result?;
+                    if self.replace_at(key, location, superseded, &value, ttl)? {
+                        return Ok(out);
+                    }
+                }
+                None => {
+                    let (value, out) = update(None)?;
+                    match self.add_item(key, &value, ttl) {
+                        Ok(()) => return Ok(out),
+                        Err(CacheError::KeyExists) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+        }
     }
 
     /// Retrieve an item's value from the cache.
@@ -959,42 +1105,18 @@ impl Cache for SlabCache {
         ttl: Option<Duration>,
     ) -> Result<u64, CacheError> {
         let ttl = ttl.unwrap_or(self.default_ttl);
-
-        // Try to get the current value
-        let current_value = self.get_item(key);
-
-        match current_value {
-            Some(data) => {
-                // Parse existing value as ASCII decimal
-                let value_str = std::str::from_utf8(&data).map_err(|_| CacheError::NotNumeric)?;
-                let current: u64 = value_str
-                    .trim()
-                    .parse()
-                    .map_err(|_| CacheError::NotNumeric)?;
-
-                // Compute new value with overflow check
-                let new_value = current.checked_add(delta).ok_or(CacheError::Overflow)?;
-
-                // Store the new value
-                let new_str = new_value.to_string();
-                self.set_item(key, new_str.as_bytes(), ttl)?;
-
-                Ok(new_value)
-            }
-            None => {
-                // Key doesn't exist
-                match initial {
-                    Some(init) => {
-                        // Create with initial + delta
-                        let new_value = init.checked_add(delta).ok_or(CacheError::Overflow)?;
-                        let new_str = new_value.to_string();
-                        self.set_item(key, new_str.as_bytes(), ttl)?;
-                        Ok(new_value)
-                    }
-                    None => Err(CacheError::KeyNotFound),
-                }
-            }
-        }
+        self.read_modify_write(key, ttl, |current| {
+            let new_value = match current {
+                Some(data) => parse_counter(data)?
+                    .checked_add(delta)
+                    .ok_or(CacheError::Overflow)?,
+                None => initial
+                    .ok_or(CacheError::KeyNotFound)?
+                    .checked_add(delta)
+                    .ok_or(CacheError::Overflow)?,
+            };
+            Ok((new_value.to_string().into_bytes(), new_value))
+        })
     }
 
     fn decrement(
@@ -1005,73 +1127,45 @@ impl Cache for SlabCache {
         ttl: Option<Duration>,
     ) -> Result<u64, CacheError> {
         let ttl = ttl.unwrap_or(self.default_ttl);
-
-        // Try to get the current value
-        let current_value = self.get_item(key);
-
-        match current_value {
-            Some(data) => {
-                // Parse existing value as ASCII decimal
-                let value_str = std::str::from_utf8(&data).map_err(|_| CacheError::NotNumeric)?;
-                let current: u64 = value_str
-                    .trim()
-                    .parse()
-                    .map_err(|_| CacheError::NotNumeric)?;
-
-                // Compute new value with saturating subtraction (clamp to 0)
-                let new_value = current.saturating_sub(delta);
-
-                // Store the new value
-                let new_str = new_value.to_string();
-                self.set_item(key, new_str.as_bytes(), ttl)?;
-
-                Ok(new_value)
-            }
-            None => {
-                // Key doesn't exist
-                match initial {
-                    Some(init) => {
-                        // Create with initial - delta (saturating)
-                        let new_value = init.saturating_sub(delta);
-                        let new_str = new_value.to_string();
-                        self.set_item(key, new_str.as_bytes(), ttl)?;
-                        Ok(new_value)
-                    }
-                    None => Err(CacheError::KeyNotFound),
-                }
-            }
-        }
+        self.read_modify_write(key, ttl, |current| {
+            // Clamps at 0, as memcache does.
+            let new_value = match current {
+                Some(data) => parse_counter(data)?.saturating_sub(delta),
+                None => initial
+                    .ok_or(CacheError::KeyNotFound)?
+                    .saturating_sub(delta),
+            };
+            Ok((new_value.to_string().into_bytes(), new_value))
+        })
     }
 
     fn append(&self, key: &[u8], data: &[u8]) -> Result<usize, CacheError> {
-        // Get the current value
-        let current_value = self.get_item(key).ok_or(CacheError::KeyNotFound)?;
-
-        // Create new value with appended data
-        let mut new_value = current_value;
-        new_value.extend_from_slice(data);
-        let new_len = new_value.len();
-
-        // Store the new value
-        self.set_item(key, &new_value, self.default_ttl)?;
-
-        Ok(new_len)
+        self.read_modify_write(key, self.default_ttl, |current| {
+            let mut new_value = current.ok_or(CacheError::KeyNotFound)?.to_vec();
+            new_value.extend_from_slice(data);
+            let new_len = new_value.len();
+            Ok((new_value, new_len))
+        })
     }
 
     fn prepend(&self, key: &[u8], data: &[u8]) -> Result<usize, CacheError> {
-        // Get the current value
-        let current_value = self.get_item(key).ok_or(CacheError::KeyNotFound)?;
-
-        // Create new value with prepended data
-        let mut new_value = data.to_vec();
-        new_value.extend_from_slice(&current_value);
-        let new_len = new_value.len();
-
-        // Store the new value
-        self.set_item(key, &new_value, self.default_ttl)?;
-
-        Ok(new_len)
+        self.read_modify_write(key, self.default_ttl, |current| {
+            let current = current.ok_or(CacheError::KeyNotFound)?;
+            let mut new_value = Vec::with_capacity(data.len() + current.len());
+            new_value.extend_from_slice(data);
+            new_value.extend_from_slice(current);
+            let new_len = new_value.len();
+            Ok((new_value, new_len))
+        })
     }
+}
+
+/// Parse a stored counter: ASCII decimal, surrounding whitespace allowed.
+fn parse_counter(data: &[u8]) -> CacheResult<u64> {
+    std::str::from_utf8(data)
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .ok_or(CacheError::NotNumeric)
 }
 
 /// Configuration for the disk tier.
@@ -1317,6 +1411,7 @@ impl SlabCacheBuilder {
             ram_pool_id: self.ram_pool_id,
             disk_pool_id: self.disk_pool_id,
             promotion_threshold,
+            add_locks: cache_core::KeyLocks::new(),
         })
     }
 }
@@ -1415,6 +1510,43 @@ mod tests {
         let cache = create_test_cache();
         Cache::set(&cache, b"k", b"v", Some(Duration::from_secs(1 << 33))).unwrap();
         assert!(Cache::get(&cache, b"k").is_some());
+    }
+
+    /// A read-modify-write whose item was replaced, and whose slot was then
+    /// reused for a newer item of the same key, does not store: the slot is
+    /// pinned from the read on, so it is not reused while the update can
+    /// still compare against its location.
+    #[test]
+    fn a_stale_update_does_not_store_over_a_reused_slot() {
+        let cache = create_test_cache();
+        let ttl = Duration::from_secs(3600);
+        cache.set_item(b"counter", b"0", ttl).unwrap();
+
+        let (location, _, superseded) = cache.read_for_update(b"counter", |_| ()).unwrap();
+        // Update until the key's entry names the slot read above again, which
+        // happens once a freed slot is reused (free slots are reused in FIFO
+        // order, after the rest of the slab), or 100,000 times.
+        let verifier = cache.tiered_verifier();
+        let mut count = 0;
+        while count < 100_000 {
+            count += 1;
+            assert_eq!(cache.increment(b"counter", 1, None, Some(ttl)), Ok(count));
+            if cache
+                .hashtable
+                .lookup(b"counter", &verifier)
+                .map(|(l, _)| l)
+                == Some(location)
+            {
+                break;
+            }
+        }
+
+        assert_eq!(
+            cache.replace_at(b"counter", location, superseded, b"1", ttl),
+            Ok(false)
+        );
+        let value = count.to_string();
+        assert_eq!(cache.get_item(b"counter"), Some(value.into_bytes()));
     }
 
     fn create_test_cache() -> SlabCache {
