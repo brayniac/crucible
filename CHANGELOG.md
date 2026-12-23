@@ -22,6 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A SET of 64 KiB or more that is refused once its value has arrived, which the slab and heap
     backends do: RESP `-ERR Failed to store value`, memcache ASCII `NOT_STORED`, memcache binary
     "not stored"
+- Releases have `.deb` and `.rpm` packages for x86_64 and ARM64 attached, with `SHA256SUMS`. They
+  are not signed. The apt and yum repositories that the install instructions named do not exist; see
+  `docs/INSTALL.md`
 - Library: `cache_core::Layer` has a new required method, `check_item_fits`, and `CacheError` has a
   new variant, `ItemTooLarge { size, max }`, which `is_client_error` reports as a client error.
   `ValueTooLong` displays as "value too long", without the "(max 16MB)" that no backend enforced.

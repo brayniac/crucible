@@ -1,57 +1,41 @@
 # Installation
 
-Crucible provides pre-built packages for Debian/Ubuntu (APT) and RHEL/CentOS/Fedora (YUM/DNF).
+Each [GitHub release](https://github.com/brayniac/crucible/releases) has `.deb` and `.rpm` packages of the cache server for x86_64 and ARM64. There is no apt or yum repository, so install each new version the same way.
 
-## Debian / Ubuntu (APT)
+The packages need glibc 2.34 or later: Debian 12, Ubuntu 22.04, RHEL 9, Amazon Linux 2023, or newer. The server also needs Linux 6.0 or later, which some of these releases do not have by default.
 
-### Add the repository
+## Download
 
-```bash
-# Download the GPG key
-curl -fsSL https://apt.thermitesolutions.com/gpg-key.asc | sudo gpg --dearmor -o /usr/share/keyrings/crucible-archive-keyring.gpg
+Set `VERSION` to the release and `PACKAGE` to the file for your system from this table. The example is for Debian or Ubuntu on x86_64.
 
-# Add the repository
-echo "deb [signed-by=/usr/share/keyrings/crucible-archive-keyring.gpg] https://apt.thermitesolutions.com stable main" | sudo tee /etc/apt/sources.list.d/crucible.list
-
-# Update package list
-sudo apt update
-```
-
-### Install packages
+| System | x86_64 | ARM64 |
+|---|---|---|
+| Debian, Ubuntu | `crucible-server_${VERSION}-1_amd64.deb` | `crucible-server_${VERSION}-1_arm64.deb` |
+| RHEL, Rocky, Fedora, Amazon Linux | `crucible-server-${VERSION}-1.x86_64.rpm` | `crucible-server-${VERSION}-1.aarch64.rpm` |
 
 ```bash
-# Install the cache server
-sudo apt install crucible-server
+VERSION=0.5.1
+PACKAGE=crucible-server_${VERSION}-1_amd64.deb
+URL=https://github.com/brayniac/crucible/releases/download/v${VERSION}
+
+curl -fLO "$URL/$PACKAGE"
+curl -fLO "$URL/SHA256SUMS"
+sha256sum --check --ignore-missing SHA256SUMS
 ```
 
-## RHEL / CentOS / Fedora / Amazon Linux 2023 (YUM/DNF)
+The packages are not signed. The checksum detects a damaged download; it comes from the same place as the package, so it does not prove who built it.
 
-### Add the repository
+## Install
 
 ```bash
-# Add the repository configuration
-sudo tee /etc/yum.repos.d/crucible.repo << 'EOF'
-[crucible]
-name=Crucible Repository
-baseurl=https://yum.thermitesolutions.com
-enabled=1
-gpgcheck=1
-gpgkey=https://yum.thermitesolutions.com/gpg-key.asc
-EOF
+# Debian, Ubuntu
+sudo apt install "./$PACKAGE"
+
+# RHEL, Rocky, Fedora, Amazon Linux
+sudo dnf install "./$PACKAGE"
 ```
 
-### Install packages
-
-```bash
-# Install the cache server
-sudo dnf install crucible-server
-```
-
-For older systems using yum instead of dnf:
-
-```bash
-sudo yum install crucible-server
-```
+The package installs `/usr/bin/crucible-server` and an example configuration, `/etc/crucible/server.toml.example`. It does not install a systemd unit.
 
 ## Building from source
 
@@ -71,10 +55,10 @@ ls target/release/crucible-server
 
 ## Verifying installation
 
-After installation, verify the binaries are available:
+Check that the binary runs:
 
 ```bash
-crucible-server --version
+crucible-server --help
 ```
 
 ## Next steps
