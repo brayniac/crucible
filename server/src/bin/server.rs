@@ -15,14 +15,17 @@ use server::logging;
 use std::path::PathBuf;
 use std::time::Duration;
 
+/// The example configuration that the packages install.
+const EXAMPLE_CONFIG: &str = include_str!("../../config/example.toml");
+
 #[derive(Parser)]
-#[command(name = "crucible-server")]
+#[command(name = "crucible-server", version)]
 #[command(about = "High-performance cache server")]
 struct Args {
     /// Path to configuration file
     config: Option<PathBuf>,
 
-    /// Print default configuration and exit
+    /// Print an example configuration and exit
     #[arg(long)]
     print_config: bool,
 }
@@ -31,9 +34,8 @@ fn main() {
     let args = Args::parse();
 
     if args.print_config {
-        // Reuse the same config format — runtime choice is binary-level, not config-level.
-        eprintln!("Use crucible-server --print-config (same config format)");
-        std::process::exit(0);
+        print!("{EXAMPLE_CONFIG}");
+        return;
     }
 
     let config = match &args.config {
@@ -45,7 +47,9 @@ fn main() {
             }
         },
         None => {
-            eprintln!("No config file specified. Use --config <path>");
+            eprintln!(
+                "No config file specified. Usage: crucible-server <path> (see --print-config for an example)"
+            );
             std::process::exit(1);
         }
     };
