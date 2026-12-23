@@ -28,6 +28,18 @@ use crate::slice_segment::MAX_APPEND_PINS;
 use crate::state::State;
 use std::time::Duration;
 
+/// Segments a two-phase write leaves free of append pins.
+///
+/// A pinned segment cannot be reused until the write ends, and evicting it
+/// only condemns it. Eviction keeps working while three segments are
+/// unpinned: the `Live` tail, a `Sealed` head to evict (`FifoChain::pop`
+/// refuses when head and tail are the same segment), and one free segment
+/// beyond `TieredCache`'s default eviction threshold of one. With fewer,
+/// every SET fails until a write ends, so `begin_write_item` refuses a pin
+/// that would leave fewer with `CacheError::Unsupported`, which callers
+/// answer by receiving the value into their own buffer and calling `set`.
+pub(crate) const MIN_UNPINNED_SEGMENTS: usize = 3;
+
 /// A FIFO-organized layer for admission filtering.
 ///
 /// This layer uses a simple FIFO chain for segment organization.
@@ -131,6 +143,18 @@ impl FifoLayer {
 
         // Need to allocate a new segment
         self.allocate_segment()
+    }
+
+    /// The number of this layer's segments that hold at least one append pin,
+    /// i.e. that a two-phase write is still receiving into.
+    ///
+    /// A scan of the pool, one load per segment. It runs once per two-phase
+    /// write, which the server uses only for large values.
+    fn append_pinned_segments(&self) -> usize {
+        (0..self.pool.segment_count() as u32)
+            .filter_map(|id| self.pool.get(id))
+            .filter(|segment| segment.append_pins_seqcst() > 0)
+            .count()
     }
 
     /// Get current time as coarse seconds.
@@ -552,6 +576,15 @@ impl Layer for FifoLayer {
                     continue;
                 }
 
+                // Counted after the pin, so two writers racing for the last
+                // segment both see each other's pin and neither overshoots.
+                // Spares are left out: `reserve` never hands one out.
+                let usable = self.pool.segment_count() - self.pool.spare_capacity() as usize;
+                if self.append_pinned_segments() + MIN_UNPINNED_SEGMENTS > usable {
+                    segment.unpin_for_append();
+                    return Err(CacheError::Unsupported);
+                }
+
                 // Calculate expiration
                 let expire_at = crate::clock::deadline(Self::now_secs(), ttl);
 
@@ -700,7 +733,7 @@ impl FifoLayerBuilder {
             heap_size: 64 * 1024 * 1024, // 64MB
             numa_node: None,
             hugepage_size: crate::hugepage::HugepageSize::None,
-            spare_capacity: None, // Use pool's default
+            spare_capacity: None, // None: no spares; see `build`
         }
     }
 
@@ -747,6 +780,9 @@ impl FifoLayerBuilder {
     }
 
     /// Set the spare capacity (segments reserved for compaction).
+    ///
+    /// Default 0: this layer never compacts, and a spare is a segment normal
+    /// allocation cannot use.
     pub fn spare_capacity(mut self, capacity: u32) -> Self {
         self.spare_capacity = Some(capacity);
         self
@@ -764,9 +800,13 @@ impl FifoLayerBuilder {
             builder = builder.numa_node(node);
         }
 
-        if let Some(spare) = self.spare_capacity {
-            builder = builder.spare_capacity(spare);
-        }
+        // No spares unless asked for. The spare queue is for compaction,
+        // which this layer never does, and `MemoryPool::reserve` does not
+        // draw on it: the pool's default of 4 spares took that many segments
+        // out of a small queue for good. An S3-FIFO small queue of 6 had 3
+        // segments to cycle through, so one streamed SET holding a segment
+        // left too few for eviction to free any.
+        builder = builder.spare_capacity(self.spare_capacity.unwrap_or(0));
 
         let pool = builder.build()?;
 

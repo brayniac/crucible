@@ -76,6 +76,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its item. `insert_if_absent` still refuses with `HashTableFull`
 
 ### Fixed
+- With `policy = "s3fifo"`, SETs could fail with out-of-memory while a large SET was still being
+  received, until that SET ended. A large SET that would leave the small queue too few segments to
+  evict is now received into a buffer and stored when it completes, as on the slab and heap
+  backends. Affects v0.5.0 and v0.5.1
+- With `policy = "s3fifo"`, the small queue used up to 4 fewer segments than `small_queue_percent`
+  gave it: with the default of 10% and 64 segments, 3 of 6. It now uses all of them. Affects v0.4.1,
+  v0.5.0 and v0.5.1
 - With more items than hashtable slots, most SETs and ADDs of new keys failed once the table had
   filled, on the segment, slab and heap backends. The server answered such a RESP SET with OK
   after retrying, and counted it in `cache_set_errors`. With the segment backend each refused
