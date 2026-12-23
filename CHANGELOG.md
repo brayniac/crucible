@@ -61,6 +61,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   new variant, `ItemTooLarge { size, max }`, which `is_client_error` reports as a client error.
   `ValueTooLong` displays as "value too long", without the "(max 16MB)" that no backend enforced.
   `FifoLayer` refuses 64 bytes of optional data with `OptionalTooLong`; it panicked
+- Library: with the s3fifo policy, `begin_segment_set` on `SegCache` and `TieredCache` returns
+  `CacheError::Unsupported` when the small queue has too few segments left. The caller then
+  receives the value into its own buffer and calls `set`. `FifoLayerBuilder` keeps no spare
+  segments unless `spare_capacity` is called
 - Once the hashtable is full, each eviction from it lowers by one the frequency of the other
   entries in the key's candidate buckets, so keys that are no longer read give up their slots to
   new ones. Demotion and merge retention read the same frequency, so while

@@ -46,7 +46,8 @@ use std::time::Duration;
 /// - Concurrent writers that fill the tail together can still briefly find
 ///   no free segment.
 /// - A higher `TieredCacheBuilder::eviction_threshold`, or
-///   `TieredCache::maintain` with a target above one, needs that many more.
+///   `TieredCache::maintain` with a target above one, needs one more
+///   segment for each step above one.
 const MIN_UNPINNED_SEGMENTS: usize = 3;
 
 /// A FIFO-organized layer for admission filtering.
@@ -2170,7 +2171,9 @@ mod tests {
     fn racing_writes_leave_three_segments_without_a_pin() {
         use std::sync::{Arc, Barrier};
         const THREADS: usize = 8;
-        for round in 0..200 {
+        // Under Miri each round takes a large fraction of a second.
+        let rounds = if cfg!(miri) { 10 } else { 200 };
+        for round in 0..rounds {
             let layer = Arc::new(pin_test_layer(0));
             let barrier = Arc::new(Barrier::new(THREADS));
             let handles: Vec<_> = (0..THREADS)

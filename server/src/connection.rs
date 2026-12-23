@@ -217,7 +217,7 @@ pub(crate) enum Suspended {
     Resolve,
 }
 
-/// The response a streamed SET's commit writes.
+/// The response a large SET's commit writes.
 pub(crate) enum CommitReply {
     Resp,
     MemcacheAscii {
@@ -404,7 +404,7 @@ fn push_binary_reply(write_buf: &mut BytesMut, encode: impl FnOnce(&mut [u8]) ->
     write_buf.truncate(start + len);
 }
 
-/// The RESP reply for a streamed SET whose commit failed: the error's text
+/// The RESP reply for a large SET whose commit failed: the error's text
 /// for a client error, and `-ERR Failed to store value` for any other error.
 fn write_resp_commit_error(write_buf: &mut BytesMut, e: &CacheError) {
     if e.is_client_error() {
@@ -416,7 +416,7 @@ fn write_resp_commit_error(write_buf: &mut BytesMut, e: &CacheError) {
     }
 }
 
-/// The memcache ASCII reply for a streamed SET whose commit failed:
+/// The memcache ASCII reply for a large SET whose commit failed:
 /// `CLIENT_ERROR` with the error's text for a client error, and `NOT_STORED`
 /// for any other error.
 fn write_mc_commit_error(write_buf: &mut BytesMut, e: &CacheError) {
@@ -686,12 +686,7 @@ impl Connection {
             }
             result => {
                 drop(reservation);
-                self.write_commit_reply(&reply, result);
-                if self.key_memo.pending_resolve().is_some() {
-                    self.suspended = Some(Suspended::Resolve);
-                } else {
-                    self.key_memo.clear();
-                }
+                self.finish_commit(&reply, result);
             }
         }
     }
@@ -715,13 +710,19 @@ impl Connection {
             }
             result => {
                 drop(reservation);
-                self.write_commit_reply(&reply, result);
-                if self.key_memo.pending_resolve().is_some() {
-                    self.suspended = Some(Suspended::Resolve);
-                } else {
-                    self.key_memo.clear();
-                }
+                self.finish_commit(&reply, result);
             }
+        }
+    }
+
+    /// Write a large SET's response, then wait for a duplicate resolution its
+    /// store left pending, or clear the key memo.
+    fn finish_commit(&mut self, reply: &CommitReply, result: Result<(), CacheError>) {
+        self.write_commit_reply(reply, result);
+        if self.key_memo.pending_resolve().is_some() {
+            self.suspended = Some(Suspended::Resolve);
+        } else {
+            self.key_memo.clear();
         }
     }
 
@@ -813,9 +814,9 @@ impl Connection {
         self.key_memo.clear();
     }
 
-    /// The response for a streamed SET's commit.
+    /// The response for a large SET's commit.
     fn write_commit_reply(&mut self, reply: &CommitReply, result: Result<(), CacheError>) {
-        // Counts SETS or SET_ERRORS for the streamed SET.
+        // Counts SETS or SET_ERRORS for the large SET.
         use crate::metrics::{SET_ERRORS, SETS};
         if let Err(e) = &result {
             SET_ERRORS.increment();
@@ -3215,13 +3216,15 @@ mod tests {
         fn flush(&self) {}
     }
 
+    type StoredItem = (Vec<u8>, Vec<u8>, Option<std::time::Duration>);
+
     /// A cache whose `set` or `add` first reports the key at `unknown()` as only on
     /// disk, as `TieredCache` does through its verifier, then stores.
     #[derive(Default)]
     struct UnknownOnceCache {
         sets: std::sync::atomic::AtomicUsize,
-        /// Every key and value stored, in order.
-        stored: std::sync::Mutex<Vec<(Vec<u8>, Vec<u8>)>>,
+        /// Every key, value and TTL stored, in order.
+        stored: std::sync::Mutex<Vec<StoredItem>>,
     }
 
     fn unknown() -> cache_core::Location {
@@ -3248,7 +3251,7 @@ mod tests {
             &self,
             key: &[u8],
             value: &[u8],
-            _ttl: Option<std::time::Duration>,
+            ttl: Option<std::time::Duration>,
         ) -> Result<(), cache_core::CacheError> {
             use std::sync::atomic::Ordering;
             if self.sets.fetch_add(1, Ordering::Relaxed) == 0 {
@@ -3258,7 +3261,7 @@ mod tests {
             self.stored
                 .lock()
                 .unwrap()
-                .push((key.to_vec(), value.to_vec()));
+                .push((key.to_vec(), value.to_vec(), ttl));
             Ok(())
         }
 
@@ -4268,6 +4271,9 @@ mod tests {
         }
     }
 
+    /// The expiry of each memcache request in `large_buffered_sets`.
+    const LARGE_SET_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
     /// Large SET requests for each protocol, with the reply a stored SET gets,
     /// and whether a failed store is answered at all. The mock cache gives no
     /// segment reservations, so each value is received into a buffer.
@@ -4276,7 +4282,7 @@ mod tests {
         value: &[u8],
     ) -> Vec<(&'static str, Vec<u8>, Vec<u8>, bool)> {
         let mut ascii = format!(
-            "set {} 0 0 {}\r\n",
+            "set {} 0 60 {}\r\n",
             String::from_utf8_lossy(key),
             value.len()
         )
@@ -4284,14 +4290,14 @@ mod tests {
         ascii.extend_from_slice(value);
         ascii.extend_from_slice(b"\r\n");
         let mut quiet = format!(
-            "set {} 0 0 {} noreply\r\n",
+            "set {} 0 60 {} noreply\r\n",
             String::from_utf8_lossy(key),
             value.len()
         )
         .into_bytes();
         quiet.extend_from_slice(value);
         quiet.extend_from_slice(b"\r\n");
-        let binary = binary_set(key, value);
+        let binary = binary_request(OP_SET, &[0, 0, 0, 0, 0, 0, 0, 60], key, value);
         let mut binary_reply = Vec::new();
         push_binary_reply_vec(&mut binary_reply, &binary);
         vec![
@@ -4349,10 +4355,15 @@ mod tests {
                 conn.key_memo.is_empty(),
                 "{name}: the key memo outlived the SET"
             );
+            // The RESP request has no expiry and gets the default.
+            let ttl = match name {
+                "resp" => std::time::Duration::from_secs(3600),
+                _ => LARGE_SET_TTL,
+            };
             assert_eq!(
                 *cache.stored.lock().unwrap(),
-                [(b"k".to_vec(), value.clone())],
-                "{name}: stored value"
+                [(b"k".to_vec(), value.clone(), Some(ttl))],
+                "{name}: stored item"
             );
             let out = conn.pending_write_data().to_vec();
             assert_reply(name, &out, &reply);
