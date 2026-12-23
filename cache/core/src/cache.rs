@@ -816,21 +816,7 @@ impl<H: Hashtable> TieredCache<H> {
         drop(pin);
         match inserted {
             Ok(displaced) => {
-                // Mark each unlinked entry's item deleted: the entry this
-                // replaced, a duplicate from a concurrent insert, or another
-                // key's entry evicted because the key's buckets were full.
-                for old_location in displaced.locations() {
-                    self.supersede_at(old_location);
-                }
-                if displaced.evicted().is_some() {
-                    self.stats
-                        .hashtable_evictions
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                crate::key_memo::clear_unresolved_after_publish();
-                if let Some(unresolved) = displaced.unresolved() {
-                    crate::key_memo::need_resolve(key, unresolved);
-                }
+                self.retire_displaced(key, &displaced);
             }
             Err(e) => {
                 // Not indexed: `KeyUnresolved`, or another `Hashtable`
@@ -842,6 +828,27 @@ impl<H: Hashtable> TieredCache<H> {
         }
 
         Ok(())
+    }
+
+    /// After a write of `key` that stored its item: mark the item of each
+    /// entry the write unlinked deleted. Such an entry is the one it
+    /// replaced, a duplicate from a concurrent write, or another key's,
+    /// evicted because the key's buckets were full. If the write met an
+    /// entry whose key must be read first, record that the resolve is to be
+    /// finished then; the command's reply stands.
+    fn retire_displaced(&self, key: &[u8], displaced: &crate::Displaced<()>) {
+        for old_location in displaced.locations() {
+            self.supersede_at(old_location);
+        }
+        if displaced.evicted().is_some() {
+            self.stats
+                .hashtable_evictions
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        crate::key_memo::clear_unresolved_after_publish();
+        if let Some(unresolved) = displaced.unresolved() {
+            crate::key_memo::need_resolve(key, unresolved);
+        }
     }
 
     /// Begin a two-phase SET for zero-copy receive.
@@ -944,21 +951,7 @@ impl<H: Hashtable> TieredCache<H> {
             .insert(reservation.key(), location.to_location(), &verifier)
         {
             Ok(displaced) => {
-                // Mark each unlinked entry's item deleted: the entry this
-                // replaced, a duplicate from a concurrent insert, or another
-                // key's entry evicted because the key's buckets were full.
-                for old_location in displaced.locations() {
-                    self.supersede_at(old_location);
-                }
-                if displaced.evicted().is_some() {
-                    self.stats
-                        .hashtable_evictions
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                crate::key_memo::clear_unresolved_after_publish();
-                if let Some(unresolved) = displaced.unresolved() {
-                    crate::key_memo::need_resolve(reservation.key(), unresolved);
-                }
+                self.retire_displaced(reservation.key(), &displaced);
             }
             // Nothing was indexed; the caller retries with the reservation
             // once the key is read, or cancels it.
@@ -1134,14 +1127,7 @@ impl<H: Hashtable> TieredCache<H> {
         drop(pin);
         match updated {
             Ok(displaced) => {
-                for old_location in displaced.locations() {
-                    self.supersede_at(old_location);
-                }
-                if displaced.evicted().is_some() {
-                    self.stats
-                        .hashtable_evictions
-                        .fetch_add(1, Ordering::Relaxed);
-                }
+                self.retire_displaced(key, &displaced);
                 Ok(())
             }
             Err(e) => {
@@ -1473,15 +1459,21 @@ impl<H: Hashtable> TieredCache<H> {
         // plain replace (update_if_present) would overwrite whatever entry is
         // current, silently losing a write that raced in between the token
         // check and the publish.
-        // `pin` is held until the entry is published; see `set`.
+        // `pin` is held until the entry has settled, which can publish it
+        // again; see `set`.
         let published =
             self.hashtable
                 .cas_location(key, current_location, new_location.to_location(), true);
-        drop(pin);
         if published {
+            let displaced = self
+                .hashtable
+                .settle(key, new_location.to_location(), &verifier);
+            drop(pin);
             self.supersede_at(current_location);
+            self.retire_displaced(key, &displaced);
             return Ok(true);
         }
+        drop(pin);
 
         // `cas_location` retries the slot itself while it keeps publishing
         // `current_location`, so a failure here means the entry genuinely
@@ -3852,6 +3844,29 @@ mod tests {
             "REPLACE stored over an expired key"
         );
         assert_eq!(cache.get(b"k"), None, "REPLACE brought an expired key back");
+    }
+
+    /// A CAS that replaces one of two entries for its key leaves one. A SET
+    /// that published beside another write's entry leaves both when a CAS
+    /// replaces its entry before it scans, so the CAS must scan.
+    #[test]
+    fn a_cas_unlinks_a_duplicate_entry() {
+        let cache = create_test_cache_with_reclaim(OverwriteReclaim::default());
+        let ttl = Duration::from_secs(3600);
+        cache.set(b"key", b"old", b"", ttl).unwrap();
+        let (duplicate, pin) = cache.layers[0]
+            .write_item_pinned(b"key", b"other", b"", ttl)
+            .unwrap();
+        cache
+            .hashtable()
+            .publish_unsettled(b"key", duplicate.to_location());
+        drop(pin);
+
+        let (_, token) = cache.get_with_cas(b"key").unwrap();
+        assert_eq!(cache.cas(b"key", b"new", b"", ttl, token), Ok(true));
+        assert_eq!(cache.get(b"key").as_deref(), Some(&b"new"[..]));
+        assert!(cache.delete(b"key"));
+        assert_eq!(cache.get(b"key"), None, "a second entry was left");
     }
 
     /// CAS on a key that expired after its GETS is NOT_FOUND, not a store.

@@ -76,7 +76,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its item. `insert_if_absent` still refuses with `HashTableFull`. `update_if_present` returns
   `Displaced<()>` and `update_if_present_pinned` returns `Displaced<G>` and takes `pin_evicted`: a
   REPLACE also unlinks a duplicate entry of its key, and after a race can publish its entry again,
-  evicting another key's to make room. The caller retires every entry returned
+  evicting another key's to make room. The caller retires every entry returned. The new required
+  method `settle` finishes a write made with `cas_location`, as CAS does: it removes duplicate
+  entries of the key and returns them for the caller to retire
 
 ### Fixed
 - With more items than hashtable slots, most SETs and ADDs of new keys failed once the table had

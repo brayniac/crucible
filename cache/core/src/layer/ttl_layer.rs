@@ -4907,6 +4907,15 @@ mod merge_retention_budget {
                 .cas_location(key, old_location, new_location, preserve_freq)
         }
 
+        fn settle(
+            &self,
+            key: &[u8],
+            location: Location,
+            verifier: &impl KeyVerifier,
+        ) -> crate::Displaced<()> {
+            self.inner.settle(key, location, verifier)
+        }
+
         fn get_item_frequency(&self, key: &[u8], location: Location) -> Option<u8> {
             self.probe(key);
             self.inner.get_item_frequency(key, location)

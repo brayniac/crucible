@@ -879,3 +879,42 @@ fn cancelling_an_unresolved_commit_uncounts_its_item() {
     });
     assert!(on_disk, "the cancelled commit changed the key");
 }
+
+/// A REPLACE that stored its value does not leave the command waiting on a
+/// key read, which would discard its reply and run it again. It records the
+/// duplicate resolution to finish instead, as a SET does.
+///
+/// The keys to test are those whose bucket holds another key's unread entry
+/// with the same tag: a SET of one leaves a resolution pending, and a
+/// REPLACE straight after it meets the same entry.
+#[test]
+fn a_stored_replace_beside_an_unread_entry_is_not_run_again() {
+    let ttl = Duration::from_secs(3600);
+    let mut tested = 0;
+    for _ in 0..200 {
+        let (cache, _) = committed_to_disk();
+        for i in 0..8000 {
+            let key = format!("k:{i}");
+            let memo = cache_core::KeyMemo::new();
+            let set = cache_core::with_key_memo(&memo, || {
+                Cache::set(&cache, key.as_bytes(), b"v", Some(ttl))
+            });
+            if set.is_err() || memo.pending_resolve().is_none() {
+                continue;
+            }
+            memo.clear();
+            let replaced =
+                cache_core::with_key_memo(&memo, || cache.replace(key.as_bytes(), b"w", ttl));
+            if replaced.is_err() {
+                continue;
+            }
+            assert_eq!(memo.unresolved(), None, "{key} would be run again");
+            assert!(memo.pending_resolve().is_some(), "{key}");
+            tested += 1;
+        }
+        if tested > 0 {
+            return;
+        }
+    }
+    panic!("no key met an unread entry with its tag");
+}
