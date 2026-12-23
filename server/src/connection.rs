@@ -264,7 +264,8 @@ enum OptionsScan {
 /// Find the end of `count` RESP bulk strings at the start of `data`, each no
 /// longer than `max_len`.
 fn scan_bulk_strings(data: &[u8], count: usize, max_len: usize) -> OptionsScan {
-    // Longer than any length line a valid bulk string has: `$`, 20 digits.
+    // The bytes after `$` that can hold a valid length and its `\r`: no
+    // more than 20 digits.
     const MAX_LEN_LINE: usize = 21;
     let mut pos = 0;
     for _ in 0..count {
@@ -1270,10 +1271,9 @@ impl Connection {
                 OptionsScan::Complete(end) => buf.consume(end),
                 OptionsScan::Malformed => {
                     // Where the request ends is unknown: discard the read,
-                    // as for any request that does not parse.
+                    // as for any request that does not parse. The refusal
+                    // is the SET's only reply.
                     PROTOCOL_ERRORS.increment();
-                    self.write_buf
-                        .extend_from_slice(b"-ERR Protocol error: invalid SET options\r\n");
                     let len = buf.len();
                     buf.consume(len);
                 }
@@ -2521,7 +2521,7 @@ impl Connection {
     /// so CQE data bypasses the accumulator.
     ///
     /// Returns `None` when not streaming, draining, or the reservation is full
-    /// (awaiting trailing CRLF).
+    /// (awaiting the trailing CRLF, and a SET's options after it).
     pub fn streaming_recv_target(&mut self) -> Option<(*mut u8, usize)> {
         match &mut self.streaming_state {
             StreamingState::ReceivingSegment {
@@ -5435,8 +5435,10 @@ mod tests {
         check_large_set_options(&slab_cache_1mb());
     }
 
-    /// A large SET refused, as larger than the configured limit or than a
-    /// segment, discards its options and leaves the next command in step.
+    /// A large SET refused discards its options and leaves the next command
+    /// in step: refused by the cache as larger than a segment, once its value
+    /// has been received into a buffer, or as larger than the configured
+    /// limit, while its value and options are drained.
     #[test]
     fn refused_large_resp_set_discards_its_options() {
         let cache = segment_cache();
@@ -5613,6 +5615,26 @@ mod tests {
         assert!(replies.starts_with("-ERR "), "{replies:?}");
         assert_eq!(replies.matches("\r\n").count(), 1, "{replies:?}");
         assert!(!cache.contains(b"k"));
+        assert!(matches!(conn.streaming_state, StreamingState::None));
+    }
+
+    /// A SET refused as larger than the configured limit, whose options are
+    /// not bulk strings, gets only its refusal, and the read is discarded.
+    #[test]
+    fn refused_large_resp_set_with_malformed_options_gets_one_reply() {
+        let cache = segment_cache();
+        let mut request = resp_set_with(&value_of(100_000), &[b"EX"]);
+        // Claim a second option, and send a PING in its place.
+        request[1] = b'5';
+        request.extend_from_slice(RESP_PING);
+        let mut conn = Connection::with_options(80_000, false);
+        let mut buf = TestRecvBuf::new(&request);
+        conn.process_from(&mut buf, &cache);
+        assert!(buf.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(conn.pending_write_data()),
+            "-ERR value too large: 100000 bytes exceeds 80000 byte limit\r\n"
+        );
         assert!(matches!(conn.streaming_state, StreamingState::None));
     }
 }
