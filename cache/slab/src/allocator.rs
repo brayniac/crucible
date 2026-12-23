@@ -232,10 +232,18 @@ impl SlabAllocator {
     fn allocate_slab_for_class(&self, class_id: u8) -> Option<(u32, u32)> {
         let class = self.classes.get(class_id as usize)?;
 
-        // Try to get a free slab from the pool (lock-free steal)
-        let slab_ptr = match self.free_slabs.steal() {
-            crossbeam_deque::Steal::Success(ptr) => ptr,
-            _ => return None, // No free slabs available
+        // Take a free slab from the pool. `Retry` means another thread was
+        // stealing at the same moment, not that the pool is empty: returning
+        // `None` on it sends the caller to slab eviction, which discards a
+        // slab of live items while free slabs remain. Only `Empty` says the
+        // pool has none. Each `Retry` means another steal made progress, so
+        // the loop is lock-free.
+        let slab_ptr = loop {
+            match self.free_slabs.steal() {
+                crossbeam_deque::Steal::Success(ptr) => break ptr,
+                crossbeam_deque::Steal::Retry => continue,
+                crossbeam_deque::Steal::Empty => return None,
+            }
         };
 
         // Update memory usage

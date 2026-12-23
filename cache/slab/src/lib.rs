@@ -2717,3 +2717,58 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod concurrent_slab_allocation_tests {
+    use super::*;
+
+    /// Concurrent writers into a cache with more free slabs than they need
+    /// lose no item.
+    ///
+    /// 64 slabs of 1 MiB; the writers fill about 10 of them with 64-byte
+    /// items (16,384 per slab). A writer that took `Steal::Retry` from the
+    /// free-slab queue as "no free slab" evicted a whole slab of live items
+    /// while 50 free slabs remained.
+    #[test]
+    fn concurrent_writers_lose_no_item_while_free_slabs_remain() {
+        const WRITERS: u32 = 8;
+        const PER_WRITER: u32 = 20_000;
+        const ROUNDS: u32 = 10;
+        for round in 0..ROUNDS {
+            let cache = SlabCacheBuilder::new()
+                .heap_size(64 * 1024 * 1024)
+                .slab_size(1024 * 1024)
+                .hashtable_power(18)
+                .build()
+                .expect("cache");
+            let value = [0x5Au8; 40];
+            std::thread::scope(|scope| {
+                for w in 0..WRITERS {
+                    let cache = &cache;
+                    scope.spawn(move || {
+                        for i in 0..PER_WRITER {
+                            let key = format!("w{w}:{i:06}");
+                            cache
+                                .set_item(key.as_bytes(), &value, Duration::from_secs(3600))
+                                .unwrap_or_else(|e| panic!("set {key}: {e:?}"));
+                        }
+                    });
+                }
+            });
+            let lost = (0..WRITERS)
+                .flat_map(|w| (0..PER_WRITER).map(move |i| format!("w{w}:{i:06}")))
+                .filter(|key| !cache.contains_key(key.as_bytes()))
+                .count();
+            let slabs: usize = (0..cache.allocator.num_classes())
+                .filter_map(|class| cache.class_stats(class as u8))
+                .map(|stats| stats.slab_count)
+                .sum();
+            assert_eq!(
+                lost,
+                0,
+                "round {round}: {lost} of {} items lost with {slabs} of 64 slabs in use",
+                WRITERS * PER_WRITER
+            );
+        }
+    }
+}
