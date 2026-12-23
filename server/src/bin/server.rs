@@ -10,30 +10,17 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 use clap::Parser;
 use server::admin::{self, AdminConfig};
 use server::banner::{BannerConfig, print_banner};
+use server::cli::{Args, DEFAULT_CONFIG, NO_CONFIG_HINT};
 use server::config::{CacheBackend, Config, DiskIoBackendConfig, EvictionPolicy};
 use server::logging;
-use std::path::PathBuf;
 use std::time::Duration;
-
-#[derive(Parser)]
-#[command(name = "crucible-server")]
-#[command(about = "High-performance cache server")]
-struct Args {
-    /// Path to configuration file
-    config: Option<PathBuf>,
-
-    /// Print default configuration and exit
-    #[arg(long)]
-    print_config: bool,
-}
 
 fn main() {
     let args = Args::parse();
 
     if args.print_config {
-        // Reuse the same config format — runtime choice is binary-level, not config-level.
-        eprintln!("Use crucible-server --print-config (same config format)");
-        std::process::exit(0);
+        print!("{}", DEFAULT_CONFIG);
+        return;
     }
 
     let config = match &args.config {
@@ -45,7 +32,7 @@ fn main() {
             }
         },
         None => {
-            eprintln!("No config file specified. Use --config <path>");
+            eprintln!("{}", NO_CONFIG_HINT);
             std::process::exit(1);
         }
     };

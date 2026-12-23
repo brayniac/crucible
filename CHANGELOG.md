@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `crucible-server --version` (and `crucible-proxy --version`, `ping-server --version`) prints the
+  version; before, the flag was rejected
+- `crucible-server --print-config` prints the example configuration, which loads; before, it printed
+  a one-line hint to stderr and printed no configuration
+- The message for a missing configuration file named `--config <path>`, which does not exist. The
+  path is a positional argument: `crucible-server <path>`
+
 ### Changed
 - Releases have `.deb` and `.rpm` packages for x86_64 and ARM64 attached, with `SHA256SUMS`. They
   are not signed. The apt and yum repositories that the install instructions named do not exist; see

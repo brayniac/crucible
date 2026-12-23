@@ -9,7 +9,7 @@ use proxy::Config;
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "crucible-proxy")]
+#[command(name = "crucible-proxy", version)]
 #[command(about = "High-performance Valkey/Redis proxy")]
 struct Args {
     /// Path to configuration file
@@ -37,7 +37,9 @@ fn main() {
             }
         },
         None => {
-            eprintln!("No config file specified. Use --config <path> or --print-config");
+            eprintln!(
+                "No config file specified. Usage: crucible-proxy <path> (see --print-config for an example)"
+            );
             std::process::exit(1);
         }
     };
