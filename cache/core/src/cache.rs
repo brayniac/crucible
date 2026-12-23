@@ -3865,6 +3865,12 @@ mod tests {
         let (_, token) = cache.get_with_cas(b"key").unwrap();
         assert_eq!(cache.cas(b"key", b"new", b"", ttl, token), Ok(true));
         assert_eq!(cache.get(b"key").as_deref(), Some(&b"new"[..]));
+        assert!(
+            cache.layers[0]
+                .with_item(duplicate, b"key", |_| ())
+                .is_none(),
+            "the duplicate's item was not marked deleted"
+        );
         assert!(cache.delete(b"key"));
         assert_eq!(cache.get(b"key"), None, "a second entry was left");
     }

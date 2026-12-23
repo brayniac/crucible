@@ -281,7 +281,7 @@ pub trait Hashtable: Send + Sync {
     /// A key has at most one entry once every write of it has returned.
     /// Concurrent writes of a key can each put an entry in a slot: an insert
     /// of an absent key publishes one, and an insert that finds the key
-    /// replaces the highest entry in place. After either, the insert scans
+    /// replaces an entry in place. After either, the insert scans
     /// the key's slots. If an entry for the key is above its own, it
     /// withdraws its own and runs again, replacing that entry in place;
     /// otherwise it unlinks every entry below its own. An entry published by

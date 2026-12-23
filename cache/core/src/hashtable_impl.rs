@@ -1210,9 +1210,9 @@ impl MultiChoiceHashtable {
         None
     }
 
-    /// `insert`'s pass 1 in one bucket: replace the key's highest live
-    /// entry here with `new_packed`, keeping its frequency. Returns
-    /// the replaced entry's location with the guard `pin` returned.
+    /// `insert`'s pass 1 in one bucket: replace a live entry of the key
+    /// here with `new_packed`, keeping its frequency. Returns the replaced
+    /// entry's location with the guard `pin` returned.
     ///
     /// A key has at most one live entry across all of its choice buckets, so
     /// `insert` must run this pass over EVERY choice bucket before any bucket
@@ -1221,9 +1221,12 @@ impl MultiChoiceHashtable {
     /// key's entry sat in the second-choice bucket, and the caller was told it
     /// had made a fresh entry so the superseded item was never delete-marked.
     ///
-    /// An entry whose check answers `Unknown` stops the pass with
-    /// [`PassOne::Unresolved`] when `stop_on_unknown` is set; otherwise it
-    /// is recorded in `unresolved` and skipped. `allow_deleted` is passed to
+    /// `placed` says that the write has already placed its entry and
+    /// withdrawn it. The bucket is then searched from the highest slot down,
+    /// and an entry whose check answers `Unknown` is recorded in
+    /// `unresolved` and skipped. Otherwise it is searched from slot 0 up,
+    /// and such an entry stops the pass with [`PassOne::Unresolved`].
+    /// `allow_deleted` is passed to
     /// the key check: a SET replaces an entry whose item is marked deleted,
     /// a REPLACE does not.
     #[allow(clippy::too_many_arguments)]
@@ -1236,12 +1239,17 @@ impl MultiChoiceHashtable {
         verifier: &impl KeyVerifier,
         pin: &mut impl FnMut(Location) -> G,
         allow_deleted: bool,
-        stop_on_unknown: bool,
+        placed: bool,
         unresolved: &mut Option<Location>,
     ) -> PassOne<G> {
         let bucket = self.bucket(bucket_index);
 
-        for slot_index in (0..Hashbucket::NUM_ITEM_SLOTS).rev() {
+        for step in 0..Hashbucket::NUM_ITEM_SLOTS {
+            let slot_index = if placed {
+                Hashbucket::NUM_ITEM_SLOTS - 1 - step
+            } else {
+                step
+            };
             let slot = &bucket.items[slot_index];
 
             // Speculative Relaxed load to check tag.
@@ -1283,7 +1291,7 @@ impl MultiChoiceHashtable {
                 ) {
                     Ok(Some(found)) => found,
                     Ok(None) => break,
-                    Err(location) if stop_on_unknown => return PassOne::Unresolved(location),
+                    Err(location) if !placed => return PassOne::Unresolved(location),
                     Err(location) => {
                         *unresolved = Some(location);
                         break;
@@ -1658,14 +1666,29 @@ impl MultiChoiceHashtable {
         pin: &mut impl FnMut(Location) -> G,
         displaced: &mut Displaced<G>,
     ) -> bool {
-        let (buckets, count) = Self::ascending(choices);
-        let buckets = &buckets[..count];
         loop {
             fence(Ordering::SeqCst);
+            // Usually no slot but this write's own has the key's tag. The
+            // loop has no branch on a slot's contents, and `Relaxed` is
+            // enough after the fence because no item is read.
+            let mut others = 0u32;
+            for &bucket_index in choices {
+                for slot in &self.bucket(bucket_index).items {
+                    let packed = slot.load(Ordering::Relaxed);
+                    others += (Hashbucket::tag(packed) == tag
+                        && Hashbucket::location(packed) != location)
+                        as u32;
+                }
+            }
+            if others == 0 {
+                return true;
+            }
+
+            let (buckets, count) = Self::ascending(choices);
             let mut own = None;
             let mut higher = false;
             let mut lower: smallvec::SmallVec<[(usize, usize, u64); 2]> = smallvec::SmallVec::new();
-            for &bucket_index in buckets {
+            for &bucket_index in &buckets[..count] {
                 let bucket = self.bucket(bucket_index);
                 for slot_index in 0..Hashbucket::NUM_ITEM_SLOTS {
                     let packed = bucket.items[slot_index].load(Ordering::Acquire);
@@ -2298,8 +2321,7 @@ impl MultiChoiceHashtable {
     /// slot; see [`Hashtable::insert_pinned`],
     /// [`Hashtable::update_if_present_pinned`] and [`Hashtable::settle`].
     ///
-    /// Pass 1 replaces the key's highest live entry in place; passes 2-5
-    /// publish a new slot when it has none. Either way the write then
+    /// Pass 1 replaces the key's live entry in place; passes 2-5 publish a new slot when it has none. Either way the write then
     /// settles ([`Self::settle_insert`]), and runs again from pass 1 when
     /// that withdrew its entry. A REPLACE fails only when its first pass 1
     /// finds no entry; once it has replaced one it has taken effect, and
@@ -2317,7 +2339,6 @@ impl MultiChoiceHashtable {
         let tag = Self::tag_from_hash(hash);
         let buckets = self.bucket_indices(hash);
         let choices = &buckets[..self.num_choices as usize];
-        let (ascending, ascending_count) = Self::ascending(choices);
 
         // Frequency 0: a write is not an access. Every threshold compares
         // against reads, and starting at 1 made an item nobody read pass a
@@ -2351,11 +2372,18 @@ impl MultiChoiceHashtable {
             }
         }
         loop {
-            // Pass 1: replace the key's highest live entry, wherever it
-            // lives. A REPLACE's first pass does not take an entry whose
-            // item is marked deleted.
+            // Pass 1: replace the key's live entry, wherever it lives. Any
+            // will do the first time: settling handles a duplicate. After a
+            // withdrawal it is the highest, so that a write moves up each
+            // time it runs again. A REPLACE's first pass does not take an
+            // entry whose item is marked deleted.
             let mut replaced = false;
-            for &bucket_index in ascending[..ascending_count].iter().rev() {
+            let mut order = buckets;
+            let order = &mut order[..self.num_choices as usize];
+            if placed {
+                order.sort_unstable_by(|a, b| b.cmp(a));
+            }
+            for &bucket_index in order.iter() {
                 let mut unresolved = None;
                 let found = self.try_replace_existing_in_bucket(
                     bucket_index,
@@ -2365,7 +2393,7 @@ impl MultiChoiceHashtable {
                     verifier,
                     &mut pin,
                     placed || kind != Write::Replace,
-                    !placed,
+                    placed,
                     &mut unresolved,
                 );
                 if let Some(unresolved) = unresolved {
@@ -5248,8 +5276,8 @@ mod tests {
             }
         }
 
-        /// A SET or REPLACE that finds two entries replaces the higher in
-        /// place and unlinks the lower.
+        /// A SET or REPLACE that finds two entries replaces one in place and
+        /// unlinks the other.
         #[test]
         fn a_write_that_replaces_in_place_unlinks_the_lower_entry() {
             for replace in [false, true] {
@@ -5265,7 +5293,9 @@ mod tests {
                 }
                 .unwrap();
                 assert_eq!(live(&ht, bucket, tag), [w], "replace={replace}");
-                assert_eq!(displaced.locations().collect::<Vec<_>>(), [b, a]);
+                let mut displaced: Vec<_> = displaced.locations().map(|l| l.as_raw()).collect();
+                displaced.sort_unstable();
+                assert_eq!(displaced, [a.as_raw(), b.as_raw()]);
             }
         }
 
