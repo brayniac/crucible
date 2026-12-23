@@ -466,14 +466,21 @@ impl HeapCache {
         }
     }
 
-    /// Allocate a string entry for `key` and store it in a slot, evicting
-    /// to make room. Returns its slot and its size for `bytes_used`; the
-    /// entry is not yet counted or indexed.
+    /// Allocate a string entry for `key` and store it in a slot. Returns its
+    /// slot and its size for `bytes_used`; the entry is not yet counted or
+    /// indexed.
+    ///
+    /// With `evict_first`, evicts until the entry fits the memory limit
+    /// first. Without it, the memory limit is not enforced here: the caller
+    /// evicts after it has indexed the entry (see [`Self::replace_at`]).
+    /// Either way, an entry larger than the limit is refused with
+    /// `ValueTooLong`, and a full slot table evicts one item.
     fn store_entry(
         &self,
         key: &[u8],
         value: &[u8],
         ttl: Duration,
+        evict_first: bool,
     ) -> CacheResult<(SlotLocation, usize)> {
         // Validate key length
         if key.len() > u16::MAX as usize {
@@ -484,7 +491,11 @@ impl HeapCache {
         let item_size = entry::item_size(key.len(), value.len());
 
         // Check memory and evict if necessary
-        self.ensure_memory_available(item_size)?;
+        if evict_first {
+            self.ensure_memory_available(item_size)?;
+        } else {
+            self.check_fits_limit(item_size)?;
+        }
 
         // Periodic calibration check
         self.maybe_calibrate();
@@ -527,7 +538,7 @@ impl HeapCache {
 
     /// Store an item in the cache.
     fn set_item(&self, key: &[u8], value: &[u8], ttl: Duration) -> CacheResult<()> {
-        let (slot_loc, item_size) = self.store_entry(key, value, ttl)?;
+        let (slot_loc, item_size) = self.store_entry(key, value, ttl, true)?;
 
         // Insert into hashtable
         let verifier = HeapCacheVerifier::new(&self.storage);
@@ -602,6 +613,12 @@ impl HeapCache {
     /// while holding a read of the slot whose item has `expected_token`:
     /// the slot cannot be cleared and reused while it is held, so if the
     /// entry names `expected` it names the item that was read.
+    ///
+    /// Eviction to the memory limit runs after the swap, not before it:
+    /// evicting first could pick the item being updated, and the swap would
+    /// then fail as if a DELETE had removed it. Until then, the cache can
+    /// exceed its limit by the size of the new item. A full slot table still
+    /// evicts one item before the swap, which can be this one.
     fn replace_at(
         &self,
         key: &[u8],
@@ -610,7 +627,7 @@ impl HeapCache {
         value: &[u8],
         ttl: Duration,
     ) -> CacheResult<bool> {
-        let (slot_loc, item_size) = self.store_entry(key, value, ttl)?;
+        let (slot_loc, item_size) = self.store_entry(key, value, ttl, false)?;
         let location = slot_loc.to_location();
 
         // Counted before the entry is published, as in `set_item`.
@@ -645,6 +662,9 @@ impl HeapCache {
             self.deallocate_typed_slot(TypedLocation::from_location(old_loc));
         }
         self.maybe_record_insert(key);
+        // The update is stored; an eviction that cannot get back under the
+        // limit does not undo it.
+        let _ = self.ensure_memory_available(0);
         Ok(true)
     }
 
@@ -681,6 +701,17 @@ impl HeapCache {
         }
     }
 
+    /// An item of `needed` bytes scaled by the fragmentation ratio, or
+    /// `ValueTooLong` if that exceeds the memory limit.
+    fn check_fits_limit(&self, needed: usize) -> CacheResult<usize> {
+        let ratio = self.fragmentation_ratio.load(Ordering::Relaxed) as usize;
+        let needed = needed.saturating_mul(ratio) / 100;
+        if needed > self.bytes_limit {
+            return Err(CacheError::ValueTooLong);
+        }
+        Ok(needed)
+    }
+
     /// Ensure enough memory is available for an item of `needed` bytes.
     ///
     /// The item's size is scaled by the fragmentation ratio, as
@@ -690,11 +721,7 @@ impl HeapCache {
     /// items as were cached at the start; returns `OutOfMemory` if it still
     /// does not fit.
     fn ensure_memory_available(&self, needed: usize) -> CacheResult<()> {
-        let ratio = self.fragmentation_ratio.load(Ordering::Relaxed) as usize;
-        let needed = needed.saturating_mul(ratio) / 100;
-        if needed > self.bytes_limit {
-            return Err(CacheError::ValueTooLong);
-        }
+        let needed = self.check_fits_limit(needed)?;
 
         let max_evictions = self.len();
         let mut evictions = 0;
