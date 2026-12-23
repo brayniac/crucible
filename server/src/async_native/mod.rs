@@ -96,12 +96,7 @@ mod server {
         let send_copy_count = 8192u16;
 
         // Determine disk I/O backend
-        let disk_io_backend = config
-            .cache
-            .disk
-            .as_ref()
-            .filter(|d| d.enabled)
-            .map(|d| d.io_backend);
+        let disk_io_backend = config.worker_disk_io_backend();
 
         // Pre-create disk file before ringline launch (workers need it for O_DIRECT open)
         if disk_io_backend == Some(DiskIoBackendConfig::DirectIo) {

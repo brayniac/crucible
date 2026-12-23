@@ -218,7 +218,8 @@ pub enum DiskIoBackendConfig {
 ///
 /// When enabled, the cache extends its capacity using disk storage.
 /// Items evicted from RAM are demoted to disk instead of being discarded.
-/// On disk hit, items can be promoted back to RAM based on access frequency.
+/// Segment backend only; `Config::validate` refuses an enabled disk tier with
+/// any other.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DiskConfig {
@@ -234,9 +235,9 @@ pub struct DiskConfig {
     #[serde(default = "default_disk_size", deserialize_with = "deserialize_size")]
     pub size: usize,
 
-    /// Read on which a disk item is promoted back to RAM: 2 (the default)
-    /// promotes it on its second read. Slab backend only; the segment
-    /// backend accepts it but does not yet use it.
+    /// Read on which a disk item would be promoted back to RAM. Has no
+    /// effect: the segment backend, the only one with a disk tier, accepts
+    /// it but does not use it.
     #[serde(default = "default_promotion_threshold")]
     pub promotion_threshold: u8,
 
@@ -254,9 +255,11 @@ pub struct DiskConfig {
     #[serde(default)]
     pub sync_mode: DiskSyncMode,
 
-    /// Whether to attempt recovery from existing disk cache on startup.
-    /// Default: true
-    #[serde(default = "default_true")]
+    /// Recovery is not implemented: the disk tier starts empty and the
+    /// contents of an existing file are discarded. `true` logs a warning with
+    /// the mmap backend.
+    /// Default: false
+    #[serde(default)]
     pub recover_on_startup: bool,
 
     /// I/O backend: "directio" (default), "nvme", or "mmap" (legacy).
@@ -1014,6 +1017,32 @@ impl Config {
             _ => {}
         }
 
+        // Only the segment backend reads through its disk tier. The slab
+        // backend's lookups (GET, MGET, TYPE, and the existence check in
+        // APPEND) check RAM only, so an item that is only on disk reads as a
+        // miss. The heap backend has no disk layer. This runs before the NVMe
+        // field check, so that an unsupported backend is reported first.
+        if let Some(ref disk) = self.cache.disk
+            && disk.enabled
+        {
+            match self.cache.backend {
+                CacheBackend::Slab => {
+                    return Err("backend = \"slab\" does not support [cache.disk] \
+                                enabled = true: reads do not look on disk, so items \
+                                demoted there read as misses; remove the [cache.disk] \
+                                section or use backend = \"segment\""
+                        .into());
+                }
+                CacheBackend::Heap => {
+                    return Err("backend = \"heap\" does not support [cache.disk] \
+                                enabled = true; remove the [cache.disk] section or \
+                                use backend = \"segment\" for disk tiering"
+                        .into());
+                }
+                CacheBackend::Segment => {}
+            }
+        }
+
         // Validate NVMe disk config fields
         if let Some(ref disk) = self.cache.disk
             && disk.enabled
@@ -1028,6 +1057,22 @@ impl Config {
         }
 
         Ok(())
+    }
+
+    /// The segment backend's disk `io_backend`, or `None` for any other
+    /// backend or without an enabled disk tier.
+    ///
+    /// The slab backend maps its disk file and sizes it when the cache is
+    /// built, whatever `io_backend` says, so the server must not resize it.
+    pub fn worker_disk_io_backend(&self) -> Option<DiskIoBackendConfig> {
+        if self.cache.backend != CacheBackend::Segment {
+            return None;
+        }
+        self.cache
+            .disk
+            .as_ref()
+            .filter(|disk| disk.enabled)
+            .map(|disk| disk.io_backend)
     }
 
     /// Get the number of worker threads.
@@ -1378,6 +1423,70 @@ mod tests {
         assert!(err.to_string().contains("TLS"));
     }
 
+    fn disk_config(enabled: bool) -> DiskConfig {
+        DiskConfig {
+            enabled,
+            io_backend: DiskIoBackendConfig::default(),
+            nvme_device: None,
+            nvme_nsid: None,
+            path: default_disk_path(),
+            size: default_disk_size(),
+            promotion_threshold: default_promotion_threshold(),
+            demotion_threshold: 0,
+            sync_mode: DiskSyncMode::default(),
+            recover_on_startup: false,
+        }
+    }
+
+    #[test]
+    fn test_validate_disk_tier_with_slab_rejected() {
+        let mut config = minimal_config();
+        config.cache.backend = CacheBackend::Slab;
+        config.cache.policy = None;
+        config.cache.disk = Some(disk_config(true));
+        let msg = config.validate().unwrap_err().to_string();
+        assert!(msg.contains("backend = \"slab\""), "{msg}");
+        assert!(msg.contains("[cache.disk]"), "{msg}");
+        assert!(msg.contains("segment"), "{msg}");
+    }
+
+    #[test]
+    fn test_validate_disk_tier_with_heap_rejected() {
+        let mut config = minimal_config();
+        config.cache.backend = CacheBackend::Heap;
+        config.cache.policy = None;
+        config.cache.disk = Some(disk_config(true));
+        let msg = config.validate().unwrap_err().to_string();
+        assert!(msg.contains("backend = \"heap\""), "{msg}");
+        assert!(msg.contains("[cache.disk]"), "{msg}");
+    }
+
+    #[test]
+    fn test_validate_unsupported_backend_reported_before_nvme_fields() {
+        for backend in [CacheBackend::Slab, CacheBackend::Heap] {
+            let mut config = minimal_config();
+            config.cache.backend = backend;
+            config.cache.policy = None;
+            config.cache.disk = Some(DiskConfig {
+                io_backend: DiskIoBackendConfig::Nvme,
+                ..disk_config(true)
+            });
+            let msg = config.validate().unwrap_err().to_string();
+            assert!(msg.contains("does not support [cache.disk]"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn test_validate_disabled_disk_tier_accepted() {
+        for backend in [CacheBackend::Slab, CacheBackend::Heap] {
+            let mut config = minimal_config();
+            config.cache.backend = backend;
+            config.cache.policy = None;
+            config.cache.disk = Some(disk_config(false));
+            assert!(config.validate().is_ok(), "{backend:?}");
+        }
+    }
+
     #[test]
     fn test_validate_nvme_missing_device() {
         let mut config = minimal_config();
@@ -1391,7 +1500,7 @@ mod tests {
             promotion_threshold: default_promotion_threshold(),
             demotion_threshold: 0,
             sync_mode: DiskSyncMode::default(),
-            recover_on_startup: true,
+            recover_on_startup: false,
         });
         let err = config.validate().unwrap_err();
         assert!(err.to_string().contains("nvme_device is required"));
@@ -1410,7 +1519,7 @@ mod tests {
             promotion_threshold: default_promotion_threshold(),
             demotion_threshold: 0,
             sync_mode: DiskSyncMode::default(),
-            recover_on_startup: true,
+            recover_on_startup: false,
         });
         let err = config.validate().unwrap_err();
         assert!(err.to_string().contains("nvme_nsid is required"));
@@ -1429,7 +1538,7 @@ mod tests {
             promotion_threshold: default_promotion_threshold(),
             demotion_threshold: 0,
             sync_mode: DiskSyncMode::default(),
-            recover_on_startup: true,
+            recover_on_startup: false,
         });
         assert!(config.validate().is_ok());
     }
@@ -1447,7 +1556,7 @@ mod tests {
             promotion_threshold: default_promotion_threshold(),
             demotion_threshold: 0,
             sync_mode: DiskSyncMode::default(),
-            recover_on_startup: true,
+            recover_on_startup: false,
         });
         assert!(config.validate().is_ok());
     }
@@ -1526,5 +1635,37 @@ mod tests {
                 "{cache_toml:?}: error {err:?} must name {expected}"
             );
         }
+    }
+
+    #[test]
+    fn only_the_segment_backend_uses_worker_disk_io() {
+        for (backend, disk, expected) in [
+            ("segment", "", Some(DiskIoBackendConfig::DirectIo)),
+            (
+                "segment",
+                "io_backend = \"mmap\"",
+                Some(DiskIoBackendConfig::Mmap),
+            ),
+            ("segment", "enabled = false", None),
+            ("slab", "", None),
+            ("slab", "io_backend = \"directio\"", None),
+        ] {
+            let enabled = if disk.contains("enabled") {
+                ""
+            } else {
+                "enabled = true"
+            };
+            let mut config = minimal_config();
+            config.cache = toml::from_str(&format!(
+                "backend = \"{backend}\"\n[disk]\n{enabled}\n{disk}\n"
+            ))
+            .unwrap();
+            assert_eq!(
+                config.worker_disk_io_backend(),
+                expected,
+                "backend {backend}, disk {disk:?}"
+            );
+        }
+        assert_eq!(minimal_config().worker_disk_io_backend(), None);
     }
 }

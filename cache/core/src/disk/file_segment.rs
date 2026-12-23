@@ -119,7 +119,7 @@ impl<'a> FileSegment<'a> {
 
     /// Force the segment back to Free state.
     ///
-    /// This is used during recovery to reset segment state.
+    /// Used by `FilePool::reset_all`.
     pub fn force_free(&self) {
         self.inner.force_free();
     }

@@ -245,7 +245,7 @@ fn build_slabcache_builder(
     config: &Config,
     policy: EvictionPolicy,
 ) -> Result<slab_cache::SlabCacheBuilder, Box<dyn std::error::Error>> {
-    use slab_cache::{DiskTierConfig, EvictionStrategy, HugepageSize, SlabCache};
+    use slab_cache::{EvictionStrategy, HugepageSize, SlabCache};
 
     let hugepage_size: HugepageSize = config.cache.hugepage.into();
 
@@ -269,17 +269,6 @@ fn build_slabcache_builder(
     }
     if let Some(node) = config.cache.hashtable_numa_node {
         builder = builder.hashtable_numa_node(node);
-    }
-
-    if let Some(ref disk_config) = config.cache.disk
-        && disk_config.enabled
-    {
-        let disk_tier = DiskTierConfig::new(&disk_config.path, disk_config.size)
-            .promotion_threshold(disk_config.promotion_threshold)
-            .sync_mode(disk_config.sync_mode.into())
-            .recover_on_startup(disk_config.recover_on_startup);
-
-        builder = builder.disk_tier(disk_tier);
     }
 
     Ok(builder)
@@ -311,20 +300,6 @@ fn create_heap(
         .hashtable_power(config.cache.hashtable_power)
         .eviction_policy(heap_policy)
         .small_queue_percent(config.cache.small_queue_percent);
-
-    // The heap backend has no disk tier. Its location encoding spends bits
-    // 43-41 on the value type, which is where every other backend keeps a
-    // 2-bit pool id, so a complex-type location and a disk location would be
-    // indistinguishable. Reject rather than silently ignore -- before this,
-    // `enabled = true` here built a disk layer that nothing ever wrote to.
-    if let Some(ref disk_config) = config.cache.disk
-        && disk_config.enabled
-    {
-        return Err("the heap backend does not support a disk tier; use \
-                    backend = \"segment\" for disk tiering, or set \
-                    [cache.disk] enabled = false"
-            .into());
-    }
 
     let cache = builder.build()?;
 

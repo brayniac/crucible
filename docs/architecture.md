@@ -130,7 +130,7 @@ The cache consists of a shared hashtable with optional tiered storage layers:
   Layer 0:      │  Layer 1:   │    Layer 2:
 │ Admission   │ │  Main Cache │ │   Disk      │
   (optional)    │  (RAM)      │   (optional)
-│ S3-FIFO     │ │  seg/slab/  │ │ seg/slab    │
+│ S3-FIFO     │ │  seg/slab/  │ │ segment     │
   only          │  heap       │   only
 └ ─ ─ ─ ─ ─ ─ ┘ └─────────────┘ └ ─ ─ ─ ─ ─ ─ ┘
        │            ▲    │          ▲    │
@@ -141,7 +141,7 @@ The cache consists of a shared hashtable with optional tiered storage layers:
 
 - **Layer 0** (optional): S3-FIFO admission queue—filters one-hit wonders
 - **Layer 1**: Main RAM cache using segment, slab, or heap backend
-- **Layer 2** (optional): Disk tier for extended capacity (segment/slab only)
+- **Layer 2** (optional): Disk tier for extended capacity (segment only)
 
 ### Hashtable
 
