@@ -1133,8 +1133,15 @@ impl<H: Hashtable> TieredCache<H> {
             .update_if_present(key, location.to_location(), &verifier);
         drop(pin);
         match updated {
-            Ok(old_location) => {
-                self.supersede_at(old_location);
+            Ok(displaced) => {
+                for old_location in displaced.locations() {
+                    self.supersede_at(old_location);
+                }
+                if displaced.evicted().is_some() {
+                    self.stats
+                        .hashtable_evictions
+                        .fetch_add(1, Ordering::Relaxed);
+                }
                 Ok(())
             }
             Err(e) => {

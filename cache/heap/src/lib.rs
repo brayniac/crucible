@@ -440,10 +440,12 @@ impl HeapCache {
             .hashtable
             .update_if_present(key, slot_loc.to_location(), &verifier)
         {
-            Ok(old_location) => {
-                // Deallocate old slot
-                let old_slot_loc = SlotLocation::from_location(old_location);
-                self.deallocate_and_track(old_slot_loc);
+            Ok(displaced) => {
+                // Deallocate the replaced slot, and any duplicate the
+                // REPLACE unlinked.
+                for old_location in displaced.locations() {
+                    self.deallocate_and_track(SlotLocation::from_location(old_location));
+                }
                 // Record for S3-FIFO tracking (update counts as new insert)
                 self.maybe_record_insert(key);
                 Ok(())

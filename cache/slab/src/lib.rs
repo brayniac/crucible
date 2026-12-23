@@ -521,16 +521,20 @@ impl SlabCache {
         let location = SlabLocation::new(class_id, slab_id, slot_index).to_location();
         let verifier = self.tiered_verifier();
 
-        match self
-            .hashtable
-            .update_if_present_pinned(key, location, &verifier, |old| {
-                self.pin_superseded(key, old)
-            }) {
-            Ok((_, superseded)) => {
+        match self.hashtable.update_if_present_pinned(
+            key,
+            location,
+            &verifier,
+            |old| self.pin_superseded(key, old),
+            |evicted| self.pin_evicted_slot(evicted),
+        ) {
+            Ok(displaced) => {
                 // Release write ref - write is complete and item is visible in hashtable
                 self.allocator.release_write_ref(class_id, slab_id);
 
-                self.retire_superseded(superseded);
+                for (_, superseded) in displaced {
+                    self.retire_superseded(superseded);
+                }
                 Ok(())
             }
             Err(e) => {

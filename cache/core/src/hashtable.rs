@@ -86,20 +86,6 @@ impl<G> Displaced<G> {
         self.unresolved = Some(location);
     }
 
-    /// Remove the entry at `location`, returning its guard.
-    pub(crate) fn take(&mut self, location: Location) -> Option<G> {
-        let index = self.entries.iter().position(|(l, _)| *l == location)?;
-        Some(self.entries.remove(index).1)
-    }
-
-    /// Move `other`'s entries and flags into this one.
-    pub(crate) fn append(&mut self, other: Self) {
-        self.entries.extend(other.entries);
-        self.unresolved = other.unresolved.or(self.unresolved);
-        self.evicted = other.evicted.or(self.evicted);
-        self.own_taken |= other.own_taken;
-    }
-
     /// Whether no entry was unlinked.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
@@ -292,13 +278,21 @@ pub trait Hashtable: Send + Sync {
     /// each unlinked entry is returned with its location, so the caller can
     /// retire the old item while the guard is held.
     ///
-    /// A key has at most one entry once every insert of it has returned.
-    /// Concurrent inserts of a key that is absent can each publish an entry;
-    /// each then unlinks every entry for the key except the one at the
-    /// highest slot position, possibly its own. So `location` may be among
-    /// the displaced entries, and an entry published by another insert may be
-    /// too. Two entries can remain when a third write overwrites one of them
-    /// in its slot before the scan that would have unlinked it.
+    /// A key has at most one entry once every write of it has returned.
+    /// Concurrent writes of a key can each put an entry in a slot: an insert
+    /// of an absent key publishes one, and an insert that finds the key
+    /// replaces the highest entry in place. After either, the insert scans
+    /// the key's slots. If an entry for the key is above its own, it
+    /// withdraws its own and runs again, replacing that entry in place;
+    /// otherwise it unlinks every entry below its own. An entry published by
+    /// another write may therefore be among the displaced entries; `location`
+    /// is only when another write unlinked or replaced it.
+    ///
+    /// Remaining exceptions: an entry relocated (see
+    /// [`Hashtable::cas_location`]) between its write and that write's scan
+    /// is not recognised as the write's own, so a duplicate only that scan
+    /// saw is left; and [`Hashtable::resolve`] keeps the highest entry
+    /// whoever wrote it, so an ADD can withdraw the entry it kept.
     ///
     /// `pin_evicted` is called for the entry evicted to make room. Its key
     /// is usually not `key`, so it must not check the key. The same retry
@@ -383,35 +377,37 @@ pub trait Hashtable: Send + Sync {
 
     /// Update a key's location only if it DOES exist (REPLACE semantics).
     ///
-    /// Does not match ghost entries.
+    /// Does not match ghost entries, nor an entry whose item is marked
+    /// deleted.
     ///
     /// # Returns
-    /// - `Ok(old_location)` if the key was found and updated
+    /// - `Ok(displaced)` if the key was found and updated: the entries this
+    ///   call unlinked, the replaced one first, as for
+    ///   [`Hashtable::insert_pinned`]. The caller retires each one.
     /// - `Err(CacheError::KeyNotFound)` if key doesn't exist
     fn update_if_present(
         &self,
         key: &[u8],
         location: Location,
         verifier: &impl KeyVerifier,
-    ) -> CacheResult<Location> {
-        self.update_if_present_pinned(key, location, verifier, |_| ())
-            .map(|(old, ())| old)
+    ) -> CacheResult<Displaced<()>> {
+        self.update_if_present_pinned(key, location, verifier, |_| (), |_| Some(()))
     }
 
-    /// As [`Hashtable::update_if_present`], calling `pin` with the location
-    /// of the entry about to be replaced before replacing it, as
-    /// [`Hashtable::insert_pinned`] does.
+    /// As [`Hashtable::update_if_present`], with `pin` and `pin_evicted`
+    /// as for [`Hashtable::insert_pinned`].
     ///
-    /// # Returns
-    /// - `Ok((old_location, guard))` if the key was found and updated
-    /// - `Err(CacheError::KeyNotFound)` if key doesn't exist
+    /// Once it has replaced an entry, a REPLACE settles as an insert does
+    /// and can publish its entry again, evicting another key's to make
+    /// room; `pin_evicted` is called for that entry.
     fn update_if_present_pinned<G>(
         &self,
         key: &[u8],
         location: Location,
         verifier: &impl KeyVerifier,
         pin: impl FnMut(Location) -> G,
-    ) -> CacheResult<(Location, G)>;
+        pin_evicted: impl FnMut(Location) -> Option<G>,
+    ) -> CacheResult<Displaced<G>>;
 
     /// Remove a key from the hashtable.
     ///
