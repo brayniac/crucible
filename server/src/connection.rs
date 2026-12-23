@@ -204,6 +204,13 @@ pub(crate) enum Suspended {
         reservation: SegmentReservation,
         reply: CommitReply,
     },
+    /// A large SET received into a buffer, because the cache gave it no
+    /// segment, whose store returned `KeyUnresolved`. The value is stored
+    /// again once the key is read.
+    BufferedCommit {
+        reservation: SetReservation,
+        reply: CommitReply,
+    },
     /// A stored write whose duplicate resolution is pending
     /// (`KeyMemo::pending_resolve`). Its response is written; no further
     /// command runs until `Cache::resolve_key` leaves nothing pending.
@@ -689,6 +696,35 @@ impl Connection {
         }
     }
 
+    /// Store a large SET's buffered value and write its response, or suspend
+    /// it if the store must wait on a key read. The value is stored by
+    /// reference so that it is still there to store again.
+    fn commit_buffered<C: Cache>(
+        &mut self,
+        cache: &C,
+        reservation: SetReservation,
+        reply: CommitReply,
+    ) {
+        match cache.set(
+            reservation.key(),
+            reservation.value(),
+            Some(reservation.ttl()),
+        ) {
+            Err(CacheError::KeyUnresolved(_)) => {
+                self.suspended = Some(Suspended::BufferedCommit { reservation, reply });
+            }
+            result => {
+                drop(reservation);
+                self.write_commit_reply(&reply, result);
+                if self.key_memo.pending_resolve().is_some() {
+                    self.suspended = Some(Suspended::Resolve);
+                } else {
+                    self.key_memo.clear();
+                }
+            }
+        }
+    }
+
     /// Run a suspended command once the key it waited on has been read.
     /// The handler calls this with the key memo installed. It may suspend
     /// again.
@@ -701,6 +737,9 @@ impl Connection {
             }
             Some(Suspended::Commit { reservation, reply }) => {
                 self.commit_streamed(cache, reservation, reply);
+            }
+            Some(Suspended::BufferedCommit { reservation, reply }) => {
+                self.commit_buffered(cache, reservation, reply);
             }
             Some(Suspended::Resolve) => {
                 if let Some((key, _)) = self.key_memo.pending_resolve() {
@@ -726,6 +765,9 @@ impl Connection {
             Some(Suspended::Command(command)) => self.write_disk_read_error(&command),
             Some(Suspended::Commit { reservation, reply }) => {
                 cache.cancel_segment_set(reservation);
+                self.write_commit_reply(&reply, Err(CacheError::SegmentNotAccessible));
+            }
+            Some(Suspended::BufferedCommit { reply, .. }) => {
                 self.write_commit_reply(&reply, Err(CacheError::SegmentNotAccessible));
             }
         }
@@ -763,7 +805,7 @@ impl Connection {
     }
 
     /// Drop a suspended command when the connection closes, cancelling a
-    /// pending commit's reservation.
+    /// pending commit's reservation. A buffered commit's value is dropped.
     pub(crate) fn abandon_suspended<C: Cache>(&mut self, cache: &C) {
         if let Some(Suspended::Commit { reservation, .. }) = self.suspended.take() {
             cache.cancel_segment_set(reservation);
@@ -777,7 +819,7 @@ impl Connection {
         use crate::metrics::{SET_ERRORS, SETS};
         if let Err(e) = &result {
             SET_ERRORS.increment();
-            tracing::warn!(error = %e, "commit_segment_set failed");
+            tracing::warn!(error = %e, "large SET commit failed");
         } else {
             SETS.increment();
         }
@@ -1195,22 +1237,9 @@ impl Connection {
                 }
                 buf.consume(2);
 
-                // Extract reservation and commit (Vec-based uses commit_set)
                 let state = std::mem::replace(&mut self.streaming_state, StreamingState::None);
                 if let StreamingState::ReceivingVec { reservation, .. } = state {
-                    // The streaming path is where every large SET lands, and it
-                    // was counting neither outcome: `SETS` was incremented only
-                    // in `execute.rs`, which these never reach, and the commit
-                    // failure below only logged. See #145.
-                    use crate::metrics::{SET_ERRORS, SETS};
-                    if let Err(e) = cache.commit_set(reservation) {
-                        SET_ERRORS.increment();
-                        tracing::warn!(error = %e, "commit_set failed");
-                        write_resp_commit_error(&mut self.write_buf, &e);
-                    } else {
-                        SETS.increment();
-                        self.write_buf.extend_from_slice(b"+OK\r\n");
-                    }
+                    self.commit_buffered(cache, reservation, CommitReply::Resp);
                 }
 
                 true
@@ -1560,23 +1589,13 @@ impl Connection {
                 let noreply_val = *noreply;
                 let state = std::mem::replace(&mut self.streaming_state, StreamingState::None);
                 if let StreamingState::MemcacheAsciiVec { reservation, .. } = state {
-                    // #145: the streaming commit counted neither outcome.
-                    use crate::metrics::{SET_ERRORS, SETS};
-                    match cache.commit_set(reservation) {
-                        Ok(()) => {
-                            SETS.increment();
-                            if !noreply_val {
-                                self.write_buf.extend_from_slice(b"STORED\r\n");
-                            }
-                        }
-                        Err(e) => {
-                            SET_ERRORS.increment();
-                            tracing::warn!(error = %e, "commit_set failed");
-                            if !noreply_val {
-                                write_mc_commit_error(&mut self.write_buf, &e);
-                            }
-                        }
-                    }
+                    self.commit_buffered(
+                        cache,
+                        reservation,
+                        CommitReply::MemcacheAscii {
+                            noreply: noreply_val,
+                        },
+                    );
                 }
 
                 true
@@ -2067,13 +2086,13 @@ impl Connection {
                         opcode_val,
                         memcache_proto::binary::Opcode::Set | memcache_proto::binary::Opcode::SetQ
                     ) {
-                        let result = cache.commit_set(reservation);
-                        self.write_commit_reply(
-                            &CommitReply::MemcacheBinary {
+                        self.commit_buffered(
+                            cache,
+                            reservation,
+                            CommitReply::MemcacheBinary {
                                 opcode: opcode_val,
                                 opaque: opaque_val,
                             },
-                            result,
                         );
                     } else {
                         self.run_binary_value_command(
@@ -3198,8 +3217,11 @@ mod tests {
 
     /// A cache whose `set` or `add` first reports the key at `unknown()` as only on
     /// disk, as `TieredCache` does through its verifier, then stores.
+    #[derive(Default)]
     struct UnknownOnceCache {
         sets: std::sync::atomic::AtomicUsize,
+        /// Every key and value stored, in order.
+        stored: std::sync::Mutex<Vec<(Vec<u8>, Vec<u8>)>>,
     }
 
     fn unknown() -> cache_core::Location {
@@ -3224,8 +3246,8 @@ mod tests {
 
         fn set(
             &self,
-            _key: &[u8],
-            _value: &[u8],
+            key: &[u8],
+            value: &[u8],
             _ttl: Option<std::time::Duration>,
         ) -> Result<(), cache_core::CacheError> {
             use std::sync::atomic::Ordering;
@@ -3233,6 +3255,10 @@ mod tests {
                 cache_core::key_memo::need(unknown());
                 return Err(cache_core::CacheError::KeyUnresolved(unknown()));
             }
+            self.stored
+                .lock()
+                .unwrap()
+                .push((key.to_vec(), value.to_vec()));
             Ok(())
         }
 
@@ -3267,9 +3293,7 @@ mod tests {
     /// and its bytes consumed. After the key is read it runs again, and the
     /// pipelined command after it runs only then, so responses stay in order.
     fn assert_suspends_and_resumes_in_order(request: &[u8], expected: &[u8]) {
-        let cache = UnknownOnceCache {
-            sets: std::sync::atomic::AtomicUsize::new(0),
-        };
+        let cache = UnknownOnceCache::default();
         let mut conn = Connection::default();
         let mut buf = TestRecvBuf::new(request);
 
@@ -4244,15 +4268,158 @@ mod tests {
         }
     }
 
+    /// Large SET requests for each protocol, with the reply a stored SET gets,
+    /// and whether a failed store is answered at all. The mock cache gives no
+    /// segment reservations, so each value is received into a buffer.
+    fn large_buffered_sets(
+        key: &[u8],
+        value: &[u8],
+    ) -> Vec<(&'static str, Vec<u8>, Vec<u8>, bool)> {
+        let mut ascii = format!(
+            "set {} 0 0 {}\r\n",
+            String::from_utf8_lossy(key),
+            value.len()
+        )
+        .into_bytes();
+        ascii.extend_from_slice(value);
+        ascii.extend_from_slice(b"\r\n");
+        let mut quiet = format!(
+            "set {} 0 0 {} noreply\r\n",
+            String::from_utf8_lossy(key),
+            value.len()
+        )
+        .into_bytes();
+        quiet.extend_from_slice(value);
+        quiet.extend_from_slice(b"\r\n");
+        let binary = binary_set(key, value);
+        let mut binary_reply = Vec::new();
+        push_binary_reply_vec(&mut binary_reply, &binary);
+        vec![
+            (
+                "resp",
+                build_resp_set(key, value),
+                b"+OK\r\n".to_vec(),
+                true,
+            ),
+            ("ascii", ascii, b"STORED\r\n".to_vec(), true),
+            ("ascii noreply", quiet, Vec::new(), false),
+            ("binary", binary, binary_reply, true),
+        ]
+    }
+
+    /// The reply a stored binary SET gets, for the request `request`.
+    fn push_binary_reply_vec(out: &mut Vec<u8>, request: &[u8]) {
+        use memcache_proto::binary::{BinaryResponse, Opcode};
+        let opaque = u32::from_be_bytes(request[12..16].try_into().unwrap());
+        let mut buf = BytesMut::new();
+        push_binary_reply(&mut buf, |o| {
+            BinaryResponse::encode_stored(o, Opcode::Set, opaque, 0)
+        });
+        // The CAS value is not checked.
+        out.extend_from_slice(&buf[..16]);
+        out.extend_from_slice(&buf[24..]);
+    }
+
+    /// A large SET whose value went into a buffer, over a key that is only on
+    /// disk, waits for the key to be read and is then stored whole. Its key
+    /// memo is cleared, so the next large SET on the connection is stored too.
+    #[test]
+    fn large_buffered_set_waiting_on_a_disk_key_is_stored_after_the_read() {
+        let value: Vec<u8> = (0..70_000u32).map(|i| (i % 251) as u8).collect();
+        for (name, request, reply, _) in large_buffered_sets(b"k", &value) {
+            let cache = UnknownOnceCache::default();
+            let mut conn = Connection::new(1024 * 1024);
+            process_with_memo(&mut conn, &mut TestRecvBuf::new(&request), &cache);
+            assert!(
+                matches!(conn.suspended, Some(Suspended::BufferedCommit { .. })),
+                "{name}: the SET did not suspend"
+            );
+            assert!(
+                conn.pending_write_data().is_empty(),
+                "{name}: replied early"
+            );
+            assert_eq!(conn.key_memo.unresolved(), Some(unknown()), "{name}");
+            assert!(cache.stored.lock().unwrap().is_empty(), "{name}");
+
+            conn.key_memo.record(unknown(), Some(b"another".to_vec()));
+            let memo = conn.key_memo.clone();
+            cache_core::with_key_memo(&memo, || conn.resume(&cache));
+            assert!(conn.suspended.is_none(), "{name}");
+            assert!(
+                conn.key_memo.is_empty(),
+                "{name}: the key memo outlived the SET"
+            );
+            assert_eq!(
+                *cache.stored.lock().unwrap(),
+                [(b"k".to_vec(), value.clone())],
+                "{name}: stored value"
+            );
+            let out = conn.pending_write_data().to_vec();
+            assert_reply(name, &out, &reply);
+
+            // The next large SET on the connection is stored at once.
+            let next = large_buffered_sets(b"j", &value)
+                .into_iter()
+                .find(|(n, ..)| *n == name)
+                .unwrap();
+            let before = conn.pending_write_data().len();
+            process_with_memo(&mut conn, &mut TestRecvBuf::new(&next.1), &cache);
+            assert!(conn.suspended.is_none(), "{name}: the second SET suspended");
+            assert_eq!(cache.stored.lock().unwrap().len(), 2, "{name}: second SET");
+            assert_eq!(cache.stored.lock().unwrap()[1].0, b"j", "{name}");
+            assert_reply(name, &conn.pending_write_data()[before..], &next.2);
+        }
+    }
+
+    /// A binary reply is compared without its CAS field.
+    fn assert_reply(name: &str, out: &[u8], expected: &[u8]) {
+        if name == "binary" {
+            assert_eq!(out.len(), expected.len() + 8, "{name}: reply length");
+            assert_eq!(&out[..16], &expected[..16], "{name}: reply header");
+            assert_eq!(&out[24..], &expected[16..], "{name}: reply body");
+        } else {
+            assert_eq!(
+                String::from_utf8_lossy(out),
+                String::from_utf8_lossy(expected),
+                "{name}"
+            );
+        }
+    }
+
+    /// A large buffered SET whose key could not be read is answered with an
+    /// error, stores nothing and leaves the key memo empty.
+    #[test]
+    fn large_buffered_set_whose_key_read_fails_gets_an_error() {
+        let value = vec![b'v'; 70_000];
+        for (name, request, _, answered) in large_buffered_sets(b"k", &value) {
+            let cache = UnknownOnceCache::default();
+            let mut conn = Connection::new(1024 * 1024);
+            process_with_memo(&mut conn, &mut TestRecvBuf::new(&request), &cache);
+            assert!(
+                matches!(conn.suspended, Some(Suspended::BufferedCommit { .. })),
+                "{name}: the SET did not suspend"
+            );
+            conn.fail_suspended(&cache);
+            assert!(conn.suspended.is_none(), "{name}");
+            assert!(conn.key_memo.is_empty(), "{name}");
+            assert!(cache.stored.lock().unwrap().is_empty(), "{name}");
+            let out = conn.pending_write_data();
+            match name {
+                "resp" => assert_eq!(out, b"-ERR Failed to store value\r\n"),
+                "ascii" => assert_eq!(out, b"NOT_STORED\r\n"),
+                "binary" => assert_ne!(binary_statuses(out), [0]),
+                _ => assert!(!answered && out.is_empty(), "{name}: {out:?}"),
+            }
+        }
+    }
+
     /// A large ADD that waits on a disk key runs again as the request that
     /// arrived: its opaque, key, value and expiration are kept.
     #[test]
     fn large_binary_add_waiting_on_a_disk_key_runs_again_whole() {
         let value = vec![b'v'; 70_000];
         let extras = [0, 0, 0, 0, 0, 0, 0, 60];
-        let cache = UnknownOnceCache {
-            sets: std::sync::atomic::AtomicUsize::new(0),
-        };
+        let cache = UnknownOnceCache::default();
         let mut conn = Connection::new(1024 * 1024);
         let request = binary_request(OP_ADD, &extras, b"k", &value);
         let mut buf = TestRecvBuf::new(&request);
