@@ -1440,10 +1440,10 @@ impl Cache for HeapCache {
 
     /// Unlinks every hashtable entry and frees each unlinked item's storage
     /// through the path DELETE uses. A string item is freed only by the
-    /// thread that unlinked it. Hash, list and set operations re-check the
-    /// slot generation, so one racing the flush either fails or, if the slot
-    /// was reused in between, can write to the new occupant, as with a racing
-    /// DELETE. A write that runs concurrently with the flush may survive it.
+    /// thread that unlinked it. Hash, list and set operations check the slot
+    /// generation again under the slot's lock, so one racing the flush
+    /// fails rather than changing a slot reused for another key. A write
+    /// that runs concurrently with the flush may survive it.
     fn flush(&self) {
         // Drop the eviction policy's queued entries first, while every item
         // they track is still indexed: the drain below frees each of those
