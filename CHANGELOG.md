@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - `--version` on `crucible-server`, `crucible-proxy` and `ping-server`
+- `slab-cache` library: `SlabCacheConfig::max_value_len`, the longest value a cache of that
+  configuration stores with a key of a given length, and the constants `MAX_KEY_LEN` and
+  `MAX_VALUE_LEN`
 
 ### Changed
 - **The server refuses to start with `backend = "slab"` when `max_value_size` is more than the
