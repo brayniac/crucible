@@ -912,12 +912,12 @@ fn a_buffered_large_set_over_a_disk_only_key_replaces_its_entry() {
     let (cache, disk_data) = commit_to_disk(cache, 3);
     let key = a_key_only_on_disk(&cache, &disk_data);
     let memo = cache_core::KeyMemo::new();
-    let ttl = Some(Duration::from_secs(60));
+    let ttl = Duration::from_secs(60);
 
     // The small queue of this cache has fewer segments than a pin needs to
     // leave free, so a large SET is given no segment.
     let begin = cache_core::with_key_memo(&memo, || {
-        cache.begin_segment_set(key.as_bytes(), 70_000, ttl)
+        cache.begin_segment_set(key.as_bytes(), 70_000, Some(ttl))
     });
     assert!(
         matches!(begin, Err(cache_core::CacheError::Unsupported)),
@@ -926,8 +926,7 @@ fn a_buffered_large_set_over_a_disk_only_key_replaces_its_entry() {
     memo.clear();
 
     // What server/src/connection.rs does with a buffered large SET.
-    let mut reservation =
-        cache_core::SetReservation::new(key.as_bytes(), 70_000, &[], ttl.unwrap());
+    let mut reservation = cache_core::SetReservation::new(key.as_bytes(), 70_000, &[], ttl);
     for (i, b) in reservation.value_mut().iter_mut().enumerate() {
         *b = (i % 251) as u8;
     }
