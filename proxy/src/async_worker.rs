@@ -19,7 +19,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
 // ── Config channel ──────────────────────────────────────────────────────
@@ -142,7 +142,7 @@ async fn handle_client(
     tls_server_name: Option<String>,
     connect_timeout_ms: u64,
 ) {
-    let mut conns: HashMap<usize, Client> = HashMap::new();
+    let mut conns: HashMap<usize, Backend> = HashMap::new();
     let mut buf = BytesMut::with_capacity(4096);
 
     loop {
@@ -160,7 +160,7 @@ async fn handle_client(
         if got == 0 {
             // Client disconnected.
             for (_, conn) in conns.drain() {
-                conn.conn().close();
+                conn.client.conn().close();
             }
             break;
         }
@@ -184,6 +184,7 @@ async fn handle_client(
                         username.as_deref(),
                         tls_server_name.as_deref(),
                         connect_timeout_ms,
+                        cache.is_enabled(),
                     )
                     .await
                     {
@@ -191,19 +192,22 @@ async fn handle_client(
                         None => {
                             let _ = client.send(b"-ERR backend unavailable\r\n");
                             for (_, conn) in conns.drain() {
-                                conn.conn().close();
+                                conn.client.conn().close();
                             }
                             return;
                         }
                     };
 
-                    match process_command(&cmd, &client, backend, &cache).await {
+                    let reports_ttl = backend.reports_ttl;
+                    match process_command(&cmd, &client, &mut backend.client, reports_ttl, &cache)
+                        .await
+                    {
                         CommandResult::Responded => {}
                         CommandResult::ForwardedAndResponded => {}
                         CommandResult::BackendDisconnected => {
                             // Remove the failed backend; next use will reconnect.
                             if let Some(conn) = conns.remove(&endpoint_idx) {
-                                conn.conn().close();
+                                conn.client.conn().close();
                             }
                             let _ = client.send(b"-ERR backend disconnected\r\n");
                         }
@@ -215,7 +219,7 @@ async fn handle_client(
                     warn!(error = ?e, "Client parse error");
                     let _ = client.send(b"-ERR protocol error\r\n");
                     for (_, conn) in conns.drain() {
-                        conn.conn().close();
+                        conn.client.conn().close();
                     }
                     return;
                 }
@@ -287,18 +291,28 @@ fn route_command(cmd: &Command<'_>, ring: &ketama::Ring, num_backends: usize) ->
     }
 }
 
+/// A connection to one backend node.
+struct Backend {
+    client: Client,
+    /// Whether the node answered `PTTL` when the connection was made. Values
+    /// read from a node that does not are never kept in the local cache,
+    /// because the proxy cannot learn when they expire.
+    reports_ttl: bool,
+}
+
 /// Get an existing backend connection or establish a new one lazily.
 #[allow(clippy::too_many_arguments)]
 async fn get_or_connect<'a>(
     client: &ConnCtx,
-    conns: &'a mut HashMap<usize, Client>,
+    conns: &'a mut HashMap<usize, Backend>,
     backends: &[SocketAddr],
     idx: usize,
     password: Option<&str>,
     username: Option<&str>,
     tls_server_name: Option<&str>,
     connect_timeout_ms: u64,
-) -> Option<&'a mut Client> {
+    probe_ttl: bool,
+) -> Option<&'a mut Backend> {
     if let std::collections::hash_map::Entry::Vacant(e) = conns.entry(idx) {
         let addr = backends[idx];
 
@@ -349,7 +363,34 @@ async fn get_or_connect<'a>(
             }
         }
 
-        e.insert(redis_client);
+        // Only the local cache needs expiries, so only probe when it is on.
+        let reports_ttl = if probe_ttl {
+            match redis_client
+                .cmd(&pttl_request(b"crucible-proxy:pttl-probe"))
+                .await
+            {
+                Ok(Value::Integer(_)) => true,
+                Ok(_) | Err(ringline_redis::Error::Redis(_)) => {
+                    warn!(
+                        backend_addr = %addr,
+                        "Backend does not answer PTTL; its values will not be kept in the local cache"
+                    );
+                    false
+                }
+                Err(e) => {
+                    warn!(error = %e, backend_addr = %addr, "Backend PTTL probe failed");
+                    redis_client.conn().close();
+                    return None;
+                }
+            }
+        } else {
+            false
+        };
+
+        e.insert(Backend {
+            client: redis_client,
+            reports_ttl,
+        });
     }
     conns.get_mut(&idx)
 }
@@ -369,6 +410,7 @@ async fn process_command(
     cmd: &Command<'_>,
     client: &ConnCtx,
     backend: &mut Client,
+    reports_ttl: bool,
     cache: &SharedCache,
 ) -> CommandResult {
     match cmd {
@@ -386,22 +428,44 @@ async fn process_command(
                 return CommandResult::Responded;
             }
 
-            match backend.get(*key).await {
-                Ok(Some(value)) => {
-                    // Cache the raw value bytes.
-                    cache.set(key, &value);
-                    send_bulk_string(client, &value);
+            if !cache.is_enabled() || !reports_ttl {
+                return match backend.get(*key).await {
+                    Ok(Some(value)) => {
+                        send_bulk_string(client, &value);
+                        CommandResult::ForwardedAndResponded
+                    }
+                    Ok(None) => {
+                        let _ = client.send(Value::NULL_BULK);
+                        CommandResult::ForwardedAndResponded
+                    }
+                    Err(e) => send_result(client, Err(e)),
+                };
+            }
+
+            // The PTTL is read right after the GET on the same connection, so
+            // unless another write lands between the two it is the expiry of
+            // the value the GET returned.
+            let sent = Instant::now();
+            let result = backend
+                .pipeline()
+                .get(key)
+                .cmd(&pttl_request(key))
+                .execute()
+                .await;
+            match result.as_deref() {
+                Ok([Value::BulkString(value), Value::Integer(pttl)]) => {
+                    if let Some(ttl) = local_ttl(*pttl, sent.elapsed(), cache.default_ttl()) {
+                        cache.set_with_ttl(key, value, ttl);
+                    }
+                    send_bulk_string(client, value);
                     CommandResult::ForwardedAndResponded
                 }
-                Ok(None) => {
+                Ok([Value::Null, _]) => {
                     let _ = client.send(Value::NULL_BULK);
                     CommandResult::ForwardedAndResponded
                 }
-                Err(ringline_redis::Error::ConnectionClosed) => CommandResult::BackendDisconnected,
-                Err(e) => {
-                    send_error(client, &e.to_string());
-                    CommandResult::ForwardedAndResponded
-                }
+                Ok(_) => send_result(client, Err(ringline_redis::Error::UnexpectedResponse)),
+                Err(_) => send_result(client, result.map(|_| Value::Null)),
             }
         }
 
@@ -804,6 +868,33 @@ fn send_result(client: &ConnCtx, result: Result<Value, ringline_redis::Error>) -
     }
 }
 
+/// `PTTL key`: the milliseconds until `key` expires, -1 if it has no expiry,
+/// -2 if it does not exist.
+fn pttl_request(key: &[u8]) -> resp_proto::Request<'_> {
+    resp_proto::Request::cmd(b"PTTL").arg(key)
+}
+
+/// How long the local cache may keep a value read from the backend, or `None`
+/// if it must not keep it.
+///
+/// `pttl` is the backend's `PTTL` reply for the key, read after the value, and
+/// `elapsed` the time since the request was sent. The backend measured `pttl`
+/// after the request was sent, so the value expires no earlier than `pttl -
+/// elapsed` from now. The local cache drops the fraction of a second from a
+/// TTL, so a TTL under one second would be expired on arrival and is not
+/// stored.
+fn local_ttl(pttl: i64, elapsed: Duration, default: Duration) -> Option<Duration> {
+    let ttl = match pttl {
+        -1 => default,
+        ms if ms >= 0 => Duration::from_millis(ms as u64)
+            .checked_sub(elapsed)?
+            .min(default),
+        // -2: the key was deleted or expired after the GET.
+        _ => return None,
+    };
+    (ttl >= Duration::from_secs(1)).then_some(ttl)
+}
+
 /// The SET sent to the backend for a client's SET: every option the client
 /// gave, in the order EX, PX, NX, XX. The backend answers the combinations it
 /// does not accept, such as EX with PX or NX with XX, with an error, as it
@@ -995,3 +1086,84 @@ fn set_cpu_affinity(cpu: usize) {
 
 #[cfg(not(target_os = "linux"))]
 fn set_cpu_affinity(_cpu: usize) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode(req: &resp_proto::Request<'_>) -> Vec<u8> {
+        let mut buf = vec![0u8; req.encoded_len()];
+        req.encode(&mut buf);
+        buf
+    }
+
+    fn resp_array(args: &[&[u8]]) -> Vec<u8> {
+        let mut out = format!("*{}\r\n", args.len()).into_bytes();
+        for arg in args {
+            out.extend_from_slice(format!("${}\r\n", arg.len()).as_bytes());
+            out.extend_from_slice(arg);
+            out.extend_from_slice(b"\r\n");
+        }
+        out
+    }
+
+    #[test]
+    fn set_request_sends_every_option() {
+        for bits in 0..16u8 {
+            let ex = (bits & 1 != 0).then_some("10");
+            let px = (bits & 2 != 0).then_some("1500");
+            let nx = bits & 4 != 0;
+            let xx = bits & 8 != 0;
+            let mut expected: Vec<&[u8]> = vec![b"SET", b"k", b"v"];
+            if let Some(s) = ex {
+                expected.extend([b"EX" as &[u8], s.as_bytes()]);
+            }
+            if let Some(s) = px {
+                expected.extend([b"PX" as &[u8], s.as_bytes()]);
+            }
+            if nx {
+                expected.push(b"NX");
+            }
+            if xx {
+                expected.push(b"XX");
+            }
+            assert_eq!(
+                encode(&set_request(b"k", b"v", ex, px, nx, xx)),
+                resp_array(&expected),
+                "ex={ex:?} px={px:?} nx={nx} xx={xx}"
+            );
+        }
+    }
+
+    const DEFAULT: Duration = Duration::from_secs(300);
+
+    #[test]
+    fn local_ttl_without_expiry_is_the_default() {
+        assert_eq!(local_ttl(-1, Duration::ZERO, DEFAULT), Some(DEFAULT));
+    }
+
+    #[test]
+    fn local_ttl_of_a_missing_key_is_none() {
+        assert_eq!(local_ttl(-2, Duration::ZERO, DEFAULT), None);
+    }
+
+    #[test]
+    fn local_ttl_is_the_backend_ttl_less_the_elapsed_time() {
+        assert_eq!(
+            local_ttl(5_000, Duration::from_millis(200), DEFAULT),
+            Some(Duration::from_millis(4_800))
+        );
+    }
+
+    #[test]
+    fn local_ttl_never_exceeds_the_default() {
+        assert_eq!(local_ttl(600_000, Duration::ZERO, DEFAULT), Some(DEFAULT));
+    }
+
+    #[test]
+    fn local_ttl_under_a_second_is_none() {
+        assert_eq!(local_ttl(999, Duration::ZERO, DEFAULT), None);
+        assert_eq!(local_ttl(1_100, Duration::from_millis(200), DEFAULT), None);
+        assert_eq!(local_ttl(100, Duration::from_millis(200), DEFAULT), None);
+    }
+}
