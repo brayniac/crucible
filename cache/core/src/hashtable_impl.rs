@@ -1448,6 +1448,12 @@ impl MultiChoiceHashtable {
             Ordering::Relaxed,
         ) {
             Ok(_) => {
+                // Not under loom: the aging exchanges change only frequency
+                // bits, as a reader's bump does, and every exchange that can
+                // lose to one retries (the `*_survives_a_concurrent_frequency_bump`
+                // models). With them, the pass-5 models did not finish in ten
+                // minutes.
+                #[cfg(not(feature = "loom"))]
                 self.age_entries(buckets, (bucket_index, slot_index));
                 Eviction::Evicted { location, guard }
             }
@@ -1466,14 +1472,14 @@ impl MultiChoiceHashtable {
     ///
     /// Best effort: an entry that changed since it was loaded is skipped,
     /// as a reader's frequency bump is.
+    #[cfg(not(feature = "loom"))]
     fn age_entries(&self, buckets: &[usize], evicted: (usize, usize)) {
         for &bucket_index in buckets {
             let bucket = self.bucket(bucket_index);
-            for slot_index in 0..Hashbucket::NUM_ITEM_SLOTS {
+            for (slot_index, slot) in bucket.items.iter().enumerate() {
                 if (bucket_index, slot_index) == evicted {
                     continue;
                 }
-                let slot = &bucket.items[slot_index];
                 let packed = slot.load(Ordering::Acquire);
                 if packed == 0 || Hashbucket::is_ghost(packed) {
                     continue;
@@ -6103,16 +6109,6 @@ mod loom_tests {
         (Arc::new(ht), writer)
     }
 
-    /// The pass-5 models' runner. Unbounded, the eight-slot scans and the
-    /// aging that follows an eviction did not finish in ten minutes. The
-    /// races need one preemption: the evictor loads `KEY`'s word, the other
-    /// thread unlinks or moves the entry, and the evictor's exchange runs.
-    fn eviction_model() -> loom::model::Builder {
-        let mut builder = loom::model::Builder::new();
-        builder.preemption_bound = Some(3);
-        builder
-    }
-
     /// A SET of `writer` at `NEW` into the full bucket. Returns the
     /// location of the entry it evicted.
     fn set_evicting(
@@ -6154,7 +6150,7 @@ mod loom_tests {
     /// SET's entry is published.
     #[test]
     fn loom_a_hashtable_eviction_racing_a_delete_unlinks_the_entry_once() {
-        eviction_model().check(|| {
+        loom::model(|| {
             let oracle = Arc::new(KeyOracle::new());
             let (ht, writer) = bucket_where_a_set_evicts_key(&oracle);
 
@@ -6180,7 +6176,7 @@ mod loom_tests {
     /// with no entry.
     #[test]
     fn loom_a_hashtable_eviction_racing_a_relocation_reports_where_it_unlinked() {
-        eviction_model().check(|| {
+        loom::model(|| {
             let oracle = Arc::new(KeyOracle::new());
             let (ht, writer) = bucket_where_a_set_evicts_key(&oracle);
 
