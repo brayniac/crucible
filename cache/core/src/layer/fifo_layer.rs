@@ -28,6 +28,28 @@ use crate::slice_segment::MAX_APPEND_PINS;
 use crate::state::State;
 use std::time::Duration;
 
+/// Segments a two-phase write leaves free of append pins.
+///
+/// A pinned segment cannot be reused until the write ends, and evicting it
+/// only condemns it. One writer leaves eviction working with three segments
+/// free of append pins: the `Live` tail, a `Sealed` head that eviction can
+/// free (`FifoChain::pop` refuses when head and tail are the same segment),
+/// and a free segment, so that freeing the head lifts the free count above
+/// `TieredCache`'s default eviction threshold of one. With fewer, every SET
+/// fails until a write ends, so `begin_write_item` refuses a pin that would
+/// leave fewer with `CacheError::Unsupported`, which callers answer by
+/// receiving the value into their own buffer and calling `set`.
+///
+/// The count has limits:
+///
+/// - Readers that hold a segment are not counted.
+/// - Concurrent writers that fill the tail together can still briefly find
+///   no free segment.
+/// - A higher `TieredCacheBuilder::eviction_threshold`, or
+///   `TieredCache::maintain` with a target above one, needs one more
+///   segment for each step above one.
+const MIN_UNPINNED_SEGMENTS: usize = 3;
+
 /// A FIFO-organized layer for admission filtering.
 ///
 /// This layer uses a simple FIFO chain for segment organization.
@@ -131,6 +153,19 @@ impl FifoLayer {
 
         // Need to allocate a new segment
         self.allocate_segment()
+    }
+
+    /// Whether at least `n` of this layer's segments hold no append pin, i.e.
+    /// are not being received into by a two-phase write.
+    ///
+    /// Scans the pool and stops at the `n`th, so it costs about `n` loads
+    /// unless most segments are pinned.
+    fn has_unpinned_segments(&self, n: usize) -> bool {
+        (0..self.pool.segment_count() as u32)
+            .filter_map(|id| self.pool.get(id))
+            .filter(|segment| segment.append_pins_seqcst() == 0)
+            .nth(n.saturating_sub(1))
+            .is_some()
     }
 
     /// Get current time as coarse seconds.
@@ -552,6 +587,17 @@ impl Layer for FifoLayer {
                     continue;
                 }
 
+                // Counted after the pin, so of two writers racing for the last
+                // segments at least one sees the other's pin, and they cannot
+                // both take them.
+                // Spares are never pinned and `reserve` never hands one out,
+                // so the scan must find that many more unpinned segments.
+                let spares = self.pool.spare_capacity() as usize;
+                if !self.has_unpinned_segments(MIN_UNPINNED_SEGMENTS + spares) {
+                    segment.unpin_for_append();
+                    return Err(CacheError::Unsupported);
+                }
+
                 // Calculate expiration
                 let expire_at = crate::clock::deadline(Self::now_secs(), ttl);
 
@@ -700,7 +746,7 @@ impl FifoLayerBuilder {
             heap_size: 64 * 1024 * 1024, // 64MB
             numa_node: None,
             hugepage_size: crate::hugepage::HugepageSize::None,
-            spare_capacity: None, // Use pool's default
+            spare_capacity: None, // None: no spares; see `build`
         }
     }
 
@@ -747,6 +793,9 @@ impl FifoLayerBuilder {
     }
 
     /// Set the spare capacity (segments reserved for compaction).
+    ///
+    /// Default 0: this layer never compacts, and a spare is a segment normal
+    /// allocation cannot use.
     pub fn spare_capacity(mut self, capacity: u32) -> Self {
         self.spare_capacity = Some(capacity);
         self
@@ -764,9 +813,10 @@ impl FifoLayerBuilder {
             builder = builder.numa_node(node);
         }
 
-        if let Some(spare) = self.spare_capacity {
-            builder = builder.spare_capacity(spare);
-        }
+        // No spares unless asked for: only compaction draws on the spare
+        // queue, this layer never compacts, and `MemoryPool::reserve` does
+        // not use it, so a spare here is a segment no write can use.
+        builder = builder.spare_capacity(self.spare_capacity.unwrap_or(0));
 
         let pool = builder.build()?;
 
@@ -2051,5 +2101,115 @@ mod tests {
         // Item with zero TTL should be immediately expired
         let guard = layer.get_item(location, key);
         assert!(guard.is_none());
+    }
+
+    /// A layer of ten 64 KiB segments with `spares` spare segments.
+    fn pin_test_layer(spares: u32) -> FifoLayer {
+        FifoLayerBuilder::new()
+            .layer_id(0)
+            .pool_id(0)
+            .segment_size(64 * 1024)
+            .heap_size(640 * 1024)
+            .config(LayerConfig::new())
+            .spare_capacity(spares)
+            .build()
+            .expect("Failed to create test layer")
+    }
+
+    /// A value too large for two to share a 64 KiB segment, so each
+    /// two-phase write pins a segment of its own.
+    const PIN_VALUE_LEN: usize = 40 * 1024;
+
+    /// Begin two-phase writes until one is refused, and return the writes
+    /// that were given space, still open, and the refusal.
+    fn pin_until_refused(
+        layer: &FifoLayer,
+    ) -> (
+        Vec<(ItemLocation, *mut u8, u32, crate::cache_trait::ValueRef)>,
+        CacheError,
+    ) {
+        let ttl = Duration::from_secs(60);
+        let mut open = Vec::new();
+        loop {
+            let key = format!("pinned{}", open.len());
+            match layer.begin_write_item(key.as_bytes(), PIN_VALUE_LEN, b"", ttl) {
+                Ok(write) => open.push(write),
+                Err(e) => return (open, e),
+            }
+            assert!(
+                open.len() <= 10,
+                "more writes than segments were given space"
+            );
+        }
+    }
+
+    /// Open two-phase writes leave `MIN_UNPINNED_SEGMENTS` segments without a
+    /// pin besides the spares, which no write can use: of ten segments with
+    /// two spares, five can be pinned; with none, seven.
+    #[test]
+    fn open_writes_leave_three_segments_besides_the_spares() {
+        for (spares, pinned) in [(0, 7), (2, 5)] {
+            let layer = pin_test_layer(spares);
+            let (open, refusal) = pin_until_refused(&layer);
+            assert!(
+                matches!(refusal, CacheError::Unsupported),
+                "spares {spares}: {refusal:?}"
+            );
+            assert_eq!(open.len(), pinned, "spares {spares}");
+            for (location, ..) in open {
+                layer.cancel_write_item(location);
+            }
+        }
+    }
+
+    /// Writers racing to begin two-phase writes cannot together leave fewer
+    /// than `MIN_UNPINNED_SEGMENTS` segments without a pin: each counts after
+    /// taking its own pin, so of two racing for the last segments at least
+    /// one sees the other's.
+    #[cfg(not(feature = "shuttle"))]
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri rejects parking_lot's futex call on Linux")]
+    fn racing_writes_leave_three_segments_without_a_pin() {
+        use std::sync::{Arc, Barrier};
+        const THREADS: usize = 8;
+        for round in 0..200 {
+            let layer = Arc::new(pin_test_layer(0));
+            let barrier = Arc::new(Barrier::new(THREADS));
+            let handles: Vec<_> = (0..THREADS)
+                .map(|t| {
+                    let layer = Arc::clone(&layer);
+                    let barrier = Arc::clone(&barrier);
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        let key = format!("racer{t}");
+                        layer
+                            .begin_write_item(
+                                key.as_bytes(),
+                                PIN_VALUE_LEN,
+                                b"",
+                                Duration::from_secs(60),
+                            )
+                            .ok()
+                            .map(|(location, _, _, pin)| (location, pin))
+                    })
+                })
+                .collect();
+            let open: Vec<_> = handles
+                .into_iter()
+                .filter_map(|h| h.join().unwrap())
+                .collect();
+            let unpinned = (0..layer.pool.segment_count() as u32)
+                .filter_map(|id| layer.pool.get(id))
+                .filter(|segment| segment.append_pins_seqcst() == 0)
+                .count();
+            assert!(
+                unpinned >= MIN_UNPINNED_SEGMENTS,
+                "round {round}: {} writes left {unpinned} segments without a pin",
+                open.len()
+            );
+            for (location, _) in open {
+                layer.cancel_write_item(location);
+            }
+        }
     }
 }

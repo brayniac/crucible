@@ -588,16 +588,22 @@ fn append_on_committed_disk_does_not_replace_the_value() {
 /// check on them must read the key, and the bytes each flush would have
 /// written to disk.
 fn committed_to_disk() -> (SegCache, Vec<u8>) {
+    commit_to_disk(create_small_disk_cache(), 0)
+}
+
+/// Write keys `k:0` to `k:7999` into `cache`, a cache with 1 MB segments and
+/// an 8-segment disk tier, reading each `reads` times after its SET, then
+/// complete every flush. Returns the cache and the bytes the flushes wrote.
+fn commit_to_disk(cache: SegCache, reads: usize) -> (SegCache, Vec<u8>) {
     use segcache::CacheLayer;
 
     let segment_size = 1024 * 1024; // as `create_small_disk_cache`
-    let cache = create_small_disk_cache();
     for i in 0..8000 {
-        let _ = cache.set(
-            format!("k:{i}").as_bytes(),
-            &make_value(i),
-            Duration::from_secs(3600),
-        );
+        let key = format!("k:{i}");
+        let _ = cache.set(key.as_bytes(), &make_value(i), Duration::from_secs(3600));
+        for _ in 0..reads {
+            let _ = cache.get(key.as_bytes());
+        }
     }
     let disk_idx = (0..cache.layer_count())
         .find(|&i| matches!(cache.layer(i), Some(CacheLayer::IoUringDisk(_))))
@@ -878,6 +884,71 @@ fn cancelling_an_unresolved_commit_uncounts_its_item() {
         is_disk_read(&cache, key.as_bytes())
     });
     assert!(on_disk, "the cancelled commit changed the key");
+}
+
+/// With `s3fifo`, a large SET that the small queue has no segment to spare
+/// for is received into a buffer, and the server stores that buffer with
+/// `set`. Over a key whose item is only on disk, the store reads the key
+/// and then replaces the disk entry, so only the new value remains.
+#[test]
+fn a_buffered_large_set_over_a_disk_only_key_replaces_its_entry() {
+    let cache = SegCacheBuilder::new()
+        .heap_size(8 * 1024 * 1024)
+        .segment_size(1024 * 1024)
+        .hashtable_power(14)
+        .eviction_policy(segcache::EvictionPolicy::S3Fifo {
+            small_queue_percent: 25,
+            demotion_threshold: 1,
+        })
+        .io_uring_disk_tier(IoUringDiskTierConfig {
+            segment_count: 8,
+            block_size: 4096,
+            promotion_threshold: 2,
+            write_buffer_count: 4,
+            demotion_threshold: 0,
+        })
+        .build()
+        .unwrap();
+    let (cache, disk_data) = commit_to_disk(cache, 3);
+    let key = a_key_only_on_disk(&cache, &disk_data);
+    let memo = cache_core::KeyMemo::new();
+    let ttl = Duration::from_secs(60);
+
+    // The small queue of this cache has fewer segments than a pin needs to
+    // leave free, so a large SET is given no segment.
+    let begin = cache_core::with_key_memo(&memo, || {
+        cache.begin_segment_set(key.as_bytes(), 70_000, Some(ttl))
+    });
+    assert!(
+        matches!(begin, Err(cache_core::CacheError::Unsupported)),
+        "precondition: the large SET was given a segment"
+    );
+    memo.clear();
+
+    // What server/src/connection.rs does with a buffered large SET.
+    let mut reservation = cache_core::SetReservation::new(key.as_bytes(), 70_000, &[], ttl);
+    for (i, b) in reservation.value_mut().iter_mut().enumerate() {
+        *b = (i % 251) as u8;
+    }
+    let (stored, reads) = with_key_reads(&cache, &disk_data, &memo, || {
+        Cache::set(
+            &cache,
+            reservation.key(),
+            reservation.value(),
+            Some(reservation.ttl()),
+        )
+    });
+    assert_eq!(stored, Ok(()));
+    assert!(reads > 0, "the store did not read the disk entry's key");
+
+    let (value, _) = with_key_reads(&cache, &disk_data, &memo, || cache.get(key.as_bytes()));
+    assert_eq!(value.as_deref(), Some(reservation.value()));
+    let (deleted, _) = with_key_reads(&cache, &disk_data, &memo, || cache.delete(key.as_bytes()));
+    assert!(deleted);
+    let (after, _) = with_key_reads(&cache, &disk_data, &memo, || {
+        is_miss(&cache, key.as_bytes())
+    });
+    assert!(after, "the old disk entry came back after DELETE");
 }
 
 /// A REPLACE that stored its value does not leave the command waiting on a
