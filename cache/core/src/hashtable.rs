@@ -285,8 +285,7 @@ pub trait Hashtable: Send + Sync {
     /// the key's slots. If an entry for the key is above its own, it
     /// withdraws its own and runs again, replacing that entry in place;
     /// otherwise it unlinks every entry below its own. An entry published by
-    /// another write may therefore be among the displaced entries; `location`
-    /// is only when another write unlinked or replaced it.
+    /// another write may therefore be among the displaced entries.
     ///
     /// Remaining exceptions: an entry relocated (see
     /// [`Hashtable::cas_location`]) between its write and that write's scan
