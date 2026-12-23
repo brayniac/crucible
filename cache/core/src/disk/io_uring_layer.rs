@@ -1410,7 +1410,7 @@ mod tests {
             let location = layer
                 .write_item_with_buffers(key.as_bytes(), b"value", b"", ttl)
                 .expect("write");
-            hashtable
+            let _ = hashtable
                 .insert(key.as_bytes(), location.to_location(), &verifier)
                 .expect("insert");
             let id = location.segment_id(layer.pool.layout());
@@ -1511,7 +1511,7 @@ mod tests {
         let location = layer
             .write_item_with_buffers(&stored, b"value", b"", ttl)
             .expect("write");
-        hashtable
+        let _ = hashtable
             .insert(&stored, location.to_location(), &verifier)
             .expect("insert");
         let segment_id = location.segment_id(layer.pool.layout());
@@ -1671,7 +1671,7 @@ mod tests {
                     Err(e) => panic!("write {i}: {e:?}"),
                 }
             };
-            hashtable
+            let _ = hashtable
                 .insert(key.as_bytes(), location.to_location(), &verifier)
                 .expect("insert");
         }
@@ -1942,7 +1942,7 @@ mod tests {
         let location = layer
             .write_item_with_buffers(key, b"value", b"", Duration::from_secs(3600))
             .expect("write");
-        hashtable
+        let _ = hashtable
             .insert(key, location.to_location(), &verifier)
             .expect("insert");
 

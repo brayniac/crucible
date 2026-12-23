@@ -877,7 +877,7 @@ mod tests {
             let location = layer
                 .write_item(KEY, b"value", b"", Duration::from_secs(3600))
                 .expect("write");
-            hashtable
+            let _ = hashtable
                 .insert(KEY, location.to_location(), &verifier)
                 .expect("insert");
 
@@ -1043,14 +1043,14 @@ mod tests {
             let ttl = Duration::from_secs(3600);
 
             let old = layer.write_item(KEY, b"old", b"", ttl).expect("write");
-            hashtable
+            let _ = hashtable
                 .insert(KEY, old.to_location(), &verifier)
                 .expect("insert");
             for _ in 0..DEMOTION_THRESHOLD as usize + 2 {
                 assert!(hashtable.lookup(KEY, &verifier).is_some());
             }
             let newer = layer.write_item(KEY, b"newer", b"", ttl).expect("write");
-            hashtable
+            let _ = hashtable
                 .insert(KEY, newer.to_location(), &verifier)
                 .expect("overwrite");
 

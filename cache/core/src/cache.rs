@@ -6323,7 +6323,7 @@ mod tests {
                     .write_item(key, value, b"", TTL)
                     .expect("write");
                 let verifier = cache.create_key_verifier();
-                cache
+                let _ = cache
                     .hashtable
                     .insert(key, loc.to_location(), &verifier)
                     .expect("insert");
@@ -6538,7 +6538,7 @@ mod tests {
                     if id == s1 {
                         let loc = layer.write_item(b"other", b"value", b"", other_ttl);
                         let verifier = cache.create_key_verifier();
-                        cache
+                        let _ = cache
                             .hashtable
                             .insert(b"other", loc.expect("write").to_location(), &verifier)
                             .expect("insert");
@@ -7041,7 +7041,7 @@ mod tests {
                     if id == recycled {
                         let loc = layer.write_item(b"other", b"value", b"", other_ttl);
                         let verifier = cache.create_key_verifier();
-                        cache
+                        let _ = cache
                             .hashtable
                             .insert(b"other", loc.expect("write").to_location(), &verifier)
                             .expect("insert");

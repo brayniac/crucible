@@ -895,7 +895,7 @@ mod tests {
             let location = layer
                 .write_item(key.as_bytes(), b"value", b"", ttl)
                 .expect("write");
-            hashtable
+            let _ = hashtable
                 .insert(key.as_bytes(), location.to_location(), &verifier)
                 .expect("insert");
             let id = location.segment_id(layer.pool.layout());
@@ -976,7 +976,7 @@ mod tests {
         let location = layer
             .write_item(key, b"value", b"", Duration::from_secs(3600))
             .expect("write");
-        hashtable
+        let _ = hashtable
             .insert(key, location.to_location(), &verifier)
             .expect("insert");
 

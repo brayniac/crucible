@@ -2292,7 +2292,7 @@ mod tests {
             let location = layer
                 .write_item(KEY, b"value", b"", Duration::from_secs(3600))
                 .expect("write");
-            hashtable
+            let _ = hashtable
                 .insert(KEY, location.to_location(), &verifier)
                 .expect("insert");
 
@@ -2516,7 +2516,7 @@ mod tests {
                 .write_item(KEY, b"newer", b"", Duration::from_secs(3600))
                 .expect("write");
             let verifier = SinglePoolVerifier { pool: &layer.pool };
-            staged
+            let _ = staged
                 .hashtable
                 .insert(KEY, newer.to_location(), &verifier)
                 .expect("overwrite");
@@ -4251,7 +4251,7 @@ mod clock_eviction {
             let loc = layer
                 .write_item(key.as_bytes(), &value, b"", Duration::from_secs(3600))
                 .expect("write");
-            hashtable
+            let _ = hashtable
                 .insert(key.as_bytes(), loc.to_location(), &verifier)
                 .expect("insert");
         }
@@ -4294,7 +4294,7 @@ mod clock_eviction {
             let loc = layer
                 .write_item(key.as_bytes(), &value, b"", Duration::from_secs(3600))
                 .expect("write");
-            hashtable
+            let _ = hashtable
                 .insert(key.as_bytes(), loc.to_location(), &verifier)
                 .expect("insert");
         }
@@ -4363,7 +4363,7 @@ mod clock_eviction {
             let loc = layer
                 .write_item(key.as_bytes(), &value, b"", Duration::from_secs(3600))
                 .expect("write");
-            hashtable
+            let _ = hashtable
                 .insert(key.as_bytes(), loc.to_location(), &verifier)
                 .expect("insert");
             if i == 0 {
@@ -4454,7 +4454,7 @@ mod merge_retention_budget {
             let loc = layer
                 .write_item(key.as_bytes(), &value, b"", Duration::from_secs(3600))
                 .expect("write");
-            hashtable
+            let _ = hashtable
                 .insert(key.as_bytes(), loc.to_location(), &verifier)
                 .expect("insert");
             out.push(Written {
@@ -5855,7 +5855,7 @@ mod eviction_strategy_selection {
             let loc = layer
                 .write_item(key.as_bytes(), &value, b"", Duration::from_secs(ttl))
                 .expect("write");
-            hashtable
+            let _ = hashtable
                 .insert(key.as_bytes(), loc.to_location(), &verifier)
                 .expect("insert");
         }
@@ -6510,7 +6510,7 @@ mod merge_demotion {
             let loc = layer
                 .write_item(key.as_bytes(), &value, b"", TTL)
                 .expect("write");
-            hashtable
+            let _ = hashtable
                 .insert(key.as_bytes(), loc.to_location(), &verifier)
                 .expect("insert");
             for _ in 0..reads(i) {
@@ -6600,7 +6600,7 @@ mod merge_demotion {
             let loc = layer
                 .write_item(key.as_bytes(), &value, b"", TTL)
                 .expect("write");
-            hashtable
+            let _ = hashtable
                 .insert(key.as_bytes(), loc.to_location(), &verifier)
                 .expect("insert");
             for _ in 0..reads(i) {
@@ -6669,7 +6669,7 @@ mod merge_demotion {
             let loc = layer
                 .write_item(key.as_bytes(), &value, b"", TTL)
                 .expect("write");
-            hashtable
+            let _ = hashtable
                 .insert(key.as_bytes(), loc.to_location(), &verifier)
                 .expect("insert");
             locations.push(loc);

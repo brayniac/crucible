@@ -3334,7 +3334,7 @@ mod tests {
             key: key.clone(),
             location: stops[0],
         };
-        table.insert(&key, stops[0], &seed).unwrap();
+        let _ = table.insert(&key, stops[0], &seed).unwrap();
 
         let verifier = WalkingPublishVerifier {
             key: key.clone(),
@@ -3372,7 +3372,7 @@ mod tests {
             key: key.clone(),
             location,
         };
-        table.insert(&key, location, &seed).unwrap();
+        let _ = table.insert(&key, location, &seed).unwrap();
 
         // Never publishes: `allow_deleted` matches, live lookups do not.
         struct TombstoneVerifier {
@@ -3410,7 +3410,7 @@ mod tests {
             key: key.clone(),
             location: old_location,
         };
-        table.insert(&key, old_location, &seed).unwrap();
+        let _ = table.insert(&key, old_location, &seed).unwrap();
 
         let racer = RacingPublishVerifier {
             key: key.clone(),
@@ -3489,7 +3489,7 @@ mod tests {
             "probe2491 no longer has raw tag 0; pick a new key"
         );
 
-        ht.insert(b"probe2491", Location::new(0), &Yes).unwrap();
+        let _ = ht.insert(b"probe2491", Location::new(0), &Yes).unwrap();
         assert!(
             ht.lookup(b"probe2491", &Yes).is_some(),
             "a raw-tag-0 key at location 0 is invisible"
@@ -3563,7 +3563,7 @@ mod tests {
         ht.bucket(first).items[0].store(0, Ordering::Release);
 
         // A new SET for the subject. This must REPLACE the live entry.
-        <MultiChoiceHashtable as Hashtable>::insert(&ht, key, new_location, &verifier)
+        let _ = <MultiChoiceHashtable as Hashtable>::insert(&ht, key, new_location, &verifier)
             .expect("insert must succeed");
 
         let live = choices[..2]
@@ -3685,7 +3685,7 @@ mod tests {
         for location in [a, b, c] {
             verifier.add(b"k", location, false);
         }
-        ht.insert(b"k", a, &verifier).unwrap();
+        let _ = ht.insert(b"k", a, &verifier).unwrap();
 
         let (old, published) = ht
             .insert_pinned(
@@ -3746,7 +3746,7 @@ mod tests {
         assert!(matches!(result, Err(CacheError::KeyNotFound)));
 
         // Insert first
-        ht.insert(b"test", location1, &verifier).unwrap();
+        let _ = ht.insert(b"test", location1, &verifier).unwrap();
 
         // Now update should work
         let result = ht.update_if_present(b"test", location2, &verifier);
@@ -3762,7 +3762,7 @@ mod tests {
         let location = Location::new(12345);
         verifier.add(b"test", location, false);
 
-        ht.insert(b"test", location, &verifier).unwrap();
+        let _ = ht.insert(b"test", location, &verifier).unwrap();
 
         assert!(ht.contains(b"test", &verifier));
         assert!(ht.remove(b"test", location));
@@ -3777,7 +3777,7 @@ mod tests {
         let location = Location::new(12345);
         verifier.add(b"test", location, false);
 
-        ht.insert(b"test", location, &verifier).unwrap();
+        let _ = ht.insert(b"test", location, &verifier).unwrap();
 
         // Lookup to increase frequency
         for _ in 0..5 {
@@ -3806,7 +3806,7 @@ mod tests {
         verifier.add(b"test", location1, false);
         verifier.add(b"test", location2, false);
 
-        ht.insert(b"test", location1, &verifier).unwrap();
+        let _ = ht.insert(b"test", location1, &verifier).unwrap();
 
         // CAS with correct old location should succeed
         assert!(ht.cas_location(b"test", location1, location2, true));
@@ -3829,7 +3829,7 @@ mod tests {
         assert!(ht.get_frequency(b"test", &verifier).is_none());
 
         // Insert and check frequency
-        ht.insert(b"test", location, &verifier).unwrap();
+        let _ = ht.insert(b"test", location, &verifier).unwrap();
 
         let freq = ht.get_frequency(b"test", &verifier);
         assert_eq!(freq, Some(0), "an insert is not a read");
@@ -3852,7 +3852,7 @@ mod tests {
         verifier.add(b"key", location, false);
 
         // Insert and convert to ghost with freq=0
-        ht.insert(b"key", location, &verifier).unwrap();
+        let _ = ht.insert(b"key", location, &verifier).unwrap();
 
         // Fresh insert has freq >= 1, so read the baseline
         let freq_before_ghost = ht.get_frequency(b"key", &verifier).unwrap();
@@ -3900,7 +3900,7 @@ mod tests {
         let new_loc = Location::new(200);
         verifier.add(b"test", location1, false);
 
-        ht.insert(b"test", location1, &verifier).unwrap();
+        let _ = ht.insert(b"test", location1, &verifier).unwrap();
 
         // Try CAS with wrong old location
         assert!(!ht.cas_location(b"test", wrong_old, new_loc, true));
@@ -4331,7 +4331,7 @@ mod tests {
             let mut verifier = MockVerifier::new();
             let location = Location::new(4242);
             verifier.add(b"climber", location, false);
-            ht.insert(b"climber", location, &verifier).expect("insert");
+            let _ = ht.insert(b"climber", location, &verifier).expect("insert");
             for _ in 0..4000 {
                 let _ = ht.lookup(b"climber", &verifier);
             }
@@ -4398,7 +4398,7 @@ mod tests {
         verifier.add(b"test", location2, false);
 
         // Insert key
-        ht.insert(b"test", location1, &verifier).unwrap();
+        let _ = ht.insert(b"test", location1, &verifier).unwrap();
 
         // Access to build up frequency
         for _ in 0..10 {
@@ -4439,7 +4439,7 @@ mod tests {
         assert!(ht.get_item_frequency(b"test", location).is_none());
 
         // Insert and check frequency by exact location
-        ht.insert(b"test", location, &verifier).unwrap();
+        let _ = ht.insert(b"test", location, &verifier).unwrap();
 
         let freq = ht.get_item_frequency(b"test", location);
         assert_eq!(freq, Some(0), "an insert is not a read");
@@ -4458,7 +4458,7 @@ mod tests {
         verifier.add(b"test", location, true); // marked as deleted
 
         // Insert should still work (uses allow_deleted=true)
-        ht.insert(b"test", location, &verifier).unwrap();
+        let _ = ht.insert(b"test", location, &verifier).unwrap();
 
         // But lookup should not find it (uses allow_deleted=false)
         assert!(ht.lookup(b"test", &verifier).is_none());
@@ -4530,7 +4530,7 @@ mod tests {
         let ht = MultiChoiceHashtable::new(4);
         let (old, new) = (Location::new(1), Location::new(2));
         let verifier = VerdictTable::new(&[(old, Verdict::Match), (new, Verdict::Match)]);
-        ht.insert(b"k", old, &verifier).unwrap();
+        let _ = ht.insert(b"k", old, &verifier).unwrap();
         verifier.set(old, Verdict::Unknown);
 
         assert_eq!(ht.lookup(b"k", &verifier), None);
@@ -4564,7 +4564,7 @@ mod tests {
         let ht = MultiChoiceHashtable::new(4);
         let (old, new) = (Location::new(1), Location::new(2));
         let verifier = VerdictTable::new(&[(old, Verdict::Match), (new, Verdict::Match)]);
-        ht.insert(b"k", old, &verifier).unwrap();
+        let _ = ht.insert(b"k", old, &verifier).unwrap();
         verifier.set(old, Verdict::Unknown);
         assert_eq!(
             ht.insert(b"k", new, &verifier),
@@ -4585,8 +4585,8 @@ mod tests {
         let (a, b) = (Location::new(1), Location::new(2));
         // Two entries for the key: each insert saw the other as a mismatch.
         let blind = VerdictTable::new(&[]);
-        ht.insert(b"k", a, &blind).unwrap();
-        ht.insert(b"k", b, &blind).unwrap();
+        let _ = ht.insert(b"k", a, &blind).unwrap();
+        let _ = ht.insert(b"k", b, &blind).unwrap();
 
         // Both unknown: nothing is unlinked, and one is reported.
         let verifier = VerdictTable::new(&[(a, Verdict::Unknown), (b, Verdict::Unknown)]);
@@ -4656,7 +4656,8 @@ mod tests {
             let key = format!("hp-key-{i}");
             let loc = Location::new(i + 1);
             verifier.add(key.as_bytes(), loc, false);
-            ht.insert(key.as_bytes(), loc, &verifier)
+            let _ = ht
+                .insert(key.as_bytes(), loc, &verifier)
                 .expect("insert into hugepage-backed table");
         }
         for i in 0u64..128 {
@@ -4705,7 +4706,7 @@ mod tests {
         let mut verifier = MockVerifier::new();
         let loc = Location::new(42);
         verifier.add(b"numa-key", loc, false);
-        ht.insert(b"numa-key", loc, &verifier).unwrap();
+        let _ = ht.insert(b"numa-key", loc, &verifier).unwrap();
         assert_eq!(ht.lookup(b"numa-key", &verifier).map(|(l, _)| l), Some(loc));
     }
 
@@ -4853,7 +4854,8 @@ mod tests {
             let key = format!("miri-key-{i}");
             let loc = Location::new(i + 1);
             verifier.add(key.as_bytes(), loc, false);
-            ht.insert(key.as_bytes(), loc, &verifier)
+            let _ = ht
+                .insert(key.as_bytes(), loc, &verifier)
                 .expect("insert into mmap-backed table");
         }
 
@@ -4876,7 +4878,7 @@ mod tests {
             let new_loc = Location::new(100 + i);
             v_main.add(key.as_bytes(), Location::new(i + 1), false);
             v_main.add(key.as_bytes(), new_loc, false);
-            ht.insert(key.as_bytes(), new_loc, &v_main).unwrap();
+            let _ = ht.insert(key.as_bytes(), new_loc, &v_main).unwrap();
             assert_eq!(
                 ht.lookup(key.as_bytes(), &v_main).map(|(l, _)| l),
                 Some(new_loc)
@@ -6041,7 +6043,7 @@ mod loom_tests {
                 (blocked, Verdict::Match),
                 (racing, Verdict::Match),
             ]);
-            <MultiChoiceHashtable as Hashtable>::insert(&ht, KEY, seed, &known).unwrap();
+            let _ = <MultiChoiceHashtable as Hashtable>::insert(&ht, KEY, seed, &known).unwrap();
 
             let ht1 = ht.clone();
             let racer = thread::spawn(move || {
