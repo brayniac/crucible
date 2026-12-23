@@ -2888,6 +2888,42 @@ mod tests {
         assert_eq!(cache.get_item(b"counter"), Some(value.into_bytes()));
     }
 
+    /// Matches only the entry at its location, so an insert with it does
+    /// not see the key's other entries and publishes a duplicate.
+    struct OnlyAt(cache_core::Location);
+
+    impl cache_core::KeyVerifier for OnlyAt {
+        fn verify(&self, _key: &[u8], location: cache_core::Location, _: bool) -> bool {
+            location == self.0
+        }
+    }
+
+    /// An update of a key with two entries leaves one: its settle removes
+    /// the other and frees it.
+    #[test]
+    fn an_update_removes_a_duplicate_entry_of_its_key() {
+        let cache = create_test_cache();
+        let ttl = Duration::from_secs(3600);
+        cache.set_item(b"k", b"1", ttl).unwrap();
+        let (slot_loc, size) = cache.store_entry(b"k", b"5", ttl, true).unwrap();
+        cache.bytes_used.fetch_add(size, Ordering::Relaxed);
+        let location = slot_loc.to_location();
+        let displaced = cache
+            .hashtable
+            .insert(b"k", location, &OnlyAt(location))
+            .unwrap();
+        assert_eq!(displaced.locations().count(), 0);
+
+        let value = cache.increment(b"k", 1, None, None).unwrap();
+        assert!(value == 2 || value == 6, "{value}");
+
+        assert!(cache.delete_item(b"k"));
+        assert_eq!(cache.get_item(b"k"), None, "a duplicate entry is left");
+        cache.flush();
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.bytes_used(), 0);
+    }
+
     fn create_test_cache() -> HeapCache {
         HeapCacheBuilder::new()
             .memory_limit(1024 * 1024) // 1MB
