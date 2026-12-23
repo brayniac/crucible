@@ -838,3 +838,26 @@ fn the_wait_for_pttl_is_taken_off_the_local_ttl() {
     assert_eq!(setup.get("key"), "$5\r\nvalue\r\n");
     assert_eq!(commands_named(b"GET").len(), gets + 1, "not kept");
 }
+
+/// A SET with a value larger than one send buffer reaches the backend whole,
+/// with and without options.
+#[test]
+fn a_large_set_reaches_the_backend() {
+    let mut setup = Setup::new(false, true);
+    let value: Vec<u8> = (0..100 * 1024).map(|i| (i % 251) as u8).collect();
+    for options in [&[] as &[&[u8]], &[b"NX", b"EX", b"100"], &[b"XX"]] {
+        let mut args: Vec<&[u8]> = vec![b"SET", b"key", &value];
+        args.extend(options);
+        assert_eq!(setup.send(&args), "+OK\r\n", "{options:?}");
+        assert_eq!(
+            backend().store.get(b"key".as_slice()).map(|(v, _)| v.len()),
+            Some(value.len()),
+            "{options:?}"
+        );
+        assert!(backend().store[b"key".as_slice()].0 == value);
+        if options.first() == Some(&b"NX".as_slice()) {
+            continue;
+        }
+        backend().store.clear();
+    }
+}
