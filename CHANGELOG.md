@@ -87,6 +87,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `holds_other_key`
 
 ### Fixed
+- With `backend = "slab"` and more than one worker, a SET could evict a whole slab of live items
+  while free slabs remained: when two threads took a slab from the free pool at the same moment,
+  one could treat the pool as empty and evict instead. With 1 MiB slabs and 64-byte items one
+  eviction lost 16,384 items. Affects v0.2.0 to v0.5.1
 - A RESP SET with a value of 64 KiB or more ignored its `EX`, `PX`, `NX` and `XX` options: it stored
   the value with the default TTL, replaced a key that `NX` should have kept, answered the options
   as a separate command with `-ERR Protocol error: expected Redis RESP protocol`, and discarded any
