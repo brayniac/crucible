@@ -367,7 +367,7 @@ pub fn execute_resp<C: Cache>(
             let result = if *delta >= 0 {
                 cache.increment(key, *delta as u64, Some(0), None)
             } else {
-                cache.decrement(key, (-*delta) as u64, Some(0), None)
+                cache.decrement(key, delta.unsigned_abs(), Some(0), None)
             };
             match result {
                 Ok(new_val) => {
@@ -392,7 +392,7 @@ pub fn execute_resp<C: Cache>(
             let result = if *delta >= 0 {
                 cache.decrement(key, *delta as u64, Some(0), None)
             } else {
-                cache.increment(key, (-*delta) as u64, Some(0), None)
+                cache.increment(key, delta.unsigned_abs(), Some(0), None)
             };
             match result {
                 Ok(new_val) => {

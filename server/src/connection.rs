@@ -3689,6 +3689,20 @@ mod tests {
     const REFUSED_SET_CHUNKS: [usize; 4] = [1000, 65_537, 70_000, 4 * 1024 * 1024];
 
     #[test]
+    fn incrby_and_decrby_with_the_smallest_i64_are_answered() {
+        for command in ["INCRBY", "DECRBY"] {
+            let cache = segment_cache();
+            let input = format!(
+                "*3\r\n${}\r\n{command}\r\n$1\r\nk\r\n$20\r\n{}\r\n",
+                command.len(),
+                i64::MIN
+            );
+            let out = replies_in_chunks(&cache, input.as_bytes(), input.len());
+            assert!(!out.is_empty(), "{command} got no reply");
+        }
+    }
+
+    #[test]
     fn binary_streaming_set_with_a_long_key_is_refused_and_stays_in_sync() {
         let cache = segment_cache();
         let mut input = binary_set(&[b'k'; 300], &[b'v'; 70_000]);
