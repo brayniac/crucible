@@ -171,6 +171,7 @@ impl IoUringDiskLayer {
         if optional.len() > BasicHeader::MAX_OPTIONAL_LEN {
             return Err(CacheError::OptionalTooLong);
         }
+        self.check_item_fits(key.len(), value.len(), optional.len())?;
 
         loop {
             let segment_id = self.get_or_allocate_write_segment(ttl)?;
@@ -1032,6 +1033,21 @@ impl Layer for IoUringDiskLayer {
         ttl: Duration,
     ) -> CacheResult<ItemLocation> {
         self.write_item_with_buffers(key, value, optional, ttl)
+    }
+
+    fn check_item_fits(
+        &self,
+        key_len: usize,
+        value_len: usize,
+        optional_len: usize,
+    ) -> CacheResult<()> {
+        crate::layer::check_item_fits(
+            self.pool.get(0),
+            BasicHeader::SIZE,
+            key_len,
+            value_len,
+            optional_len,
+        )
     }
 
     fn get_item(&self, location: ItemLocation, key: &[u8]) -> Option<Self::Guard<'_>> {

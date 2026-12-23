@@ -157,7 +157,9 @@ enum StreamingState {
         /// Opaque value for response
         opaque: u32,
     },
-    /// Receiving value data into Vec for memcache binary protocol (fallback)
+    /// Receiving value data into a Vec for memcache binary protocol: a SET
+    /// the backend has no segment reservation for, and every ADD, REPLACE,
+    /// APPEND and PREPEND, which run once the value has arrived
     MemcacheBinaryVec {
         /// Pre-allocated buffer for the value
         reservation: SetReservation,
@@ -167,6 +169,8 @@ enum StreamingState {
         opcode: memcache_proto::binary::Opcode,
         /// Opaque value for response
         opaque: u32,
+        /// The request's expiration field, as the client sent it
+        expiration: u32,
     },
 }
 
@@ -297,6 +301,89 @@ fn starts_with_storage_command(buf: &[u8]) -> bool {
     .any(|v| verb.eq_ignore_ascii_case(v))
 }
 
+/// Whether the command line at the start of `data` ends with `noreply`.
+fn command_line_has_noreply(data: &[u8]) -> bool {
+    let end = data
+        .windows(2)
+        .position(|w| w == b"\r\n")
+        .unwrap_or(data.len());
+    data[..end]
+        .split(|b| b.is_ascii_whitespace())
+        .rfind(|token| !token.is_empty())
+        .is_some_and(|token| token == b"noreply" || token == b"NOREPLY")
+}
+
+/// The most a request header can say extras and key take: a 255-byte extras
+/// field and a key of 65,535 bytes.
+const MAX_BINARY_EXTRAS_AND_KEY: usize = u8::MAX as usize + u16::MAX as usize;
+
+/// Whether `data` starts a memcache binary request that is not a storage
+/// command and whose body is longer than extras and key can be. Such a
+/// request cannot be valid, and the parser would wait for its whole body. A
+/// storage command's value is bounded by `max_value_size`, which the parser
+/// and the streaming path apply.
+fn binary_body_is_too_long(data: &[u8]) -> bool {
+    use memcache_proto::binary::{HEADER_SIZE, Opcode};
+    if data.len() < HEADER_SIZE {
+        return false;
+    }
+    let storage = matches!(
+        Opcode::from_u8(data[1]),
+        Some(
+            Opcode::Set
+                | Opcode::SetQ
+                | Opcode::Add
+                | Opcode::AddQ
+                | Opcode::Replace
+                | Opcode::ReplaceQ
+                | Opcode::Append
+                | Opcode::AppendQ
+                | Opcode::Prepend
+                | Opcode::PrependQ
+        )
+    );
+    let body = u32::from_be_bytes([data[8], data[9], data[10], data[11]]) as usize;
+    !storage && body > MAX_BINARY_EXTRAS_AND_KEY
+}
+
+/// The request bytes of an ADD, REPLACE, APPEND or PREPEND whose value was
+/// received into `request`.
+fn binary_value_request(
+    request: &SetReservation,
+    opcode: memcache_proto::binary::Opcode,
+    opaque: u32,
+    expiration: u32,
+) -> Vec<u8> {
+    use memcache_proto::binary::Opcode;
+    let extras: &[u8] = if matches!(
+        opcode,
+        Opcode::Append | Opcode::AppendQ | Opcode::Prepend | Opcode::PrependQ
+    ) {
+        &[]
+    } else {
+        &[0; 8]
+    };
+    let key = request.key();
+    let value = request.value();
+    let body = extras.len() + key.len() + value.len();
+    let mut bytes = Vec::with_capacity(24 + body);
+    bytes.push(memcache_proto::binary::REQUEST_MAGIC);
+    bytes.push(opcode as u8);
+    bytes.extend_from_slice(&(key.len() as u16).to_be_bytes());
+    bytes.push(extras.len() as u8);
+    bytes.extend_from_slice(&[0, 0, 0]);
+    bytes.extend_from_slice(&(body as u32).to_be_bytes());
+    bytes.extend_from_slice(&opaque.to_be_bytes());
+    bytes.extend_from_slice(&[0; 8]);
+    if !extras.is_empty() {
+        bytes.extend_from_slice(&[0; 4]);
+        bytes.extend_from_slice(&expiration.to_be_bytes());
+    }
+    bytes.extend_from_slice(key);
+    bytes.extend_from_slice(value);
+    bytes
+}
+
 /// Append one memcache-binary reply that carries no value, encoded by `encode`.
 ///
 /// `encode` gets a buffer that holds a header and any status message, and
@@ -308,6 +395,31 @@ fn push_binary_reply(write_buf: &mut BytesMut, encode: impl FnOnce(&mut [u8]) ->
     write_buf.resize(start + MAX_LEN, 0);
     let len = encode(&mut write_buf[start..]);
     write_buf.truncate(start + len);
+}
+
+/// The RESP reply for a streamed SET whose commit failed: the error's text
+/// for a client error, and `-ERR Failed to store value` for any other error.
+fn write_resp_commit_error(write_buf: &mut BytesMut, e: &CacheError) {
+    if e.is_client_error() {
+        write_buf.extend_from_slice(b"-ERR ");
+        write_buf.extend_from_slice(e.to_string().as_bytes());
+        write_buf.extend_from_slice(b"\r\n");
+    } else {
+        write_buf.extend_from_slice(b"-ERR Failed to store value\r\n");
+    }
+}
+
+/// The memcache ASCII reply for a streamed SET whose commit failed:
+/// `CLIENT_ERROR` with the error's text for a client error, and `NOT_STORED`
+/// for any other error.
+fn write_mc_commit_error(write_buf: &mut BytesMut, e: &CacheError) {
+    if e.is_client_error() {
+        write_buf.extend_from_slice(b"CLIENT_ERROR ");
+        write_buf.extend_from_slice(e.to_string().as_bytes());
+        write_buf.extend_from_slice(b"\r\n");
+    } else {
+        write_buf.extend_from_slice(b"NOT_STORED\r\n");
+    }
 }
 
 impl Connection {
@@ -436,7 +548,9 @@ impl Connection {
                 self.write_buf.extend_from_slice(b"+OK\r\n");
             }
             DetectedProtocol::MemcacheAscii => {
-                self.write_buf.extend_from_slice(b"STORED\r\n");
+                if !self.pending_retry.as_ref().is_some_and(|r| r.quiet) {
+                    self.write_buf.extend_from_slice(b"STORED\r\n");
+                }
             }
             DetectedProtocol::MemcacheBinary => {
                 if let Some(retry) = &self.pending_retry
@@ -462,10 +576,12 @@ impl Connection {
                 self.write_buf.extend_from_slice(b"\r\n");
             }
             DetectedProtocol::MemcacheAscii => {
-                self.write_buf.extend_from_slice(b"CLIENT_ERROR ");
-                self.write_buf
-                    .extend_from_slice(error.to_string().as_bytes());
-                self.write_buf.extend_from_slice(b"\r\n");
+                if !self.pending_retry.as_ref().is_some_and(|r| r.quiet) {
+                    self.write_buf.extend_from_slice(b"CLIENT_ERROR ");
+                    self.write_buf
+                        .extend_from_slice(error.to_string().as_bytes());
+                    self.write_buf.extend_from_slice(b"\r\n");
+                }
             }
             DetectedProtocol::MemcacheBinary => {
                 if let Some(retry) = &self.pending_retry {
@@ -666,31 +782,30 @@ impl Connection {
             SETS.increment();
         }
         match reply {
-            CommitReply::Resp => {
-                self.write_buf.extend_from_slice(if result.is_ok() {
-                    b"+OK\r\n".as_slice()
-                } else {
-                    b"-ERR Failed to store value\r\n".as_slice()
-                });
-            }
+            CommitReply::Resp => match &result {
+                Ok(()) => self.write_buf.extend_from_slice(b"+OK\r\n"),
+                Err(e) => write_resp_commit_error(&mut self.write_buf, e),
+            },
             CommitReply::MemcacheAscii { noreply } => {
                 if !noreply {
-                    self.write_buf.extend_from_slice(if result.is_ok() {
-                        b"STORED\r\n".as_slice()
-                    } else {
-                        b"NOT_STORED\r\n".as_slice()
-                    });
+                    match &result {
+                        Ok(()) => self.write_buf.extend_from_slice(b"STORED\r\n"),
+                        Err(e) => write_mc_commit_error(&mut self.write_buf, e),
+                    }
                 }
             }
             CommitReply::MemcacheBinary { opcode, opaque } => {
                 use memcache_proto::binary::{BinaryResponse, Status};
-                if opcode.is_quiet() {
+                // A quiet command suppresses its success reply only.
+                if opcode.is_quiet() && result.is_ok() {
                     return;
                 }
-                push_binary_reply(&mut self.write_buf, |out| {
-                    if result.is_ok() {
-                        BinaryResponse::encode_stored(out, *opcode, *opaque, 0)
-                    } else {
+                push_binary_reply(&mut self.write_buf, |out| match &result {
+                    Ok(()) => BinaryResponse::encode_stored(out, *opcode, *opaque, 0),
+                    Err(e) if e.is_client_error() => {
+                        BinaryResponse::encode_invalid_arguments(out, *opcode, *opaque)
+                    }
+                    Err(_) => {
                         BinaryResponse::encode_error(out, *opcode, *opaque, Status::ItemNotStored)
                     }
                 });
@@ -1091,8 +1206,7 @@ impl Connection {
                     if let Err(e) = cache.commit_set(reservation) {
                         SET_ERRORS.increment();
                         tracing::warn!(error = %e, "commit_set failed");
-                        self.write_buf
-                            .extend_from_slice(b"-ERR Failed to store value\r\n");
+                        write_resp_commit_error(&mut self.write_buf, &e);
                     } else {
                         SETS.increment();
                         self.write_buf.extend_from_slice(b"+OK\r\n");
@@ -1186,6 +1300,21 @@ impl Connection {
                     }
 
                     let checkpoint = self.checkpoint();
+                    // The parser does not report `noreply` for every command, so
+                    // it is read from the command line.
+                    let noreply = matches!(
+                        cmd,
+                        memcache_proto::Command::Set { .. }
+                            | memcache_proto::Command::Add { .. }
+                            | memcache_proto::Command::Replace { .. }
+                            | memcache_proto::Command::Cas { .. }
+                            | memcache_proto::Command::Incr { .. }
+                            | memcache_proto::Command::Decr { .. }
+                            | memcache_proto::Command::Append { .. }
+                            | memcache_proto::Command::Prepend { .. }
+                            | memcache_proto::Command::Delete { .. }
+                            | memcache_proto::Command::FlushAll
+                    ) && command_line_has_noreply(data);
                     let (close, retry) = execute_memcache(
                         &cmd,
                         cache,
@@ -1197,10 +1326,15 @@ impl Connection {
                     if finished == Finished::Discarded {
                         break;
                     }
+                    // `noreply` suppresses every reply, errors included.
+                    if noreply {
+                        self.write_buf.truncate(checkpoint.write_len);
+                    }
                     if close {
                         self.should_close = true;
                     }
-                    if let Some(r) = retry {
+                    if let Some(mut r) = retry {
+                        r.quiet = noreply;
                         self.pending_retry = Some(r);
                         break;
                     }
@@ -1217,24 +1351,8 @@ impl Connection {
                     // Extract values before consuming buffer
                     let key = header.key.to_vec();
                     let prefix_len = value_prefix.len();
-                    let noreply = header.noreply;
-                    let ttl = if header.exptime == 0 {
-                        None
-                    } else if header.exptime <= 60 * 60 * 24 * 30 {
-                        // Seconds from now (up to 30 days)
-                        Some(Duration::from_secs(header.exptime as u64))
-                    } else {
-                        // Unix timestamp - calculate duration from now
-                        let now = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs();
-                        if header.exptime as u64 > now {
-                            Some(Duration::from_secs(header.exptime as u64 - now))
-                        } else {
-                            Some(Duration::from_secs(1)) // Already expired, minimal TTL
-                        }
-                    };
+                    let noreply = command_line_has_noreply(data);
+                    let ttl = crate::execute::memcache_ttl(header.exptime);
 
                     // Try segment-based reservation first (true zero-copy)
                     match cache.begin_segment_set(&key, value_len, ttl) {
@@ -1279,15 +1397,19 @@ impl Connection {
                             use crate::metrics::SET_ERRORS;
                             SET_ERRORS.increment();
                             if e.is_client_error() {
-                                self.write_buf.extend_from_slice(b"CLIENT_ERROR ");
-                                self.write_buf.extend_from_slice(e.to_string().as_bytes());
-                                self.write_buf.extend_from_slice(b"\r\n");
+                                if !noreply {
+                                    self.write_buf.extend_from_slice(b"CLIENT_ERROR ");
+                                    self.write_buf.extend_from_slice(e.to_string().as_bytes());
+                                    self.write_buf.extend_from_slice(b"\r\n");
+                                }
                             } else {
                                 // Cache-pressure: silent drop, best-effort.
                                 if e.is_corruption() {
                                     tracing::warn!(error = %e, "memcache SET failed with corruption error");
                                 }
-                                self.write_buf.extend_from_slice(b"STORED\r\n");
+                                if !noreply {
+                                    self.write_buf.extend_from_slice(b"STORED\r\n");
+                                }
                             }
 
                             // Consume the header + prefix we've already seen
@@ -1451,7 +1573,7 @@ impl Connection {
                             SET_ERRORS.increment();
                             tracing::warn!(error = %e, "commit_set failed");
                             if !noreply_val {
-                                self.write_buf.extend_from_slice(b"NOT_STORED\r\n");
+                                write_mc_commit_error(&mut self.write_buf, &e);
                             }
                         }
                     }
@@ -1465,15 +1587,21 @@ impl Connection {
 
     #[inline]
     fn process_memcache_binary_from<C: Cache>(&mut self, buf: &mut dyn RecvBuf, cache: &C) {
+        // A command whose value is all received is committed whether or not
+        // more bytes follow.
+        let streaming_threshold = BINARY_STREAMING_THRESHOLD
+            .min(self.memcache_parse_options.max_value_len.saturating_add(1));
         loop {
-            // Check for empty buffer
-            if buf.is_empty() {
-                break;
-            }
+            if !self.binary_value_received() {
+                // Check for empty buffer
+                if buf.is_empty() {
+                    break;
+                }
 
-            // Backpressure: stop processing if write buffer is too large
-            if self.pending_write_len() > Self::MAX_PENDING_WRITE {
-                break;
+                // Backpressure: stop processing if write buffer is too large
+                if self.pending_write_len() > Self::MAX_PENDING_WRITE {
+                    break;
+                }
             }
 
             // Check if we're in the middle of receiving a large value
@@ -1494,7 +1622,15 @@ impl Connection {
 
             // Normal command parsing with streaming support
             let data = buf.as_slice();
-            match parse_binary_streaming(data, BINARY_STREAMING_THRESHOLD) {
+            if binary_body_is_too_long(data) {
+                tracing::warn!("binary memcache request body too long");
+                PROTOCOL_ERRORS.increment();
+                self.should_close = true;
+                let len = buf.len();
+                buf.consume(len);
+                break;
+            }
+            match parse_binary_streaming(data, streaming_threshold) {
                 Ok(BinaryParseProgress::Complete(cmd, consumed)) => {
                     // Intercept GET variants for zero-copy path
                     use memcache_proto::binary::{
@@ -1607,6 +1743,9 @@ impl Connection {
                     }
 
                     let checkpoint = self.checkpoint();
+                    // The parser reports a quiet ADD, REPLACE, APPEND or PREPEND as
+                    // the command without the quiet bit.
+                    let request_opcode = Opcode::from_u8(data[1]);
                     let (close, retry) = execute_memcache_binary(
                         &cmd,
                         cache,
@@ -1617,6 +1756,9 @@ impl Connection {
                     let finished = self.finish_command(buf, consumed, checkpoint);
                     if finished == Finished::Discarded {
                         break;
+                    }
+                    if let Some(opcode) = request_opcode {
+                        self.drop_quiet_success(checkpoint.write_len, opcode);
                     }
                     if close {
                         self.should_close = true;
@@ -1640,21 +1782,8 @@ impl Connection {
                     let prefix_len = value_prefix.len();
                     let opcode = header.opcode;
                     let opaque = header.opaque;
-                    let ttl = if header.expiration == 0 {
-                        None
-                    } else if header.expiration <= 60 * 60 * 24 * 30 {
-                        Some(Duration::from_secs(header.expiration as u64))
-                    } else {
-                        let now = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs();
-                        if header.expiration as u64 > now {
-                            Some(Duration::from_secs(header.expiration as u64 - now))
-                        } else {
-                            Some(Duration::from_secs(1))
-                        }
-                    };
+                    let expiration = header.expiration;
+                    let ttl = crate::execute::memcache_ttl(header.expiration);
 
                     // Calculate how much of the header we've consumed
                     // total_consumed includes header + value, we only want header for now
@@ -1672,6 +1801,28 @@ impl Connection {
                                 remaining: value_len - prefix_len,
                             };
                         }
+                        continue;
+                    }
+
+                    use memcache_proto::binary::Opcode;
+                    // Only SET stores through a reservation. The others read the
+                    // stored value, so they run once the value has arrived.
+                    if !matches!(opcode, Opcode::Set | Opcode::SetQ) {
+                        let mut reservation = SetReservation::new(
+                            &key,
+                            value_len,
+                            &[],
+                            ttl.unwrap_or(Duration::from_secs(3600)),
+                        );
+                        reservation.value_mut()[..prefix_len].copy_from_slice(value_prefix);
+                        buf.consume(header_consumed + prefix_len);
+                        self.streaming_state = StreamingState::MemcacheBinaryVec {
+                            reservation,
+                            received: prefix_len,
+                            opcode,
+                            opaque,
+                            expiration,
+                        };
                         continue;
                     }
 
@@ -1709,23 +1860,29 @@ impl Connection {
                                 received: prefix_len,
                                 opcode,
                                 opaque,
+                                expiration,
                             };
                         }
                         Err(e) => {
                             use crate::metrics::SET_ERRORS;
                             use memcache_proto::binary::BinaryResponse;
                             SET_ERRORS.increment();
-                            push_binary_reply(&mut self.write_buf, |out| {
-                                if e.is_client_error() {
+                            if e.is_client_error() {
+                                push_binary_reply(&mut self.write_buf, |out| {
                                     BinaryResponse::encode_invalid_arguments(out, opcode, opaque)
-                                } else {
-                                    // Cache-pressure: return stored (best-effort).
-                                    if e.is_corruption() {
-                                        tracing::warn!(error = %e, "binary SET failed with corruption error");
-                                    }
-                                    BinaryResponse::encode_stored(out, opcode, opaque, 0)
+                                });
+                            } else {
+                                // Cache-pressure: report stored (best-effort), which a
+                                // quiet command leaves unsaid.
+                                if e.is_corruption() {
+                                    tracing::warn!(error = %e, "binary SET failed with corruption error");
                                 }
-                            });
+                                if !opcode.is_quiet() {
+                                    push_binary_reply(&mut self.write_buf, |out| {
+                                        BinaryResponse::encode_stored(out, opcode, opaque, 0)
+                                    });
+                                }
+                            }
 
                             // Consume the header + prefix we've already seen
                             buf.consume(header_consumed + prefix_len);
@@ -1752,6 +1909,80 @@ impl Connection {
                     break;
                 }
             }
+        }
+    }
+
+    /// Whether a memcache binary command's value has all arrived but the
+    /// command has not run.
+    fn binary_value_received(&self) -> bool {
+        match &self.streaming_state {
+            StreamingState::MemcacheBinarySegment {
+                reservation,
+                received,
+                ..
+            } => *received == reservation.value_len(),
+            StreamingState::MemcacheBinaryVec {
+                reservation,
+                received,
+                ..
+            } => *received == reservation.value_len(),
+            _ => false,
+        }
+    }
+
+    /// Run the receive state for a command whose value arrived without the
+    /// parser running, such as the last bytes of a value that the handler's
+    /// receive sink took. Anything else the connection holds is left alone.
+    pub fn commit_received_value<C: Cache>(&mut self, cache: &C) {
+        if self.binary_value_received() {
+            self.process_from(&mut SliceRecvBuf::new(&[]), cache);
+        }
+    }
+
+    /// Remove the reply a quiet command just wrote at `start` if it reports
+    /// success: a quiet command answers only when it fails.
+    fn drop_quiet_success(&mut self, start: usize, opcode: memcache_proto::binary::Opcode) {
+        let reply = &self.write_buf[start..];
+        if opcode.is_quiet() && reply.len() >= 8 && reply[6..8] == [0, 0] {
+            self.write_buf.truncate(start);
+        }
+    }
+
+    /// Run a memcache binary ADD, REPLACE, APPEND or PREPEND whose value has
+    /// all arrived, as the parser would run it had the request been complete
+    /// in the receive buffer.
+    fn run_binary_value_command<C: Cache>(
+        &mut self,
+        cache: &C,
+        request: &SetReservation,
+        opcode: memcache_proto::binary::Opcode,
+        opaque: u32,
+        expiration: u32,
+    ) {
+        use memcache_proto::binary::{BinarySetHeader, complete_binary_set};
+        let header = BinarySetHeader {
+            key: request.key(),
+            flags: 0,
+            expiration,
+            cas: 0,
+            opaque,
+            opcode,
+        };
+        let cmd = complete_binary_set(&header, request.value());
+        let checkpoint = self.checkpoint();
+        execute_memcache_binary(&cmd, cache, &mut self.write_buf, self.allow_flush, false);
+        if self.key_memo.pending_resolve().is_some() {
+            self.drop_quiet_success(checkpoint.write_len, opcode);
+            self.suspended = Some(Suspended::Resolve);
+        } else if self.key_memo.unresolved().is_some() {
+            // The request, whole, runs again once the key is read.
+            self.write_buf.truncate(checkpoint.write_len);
+            self.suspended = Some(Suspended::Command(binary_value_request(
+                request, opcode, opaque, expiration,
+            )));
+        } else {
+            self.drop_quiet_success(checkpoint.write_len, opcode);
+            self.key_memo.clear();
         }
     }
 
@@ -1809,6 +2040,7 @@ impl Connection {
                 received,
                 opcode,
                 opaque,
+                expiration,
             } => {
                 let value_len = reservation.value_len();
                 let remaining = value_len - *received;
@@ -1828,35 +2060,29 @@ impl Connection {
 
                 let opcode_val = *opcode;
                 let opaque_val = *opaque;
+                let expiration_val = *expiration;
                 let state = std::mem::replace(&mut self.streaming_state, StreamingState::None);
                 if let StreamingState::MemcacheBinaryVec { reservation, .. } = state {
-                    use memcache_proto::binary::BinaryResponse;
-                    // #145: the streaming commit counted neither outcome.
-                    use crate::metrics::{SET_ERRORS, SETS};
-                    match cache.commit_set(reservation) {
-                        Ok(()) => {
-                            SETS.increment();
-                            if !opcode_val.is_quiet() {
-                                push_binary_reply(&mut self.write_buf, |out| {
-                                    BinaryResponse::encode_stored(out, opcode_val, opaque_val, 0)
-                                });
-                            }
-                        }
-                        Err(e) => {
-                            SET_ERRORS.increment();
-                            tracing::warn!(error = %e, "commit_set failed");
-                            if !opcode_val.is_quiet() {
-                                use memcache_proto::binary::Status;
-                                push_binary_reply(&mut self.write_buf, |out| {
-                                    BinaryResponse::encode_error(
-                                        out,
-                                        opcode_val,
-                                        opaque_val,
-                                        Status::ItemNotStored,
-                                    )
-                                });
-                            }
-                        }
+                    if matches!(
+                        opcode_val,
+                        memcache_proto::binary::Opcode::Set | memcache_proto::binary::Opcode::SetQ
+                    ) {
+                        let result = cache.commit_set(reservation);
+                        self.write_commit_reply(
+                            &CommitReply::MemcacheBinary {
+                                opcode: opcode_val,
+                                opaque: opaque_val,
+                            },
+                            result,
+                        );
+                    } else {
+                        self.run_binary_value_command(
+                            cache,
+                            &reservation,
+                            opcode_val,
+                            opaque_val,
+                            expiration_val,
+                        );
                     }
                 }
 
@@ -2179,10 +2405,13 @@ impl Connection {
 }
 
 impl Connection {
-    /// Write a miss response in the detected protocol format.
-    ///
-    /// Called when a disk read fails or the item is invalid.
-    pub(crate) fn write_miss_response(&mut self) {
+    /// Write the reply to a GET that found nothing, in the detected
+    /// protocol's format: for a disk read that failed or found no item.
+    /// `response_ctx` is the GET's.
+    pub(crate) fn write_miss_response(
+        &mut self,
+        response_ctx: &crate::disk_io::DiskReadResponseCtx,
+    ) {
         match self.protocol {
             DetectedProtocol::Resp => {
                 if self.resp_version == RespVersion::Resp3 {
@@ -2194,10 +2423,18 @@ impl Connection {
             DetectedProtocol::MemcacheAscii => {
                 self.write_buf.extend_from_slice(b"END\r\n");
             }
-            DetectedProtocol::MemcacheBinary | DetectedProtocol::Unknown => {
-                // For binary protocol, we'd need the opaque from the pending context.
-                // For Unknown, nothing to do.
+            DetectedProtocol::MemcacheBinary => {
+                use memcache_proto::binary::{BinaryResponse, Opcode};
+                if let crate::disk_io::DiskReadResponseCtx::MemcacheBinary { opaque, quiet, .. } =
+                    response_ctx
+                    && !quiet
+                {
+                    push_binary_reply(&mut self.write_buf, |out| {
+                        BinaryResponse::encode_not_found(out, Opcode::Get, *opaque)
+                    });
+                }
             }
+            DetectedProtocol::Unknown => {}
         }
     }
 
@@ -2959,7 +3196,7 @@ mod tests {
         fn flush(&self) {}
     }
 
-    /// A cache whose `set` first reports the key at `unknown()` as only on
+    /// A cache whose `set` or `add` first reports the key at `unknown()` as only on
     /// disk, as `TieredCache` does through its verifier, then stores.
     struct UnknownOnceCache {
         sets: std::sync::atomic::AtomicUsize,
@@ -2997,6 +3234,15 @@ mod tests {
                 return Err(cache_core::CacheError::KeyUnresolved(unknown()));
             }
             Ok(())
+        }
+
+        fn add(
+            &self,
+            key: &[u8],
+            value: &[u8],
+            ttl: Option<std::time::Duration>,
+        ) -> Result<(), cache_core::CacheError> {
+            self.set(key, value, ttl)
         }
 
         fn delete(&self, _key: &[u8]) -> bool {
@@ -3173,8 +3419,34 @@ mod tests {
         let response = conn.pending_write_data();
         assert_eq!(
             response,
-            b"-ERR value too long (max 16MB)\r\n",
+            b"-ERR value too long\r\n",
             "Expected RESP error for ValueTooLong, got: {:?}",
+            String::from_utf8_lossy(response)
+        );
+    }
+
+    /// An item larger than a segment is reported to the client and is not
+    /// queued for retry: no eviction makes room for it. Each
+    /// retry of an `OutOfMemory` set runs the cache's eviction pass again.
+    #[test]
+    fn test_resp_set_item_too_large_returns_error_without_retry() {
+        let cache = FailingSetCache {
+            error: cache_core::CacheError::ItemTooLarge {
+                size: 1_048_600,
+                max: 1_048_576,
+            },
+        };
+        let mut conn = Connection::with_retry(16 * 1024 * 1024, false);
+
+        let mut buf = TestRecvBuf::new(&build_resp_set(b"foo", b"bar"));
+        conn.process_from(&mut buf, &cache);
+
+        assert!(!conn.has_pending_retry());
+        let response = conn.pending_write_data();
+        assert_eq!(
+            response,
+            b"-ERR item too large (1048600 bytes; a segment holds at most 1048576)\r\n",
+            "Expected RESP error for ItemTooLarge, got: {:?}",
             String::from_utf8_lossy(response)
         );
     }
@@ -3634,6 +3906,494 @@ mod tests {
     /// Chunk sizes that split the value, end inside it, and deliver it whole.
     const REFUSED_SET_CHUNKS: [usize; 4] = [1000, 65_537, 70_000, 4 * 1024 * 1024];
 
+    // ── memcache binary and ASCII replies ──────────────────────────────
+
+    /// A memcache binary request: `extras` and `key` then `value`.
+    fn binary_request(opcode: u8, extras: &[u8], key: &[u8], value: &[u8]) -> Vec<u8> {
+        let mut req = vec![0x80, opcode];
+        req.extend_from_slice(&(key.len() as u16).to_be_bytes());
+        req.extend_from_slice(&[extras.len() as u8, 0, 0, 0]);
+        req.extend_from_slice(&((extras.len() + key.len() + value.len()) as u32).to_be_bytes());
+        req.extend_from_slice(&7u32.to_be_bytes());
+        req.extend_from_slice(&[0; 8]);
+        req.extend_from_slice(extras);
+        req.extend_from_slice(key);
+        req.extend_from_slice(value);
+        req
+    }
+
+    const OP_SET: u8 = 0x01;
+    const OP_ADD: u8 = 0x02;
+    const OP_INCREMENT: u8 = 0x05;
+    const OP_DECREMENT: u8 = 0x06;
+    const OP_REPLACE: u8 = 0x03;
+    const OP_SETQ: u8 = 0x11;
+    const OP_ADDQ: u8 = 0x12;
+    const OP_APPEND: u8 = 0x0e;
+    const OP_PREPEND: u8 = 0x0f;
+    const OP_APPENDQ: u8 = 0x19;
+
+    /// Storage extras: flags and expiration.
+    const STORE_EXTRAS: [u8; 8] = [0; 8];
+
+    fn heap_cache() -> heap_cache::HeapCache {
+        heap_cache::HeapCache::builder()
+            .memory_limit(64 * 1024 * 1024)
+            .hashtable_power(12)
+            .build()
+            .unwrap()
+    }
+
+    /// A cache that refuses a streamed SET with a cache-pressure error.
+    struct PressureCache;
+
+    impl Cache for PressureCache {
+        fn get(&self, _key: &[u8]) -> Option<cache_core::OwnedGuard> {
+            None
+        }
+
+        fn with_value<F, R>(&self, _key: &[u8], _f: F) -> Option<R>
+        where
+            F: FnOnce(&[u8]) -> R,
+        {
+            None
+        }
+
+        fn get_value_ref(&self, _key: &[u8]) -> Option<cache_core::ValueRef> {
+            None
+        }
+
+        fn set(
+            &self,
+            _key: &[u8],
+            _value: &[u8],
+            _ttl: Option<std::time::Duration>,
+        ) -> Result<(), cache_core::CacheError> {
+            Ok(())
+        }
+
+        fn begin_segment_set(
+            &self,
+            _key: &[u8],
+            _value_len: usize,
+            _ttl: Option<std::time::Duration>,
+        ) -> Result<cache_core::SegmentReservation, cache_core::CacheError> {
+            Err(cache_core::CacheError::OutOfMemory)
+        }
+
+        fn delete(&self, _key: &[u8]) -> bool {
+            false
+        }
+
+        fn contains(&self, _key: &[u8]) -> bool {
+            false
+        }
+
+        fn flush(&self) {}
+    }
+
+    /// A SET that arrives whole in one read, with nothing after it, is
+    /// answered: its value is complete with its header, so no later byte
+    /// runs the parser.
+    #[test]
+    fn binary_streaming_set_alone_in_one_read_is_answered() {
+        let input = binary_set(b"foo", &[b'v'; 70_000]);
+        let replies = |cache: &dyn Fn(&[u8]) -> Vec<u8>| binary_statuses(&cache(&input));
+        assert_eq!(
+            replies(&|i| replies_in_chunks(&segment_cache(), i, i.len())),
+            [0],
+            "segment"
+        );
+        assert_eq!(
+            replies(&|i| replies_in_chunks(&slab_cache_1mb(), i, i.len())),
+            [0],
+            "slab"
+        );
+        assert_eq!(
+            replies(&|i| replies_in_chunks(&heap_cache(), i, i.len())),
+            [0],
+            "heap"
+        );
+    }
+
+    /// A large ADD, REPLACE, APPEND or PREPEND runs as itself, in every chunking.
+    #[test]
+    fn large_binary_add_replace_append_and_prepend_keep_their_meaning() {
+        let value = vec![b'n'; 70_000];
+        for chunk in [1000, 65_537, 70_100, 4 * 1024 * 1024] {
+            let cache = segment_cache();
+            cache.set(b"old", b"o", Duration::from_secs(60)).unwrap();
+            let mut input = Vec::new();
+            // ADD of an existing key: KeyExists. ADD of a new key: stored.
+            input.extend(binary_request(OP_ADD, &STORE_EXTRAS, b"old", &value));
+            input.extend(binary_request(OP_ADD, &STORE_EXTRAS, b"new", &value));
+            // REPLACE of a missing key: KeyNotFound.
+            input.extend(binary_request(OP_REPLACE, &STORE_EXTRAS, b"absent", &value));
+            // APPEND and PREPEND to an existing key: stored. To a missing key: not stored.
+            input.extend(binary_request(OP_APPEND, &[], b"old", &value));
+            input.extend(binary_request(OP_PREPEND, &[], b"old", &value));
+            input.extend(binary_request(OP_APPEND, &[], b"absent", &value));
+            input.extend(binary_noop());
+            let out = replies_in_chunks(&cache, &input, chunk);
+            assert_eq!(
+                binary_statuses(&out),
+                [0x0002, 0, 0x0001, 0, 0, 0x0005, 0],
+                "chunk {chunk}"
+            );
+            let mut expected = value.clone();
+            expected.push(b'o');
+            expected.extend_from_slice(&value);
+            assert_eq!(
+                cache.get(b"old").expect("old is kept").as_slice(),
+                &expected[..],
+                "chunk {chunk}: old, appended and prepended"
+            );
+            assert!(cache.get(b"absent").is_none(), "chunk {chunk}");
+        }
+    }
+
+    /// A quiet large command answers only when it fails.
+    #[test]
+    fn large_quiet_binary_commands_answer_only_failures() {
+        let value = vec![b'n'; 70_000];
+        let cache = segment_cache();
+        cache.set(b"old", b"o", Duration::from_secs(60)).unwrap();
+        let mut input = Vec::new();
+        input.extend(binary_request(OP_ADDQ, &STORE_EXTRAS, b"new", &value));
+        input.extend(binary_request(OP_ADDQ, &STORE_EXTRAS, b"old", &value));
+        input.extend(binary_request(OP_APPENDQ, &[], b"old", &value));
+        input.extend(binary_request(OP_SETQ, &STORE_EXTRAS, b"q", &value));
+        input.extend(binary_noop());
+        let out = replies_in_chunks(&cache, &input, 70_100);
+        assert_eq!(binary_statuses(&out), [0x0002, 0]);
+    }
+
+    /// A quiet small ADD answers only when it fails.
+    #[test]
+    fn small_quiet_binary_add_answers_only_failures() {
+        let cache = segment_cache();
+        let mut input = Vec::new();
+        input.extend(binary_request(OP_ADDQ, &STORE_EXTRAS, b"k", b"v"));
+        input.extend(binary_request(OP_ADDQ, &STORE_EXTRAS, b"k", b"v"));
+        input.extend(binary_noop());
+        let out = replies_in_chunks(&cache, &input, input.len());
+        assert_eq!(binary_statuses(&out), [0x0002, 0]);
+    }
+
+    /// A small APPEND and PREPEND run.
+    #[test]
+    fn small_binary_append_and_prepend_run() {
+        let cache = segment_cache();
+        cache.set(b"k", b"m", Duration::from_secs(60)).unwrap();
+        let mut input = binary_request(OP_APPEND, &[], b"k", b"b");
+        input.extend(binary_request(OP_PREPEND, &[], b"k", b"a"));
+        input.extend(binary_request(OP_APPEND, &[], b"absent", b"x"));
+        let out = replies_in_chunks(&cache, &input, input.len());
+        assert_eq!(binary_statuses(&out), [0, 0, 0x0005]);
+        assert_eq!(cache.get(b"k").unwrap().as_slice(), b"amb");
+    }
+
+    /// A SETQ answers when the value is refused, whichever way, and a SET
+    /// under cache pressure is reported stored while a SETQ is not.
+    #[test]
+    fn quiet_streamed_set_answers_failures_and_not_success() {
+        // The slab backend refuses a value above its largest class once the
+        // value has arrived.
+        let mut input = binary_request(OP_SETQ, &STORE_EXTRAS, b"foo", &vec![b'v'; 1_048_000]);
+        input.extend(binary_noop());
+        for chunk in REFUSED_SET_CHUNKS {
+            let out = replies_in_chunks(&slab_cache_1mb(), &input, chunk);
+            let statuses = binary_statuses(&out);
+            assert_eq!(statuses.len(), 2, "chunk {chunk}: {statuses:?}");
+            assert_ne!(statuses[0], 0, "chunk {chunk}: the SETQ is refused");
+        }
+
+        // Cache pressure: a SET is reported stored, a SETQ says nothing.
+        let mut input = binary_request(OP_SETQ, &STORE_EXTRAS, b"foo", &vec![b'v'; 70_000]);
+        input.extend(binary_set(b"foo", &vec![b'v'; 70_000]));
+        input.extend(binary_noop());
+        for chunk in REFUSED_SET_CHUNKS {
+            let out = replies_in_chunks(&PressureCache, &input, chunk);
+            assert_eq!(binary_statuses(&out), [0, 0], "chunk {chunk}");
+        }
+    }
+
+    /// `noreply` silences every reply of an ASCII storage command, the error
+    /// replies as well as the success.
+    #[test]
+    fn ascii_noreply_storage_commands_send_no_reply() {
+        const KEPT_GET: &str = "VALUE kept 0 1\r\n1\r\nEND\r\n";
+        let small = "v".repeat(10);
+        // 40,000 bytes does not fit the 32 KiB segments; 70,000 takes the
+        // streaming path.
+        let large = "v".repeat(40_000);
+        let larger = "v".repeat(70_000);
+        let mut cases: Vec<(String, String)> = Vec::new();
+        for verb in ["set", "add", "replace", "append", "prepend"] {
+            let flags = " 0 0";
+            for value in [&large, &larger] {
+                cases.push((
+                    format!("{verb} kept{flags} {} noreply\r\n{value}\r\n", value.len()),
+                    format!("{verb} refused"),
+                ));
+            }
+        }
+        // Success replies.
+        cases.push((
+            format!("set a 0 0 {} noreply\r\n{small}\r\n", small.len()),
+            "set stored".into(),
+        ));
+        cases.push((
+            format!("add b 0 0 {} noreply\r\n{small}\r\n", small.len()),
+            "add stored".into(),
+        ));
+        cases.push((
+            format!("add kept 0 0 {} noreply\r\n{small}\r\n", small.len()),
+            "add exists".into(),
+        ));
+        cases.push((
+            format!("replace nokey 0 0 {} noreply\r\n{small}\r\n", small.len()),
+            "replace absent".into(),
+        ));
+        cases.push((
+            format!("append nokey 0 0 {} noreply\r\n{small}\r\n", small.len()),
+            "append absent".into(),
+        ));
+        for command in [
+            "delete nokey noreply",
+            "flush_all noreply",
+            "incr kept 1 noreply\r\ndecr kept 1 noreply",
+            "cas nokey 0 0 1 1 noreply\r\n1",
+        ] {
+            cases.push((format!("{command}\r\n"), command.into()));
+        }
+        cases.push((
+            format!("set a 0 0 {} NOREPLY\r\n{larger}\r\n", larger.len()),
+            "large set, upper case".into(),
+        ));
+        for (command, what) in cases {
+            for chunk in [100, 70_000, 4 * 1024 * 1024] {
+                let input = format!("{command}get kept\r\n");
+                let out = replies_in_chunks(&small_segment_cache(), input.as_bytes(), chunk);
+                assert_eq!(
+                    String::from_utf8_lossy(&out),
+                    KEPT_GET,
+                    "{what}, chunk {chunk}"
+                );
+            }
+        }
+    }
+
+    /// An expiration above 30 days is a Unix timestamp, for a value on either
+    /// side of the streaming threshold.
+    #[test]
+    fn memcache_expirations_above_30_days_are_timestamps() {
+        let expiry = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as u32
+            + 100;
+        let check = |cache: &segcache::SegCache, what: String| {
+            let ttl = cache.ttl(b"k").unwrap_or_else(|| panic!("{what}: no TTL"));
+            assert!(
+                (80..=100).contains(&ttl.as_secs()),
+                "{what}: TTL is {ttl:?}"
+            );
+        };
+        let mut extras = [0u8; 8];
+        extras[4..].copy_from_slice(&expiry.to_be_bytes());
+        for len in [10, 70_000] {
+            let value = vec![b'v'; len];
+            for opcode in [OP_SET, OP_SETQ, OP_ADD, OP_REPLACE] {
+                let cache = segment_cache();
+                if opcode == OP_REPLACE {
+                    cache.set(b"k", b"1", Duration::from_secs(9999)).unwrap();
+                }
+                let input = binary_request(opcode, &extras, b"k", &value);
+                replies_in_chunks(&cache, &input, input.len());
+                check(&cache, format!("opcode {opcode:#x}, {len} bytes"));
+            }
+        }
+        for opcode in [OP_INCREMENT, OP_DECREMENT] {
+            // Extras: delta, initial value, expiration.
+            let mut extras = [0u8; 20];
+            extras[16..].copy_from_slice(&expiry.to_be_bytes());
+            let cache = segment_cache();
+            let input = binary_request(opcode, &extras, b"k", b"");
+            replies_in_chunks(&cache, &input, input.len());
+            check(&cache, format!("opcode {opcode:#x}"));
+        }
+        for len in [10, 70_000] {
+            for verb in ["set", "add", "replace", "cas"] {
+                let cache = segment_cache();
+                let mut unique = String::new();
+                if verb == "replace" || verb == "cas" {
+                    cache.set(b"k", b"1", Duration::from_secs(9999)).unwrap();
+                }
+                if verb == "cas" {
+                    let (_, cas) = Cache::get_with_cas(&cache, b"k").unwrap();
+                    unique = format!(" {cas}");
+                }
+                let mut input = format!("{verb} k 0 {expiry} {len}{unique}\r\n").into_bytes();
+                input.extend(vec![b'v'; len]);
+                input.extend_from_slice(b"\r\n");
+                let out = replies_in_chunks(&cache, &input, input.len());
+                assert_eq!(String::from_utf8_lossy(&out), "STORED\r\n", "{verb}");
+                check(&cache, format!("ASCII {verb}, {len} bytes"));
+            }
+        }
+    }
+
+    /// A large ADD that waits on a disk key runs again as the request that
+    /// arrived: its opaque, key, value and expiration are kept.
+    #[test]
+    fn large_binary_add_waiting_on_a_disk_key_runs_again_whole() {
+        let value = vec![b'v'; 70_000];
+        let extras = [0, 0, 0, 0, 0, 0, 0, 60];
+        let cache = UnknownOnceCache {
+            sets: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let mut conn = Connection::new(1024 * 1024);
+        let request = binary_request(OP_ADD, &extras, b"k", &value);
+        let mut buf = TestRecvBuf::new(&request);
+        process_with_memo(&mut conn, &mut buf, &cache);
+        match &conn.suspended {
+            Some(Suspended::Command(command)) => assert!(command[..] == request[..]),
+            _ => panic!("the command did not suspend"),
+        }
+        assert!(conn.pending_write_data().is_empty());
+
+        conn.key_memo.record(unknown(), Some(b"another".to_vec()));
+        let memo = conn.key_memo.clone();
+        cache_core::with_key_memo(&memo, || conn.resume(&cache));
+        assert!(conn.suspended.is_none());
+        let reply = conn.pending_write_data();
+        assert_eq!(binary_statuses(reply), [0]);
+        assert_eq!(reply[12..16], 7u32.to_be_bytes(), "opaque");
+    }
+
+    /// A `noreply` SET that waits for memory stays silent however it ends.
+    #[test]
+    fn ascii_noreply_set_that_is_retried_sends_no_reply() {
+        let cache = FailingSetCache {
+            error: cache_core::CacheError::OutOfMemory,
+        };
+        for (line, expected) in [
+            (&b"set a 0 0 1 noreply\r\n1\r\n"[..], &b""[..]),
+            (b"set a 0 0 1\r\n1\r\n", b"STORED\r\n"),
+        ] {
+            let mut conn = Connection::with_retry(1024 * 1024, false);
+            conn.process_from(&mut TestRecvBuf::new(line), &cache);
+            assert!(conn.has_pending_retry());
+            conn.abandon_retry();
+            assert_eq!(conn.pending_write_data(), expected);
+        }
+    }
+
+    /// A GET whose disk read failed is answered, as a miss.
+    #[test]
+    fn binary_get_that_misses_after_a_disk_read_gets_a_reply() {
+        use crate::disk_io::DiskReadResponseCtx;
+        let mut conn = Connection {
+            protocol: DetectedProtocol::MemcacheBinary,
+            ..Connection::default()
+        };
+        let ctx = |quiet| DiskReadResponseCtx::MemcacheBinary {
+            key: b"k".to_vec(),
+            opcode: 0x00,
+            opaque: 9,
+            quiet,
+        };
+        conn.write_miss_response(&ctx(false));
+        assert_eq!(binary_statuses(conn.pending_write_data()), [0x0001]);
+        let before = conn.pending_write_data().len();
+        conn.write_miss_response(&ctx(true));
+        assert_eq!(
+            conn.pending_write_data().len(),
+            before,
+            "a quiet GET stays silent"
+        );
+    }
+
+    /// An empty key is a client error for every command that reaches the cache.
+    #[test]
+    fn empty_keys_are_client_errors() {
+        let cache = segment_cache();
+        for command in [
+            "*3\r\n$6\r\nAPPEND\r\n$0\r\n\r\n$1\r\nv\r\n",
+            "*2\r\n$4\r\nINCR\r\n$0\r\n\r\n",
+            "*2\r\n$4\r\nDECR\r\n$0\r\n\r\n",
+        ] {
+            let out = replies_in_chunks(&cache, command.as_bytes(), command.len());
+            let out = String::from_utf8_lossy(&out);
+            assert!(out.starts_with("-ERR key is empty"), "{command:?}: {out:?}");
+        }
+        let counter = [&[0u8; 8][..], &[0u8; 8], &[0u8; 4]].concat();
+        for request in [
+            binary_request(OP_ADD, &STORE_EXTRAS, b"", b"v"),
+            binary_request(0x05, &counter, b"", b""),
+            binary_request(0x06, &counter, b"", b""),
+        ] {
+            let out = replies_in_chunks(&cache, &request, request.len());
+            assert_eq!(binary_statuses(&out), [0x0004], "{request:?}");
+        }
+    }
+
+    /// A request that is not a storage command and claims a body no extras
+    /// and key can fill is not waited for.
+    #[test]
+    fn binary_non_storage_request_with_a_huge_body_closes_the_connection() {
+        let mut request = binary_request(0x00, &[], b"k", b"");
+        request[8..12].copy_from_slice(&(1u32 << 30).to_be_bytes());
+        let mut conn = Connection::default();
+        let mut buf = TestRecvBuf::new(&request);
+        conn.process_from(&mut buf, &segment_cache());
+        assert!(conn.should_close());
+        assert!(buf.is_empty());
+    }
+
+    /// `max_value_size` applies to a memcache binary value of any size.
+    #[test]
+    fn binary_value_above_max_value_size_is_refused_under_the_streaming_threshold() {
+        fn check<C: Cache>(cache: &C) {
+            let mut input = binary_set(b"k", &[b'v'; 5000]);
+            input.extend(binary_request(OP_ADD, &STORE_EXTRAS, b"k2", &[b'v'; 5000]));
+            input.extend(binary_set(b"k3", &[b'v'; 1000]));
+            for chunk in [100, 1000, 100_000] {
+                let mut conn = Connection::new(1000);
+                let mut buf = TestRecvBuf::new(b"");
+                let mut out = Vec::new();
+                for part in input.chunks(chunk) {
+                    buf.append(part);
+                    conn.process_from(&mut buf, cache);
+                    out.extend_from_slice(conn.pending_write_data());
+                    conn.advance_write(conn.pending_write_data().len());
+                }
+                assert_eq!(binary_statuses(&out), [0x0003, 0x0003, 0], "chunk {chunk}");
+            }
+            assert!(cache.get(b"k").is_none());
+            assert!(cache.get(b"k2").is_none());
+            assert!(cache.get(b"k3").is_some());
+        }
+        check(&segment_cache());
+        check(&slab_cache_1mb());
+        check(&heap_cache());
+    }
+
+    #[test]
+    fn incrby_and_decrby_with_the_smallest_i64_are_answered() {
+        for (command, expected) in [("INCRBY", ":0\r\n"), ("DECRBY", ":9223372036854775808\r\n")] {
+            let cache = segment_cache();
+            let input = format!(
+                "*3\r\n${}\r\n{command}\r\n$1\r\nk\r\n$20\r\n{}\r\n",
+                command.len(),
+                i64::MIN
+            );
+            let out = replies_in_chunks(&cache, input.as_bytes(), input.len());
+            assert_eq!(String::from_utf8_lossy(&out), expected, "{command}");
+        }
+    }
+
     #[test]
     fn binary_streaming_set_with_a_long_key_is_refused_and_stays_in_sync() {
         let cache = segment_cache();
@@ -3824,6 +4584,231 @@ mod tests {
         });
         assert!(conn.retry_set(&cache));
         assert_eq!(binary_statuses(conn.pending_write_data()), [0x0004]);
+    }
+
+    /// A segment cache with 32 KiB segments, holding one item. A value of
+    /// 40,000 bytes takes the small path and one of 70,000 the streaming
+    /// path; neither fits a segment.
+    fn small_segment_cache() -> segcache::SegCache {
+        let cache = segcache::SegCache::builder()
+            .heap_size(16 * 32 * 1024)
+            .segment_size(32 * 1024)
+            .hashtable_power(10)
+            .build()
+            .unwrap();
+        cache.set(b"kept", b"1", Duration::from_secs(60)).unwrap();
+        cache
+    }
+
+    fn free_segments(cache: &segcache::SegCache) -> usize {
+        Cache::internal_stats(cache).unwrap().free_segments as usize
+    }
+
+    /// The value lengths that take the small path and the streaming path.
+    const LARGER_THAN_A_SEGMENT: [usize; 2] = [40_000, 70_000];
+
+    #[test]
+    fn resp_set_larger_than_a_segment_is_refused_without_taking_segments() {
+        for len in LARGER_THAN_A_SEGMENT {
+            let cache = small_segment_cache();
+            let free = free_segments(&cache);
+            let mut input = format!("*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n${len}\r\n").into_bytes();
+            input.extend(vec![b'v'; len]);
+            input.extend_from_slice(b"\r\n*2\r\n$3\r\nGET\r\n$4\r\nkept\r\n");
+            let out = replies_in_chunks(&cache, &input, input.len());
+            let out = String::from_utf8_lossy(&out);
+            let (reply, rest) = out.split_once("\r\n").unwrap();
+            assert!(reply.starts_with("-ERR item too large"), "{len}: {reply}");
+            assert_eq!(rest, "$1\r\n1\r\n", "{len}");
+            assert_eq!(free_segments(&cache), free, "{len}");
+        }
+    }
+
+    #[test]
+    fn resp_append_larger_than_a_segment_is_refused_without_taking_segments() {
+        let cache = small_segment_cache();
+        let free = free_segments(&cache);
+        let len = LARGER_THAN_A_SEGMENT[0];
+        let mut input = format!("*3\r\n$6\r\nAPPEND\r\n$3\r\nfoo\r\n${len}\r\n").into_bytes();
+        input.extend(vec![b'v'; len]);
+        input.extend_from_slice(b"\r\n*2\r\n$3\r\nGET\r\n$4\r\nkept\r\n");
+        let out = replies_in_chunks(&cache, &input, input.len());
+        let out = String::from_utf8_lossy(&out);
+        let (reply, rest) = out.split_once("\r\n").unwrap();
+        assert!(reply.starts_with("-ERR item too large"), "{reply}");
+        assert_eq!(rest, "$1\r\n1\r\n");
+        assert_eq!(free_segments(&cache), free);
+    }
+
+    /// APPEND makes an item larger than a segment from two values that each
+    /// fit one, so `max_value_size` does not keep a client from reaching the
+    /// size check.
+    #[test]
+    fn append_that_grows_an_item_past_a_segment_is_refused_without_taking_segments() {
+        let cache = small_segment_cache();
+        cache
+            .set(b"grown", &[b'v'; 30_000], Duration::from_secs(60))
+            .unwrap();
+        let free = free_segments(&cache);
+        let mut resp = b"*3\r\n$6\r\nAPPEND\r\n$5\r\ngrown\r\n$5000\r\n".to_vec();
+        resp.extend([b'v'; 5000]);
+        resp.extend_from_slice(b"\r\n");
+        let mut ascii = b"append grown 0 0 5000\r\n".to_vec();
+        ascii.extend([b'v'; 5000]);
+        ascii.extend_from_slice(b"\r\n");
+        for (input, expected) in [
+            (resp, "-ERR item too large"),
+            (ascii, "CLIENT_ERROR item too large"),
+        ] {
+            let out = replies_in_chunks(&cache, &input, input.len());
+            let out = String::from_utf8_lossy(&out);
+            assert!(out.starts_with(expected), "{out}");
+        }
+        assert_eq!(free_segments(&cache), free);
+        assert_eq!(cache.get(b"grown").map(|v| v.len()), Some(30_000));
+        assert!(cache.contains(b"kept"));
+    }
+
+    #[test]
+    fn ascii_storage_commands_larger_than_a_segment_are_refused_without_taking_segments() {
+        for len in LARGER_THAN_A_SEGMENT {
+            for verb in ["set", "add", "replace", "cas", "append", "prepend"] {
+                let cache = small_segment_cache();
+                let free = free_segments(&cache);
+                // Each command names `kept`, so replace, cas, append and
+                // prepend find the key and reach the write.
+                let cas = if verb == "cas" {
+                    let out = replies_in_chunks(&cache, b"gets kept\r\n", 64);
+                    let out = String::from_utf8(out).unwrap();
+                    let line = out.lines().next().unwrap();
+                    format!(" {}", line.rsplit(' ').next().unwrap())
+                } else {
+                    String::new()
+                };
+                let key = if verb == "add" || verb == "set" {
+                    "foo"
+                } else {
+                    "kept"
+                };
+                let mut input = format!("{verb} {key} 0 0 {len}{cas}\r\n").into_bytes();
+                input.extend(vec![b'v'; len]);
+                input.extend_from_slice(b"\r\nget kept\r\n");
+                let out = replies_in_chunks(&cache, &input, input.len());
+                let out = String::from_utf8_lossy(&out);
+                let (reply, rest) = out.split_once("\r\n").unwrap();
+                assert!(
+                    reply.starts_with("CLIENT_ERROR item too large"),
+                    "{verb} {len}: {reply}"
+                );
+                assert_eq!(rest, "VALUE kept 0 1\r\n1\r\nEND\r\n", "{verb} {len}");
+                assert_eq!(free_segments(&cache), free, "{verb} {len}");
+            }
+        }
+    }
+
+    #[test]
+    fn binary_storage_commands_larger_than_a_segment_are_refused_without_taking_segments() {
+        for len in LARGER_THAN_A_SEGMENT {
+            // Set, Add and Replace.
+            for (opcode, key) in [(0x01, &b"foo"[..]), (0x02, b"foo"), (0x03, b"kept")] {
+                let cache = small_segment_cache();
+                let free = free_segments(&cache);
+                let mut input = binary_set(key, &vec![b'v'; len]);
+                input[1] = opcode;
+                input.extend(binary_noop());
+                let out = replies_in_chunks(&cache, &input, input.len());
+                assert_eq!(
+                    binary_statuses(&out),
+                    [0x0004, 0],
+                    "opcode {opcode:#x}, {len}"
+                );
+                assert_eq!(free_segments(&cache), free, "opcode {opcode:#x}, {len}");
+                assert!(cache.contains(b"kept"), "opcode {opcode:#x}, {len}");
+            }
+        }
+    }
+
+    /// The slab cache takes a streamed value into a buffer and refuses it at
+    /// the commit, when no size class holds the item.
+    #[test]
+    fn streamed_set_refused_at_commit_gets_the_errors_text() {
+        let cache = slab_cache::SlabCache::builder()
+            .heap_size(16 * 64 * 1024)
+            .slab_size(64 * 1024)
+            .hashtable_power(10)
+            .build()
+            .unwrap();
+        let value = vec![b'v'; 70_000];
+        let text = |header: &[u8], next: &[u8]| [header, &value, b"\r\n", next].concat();
+
+        for chunk in REFUSED_SET_CHUNKS {
+            let input = text(
+                b"*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n$70000\r\n",
+                b"*1\r\n$4\r\nPING\r\n",
+            );
+            let out = replies_in_chunks(&cache, &input, chunk);
+            assert_eq!(out, b"-ERR value too long\r\n+PONG\r\n", "chunk {chunk}");
+
+            let input = text(b"set foo 0 0 70000\r\n", b"get foo\r\n");
+            let out = replies_in_chunks(&cache, &input, chunk);
+            assert_eq!(
+                out, b"CLIENT_ERROR value too long\r\nEND\r\n",
+                "chunk {chunk}"
+            );
+
+            let input = text(b"set foo 0 0 70000 noreply\r\n", b"get foo\r\n");
+            let out = replies_in_chunks(&cache, &input, chunk);
+            assert_eq!(out, b"END\r\n", "chunk {chunk}");
+
+            let mut input = binary_set(b"foo", &value);
+            input.extend(binary_noop());
+            let out = replies_in_chunks(&cache, &input, chunk);
+            assert_eq!(binary_statuses(&out), [0x0004, 0], "chunk {chunk}");
+        }
+    }
+
+    /// The replies for a value received straight into a segment, which
+    /// `commit_streamed` writes.
+    #[test]
+    fn a_failed_segment_commit_reports_a_client_error_with_its_text() {
+        use memcache_proto::binary::Opcode;
+        let reply = |reply: CommitReply, error: CacheError| {
+            let mut conn = Connection::new(1024 * 1024);
+            conn.write_commit_reply(&reply, Err(error));
+            conn.pending_write_data().to_vec()
+        };
+        let ascii = |noreply| CommitReply::MemcacheAscii { noreply };
+        let binary = |opcode| CommitReply::MemcacheBinary { opcode, opaque: 7 };
+        let (client, other) = (CacheError::ValueTooLong, CacheError::OutOfMemory);
+
+        assert_eq!(reply(CommitReply::Resp, client), b"-ERR value too long\r\n");
+        assert_eq!(
+            reply(CommitReply::Resp, other),
+            b"-ERR Failed to store value\r\n"
+        );
+        assert_eq!(
+            reply(ascii(false), client),
+            b"CLIENT_ERROR value too long\r\n"
+        );
+        assert_eq!(reply(ascii(false), other), b"NOT_STORED\r\n");
+        assert_eq!(reply(ascii(true), client), b"");
+        assert_eq!(
+            binary_statuses(&reply(binary(Opcode::Set), client)),
+            [0x0004]
+        );
+        assert_eq!(
+            binary_statuses(&reply(binary(Opcode::Set), other)),
+            [0x0005]
+        );
+        // A quiet command answers when it fails.
+        assert_eq!(
+            binary_statuses(&reply(binary(Opcode::SetQ), client)),
+            [0x0004]
+        );
+        assert_eq!(
+            binary_statuses(&reply(binary(Opcode::SetQ), other)),
+            [0x0005]
+        );
     }
 
     #[test]

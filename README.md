@@ -57,24 +57,14 @@ See [docs/design.md](docs/design.md#development-philosophy) for our full philoso
 
 ## Installation
 
-Pre-built packages are available for Debian/Ubuntu and RHEL/CentOS/Fedora:
+Each [release](https://github.com/brayniac/crucible/releases) has `.deb` and `.rpm` packages for x86_64 and ARM64. They are not signed; `SHA256SUMS` has their checksums. With the package for your system downloaded:
 
 ```bash
 # Debian/Ubuntu
-curl -fsSL https://apt.thermitesolutions.com/gpg-key.asc | sudo gpg --dearmor -o /usr/share/keyrings/crucible-archive-keyring.gpg
-echo "deb [signed-by=/usr/share/keyrings/crucible-archive-keyring.gpg] https://apt.thermitesolutions.com stable main" | sudo tee /etc/apt/sources.list.d/crucible.list
-sudo apt update && sudo apt install crucible-server
+sudo apt install ./crucible-server_*.deb
 
-# RHEL/CentOS/Fedora/Amazon Linux 2023
-sudo tee /etc/yum.repos.d/crucible.repo << 'EOF'
-[crucible]
-name=Crucible Repository
-baseurl=https://yum.thermitesolutions.com
-enabled=1
-gpgcheck=1
-gpgkey=https://yum.thermitesolutions.com/gpg-key.asc
-EOF
-sudo dnf install crucible-server
+# RHEL/Rocky/Fedora/Amazon Linux 2023
+sudo dnf install ./crucible-server-*.rpm
 ```
 
 See [docs/INSTALL.md](docs/INSTALL.md) for detailed installation instructions.
@@ -226,7 +216,7 @@ policy = "s3fifo"
 # Memory allocation
 heap_size = "1GB"
 segment_size = "8MB"      # segment/slab only
-max_value_size = "1MB"    # segment only
+max_value_size = "1MB"    # all backends
 
 # Hashtable sizing: 2^power buckets
 # Size for ~50% load factor of expected item count

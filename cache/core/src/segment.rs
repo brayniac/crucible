@@ -553,6 +553,17 @@ pub trait Segment: SegmentKeyVerify + Send + Sync {
         ((item_size + align - 1) & !(align - 1)) as u32
     }
 
+    /// The largest item, in bytes including its header and before padding,
+    /// that an empty segment holds: `capacity` rounded down to the stride.
+    ///
+    /// An item fits an empty segment when `item_stride(size) <= capacity`,
+    /// which holds exactly when `size <= max_item_size()`.
+    #[inline]
+    fn max_item_size(&self) -> usize {
+        let align = self.align_bytes() as usize;
+        self.capacity() & !(align - 1)
+    }
+
     /// Get the total data capacity in bytes.
     fn capacity(&self) -> usize;
 

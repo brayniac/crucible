@@ -360,6 +360,16 @@ impl CacheLayer {
         }
     }
 
+    /// Refuse an item that an empty segment of this layer cannot hold.
+    pub fn check_item_fits(
+        &self,
+        key_len: usize,
+        value_len: usize,
+        optional_len: usize,
+    ) -> CacheResult<()> {
+        dispatch!(self, check_item_fits(key_len, value_len, optional_len))
+    }
+
     /// Begin a two-phase write operation for zero-copy receive.
     pub fn begin_write_item(
         &self,
@@ -784,7 +794,7 @@ impl<H: Hashtable> TieredCache<H> {
         }
 
         // Ensure we have space in Layer 0
-        self.ensure_space()?;
+        self.ensure_space_for(key.len(), value.len(), optional.len())?;
 
         // Write to Layer 0
         let layer = self.layers.first().ok_or(CacheError::OutOfMemory)?;
@@ -869,7 +879,7 @@ impl<H: Hashtable> TieredCache<H> {
         ttl: Duration,
     ) -> CacheResult<crate::SegmentReservation> {
         // Ensure we have space in Layer 0
-        self.ensure_space()?;
+        self.ensure_space_for(key.len(), value_len, 0)?;
 
         // Reserve space in Layer 0
         let layer = self.layers.first().ok_or(CacheError::OutOfMemory)?;
@@ -1040,7 +1050,7 @@ impl<H: Hashtable> TieredCache<H> {
         }
 
         // Ensure we have space in Layer 0
-        self.ensure_space()?;
+        self.ensure_space_for(key.len(), value.len(), optional.len())?;
 
         // Write to Layer 0
         let layer = self.layers.first().ok_or(CacheError::OutOfMemory)?;
@@ -1113,7 +1123,7 @@ impl<H: Hashtable> TieredCache<H> {
         }
 
         // Ensure we have space in Layer 0
-        self.ensure_space()?;
+        self.ensure_space_for(key.len(), value.len(), optional.len())?;
 
         // Write to Layer 0
         let layer = self.layers.first().ok_or(CacheError::OutOfMemory)?;
@@ -1448,7 +1458,7 @@ impl<H: Hashtable> TieredCache<H> {
         }
 
         // CAS matches - perform the update (same as replace but we've already verified)
-        self.ensure_space()?;
+        self.ensure_space_for(key.len(), value.len(), optional.len())?;
 
         // Write to Layer 0
         let write_layer = self.layers.first().ok_or(CacheError::OutOfMemory)?;
@@ -1918,6 +1928,22 @@ impl<H: Hashtable> TieredCache<H> {
         }
     }
 
+    /// Refuse an item that no Layer 0 segment can hold, then make space for it.
+    ///
+    /// The size check comes first so that an item that can never fit is
+    /// refused with `ItemTooLarge` before an eviction pass discards live
+    /// items to make room it cannot use.
+    fn ensure_space_for(
+        &self,
+        key_len: usize,
+        value_len: usize,
+        optional_len: usize,
+    ) -> CacheResult<()> {
+        let layer = self.layers.first().ok_or(CacheError::OutOfMemory)?;
+        layer.check_item_fits(key_len, value_len, optional_len)?;
+        self.ensure_space()
+    }
+
     /// Ensure Layer 0 has space for a new item.
     ///
     /// Uses cascading eviction: before evicting from a layer that demotes to a
@@ -2105,7 +2131,9 @@ impl<H: Hashtable> TieredCache<H> {
                         Ordering::Relaxed,
                     );
                 } else {
-                    // Target write failed (staging pool exhausted), discard item
+                    // Target write failed (no free segment or write buffer, or
+                    // the item is larger than a target segment): discard the
+                    // item
                     stats.demotion_failures.fetch_add(1, Ordering::Relaxed);
                     hashtable.remove(key, old_location);
                 }
@@ -3062,6 +3090,237 @@ mod tests {
 
         // The same workload again. A failure here is the flushed-server bug.
         fill("post");
+    }
+
+    /// The largest item an empty segment of `layer` holds, and the header size
+    /// its writes use.
+    fn layer_item_limits(layer: &CacheLayer) -> (usize, usize) {
+        use crate::item::{BasicHeader, TtlHeader};
+        use crate::pool::RamPool;
+        use crate::segment::Segment;
+
+        // Each layer's pool is built with 64 KiB segments, which every stride
+        // divides, so an item of `max_item_size` bytes fills a segment exactly.
+        let (max, capacity, header) = match layer {
+            CacheLayer::Fifo(l) => {
+                let s = l.pool().get(0).expect("segment");
+                (s.max_item_size(), s.capacity(), TtlHeader::SIZE)
+            }
+            CacheLayer::Ttl(l) => {
+                let s = l.pool().get(0).expect("segment");
+                (s.max_item_size(), s.capacity(), BasicHeader::SIZE)
+            }
+            CacheLayer::Disk(l) => {
+                let s = l.pool().get(0).expect("segment");
+                (s.max_item_size(), s.capacity(), BasicHeader::SIZE)
+            }
+            CacheLayer::IoUringDisk(l) => {
+                let s = l.pool().get(0).expect("segment");
+                (s.max_item_size(), s.capacity(), BasicHeader::SIZE)
+            }
+        };
+        assert_eq!(max, capacity, "the test needs a stride-aligned capacity");
+        (max, header)
+    }
+
+    fn write_to(layer: &CacheLayer, key: &[u8], value: &[u8]) -> CacheResult<ItemLocation> {
+        let ttl = Duration::from_secs(3600);
+        match layer {
+            CacheLayer::IoUringDisk(l) => l.write_item_with_buffers(key, value, b"", ttl),
+            _ => layer.write_item(key, value, b"", ttl),
+        }
+    }
+
+    /// An item one byte larger than an empty segment holds is refused with
+    /// `ItemTooLarge`, takes no segment, and leaves the resident item
+    /// readable; an item of exactly that size is accepted.
+    fn check_oversized_item_is_refused(layer: CacheLayer) {
+        let id = layer.layer_id();
+        let (max, header) = layer_item_limits(&layer);
+        let key = b"oversized";
+
+        let resident = write_to(&layer, b"resident", b"value").expect("resident write");
+        let free_before = layer.free_segment_count();
+        assert!(free_before > 1, "layer {id}: the test needs free segments");
+
+        let too_big = vec![b'v'; max - header - key.len() + 1];
+        let refused = write_to(&layer, key, &too_big);
+        assert_eq!(
+            layer.free_segment_count(),
+            free_before,
+            "layer {id}: a refused write must not take segments"
+        );
+        assert_eq!(
+            refused,
+            Err(CacheError::ItemTooLarge { size: max + 1, max }),
+            "layer {id}: an item one byte over a segment must be refused by size"
+        );
+        if !matches!(layer, CacheLayer::IoUringDisk(_)) {
+            assert!(
+                matches!(
+                    layer.begin_write_item(key, too_big.len(), b"", Duration::from_secs(3600)),
+                    Err(CacheError::ItemTooLarge { .. })
+                ),
+                "layer {id}: a reservation one byte over a segment must be refused by size"
+            );
+            assert_eq!(layer.free_segment_count(), free_before);
+        }
+        assert_eq!(
+            layer.with_item(resident, b"resident", |item| item.value().to_vec()),
+            Some(b"value".to_vec()),
+            "layer {id}: the resident item must still be readable"
+        );
+
+        let exact = vec![b'v'; max - header - key.len()];
+        let location = write_to(&layer, key, &exact)
+            .unwrap_or_else(|e| panic!("layer {id}: an exactly-full item was refused: {e:?}"));
+        assert_eq!(
+            layer.with_item(location, key, |item| item.value().len()),
+            Some(exact.len()),
+            "layer {id}: the exactly-full item must read back"
+        );
+    }
+
+    #[test]
+    fn test_fifo_layer_refuses_item_larger_than_a_segment() {
+        let layer = FifoLayerBuilder::new()
+            .layer_id(0)
+            .pool_id(0)
+            .segment_size(64 * 1024)
+            .heap_size(640 * 1024)
+            .spare_capacity(0)
+            .build()
+            .expect("fifo layer");
+        check_oversized_item_is_refused(CacheLayer::Fifo(layer));
+    }
+
+    #[test]
+    fn test_ttl_layer_refuses_item_larger_than_a_segment() {
+        let layer = TtlLayerBuilder::new()
+            .layer_id(1)
+            .pool_id(1)
+            .segment_size(64 * 1024)
+            .heap_size(640 * 1024)
+            .spare_capacity(0)
+            .build()
+            .expect("ttl layer");
+        check_oversized_item_is_refused(CacheLayer::Ttl(layer));
+    }
+
+    /// Not run under Miri: building a `DiskLayer` maps a file.
+    #[test]
+    #[cfg_attr(miri, ignore = "file-backed mmap is unsupported under Miri")]
+    fn test_disk_layer_refuses_item_larger_than_a_segment() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let layer = crate::disk::DiskLayerBuilder::new()
+            .layer_id(2)
+            .pool_id(2)
+            .segment_size(64 * 1024)
+            .path(dir.path().join("disk.dat"))
+            .size(640 * 1024)
+            .build()
+            .expect("disk layer");
+        check_oversized_item_is_refused(CacheLayer::Disk(layer));
+    }
+
+    /// Not run under Miri, like the `disk::io_uring` modules CI skips there.
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "builds an IoUringPool; disk::io_uring is skipped under Miri"
+    )]
+    fn test_io_uring_disk_layer_refuses_item_larger_than_a_segment() {
+        let layer = crate::disk::IoUringDiskLayerBuilder::new()
+            .layer_id(3)
+            .pool_id(3)
+            .segment_size(64 * 1024)
+            .segment_count(10)
+            .build();
+        check_oversized_item_is_refused(CacheLayer::IoUringDisk(layer));
+    }
+
+    /// Through the cache, an oversized write is refused before the eviction
+    /// pass, so a full layer 0 loses no items to make room the item cannot
+    /// use, and no segment is taken. `write` makes the
+    /// oversized write against a cache whose layer 0 is at its eviction
+    /// threshold and which holds the key `resident0000`.
+    fn check_oversized_write_evicts_nothing(
+        what: &str,
+        write: impl Fn(&TieredCache<MultiChoiceHashtable>, &[u8]) -> CacheResult<()>,
+    ) {
+        let cache = create_test_cache();
+        let value = vec![b'v'; 4096];
+
+        // Fill layer 0 down to the eviction threshold, so the next write
+        // would run an eviction pass.
+        let mut keys = Vec::new();
+        while keys.is_empty() || cache.layers[0].free_segment_count() > cache.eviction_threshold {
+            let key = format!("resident{:04}", keys.len());
+            cache
+                .set(key.as_bytes(), &value, b"", Duration::from_secs(3600))
+                .expect("fill");
+            keys.push(key);
+        }
+        let evictions_before = cache.stats().evictions.load(Ordering::Relaxed);
+        let free_before: Vec<usize> = cache
+            .layers
+            .iter()
+            .map(|l| l.free_segment_count())
+            .collect();
+
+        let too_big = vec![b'v'; 64 * 1024];
+        let refused = write(&cache, &too_big);
+        assert!(
+            matches!(refused, Err(CacheError::ItemTooLarge { .. })),
+            "{what}: an oversized write must be refused by size, got {refused:?}"
+        );
+
+        assert_eq!(
+            cache.stats().evictions.load(Ordering::Relaxed),
+            evictions_before,
+            "{what}: a refused write must not evict"
+        );
+        let free_after: Vec<usize> = cache
+            .layers
+            .iter()
+            .map(|l| l.free_segment_count())
+            .collect();
+        assert_eq!(
+            free_after, free_before,
+            "{what}: a refused write must not take segments"
+        );
+        for key in &keys {
+            assert_eq!(
+                cache.get(key.as_bytes()),
+                Some(value.clone()),
+                "{what}: {key} was lost to a refused write"
+            );
+        }
+    }
+
+    #[test]
+    fn test_set_refuses_item_larger_than_a_segment_without_evicting() {
+        let ttl = Duration::from_secs(3600);
+        check_oversized_write_evicts_nothing("set", |cache, value| {
+            cache.set(b"oversized", value, b"", ttl)
+        });
+        check_oversized_write_evicts_nothing("begin_segment_set", |cache, value| {
+            cache
+                .begin_segment_set(b"oversized", value.len(), ttl)
+                .map(|_| ())
+        });
+        check_oversized_write_evicts_nothing("add", |cache, value| {
+            cache.add(b"oversized", value, b"", ttl)
+        });
+        check_oversized_write_evicts_nothing("replace", |cache, value| {
+            cache.replace(b"resident0000", value, b"", ttl)
+        });
+        check_oversized_write_evicts_nothing("cas", |cache, value| {
+            let (_, token) = cache.get_with_cas(b"resident0000").expect("resident");
+            cache
+                .cas(b"resident0000", value, b"", ttl, token)
+                .map(|_| ())
+        });
     }
 
     /// The disk arms of the hot-path verifier reject a stale tag too.

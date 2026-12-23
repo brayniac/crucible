@@ -167,7 +167,8 @@ pub struct SetErrorCauses {
     /// `CacheError::OutOfMemory`: eviction ran and still found no space --
     /// too few or too small segments for this heap size.
     pub out_of_memory: u64,
-    /// `CacheError::ValueTooLong`: a value did not fit in one segment.
+    /// `CacheError::ValueTooLong` or `CacheError::ItemTooLarge`: an item did
+    /// not fit in one segment or slab class, or the heap's memory limit.
     pub value_too_long: u64,
     /// Any other `CacheError` variant. `store` only ever issues an upsert,
     /// so this should stay at zero in practice; it exists so a future
@@ -347,7 +348,9 @@ fn record_set_error(stats: &mut ReplayStats, err: cache_core::CacheError) {
     match err {
         CacheError::HashTableFull => stats.set_error_causes.hashtable_full += 1,
         CacheError::OutOfMemory => stats.set_error_causes.out_of_memory += 1,
-        CacheError::ValueTooLong => stats.set_error_causes.value_too_long += 1,
+        CacheError::ValueTooLong | CacheError::ItemTooLarge { .. } => {
+            stats.set_error_causes.value_too_long += 1
+        }
         _ => stats.set_error_causes.other += 1,
     }
 }
@@ -2221,11 +2224,18 @@ pub(crate) mod tests {
         assert_eq!(stats.set_errors, 3);
         assert_eq!(stats.set_error_causes.value_too_long, 1);
 
+        record_set_error(
+            &mut stats,
+            cache_core::CacheError::ItemTooLarge { size: 9, max: 8 },
+        );
+        assert_eq!(stats.set_errors, 4);
+        assert_eq!(stats.set_error_causes.value_too_long, 2);
+
         // A variant with no dedicated bucket (`store` only ever issues an
         // upsert, so this is defensive) must still be counted in the total,
         // and must land in `other` rather than being misattributed.
         record_set_error(&mut stats, cache_core::CacheError::KeyExists);
-        assert_eq!(stats.set_errors, 4);
+        assert_eq!(stats.set_errors, 5);
         assert_eq!(stats.set_error_causes.other, 1);
         assert_eq!(
             stats.set_error_causes.hashtable_full, 1,

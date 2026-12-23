@@ -40,7 +40,7 @@ pub trait Layer: Send + Sync {
     /// # Arguments
     /// * `key` - Item key (max 255 bytes)
     /// * `value` - Item value
-    /// * `optional` - Optional metadata (max 64 bytes)
+    /// * `optional` - Optional metadata (max 63 bytes)
     /// * `ttl` - Time to live
     ///
     /// # Returns
@@ -53,6 +53,21 @@ pub trait Layer: Send + Sync {
         optional: &[u8],
         ttl: Duration,
     ) -> CacheResult<ItemLocation>;
+
+    /// Refuse an item that an empty segment of this layer cannot hold.
+    ///
+    /// Returns `CacheError::ItemTooLarge` when the item's size (header,
+    /// optional data, key and value) exceeds what one empty segment holds.
+    /// `write_item` and `begin_write_item` call this before allocating; a
+    /// caller that evicts to make room calls it before evicting, since no
+    /// eviction can make room for such an item. A layer without two-phase
+    /// writes returns `Unsupported` from `begin_write_item`.
+    fn check_item_fits(
+        &self,
+        key_len: usize,
+        value_len: usize,
+        optional_len: usize,
+    ) -> CacheResult<()>;
 
     /// Write an item, and return with its location the reference the write
     /// holds on its segment, if the layer takes one.
@@ -178,7 +193,7 @@ pub trait Layer: Send + Sync {
     /// # Arguments
     /// * `key` - Item key (max 255 bytes)
     /// * `value_len` - Size of the value to be written
-    /// * `optional` - Optional metadata (max 64 bytes)
+    /// * `optional` - Optional metadata (max 63 bytes)
     /// * `ttl` - Time to live
     ///
     /// # Returns

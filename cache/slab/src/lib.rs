@@ -90,6 +90,7 @@ use cache_core::{
 pub use cache_core::HugepageSize;
 pub use cache_core::SyncMode;
 pub use config::{EvictionStrategy, HEADER_SIZE, SlabCacheConfig, SlabClasses};
+pub use item::{MAX_KEY_LEN, MAX_VALUE_LEN};
 pub use reservation::SlabReservation;
 
 use allocator::SlabAllocator;
@@ -413,6 +414,9 @@ impl SlabCache {
         if key.len() > 255 {
             return Err(CacheError::KeyTooLong);
         }
+        if value.len() > MAX_VALUE_LEN {
+            return Err(CacheError::ValueTooLong);
+        }
 
         // Check if key already exists
         let verifier = self.tiered_verifier();
@@ -483,6 +487,9 @@ impl SlabCache {
         if key.len() > 255 {
             return Err(CacheError::KeyTooLong);
         }
+        if value.len() > MAX_VALUE_LEN {
+            return Err(CacheError::ValueTooLong);
+        }
 
         // Check if key exists
         let verifier = self.tiered_verifier();
@@ -542,6 +549,9 @@ impl SlabCache {
         // Validate key length
         if key.len() > 255 {
             return Err(CacheError::KeyTooLong);
+        }
+        if value.len() > MAX_VALUE_LEN {
+            return Err(CacheError::ValueTooLong);
         }
 
         // Calculate item size
@@ -794,6 +804,9 @@ impl SlabCache {
         // Validate key length
         if key.len() > 255 {
             return Err(CacheError::KeyTooLong);
+        }
+        if value_len > MAX_VALUE_LEN {
+            return Err(CacheError::ValueTooLong);
         }
 
         // Reserve slot in slab

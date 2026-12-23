@@ -81,7 +81,9 @@ pub struct CacheConfig {
 
     /// Maximum value size (e.g., "1MB", "512KB").
     /// Values larger than this will be rejected by the server.
-    /// Must be less than segment_size.
+    /// Must be less than segment_size; for the segment backend, the value
+    /// plus [`SEGMENT_ITEM_OVERHEAD`] must fit in segment_size rounded down
+    /// to a multiple of 8.
     #[serde(
         default = "default_max_value_size",
         deserialize_with = "deserialize_size"
@@ -735,6 +737,24 @@ fn default_cache_backend() -> CacheBackend {
     CacheBackend::Segment
 }
 
+/// The most bytes a segment-backend item needs besides its value: the larger
+/// of the two item headers (the per-item TTL header the admission layer
+/// writes) and the longest key. The server stores no optional data.
+pub const SEGMENT_ITEM_OVERHEAD: usize =
+    cache_core::TtlHeader::SIZE + cache_core::TtlHeader::MAX_KEY_LEN;
+
+/// The item alignment of the segment backend's RAM pools. A segment holds an
+/// item of at most its size rounded down to this. Disk pools align to 512, so
+/// when `segment_size` is not a multiple of 512, an item near the limit can
+/// fit in RAM and not on disk; it is then dropped instead of demoted.
+const SEGMENT_ITEM_ALIGN: usize = 8;
+
+/// The largest item, header and key included, that an empty segment of
+/// `segment_size` bytes holds.
+fn segment_item_capacity(segment_size: usize) -> usize {
+    segment_size & !(SEGMENT_ITEM_ALIGN - 1)
+}
+
 fn default_heap_size() -> usize {
     1024 * 1024 * 1024 // 1GB
 }
@@ -970,6 +990,51 @@ impl Config {
                 self.cache.max_value_size, self.cache.segment_size
             )
             .into());
+        }
+
+        // A segment holds the item's header and key as well as its value. A
+        // SET whose item exceeds what a segment holds is refused with
+        // `ItemTooLarge`, so a `max_value_size` that admits such a value lets
+        // the parser accept a value the cache can never store.
+        let item_capacity = segment_item_capacity(self.cache.segment_size);
+        if self.cache.backend == CacheBackend::Segment
+            && self
+                .cache
+                .max_value_size
+                .saturating_add(SEGMENT_ITEM_OVERHEAD)
+                > item_capacity
+        {
+            return Err(format!(
+                "max_value_size ({}) plus {} bytes of item header and key must fit in \
+                 the {} bytes a segment of segment_size ({}) holds",
+                self.cache.max_value_size,
+                SEGMENT_ITEM_OVERHEAD,
+                item_capacity,
+                self.cache.segment_size
+            )
+            .into());
+        }
+
+        // A slab holds each item in the smallest class that fits it, so the
+        // largest class bounds the item. A SET above it is refused whatever
+        // `max_value_size` says.
+        if self.cache.backend == CacheBackend::Slab {
+            let slab = slab_cache::SlabCacheConfig {
+                slab_size: self.cache.segment_size,
+                ..Default::default()
+            };
+            let longest = slab.max_value_len(slab_cache::MAX_KEY_LEN);
+            if self.cache.max_value_size > longest {
+                return Err(format!(
+                    "max_value_size ({}) is more than the {} bytes the largest slab class of \
+                     slab_size ({}) holds with a {}-byte key",
+                    self.cache.max_value_size,
+                    longest,
+                    self.cache.segment_size,
+                    slab_cache::MAX_KEY_LEN
+                )
+                .into());
+            }
         }
 
         if !(1..=50).contains(&self.cache.small_queue_percent) {
@@ -1360,6 +1425,66 @@ mod tests {
         let mut config = minimal_config();
         config.cache.maintenance.interval_us = 0;
         config.cache.maintenance.free_segments = 0;
+        assert!(config.validate().is_ok());
+    }
+
+    /// A segment-backend `max_value_size` must leave room in a segment for
+    /// the header and the longest key, measured against the segment size
+    /// rounded down to the 8-byte item alignment.
+    #[test]
+    fn test_validate_max_value_size_leaves_room_for_header_and_key() {
+        let mut config = minimal_config();
+        config.cache.backend = CacheBackend::Segment;
+        for segment_size in [1024 * 1024, 1024 * 1024 + 7] {
+            config.cache.segment_size = segment_size;
+
+            config.cache.max_value_size = 1024 * 1024 - SEGMENT_ITEM_OVERHEAD;
+            assert!(config.validate().is_ok(), "segment_size {segment_size}");
+
+            config.cache.max_value_size += 1;
+            let err = config.validate().unwrap_err();
+            assert!(
+                err.to_string().contains("of item header and key must fit"),
+                "segment_size {segment_size}: unexpected error: {err}"
+            );
+        }
+    }
+
+    /// A slab-backend `max_value_size` must fit the largest slab class,
+    /// which is smaller than the slab: 896,480 bytes for a 1 MiB slab.
+    #[test]
+    fn test_validate_slab_max_value_size_fits_the_largest_class() {
+        let mut config = minimal_config();
+        config.cache.backend = CacheBackend::Slab;
+        config.cache.segment_size = 1024 * 1024;
+        let longest = 896_480 - slab_cache::HEADER_SIZE - 255;
+
+        config.cache.max_value_size = longest;
+        assert!(config.validate().is_ok());
+
+        config.cache.max_value_size = longest + 1;
+        let err = config.validate().unwrap_err();
+        assert!(
+            err.to_string().contains("largest slab class"),
+            "unexpected error: {err}"
+        );
+
+        // The default max_value_size does not fit a 1 MiB slab either.
+        config.cache.max_value_size = default_max_value_size();
+        assert!(config.validate().is_err());
+    }
+
+    /// A slab larger than the item header can record holds values no longer
+    /// than that.
+    #[test]
+    fn test_validate_slab_max_value_size_fits_the_item_header() {
+        let mut config = minimal_config();
+        config.cache.backend = CacheBackend::Slab;
+        config.cache.segment_size = 64 * 1024 * 1024;
+        config.cache.heap_size = 128 * 1024 * 1024;
+        config.cache.max_value_size = slab_cache::MAX_VALUE_LEN + 1;
+        assert!(config.validate().is_err());
+        config.cache.max_value_size = slab_cache::MAX_VALUE_LEN - 300;
         assert!(config.validate().is_ok());
     }
 

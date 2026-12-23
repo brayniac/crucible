@@ -4,7 +4,7 @@ Welcome to the Crucible documentation. Crucible is a high-performance cache serv
 
 ## Getting Started
 
-1. **[Installation](INSTALL.md)** - Install from APT/YUM repositories or build from source
+1. **[Installation](INSTALL.md)** - Install a package from a GitHub release or build from source
 2. **[Quick Start](../README.md)** - Build and run Crucible in 5 minutes
 3. **[Configuration](configuration.md)** - Server configuration reference
 4. **[Operations](operations.md)** - Running in production, performance tuning

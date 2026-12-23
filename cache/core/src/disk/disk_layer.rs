@@ -434,6 +434,7 @@ impl Layer for DiskLayer {
         if optional.len() > BasicHeader::MAX_OPTIONAL_LEN {
             return Err(CacheError::OptionalTooLong);
         }
+        self.check_item_fits(key.len(), value.len(), optional.len())?;
 
         loop {
             let segment_id = self.get_or_allocate_write_segment(ttl)?;
@@ -480,6 +481,21 @@ impl Layer for DiskLayer {
             let bucket = self.buckets.get_bucket_by_index(bucket_index);
             self.allocate_segment_for_bucket(bucket_index, bucket.ttl())?;
         }
+    }
+
+    fn check_item_fits(
+        &self,
+        key_len: usize,
+        value_len: usize,
+        optional_len: usize,
+    ) -> CacheResult<()> {
+        crate::layer::check_item_fits(
+            self.pool.get(0),
+            BasicHeader::SIZE,
+            key_len,
+            value_len,
+            optional_len,
+        )
     }
 
     fn get_item(&self, location: ItemLocation, key: &[u8]) -> Option<Self::Guard<'_>> {
@@ -590,6 +606,7 @@ impl Layer for DiskLayer {
         if optional.len() > BasicHeader::MAX_OPTIONAL_LEN {
             return Err(CacheError::OptionalTooLong);
         }
+        self.check_item_fits(key.len(), value_len, optional.len())?;
 
         loop {
             let segment_id = self.get_or_allocate_write_segment(ttl)?;

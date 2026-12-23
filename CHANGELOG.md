@@ -12,8 +12,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `CacheInternalStats::hashtable_evictions`: items a write evicted because every slot in its key's
   candidate hashtable buckets held a live entry. A high count means the hashtable, not the heap,
   limits how many items the cache holds; raise `hashtable_power`
+- `--version` on `crucible-server`, `crucible-proxy` and `ping-server`
+- `slab-cache` library: `SlabCacheConfig::max_value_len`, the longest value a cache of that
+  configuration stores with a key of a given length, and the constants `MAX_KEY_LEN` and
+  `MAX_VALUE_LEN`
 
 ### Changed
+- **The server refuses to start with `backend = "slab"` when `max_value_size` is more than the
+  largest slab class holds.** That is the largest class of `slab_size`, less 263 bytes of item header
+  and a 255-byte key, and at most 16,777,215 bytes. For a 1 MB slab the largest class is 896,480
+  bytes, so the default `max_value_size` of 1 MB no longer starts. Before, the server started and
+  refused every SET above the largest class
+- **The server refuses to start when a segment cannot hold an item of `max_value_size`.** With the
+  segment backend, `max_value_size` plus 265 bytes of item header and key (268 with the `validation`
+  feature) must fit in `segment_size` rounded down to a multiple of 8. Before, it only had to be less
+  than `segment_size`. The default and shipped configs pass
+- A write that the cache refuses because of the request, such as a value too long for the backend,
+  is answered with the reason: RESP `-ERR <text>`, memcache ASCII `CLIENT_ERROR <text>`, memcache
+  binary "invalid arguments". The replies this replaces:
+  - RESP INCR, DECR, INCRBY, DECRBY and APPEND: `-ERR cache error`
+  - Memcache ASCII: `SERVER_ERROR out of memory` for ADD, REPLACE and CAS, and `SERVER_ERROR` for
+    APPEND, PREPEND, INCR and DECR
+  - Memcache binary Add, Replace, Increment and Decrement: "out of memory"
+  - A SET of 64 KiB or more that is refused once its value has arrived, which the slab and heap
+    backends do: RESP `-ERR Failed to store value`, memcache ASCII `NOT_STORED`, memcache binary
+    "not stored"
+- Memcache replies that changed on the wire:
+  - ASCII commands with `noreply` send no reply, errors included: `set`, `add`, `replace`, `cas`,
+    `append`, `prepend`, `incr`, `decr`, `delete` and `flush_all`. Before, errors were sent, and
+    `set` under 64 KiB, `add`, `replace`, `cas`, `delete` and `flush_all` sent their normal reply.
+    Each such reply put every later one a place out of step. A request that the server cannot parse
+    still gets an error
+  - Binary SETQ and the other quiet storage commands send nothing when they succeed and an error
+    when they fail. Before, a SETQ of 64 KiB or more that the cache refused after its value arrived
+    got no reply. One that the cache drops for lack of memory sends nothing; it sent a success reply
+  - Binary INCRQ, DECRQ and FLUSHQ send nothing when they succeed. Before, they sent a reply
+  - Binary GET, GETK, GETQ and GETKQ whose disk read fails or finds no item: "not found" for GET
+    and GETK, nothing for the quiet ones. Before, nothing was sent
+  - Binary APPEND and PREPEND run. Before, they answered "unknown command" unless the value was 64 KiB
+    or more, when they ran as SET
+  - Binary requests over `max_value_size` answer "value too large" whatever their size
+- A memcache binary request that is not a storage command and claims a body longer than 65,790
+  bytes, the most that extras and key can take, closes the connection
+- Releases have `.deb` and `.rpm` packages for x86_64 and ARM64 attached, with `SHA256SUMS`. They
+  are not signed. The apt and yum repositories that the install instructions named do not exist; see
+  `docs/INSTALL.md`
+- Library: `cache_core::Layer` has a new required method, `check_item_fits`, and `CacheError` has a
+  new variant, `ItemTooLarge { size, max }`, which `is_client_error` reports as a client error.
+  `ValueTooLong` displays as "value too long", without the "(max 16MB)" that no backend enforced.
+  `FifoLayer` refuses 64 bytes of optional data with `OptionalTooLong`; it panicked
 - Once the hashtable is full, each eviction from it lowers by one the frequency of the other
   entries in the key's candidate buckets, so keys that are no longer read give up their slots to
   new ones. Demotion and merge retention read the same frequency, so while
@@ -29,10 +76,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its item. `insert_if_absent` still refuses with `HashTableFull`
 
 ### Fixed
-The first three entries also apply to the proxy's cache, which uses the segment backend and only
-SET and DELETE. There a write the cache refused was not cached, and segment eviction could discard
-cached items; reads of those keys went to the backend.
-
 - With more items than hashtable slots, most SETs and ADDs of new keys failed once the table had
   filled, on the segment, slab and heap backends. The server answered such a RESP SET with OK
   after retrying, and counted it in `cache_set_errors`. With the segment backend each refused
@@ -40,22 +83,54 @@ cached items; reads of those keys went to the backend.
   eviction then discarded live items. With `hashtable_power = 16` (524,288 slots), the value in
   `server/config/example.toml`, and a 1 GiB heap, 524,288 of the first 6 million distinct keys
   with 100-byte values were stored. A write now evicts the least-read entry in its key's candidate
-  buckets and frees that item. Affects v0.4.1, v0.5.0 and v0.5.1
+  buckets and frees that item. In the proxy, a response that its cache refused this way was not
+  cached. Affects v0.4.1, v0.5.0 and v0.5.1
 - With the segment backend, concurrent SETs that found their TTL bucket's current segment full each
   started a new segment, leaving the others partly empty, so the heap filled and eviction began
   sooner than the data written required. Four writers storing 1.3 MB into 512 KiB segments used 3
-  to 14 segments (median 7) and now use 3 to 10 (median 5). Affects v0.4.1, v0.5.0 and v0.5.1
+  to 14 segments (median 7) and now use 3 to 10 (median 5). The proxy's cache had this too. Affects
+  v0.4.1, v0.5.0 and v0.5.1
 - With the segment backend, a compaction or merge eviction that moved an item whose key was
   overwritten or deleted at the same moment left the moved copy counted as live, so
   `resident_items` stayed one too high for each such race. With `policy = "s3fifo"`, a demotion
-  from the first layer in the same race left its copy live and unreadable. Affects v0.4.1, v0.5.0
-  and v0.5.1
+  from the first layer in the same race left its copy live and unreadable. The proxy's cache had
+  this too. Affects v0.4.1, v0.5.0 and v0.5.1
 - An ADD that raced another write of the same key could leave its entry indexed while freeing the
   item the entry named, so a later read of the key could find a freed item. It happened when a
   read of the key raised its frequency at the same moment. If a concurrent SET had already
   displaced the ADD's entry, the item was freed twice. Affects v0.4.1, v0.5.0 and v0.5.1
 - A SET that returned success while an ADD of the same absent key ran could leave no entry for the
   key, so the value it stored was not readable. Affects v0.5.0 and v0.5.1
+- Memcache binary: a SET of 64 KiB or more got no reply until the client sent more bytes, with every
+  backend, when its last bytes arrived without the server parsing them (the io_uring receive path) or
+  when it arrived alone in one read. Affects v0.4.1, v0.5.0 and v0.5.1
+- Memcache binary: an ADD, REPLACE, APPEND or PREPEND of 64 KiB or more ran as a SET. An ADD of
+  70,000 bytes overwrote an existing key. Affects v0.4.1, v0.5.0 and v0.5.1
+- Memcache: an expiration time given as a Unix timestamp was read as a number of seconds from now,
+  so the item did not expire when asked to. ASCII `add`, `replace` and `cas` had this, as did ASCII
+  `set` and binary commands with a value under 64 KiB, and binary INCR and DECR that create a
+  counter. Affects v0.4.1, v0.5.0 and v0.5.1
+- On macOS, replies still queued when the server closed a connection, after `quit` for example,
+  were lost. Affects v0.5.0 and v0.5.1
+- Memcache binary: `max_value_size` was not applied to a value under 64 KiB, so with a limit of
+  1,000 a SET of 5,000 bytes was stored. In v0.4.1 it was not applied to a value of 64 KiB or more
+  either. Affects v0.4.1, v0.5.0 and v0.5.1
+- With the slab backend and a `slab_size` over 16 MiB, a value of 16 MiB or more was stored with its
+  length truncated to 24 bits and read back short: a SET of 16,777,221 bytes answered success and a
+  GET returned 5 bytes. It is now refused as too long. Affects v0.4.1, v0.5.0 and v0.5.1
+- With the segment backend, one write of an item larger than a segment (its header, key and value
+  together) took every free segment and left each empty, and could evict items first. It then failed
+  as if memory were full. It is now refused before anything is evicted or allocated. APPEND and
+  PREPEND reach this with any config, by growing a value past a segment, and answered
+  `-ERR cache error` or `SERVER_ERROR`. SET reaches it when `max_value_size` plus the item header and
+  key exceeds `segment_size`, and answered `OK` or `STORED`; in v0.4.1 a SET of 64 KiB or more
+  answered with an out-of-memory error. The proxy's cache reaches it with a response larger than
+  `cache.segment_size`. Affects v0.4.1, v0.5.0 and v0.5.1
+- `crucible-server --print-config` printed a one-line hint to stderr and no configuration. It now
+  prints the example configuration to stdout. Affects v0.4.1, v0.5.0 and v0.5.1
+- Started without a configuration path, `crucible-server` and `crucible-proxy` said to use
+  `--config <path>`, a flag that neither has. The message now shows the path as an argument:
+  `crucible-server <path>`. Affects v0.4.1, v0.5.0 and v0.5.1
 
 ## [0.5.1] - 2026-12-22
 
