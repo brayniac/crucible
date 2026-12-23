@@ -202,11 +202,10 @@ fn checksum(value: &[u8]) -> u64 {
 
 /// One GET. Returns (hit, lookup nanoseconds).
 ///
-/// With `OnHit::Read` the value is read inside the closure, so it is read
-/// while the reference is held. The timer stops on entry to the closure,
-/// before the read: the reported latency is the lookup alone, and the read
-/// affects the run through what it leaves in the CPU caches for the next
-/// lookup.
+/// With `OnHit::None` the timer stops when `with_value` returns. With
+/// `OnHit::Read` a hit stops it on entry to the closure, before the value is
+/// read, so the interval also leaves out the release of the item reference.
+/// A miss is timed to the return of `with_value` in both.
 #[inline]
 fn get_value<C: Cache>(cache: &C, key: &[u8], on_hit: OnHit) -> (bool, u64) {
     get_value_with(cache, key, on_hit, |sum| {
@@ -305,6 +304,19 @@ mod tests {
         let mut got2 = None;
         get_value_with(&cache, b"key2", OnHit::Read, |s| got2 = Some(s));
         assert_ne!(got, got2);
+    }
+
+    #[test]
+    fn read_mode_latency_excludes_the_read() {
+        let cache = heap();
+        cache.set(b"key", b"value", None).unwrap();
+        let read = std::time::Duration::from_millis(50);
+        // The fastest of five, so one preempted lookup does not fail it.
+        let fastest = (0..5)
+            .map(|_| get_value_with(&cache, b"key", OnHit::Read, |_| std::thread::sleep(read)).1)
+            .min()
+            .unwrap();
+        assert!(fastest < read.as_nanos() as u64, "{fastest} ns");
     }
 
     #[test]

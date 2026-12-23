@@ -40,8 +40,8 @@ delete = 0
 [workload.values]
 length = 64
 # What a GET hit does with the value: "none" (default, lookup only) or "read"
-# (read every byte, checksum passed to black_box). GET latency is timed up to
-# the point the value is reached, so the read is not in the latency; it
-# changes the result by evicting hashtable lines from the CPU caches before
-# the next lookup.
+# (read every byte). With "none", GET latency covers the whole call. With
+# "read", a hit is timed up to the point the value is reached: the read and
+# the release of the item are not in the latency. The read does lower
+# ops/sec.
 on_hit = "none"

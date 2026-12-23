@@ -324,9 +324,8 @@ pub struct CommandsConfig {
 pub struct ValuesConfig {
     /// Value length in bytes.
     pub length: usize,
-    /// What a GET hit does with the value. The read happens after the
-    /// lookup timer stops, so GET latency is the lookup alone and the read
-    /// shows up as cache pressure on the next lookup.
+    /// What a GET hit does with the value. The read is not in the GET
+    /// latency, but its time does lower ops/sec.
     #[serde(default)]
     pub on_hit: OnHit,
 }

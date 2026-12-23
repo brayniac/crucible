@@ -1,5 +1,7 @@
-# Table larger than a last-level cache: 2^24 buckets (about 1 GiB if a bucket
-# is one 64-byte line; check the hashtable size on the machine) and 16M keys.
+# GET-only run on a 1 GiB hashtable (2^24 buckets of 64 bytes), larger than a
+# last-level cache. The hit rate must be 100%: no key is written after prefill.
+# The 16M items take 4.5 GB; the 16 GB heap leaves room for the segments that
+# the prefill threads leave partly filled. The process uses about 18 GB.
 # Identical to onhit-none.toml except for on_hit.
 [general]
 duration = "60s"
@@ -8,8 +10,8 @@ threads = 4
 
 [cache]
 backend = "segment"
-policy = "s3fifo"
-heap_size = "4GB"
+policy = "merge"
+heap_size = "16GB"
 segment_size = "1MB"
 hashtable_power = 24
 

@@ -7,8 +7,7 @@ use rand::prelude::*;
 /// Zipf sampler over ranks `1..=n`, P(k) proportional to `1 / k^s`.
 ///
 /// Rejection-inversion sampling (Hörmann and Derflinger, 1996), as used by
-/// Apache Commons Math. It needs O(1) memory, so it works for key spaces
-/// where a CDF table would be tens of MiB per worker.
+/// Apache Commons Math. It uses O(1) memory.
 pub struct Zipf {
     n: f64,
     s: f64,
@@ -125,7 +124,8 @@ pub fn scatter(rank: usize, stride: usize, count: usize) -> usize {
     ((rank as u128 * stride as u128) % count as u128) as usize
 }
 
-/// The integer nearest `count / phi` that is coprime to `count`.
+/// The first integer at or above `count / phi` that is coprime to `count`,
+/// or 1 when `count` is at most 2.
 pub fn scatter_stride(count: usize) -> usize {
     if count <= 2 {
         return 1;
@@ -150,48 +150,62 @@ mod tests {
     use super::*;
     use rand_xoshiro::Xoshiro256PlusPlus;
 
+    /// Every block of ranks is within four standard deviations of its exact
+    /// probability. Ranks 1 to 10 are checked singly, the rest in blocks
+    /// that double in size.
     #[test]
-    fn zipf_head_frequency_matches_theory() {
-        let (n, s) = (1000usize, 1.0f64);
-        let z = Zipf::new(n, s);
-        let mut rng = Xoshiro256PlusPlus::seed_from_u64(42);
-        let draws = 1_000_000usize;
-        let mut counts = [0usize; 3];
-        for _ in 0..draws {
-            let r = z.sample(&mut rng);
-            assert!((1..=n).contains(&r));
-            if r <= 3 {
-                counts[r - 1] += 1;
+    fn zipf_matches_exact_probabilities() {
+        let (n, draws) = (1000usize, 1_000_000usize);
+        for s in [0.7f64, 0.99, 1.0, 1.2] {
+            let z = Zipf::new(n, s);
+            let mut rng = Xoshiro256PlusPlus::seed_from_u64(42);
+            let mut counts = vec![0usize; n + 1];
+            for _ in 0..draws {
+                counts[z.sample(&mut rng)] += 1;
+            }
+            let norm: f64 = (1..=n).map(|k| (k as f64).powf(-s)).sum();
+            let mut lo = 1;
+            while lo <= n {
+                let hi = if lo <= 10 { lo } else { (2 * lo).min(n) };
+                let p = (lo..=hi).map(|k| (k as f64).powf(-s)).sum::<f64>() / norm;
+                let got = counts[lo..=hi].iter().sum::<usize>() as f64 / draws as f64;
+                let sigma = (p * (1.0 - p) / draws as f64).sqrt();
+                assert!(
+                    (got - p).abs() < 4.0 * sigma,
+                    "s {s}, ranks {lo}..={hi}: got {got}, expected {p}"
+                );
+                lo = hi + 1;
             }
         }
-        let norm: f64 = (1..=n).map(|k| (k as f64).powf(-s)).sum();
-        for (i, c) in counts.iter().enumerate() {
-            let expected = ((i + 1) as f64).powf(-s) / norm;
-            let got = *c as f64 / draws as f64;
-            assert!(
-                (got - expected).abs() < 0.003,
-                "rank {}: got {got}, expected {expected}",
-                i + 1
-            );
-        }
-        // P(1) = 1/H(1000) = 0.1336
-        assert!((counts[0] as f64 / draws as f64 - 0.1336).abs() < 0.003);
     }
 
+    /// `KeySource` uses the configured distribution and exponent, and
+    /// scatters the ranks.
     #[test]
-    fn zipf_head_frequency_non_unit_exponent() {
-        let (n, s) = (100_000usize, 0.7f64);
-        let z = Zipf::new(n, s);
-        let mut rng = Xoshiro256PlusPlus::seed_from_u64(7);
-        let draws = 1_000_000usize;
-        let head = (0..draws).filter(|_| z.sample(&mut rng) == 1).count();
-        let norm: f64 = (1..=n).map(|k| (k as f64).powf(-s)).sum();
-        let expected = 1.0 / norm;
-        let got = head as f64 / draws as f64;
-        assert!(
-            (got - expected).abs() < 0.1 * expected,
-            "{got} vs {expected}"
-        );
+    fn zipf_key_source_scatters_ranks_with_the_configured_exponent() {
+        let (count, s, draws) = (1000usize, 1.5f64, 100_000usize);
+        let src = KeySource::new(&KeyspaceConfig {
+            length: 16,
+            count,
+            distribution: KeyDistribution::Zipf,
+            zipf_exponent: s,
+        });
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(3);
+        let mut counts = vec![0usize; count];
+        for _ in 0..draws {
+            counts[src.next(&mut rng)] += 1;
+        }
+        let norm: f64 = (1..=count).map(|k| (k as f64).powf(-s)).sum();
+        let stride = scatter_stride(count);
+        for rank in 0..3 {
+            let expected = ((rank + 1) as f64).powf(-s) / norm;
+            let got = counts[scatter(rank, stride, count)] as f64 / draws as f64;
+            assert!(
+                (got - expected).abs() < 0.01,
+                "rank {}: got {got}, expected {expected}",
+                rank + 1
+            );
+        }
     }
 
     #[test]

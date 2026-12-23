@@ -678,7 +678,12 @@ fn print_config(config: &Config) {
         ),
     }
     eprintln!("  values:     {} bytes", config.workload.values.length);
-    eprintln!("  on_hit:     {}", config.workload.values.on_hit);
+    match config.workload.values.on_hit {
+        config::OnHit::None => eprintln!("  on_hit:     none (GET latency: whole call)"),
+        config::OnHit::Read => {
+            eprintln!("  on_hit:     read (GET latency: up to the value, not the read)")
+        }
+    }
     eprintln!();
 }
 
@@ -740,7 +745,7 @@ fn print_latency_summary(label: &str, hist: &AtomicHistogram) {
     let max = max_percentile(hist) / 1000.0;
 
     eprintln!(
-        "  {label:<6} latency (us): p50={p50:.1}  p90={p90:.1}  p99={p99:.1}  p999={p999:.1}  max={max:.1}",
+        "  {label:<6} latency (us): p50={p50:.3}  p90={p90:.3}  p99={p99:.3}  p999={p999:.3}  max={max:.3}",
     );
 }
 
