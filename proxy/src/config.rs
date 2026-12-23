@@ -193,11 +193,14 @@ impl BackendConfig {
 /// Local cache configuration.
 #[derive(Debug, Clone, Deserialize)]
 pub struct CacheConfig {
-    /// Enable local caching of GET responses.
+    /// Enable local caching of GET responses. Values from a backend that does
+    /// not answer `PTTL`, such as crucible-server, are not kept even when this
+    /// is on.
     #[serde(default = "CacheConfig::default_enabled")]
     pub enabled: bool,
 
-    /// TTL for cached items in milliseconds.
+    /// Longest time a value is kept, in milliseconds. A key that expires
+    /// sooner at the backend is dropped sooner.
     #[serde(default = "CacheConfig::default_ttl_ms")]
     pub ttl_ms: u64,
 

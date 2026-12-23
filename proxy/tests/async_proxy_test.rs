@@ -278,7 +278,7 @@ fn async_proxy_set_get() {
 }
 
 #[test]
-fn async_proxy_cache_hit() {
+fn async_proxy_get_twice_without_pttl() {
     let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let (backend_addr, backend_shutdown, backend_handles) = start_backend();
 

@@ -86,13 +86,15 @@ connect_timeout_ms = 1000
 read_timeout_ms = 500
 
 [cache]
-# Enable local caching of GET responses
+# Enable local caching of GET responses. Values from a backend that does not
+# answer PTTL, such as crucible-server, are not kept.
 enabled = true
 
 # Maximum number of cached items
 max_items = 1000000
 
-# TTL for cached items in milliseconds (0 = no expiry)
+# Longest time a value is kept, in milliseconds. A key that expires sooner at
+# the backend is dropped sooner.
 ttl_ms = 300000
 
 [uring]
