@@ -27,6 +27,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   segment backend, `max_value_size` plus 265 bytes of item header and key (268 with the `validation`
   feature) must fit in `segment_size` rounded down to a multiple of 8. Before, it only had to be less
   than `segment_size`. The default and shipped configs pass
+- **The proxy's local cache no longer keeps values from a backend that does not answer `PTTL`,
+  which includes `crucible-server`.** Every GET through the proxy to such a backend now reaches it;
+  before, a value read from it was answered from the local cache for `cache.ttl_ms`. The proxy
+  sends `PTTL` once when it connects to a backend and logs `Backend does not answer PTTL` when it
+  gets no number back. With a backend that answers it, such as Redis or Valkey, a GET that misses
+  the local cache also sends `PTTL` for the key on the same connection, and the value is kept until
+  the earlier of the key's expiry and `cache.ttl_ms`. A value with less than a second left is not
+  kept
 - A write that the cache refuses because of the request, such as a value too long for the backend,
   is answered with the reason: RESP `-ERR <text>`, memcache ASCII `CLIENT_ERROR <text>`, memcache
   binary "invalid arguments". The replies this replaces:
@@ -95,6 +103,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   them as a separate command. With the segment backend, a large SET with options is received into a
   buffer of the value's size and costs one copy of the value more than one without options. Affects
   v0.2.0 to v0.5.1
+- Proxy: a SET with `NX` was sent to the backend as `SET key value NX`, without its `EX`, `PX` or
+  `XX`, so a key set with `NX EX n` or `NX PX n`, such as a lock, did not expire. A SET with both
+  `EX` and `PX` was sent with `EX` only and answered `OK`. The proxy now sends every option the
+  client gave and answers with the backend's reply, including its error for a combination the
+  backend rejects. Affects v0.4.0 to v0.5.1. v0.2.10 to v0.3.8 sent every SET without its options
+- Proxy: a value read into the local cache was answered for `cache.ttl_ms` (5 minutes by default)
+  after the GET that read it, even when the key had expired at the backend sooner, so a key set
+  with `EX` or `PX` could be read after it expired. Affects v0.2.10 to v0.5.1
 - With `policy = "s3fifo"`, SETs could fail with out-of-memory while a large SET was still being
   received, until that SET ended. A large SET that would leave the small queue too few segments to
   evict is now received into a buffer and stored when it completes, as on the slab and heap
