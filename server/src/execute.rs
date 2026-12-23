@@ -123,6 +123,12 @@ unsafe fn write_bulk_string(buf: &mut [u8], value: &[u8]) -> usize {
     pos
 }
 
+/// How many times RESP APPEND tries APPEND then ADD before it gives up, when
+/// each ADD finds a key that the APPEND before it did not. Each retry means
+/// another client created the key, or a slab holding it was being drained,
+/// in between.
+const APPEND_ATTEMPTS: usize = 64;
+
 /// Execute a Redis RESP command against the cache.
 ///
 /// When `retry_on_eviction` is true and a SET fails with `OutOfMemory`/`HashTableFull`,
@@ -410,48 +416,31 @@ pub fn execute_resp<C: Cache>(
             }
         }
         RespCommand::Append { key, value } => {
-            // Redis APPEND: if key doesn't exist, creates it; returns new length
-            // First check if key exists
-            if !cache.contains(key) {
-                // Create the key with the value
-                match cache.set(key, value, None) {
-                    Ok(()) => {
-                        write_buf.extend_from_slice(b":");
-                        let mut buf = itoa::Buffer::new();
-                        write_buf.extend_from_slice(buf.format(value.len()).as_bytes());
-                        write_buf.extend_from_slice(b"\r\n");
-                    }
-                    Err(e) => {
-                        write_resp_cache_error(write_buf, &e);
-                    }
-                }
-            } else {
-                // Append to existing key
-                match cache.append(key, value) {
-                    Ok(new_len) => {
-                        write_buf.extend_from_slice(b":");
-                        let mut buf = itoa::Buffer::new();
-                        write_buf.extend_from_slice(buf.format(new_len).as_bytes());
-                        write_buf.extend_from_slice(b"\r\n");
-                    }
+            // Redis APPEND creates an absent key, and returns the new length.
+            // An absent key is created with ADD, so that a concurrent APPEND
+            // or SET of the key is not overwritten: if ADD finds the key, it
+            // was created meanwhile, and the APPEND runs again.
+            let mut result = Err(cache_core::CacheError::KeyExists);
+            for _ in 0..APPEND_ATTEMPTS {
+                result = match cache.append(key, value) {
                     Err(cache_core::CacheError::KeyNotFound) => {
-                        // Race condition: key was deleted between contains and append
-                        // Try to set instead
-                        match cache.set(key, value, None) {
-                            Ok(()) => {
-                                write_buf.extend_from_slice(b":");
-                                let mut buf = itoa::Buffer::new();
-                                write_buf.extend_from_slice(buf.format(value.len()).as_bytes());
-                                write_buf.extend_from_slice(b"\r\n");
-                            }
-                            Err(e) => {
-                                write_resp_cache_error(write_buf, &e);
-                            }
-                        }
+                        cache.add(key, value, None).map(|()| value.len())
                     }
-                    Err(e) => {
-                        write_resp_cache_error(write_buf, &e);
-                    }
+                    other => other,
+                };
+                if !matches!(result, Err(cache_core::CacheError::KeyExists)) {
+                    break;
+                }
+            }
+            match result {
+                Ok(new_len) => {
+                    write_buf.extend_from_slice(b":");
+                    let mut buf = itoa::Buffer::new();
+                    write_buf.extend_from_slice(buf.format(new_len).as_bytes());
+                    write_buf.extend_from_slice(b"\r\n");
+                }
+                Err(e) => {
+                    write_resp_cache_error(write_buf, &e);
                 }
             }
         }
@@ -1921,4 +1910,77 @@ pub fn execute_memcache_binary<C: Cache>(
         unsafe { write_buf.set_len(write_buf.len() + len) };
     }
     (false, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    /// RESP APPENDs from 4 threads to one absent key each land once: the
+    /// key is created by one of them and the others append to it.
+    fn concurrent_appends_to_an_absent_key_all_land(cache: &(impl Cache + Sync)) {
+        const THREADS: usize = 4;
+        const ROUNDS: usize = 20_000;
+        let start = Barrier::new(THREADS + 1);
+        let end = Barrier::new(THREADS + 1);
+        let key = |round: usize| format!("key-{round}").into_bytes();
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                let (start, end, key) = (&start, &end, &key);
+                s.spawn(move || {
+                    let mut buf = BytesMut::new();
+                    let mut version = RespVersion::Resp2;
+                    let value = [b'a' + t as u8];
+                    for round in 0..ROUNDS {
+                        start.wait();
+                        let key = key(round);
+                        let cmd = RespCommand::Append {
+                            key: &key,
+                            value: &value,
+                        };
+                        buf.clear();
+                        execute_resp(&cmd, cache, &mut buf, &mut version, false, false);
+                        assert_eq!(buf[0], b':', "{:?}", String::from_utf8_lossy(&buf));
+                        end.wait();
+                    }
+                });
+            }
+            let mut wrong = 0;
+            for round in 0..ROUNDS {
+                start.wait();
+                end.wait();
+                let mut value = cache
+                    .get(&key(round))
+                    .map(|v| v.value().to_vec())
+                    .unwrap_or_default();
+                value.sort_unstable();
+                if value != b"abcd" {
+                    wrong += 1;
+                }
+                cache.delete(&key(round));
+            }
+            assert_eq!(wrong, 0, "{wrong} of {ROUNDS} rounds lost an APPEND");
+        });
+    }
+
+    #[test]
+    fn resp_appends_to_an_absent_key_all_land_on_heap() {
+        let cache = heap_cache::HeapCache::builder()
+            .memory_limit(64 * 1024 * 1024)
+            .hashtable_power(16)
+            .build()
+            .unwrap();
+        concurrent_appends_to_an_absent_key_all_land(&cache);
+    }
+
+    #[test]
+    fn resp_appends_to_an_absent_key_all_land_on_slab() {
+        let cache = slab_cache::SlabCache::builder()
+            .heap_size(64 * 1024 * 1024)
+            .hashtable_power(16)
+            .build()
+            .unwrap();
+        concurrent_appends_to_an_absent_key_all_land(&cache);
+    }
 }
