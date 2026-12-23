@@ -1222,10 +1222,9 @@ impl MultiChoiceHashtable {
     /// had made a fresh entry so the superseded item was never delete-marked.
     ///
     /// `placed` says that the write has already placed its entry and
-    /// withdrawn it. The bucket is then searched from the highest slot down,
-    /// and an entry whose check answers `Unknown` is recorded in
-    /// `unresolved` and skipped. Otherwise it is searched from slot 0 up,
-    /// and such an entry stops the pass with [`PassOne::Unresolved`].
+    /// withdrawn it. An entry whose check answers `Unknown` is then recorded
+    /// in `unresolved` and skipped; otherwise it stops the pass with
+    /// [`PassOne::Unresolved`].
     /// `allow_deleted` is passed to
     /// the key check: a SET replaces an entry whose item is marked deleted,
     /// a REPLACE does not.
@@ -1244,14 +1243,7 @@ impl MultiChoiceHashtable {
     ) -> PassOne<G> {
         let bucket = self.bucket(bucket_index);
 
-        for step in 0..Hashbucket::NUM_ITEM_SLOTS {
-            let slot_index = if placed {
-                Hashbucket::NUM_ITEM_SLOTS - 1 - step
-            } else {
-                step
-            };
-            let slot = &bucket.items[slot_index];
-
+        for (slot_index, slot) in bucket.items.iter().enumerate() {
             // Speculative Relaxed load to check tag.
             if Hashbucket::tag(slot.load(Ordering::Relaxed)) != tag {
                 continue;
@@ -1606,7 +1598,7 @@ impl MultiChoiceHashtable {
             if !other {
                 return Settle::Kept;
             }
-            if verifier.check(key, location, true) == Verdict::Mismatch {
+            if verifier.holds_other_key(key, location) {
                 // Another key's entry; see `settle_insert`.
                 return Settle::Taken;
             }
@@ -1641,7 +1633,7 @@ impl MultiChoiceHashtable {
     ///   only this scan saw is left.
     /// - An entry for the key is higher: withdraw this one, and return
     ///   `false`. The caller still owns the item and runs the write again,
-    ///   replacing the highest entry in place.
+    ///   replacing an entry in place.
     /// - This entry is the highest: unlink every lower one. Done.
     ///
     /// So a write never removes another entry in favour of one that is not
@@ -1719,9 +1711,7 @@ impl MultiChoiceHashtable {
             // not this write's to withdraw or to keep. Checked only beside
             // another entry for the key, so an overwrite with no concurrent
             // writer reads no item here.
-            if (higher || !lower.is_empty())
-                && verifier.check(key, location, true) == Verdict::Mismatch
-            {
+            if (higher || !lower.is_empty()) && verifier.holds_other_key(key, location) {
                 return true;
             }
             if higher {
@@ -2321,9 +2311,10 @@ impl MultiChoiceHashtable {
     /// slot; see [`Hashtable::insert_pinned`],
     /// [`Hashtable::update_if_present_pinned`] and [`Hashtable::settle`].
     ///
-    /// Pass 1 replaces the key's live entry in place; passes 2-5 publish a new slot when it has none. Either way the write then
-    /// settles ([`Self::settle_insert`]), and runs again from pass 1 when
-    /// that withdrew its entry. A REPLACE fails only when its first pass 1
+    /// Pass 1 replaces the key's live entry in place; passes 2-5 publish a
+    /// new slot when it has none. Either way the write then settles
+    /// ([`Self::settle_insert`]), and runs again from pass 1 when that
+    /// withdrew its entry. A REPLACE fails only when its first pass 1
     /// finds no entry; once it has replaced one it has taken effect, and
     /// runs again as a SET would. [`Write::Placed`] starts by settling.
     fn write<G>(
@@ -2372,18 +2363,13 @@ impl MultiChoiceHashtable {
             }
         }
         loop {
-            // Pass 1: replace the key's live entry, wherever it lives. Any
-            // will do the first time: settling handles a duplicate. After a
-            // withdrawal it is the highest, so that a write moves up each
-            // time it runs again. A REPLACE's first pass does not take an
-            // entry whose item is marked deleted.
+            // Pass 1: replace the key's live entry, wherever it lives. If
+            // there are several, any will do: settling removes the others,
+            // or withdraws this one and runs again with one entry fewer. A
+            // REPLACE's first pass does not take an entry whose item is
+            // marked deleted.
             let mut replaced = false;
-            let mut order = buckets;
-            let order = &mut order[..self.num_choices as usize];
-            if placed {
-                order.sort_unstable_by(|a, b| b.cmp(a));
-            }
-            for &bucket_index in order.iter() {
+            for &bucket_index in choices {
                 let mut unresolved = None;
                 let found = self.try_replace_existing_in_bucket(
                     bucket_index,
@@ -5395,15 +5381,65 @@ mod tests {
             }
         }
 
+        /// A write whose own item cannot be read, as while its slab drains,
+        /// still settles: a drain can be abandoned, and the entry then stays.
+        #[test]
+        fn a_write_whose_item_is_unreadable_leaves_one_entry() {
+            struct Unreadable(MockVerifier, Location);
+            impl KeyVerifier for Unreadable {
+                fn verify(&self, key: &[u8], location: Location, allow_deleted: bool) -> bool {
+                    location != self.1 && self.0.verify(key, location, allow_deleted)
+                }
+            }
+
+            let (e, a) = (Location::new(1), Location::new(2));
+            for add in [false, true] {
+                let (ht, key, bucket, tag, verifier) = setup();
+                let verifier = Unreadable(verifier, a);
+                let slots = &ht.bucket(bucket).items;
+                slots[0].store(Hashbucket::pack(tag, 0, e), Ordering::Release);
+                slots[1].store(Hashbucket::pack(tag, 0, a), Ordering::Release);
+                if add {
+                    let settled = ht.settle_add(&key, tag, &[bucket], (bucket, 1), a, &verifier);
+                    assert_eq!(add_result(settled), "Withdrawn");
+                    assert_eq!(live(&ht, bucket, tag), [e]);
+                } else {
+                    let mut set = Displaced::new();
+                    assert!(ht.settle_insert(
+                        &key,
+                        tag,
+                        &[bucket],
+                        a,
+                        &verifier,
+                        &mut |_| (),
+                        &mut set,
+                    ));
+                    assert_eq!(live(&ht, bucket, tag), [a]);
+                }
+            }
+        }
+
         /// A write's entry at `a` was unlinked by the SET at `e`, and `a`'s
         /// storage was reused for another key with the same tag. The write
         /// leaves both entries alone, whichever is higher.
         #[test]
         fn a_reused_location_is_not_taken_for_the_writes_own() {
-            // The verifier matches the key at 1 to 4 only.
+            struct Reused(MockVerifier, Location);
+            impl KeyVerifier for Reused {
+                fn verify(&self, key: &[u8], location: Location, allow_deleted: bool) -> bool {
+                    self.0.verify(key, location, allow_deleted)
+                }
+
+                fn holds_other_key(&self, _key: &[u8], location: Location) -> bool {
+                    location == self.1
+                }
+            }
+
+            // The mock matches the key at 1 to 4 only.
             let (e, a) = (Location::new(1), Location::new(40));
             for (e_slot, a_slot) in [(1, 2), (2, 1)] {
                 let (ht, key, bucket, tag, verifier) = setup();
+                let verifier = Reused(verifier, a);
                 let slots = &ht.bucket(bucket).items;
                 slots[e_slot].store(Hashbucket::pack(tag, 0, e), Ordering::Release);
                 slots[a_slot].store(Hashbucket::pack(tag, 0, a), Ordering::Release);
@@ -7188,7 +7224,7 @@ mod loom_tests {
     }
 
     /// A SET and an ADD of an absent key while another key with the same
-    /// tag, on disk, is written into the bucket. No bound tried makes this
+    /// tag, on disk, is written into the bucket. This model does not
     /// fail when the unread entry counts as the key's;
     /// `tests::writer_steps::an_add_beside_an_unread_entry_runs_again_when_no_entry_is_left`
     /// tests that rule.

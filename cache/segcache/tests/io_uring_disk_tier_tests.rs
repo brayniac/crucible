@@ -909,8 +909,9 @@ fn a_stored_replace_beside_an_unread_entry_is_not_run_again() {
                 continue;
             }
             assert_eq!(memo.unresolved(), None, "{key} would be run again");
-            assert!(memo.pending_resolve().is_some(), "{key}");
-            tested += 1;
+            // Storing the item can evict the unread entry's segment; the
+            // REPLACE then met no unread entry.
+            tested += memo.pending_resolve().is_some() as u32;
         }
         if tested > 0 {
             return;

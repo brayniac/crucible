@@ -201,6 +201,18 @@ pub trait KeyVerifier: Send + Sync {
     #[inline]
     fn unresolved(&self, _location: Location) {}
 
+    /// Whether `location` is known to hold another key's item. `false` when
+    /// the item there cannot be read.
+    ///
+    /// A write asks this about its own location, whose storage can have been
+    /// freed and reused if another write unlinked its entry. Override it when
+    /// a location does not change with reuse. The default, `false`, suits
+    /// locations that carry a generation or an incarnation.
+    #[inline]
+    fn holds_other_key(&self, _key: &[u8], _location: Location) -> bool {
+        false
+    }
+
     /// Prefetch memory at the given location.
     ///
     /// Called by the hashtable after a tag match but before full verification.
@@ -299,6 +311,10 @@ pub trait Hashtable: Send + Sync {
     ///   an entry in place, that is a key whose earlier SET has returned.
     /// - Two ADDs can both return `Ok` when a third write replaces one's
     ///   entry in place and unlinks the other's before the first scans.
+    /// - A location that does not change when its storage is reused can come
+    ///   to hold another key's item with the same tag between a write's
+    ///   check of its own entry ([`KeyVerifier::holds_other_key`]) and its
+    ///   withdrawal of that entry, which then removes the other key's.
     /// - [`Hashtable::resolve`] keeps the highest entry whoever wrote it, so
     ///   an ADD can withdraw the entry it kept.
     ///
@@ -464,7 +480,9 @@ pub trait Hashtable: Send + Sync {
     /// return the entries unlinked. The caller retires each one.
     ///
     /// The caller holds the item's storage until this returns, because the
-    /// entry can be withdrawn and published again.
+    /// entry can be withdrawn and published again. Publishing again can
+    /// evict another key's entry ([`Displaced::evicted`]), and happens even
+    /// if a DELETE removed the key's last entry in between.
     fn settle(&self, key: &[u8], location: Location, verifier: &impl KeyVerifier) -> Displaced<()>;
 
     /// Get the frequency of an item by key.
