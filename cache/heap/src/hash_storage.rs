@@ -471,6 +471,59 @@ impl HashStorage {
         Some((created, bytes_delta))
     }
 
+    /// Add `delta` to a field holding a decimal integer, as one update
+    /// under the slot's write lock, so concurrent increments of the field
+    /// all count. A missing field, or a hash that has expired, counts as 0.
+    ///
+    /// Returns the new value and the change in bytes, or `None` if the slot
+    /// is invalid.
+    pub fn hincrby(
+        &self,
+        idx: u32,
+        expected_gen: u16,
+        field: &[u8],
+        delta: i64,
+    ) -> Option<Result<(i64, isize), cache_core::CacheError>> {
+        use cache_core::CacheError;
+
+        let slot = self.get(idx)?;
+        if slot.generation() != expected_gen {
+            return None;
+        }
+
+        let mut guard = slot.data.write();
+        let data = guard.as_mut()?;
+
+        let old = data
+            .fields
+            .get(field)
+            .filter(|_| data.expire_at == 0 || !is_expired(data.expire_at));
+        let current = match old {
+            Some(value) => match std::str::from_utf8(value)
+                .ok()
+                .and_then(|s| s.trim().parse::<i64>().ok())
+            {
+                Some(current) => current,
+                None => return Some(Err(CacheError::NotNumeric)),
+            },
+            None => 0,
+        };
+        let Some(new_value) = current.checked_add(delta) else {
+            return Some(Err(CacheError::Overflow));
+        };
+        let value = new_value.to_string();
+
+        // Sizes as `hset` counts them.
+        let new_size = field.len() + value.len() + 16;
+        let bytes_delta = match data.fields.get(field) {
+            Some(old_value) => new_size as isize - (field.len() + old_value.len() + 16) as isize,
+            None => new_size as isize,
+        };
+        data.fields.set(field, value.as_bytes());
+
+        Some(Ok((new_value, bytes_delta)))
+    }
+
     /// Get a field from a hash.
     pub fn hget(&self, idx: u32, expected_gen: u16, field: &[u8]) -> Option<Vec<u8>> {
         let slot = self.get(idx)?;
