@@ -1211,8 +1211,8 @@ impl MultiChoiceHashtable {
     }
 
     /// `insert`'s pass 1 in one bucket: replace the key's highest live
-    /// entry here with `new_packed`, keeping its frequency. Returns the slot
-    /// and the replaced entry's location with the guard `pin` returned.
+    /// entry here with `new_packed`, keeping its frequency. Returns
+    /// the replaced entry's location with the guard `pin` returned.
     ///
     /// A key has at most one live entry across all of its choice buckets, so
     /// `insert` must run this pass over EVERY choice bucket before any bucket
@@ -1296,11 +1296,7 @@ impl MultiChoiceHashtable {
                     .compare_exchange(packed, new_with_freq, Ordering::Release, Ordering::Relaxed)
                     .is_ok()
                 {
-                    return PassOne::Replaced {
-                        slot: slot_index,
-                        location,
-                        guard,
-                    };
+                    return PassOne::Replaced { location, guard };
                 }
                 spin_loop();
             }
@@ -2330,7 +2326,6 @@ impl MultiChoiceHashtable {
                     PassOne::Replaced {
                         location: old,
                         guard,
-                        ..
                     } => {
                         carried.push(old, guard);
                         replaced = true;
@@ -2605,12 +2600,8 @@ enum Settle {
 
 /// The outcome of [`MultiChoiceHashtable::try_replace_existing_in_bucket`].
 enum PassOne<G> {
-    /// The entry in `slot` was replaced; `location` is the one it held.
-    Replaced {
-        slot: usize,
-        location: Location,
-        guard: G,
-    },
+    /// An entry was replaced; `location` is the one it held.
+    Replaced { location: Location, guard: G },
     /// An entry's key must be read first; nothing changed.
     Unresolved(Location),
     /// The bucket holds no live entry for the key.
@@ -6434,8 +6425,9 @@ mod loom_tests {
     /// a SET that returned Ok is never left without one.
     ///
     /// Each publishes and then scans. When the ADD's slot is above the
-    /// SET's, the SET's scan keeps the ADD's entry and unlinks its own, so
-    /// the ADD must not withdraw too.
+    /// SET's, the SET withdraws its own and replaces the ADD's in place,
+    /// while the ADD can withdraw on seeing the SET's; a writer that then
+    /// finds no entry runs again.
     #[test]
     fn loom_a_set_racing_an_add_leaves_an_entry() {
         loom::model(|| {
@@ -6475,10 +6467,10 @@ mod loom_tests {
     /// with the SET's entry in slot 0 and the ADD's in slot 1 of one bucket:
     /// the order the full paths reach when the ADD's presence check runs
     /// before the SET publishes and its claim after. Each scan can see the
-    /// other's entry; the SET's keeps the higher slot, the ADD's, and
-    /// unlinks its own, while the ADD withdraws its own. A writer that then
-    /// finds no entry left publishes again, here by running its whole
-    /// operation. Without that check, the SET returns Ok with no entry.
+    /// other's entry; the SET withdraws its own, below the ADD's, and the
+    /// ADD withdraws its own. A writer told to run again does, here by
+    /// running its whole operation. Without that, the SET returns Ok with
+    /// no entry.
     #[test]
     fn loom_a_set_and_an_add_that_see_each_other_keep_one_entry() {
         loom::model(|| {
@@ -6924,24 +6916,92 @@ mod loom_tests {
         });
     }
 
-    /// Two SETs of a key that left a ghost: the first to reach its ghost
-    /// pass takes the ghost's slot, the other claims an empty one, and
-    /// each scans after publishing.
+    /// Two SETs of a key that left two ghosts, as two entries a race left
+    /// do when both are evicted: each SET can take a ghost's slot, so each
+    /// must scan after taking it. With one ghost this cannot fail: the
+    /// writer that does not get the ghost runs its own ghost pass before it
+    /// claims a slot, so its scan always sees the other's entry.
     #[test]
-    fn loom_two_sets_of_a_ghost_key_leave_one_entry() {
-        loom::model(|| {
+    fn loom_two_sets_of_a_key_with_two_ghosts_leave_one_entry() {
+        writers_of_a_key_with_two_ghosts(false);
+    }
+
+    /// As above with an ADD in place of one SET.
+    #[test]
+    fn loom_a_set_and_an_add_of_a_key_with_two_ghosts_leave_one_entry() {
+        writers_of_a_key_with_two_ghosts(true);
+    }
+
+    fn writers_of_a_key_with_two_ghosts(second_is_add: bool) {
+        loom::model(move || {
             let ht = one_bucket(true);
+            let hash = ht.hash_key(KEY);
+            let tag = MultiChoiceHashtable::tag_from_hash(hash);
+            let bucket = ht.bucket_indices(hash)[0];
+            ht.bucket(bucket).items[Hashbucket::NUM_ITEM_SLOTS - 2]
+                .store(Hashbucket::pack_ghost(tag, 1), Ordering::Release);
             let oracle = Arc::new(KeyOracle::new());
             oracle.place(SRC, KEY);
             oracle.place(DST, KEY);
 
             let (ht1, o1) = (ht.clone(), oracle.clone());
             let first = thread::spawn(move || set(&ht1, SRC, &*o1));
-            let second = set(&ht, DST, &*oracle);
+            let second = if second_is_add {
+                add(&ht, DST, &*oracle)
+            } else {
+                set(&ht, DST, &*oracle)
+            };
             let first = first.join().unwrap();
 
-            assert!(first && second);
+            assert!(first, "a SET of a key with room was refused");
+            assert!(second || second_is_add);
             assert_eq!(KeyOracle::drain_live_entries(&ht), 1);
+        });
+    }
+
+    /// Two ADDs of an absent key while another key's entry in slot 0 is
+    /// deleted: one ADD can claim slot 1 while slot 0 is taken and the
+    /// other slot 0 once it frees, so they publish in different slots, and
+    /// each can see the other's entry and withdraw its own. The one that
+    /// then finds no entry left runs again ([`Settle::Again`]); without
+    /// that, both returned `KeyExists` and the key had no entry.
+    #[test]
+    fn loom_two_adds_with_a_slot_freeing_between_them_leave_one_entry() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(bound());
+        builder.check(|| {
+            let ht = one_bucket(false);
+            let oracle = Arc::new(KeyOracle::new());
+            oracle.place(SRC, KEY);
+            oracle.place(DST, KEY);
+            oracle.place(MID, OTHER);
+            let other = KeyOracle::location(MID);
+            let bucket = ht.bucket_indices(ht.hash_key(KEY))[0];
+            let other_tag = MultiChoiceHashtable::tag_from_hash(ht.hash_key(KEY)) ^ 0xFFF;
+            ht.bucket(bucket).items[0]
+                .store(Hashbucket::pack(other_tag, 0, other), Ordering::Release);
+
+            let (ht1, o1) = (ht.clone(), oracle.clone());
+            let first = thread::spawn(move || add(&ht1, SRC, &*o1));
+            let ht2 = ht.clone();
+            let delete = thread::spawn(move || {
+                let _ = ht2.bucket(bucket).items[0].compare_exchange(
+                    Hashbucket::pack(other_tag, 0, other),
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                );
+            });
+            let second = add(&ht, DST, &*oracle);
+            let first = first.join().unwrap();
+            delete.join().unwrap();
+
+            assert!(!(first && second), "both ADDs returned Ok");
+            assert_eq!(
+                KeyOracle::drain_live_entries(&ht),
+                1,
+                "ADDs: {first}, {second}"
+            );
         });
     }
 }
