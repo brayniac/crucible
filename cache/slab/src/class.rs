@@ -1161,31 +1161,28 @@ impl SlabClass {
     /// Begin a two-phase write operation for zero-copy receive.
     ///
     /// This method:
-    /// 1. Allocates a slot from the free list
-    /// 2. Initializes the header with key_len, value_len, ttl
-    /// 3. Copies the key to slot memory
-    /// 4. Returns the location and a pointer to the value area
+    /// 1. Initializes the header with key_len, value_len, ttl
+    /// 2. Copies the key to slot memory
+    /// 3. Returns a pointer to the value area and the item size
     ///
     /// After this call, the caller writes the value directly to the returned
     /// pointer, then calls `finalize_write_item` to update statistics and make
     /// the slot readable.
     ///
-    /// Returns `None` if no free slots are available.
-    ///
-    /// # Safety
+    /// The caller has allocated the slot with `allocate` and holds the write ref
+    /// that took, and the item fits the class's slot size.
     ///
     /// The returned pointer is valid until `finalize_write_item` or
     /// `cancel_write_item` is called. The caller must not hold the pointer
     /// after those calls.
     pub fn begin_write_item(
         &self,
+        slab_id: u32,
+        slot_index: u32,
         key: &[u8],
         value_len: usize,
         ttl: std::time::Duration,
-    ) -> Option<(u32, u32, *mut u8, usize)> {
-        // Allocate a slot
-        let (slab_id, slot_index) = self.allocate()?;
-
+    ) -> (*mut u8, usize) {
         // Get slot pointer (lock-free)
         let slot_ptr = unsafe { self.slot_ptr(slab_id, slot_index) };
 
@@ -1205,7 +1202,7 @@ impl SlabClass {
         // Calculate total item size
         let item_size = HEADER_SIZE + key.len() + value_len;
 
-        Some((slab_id, slot_index, value_ptr, item_size))
+        (value_ptr, item_size)
     }
 
     /// Finalize a two-phase write operation.

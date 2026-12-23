@@ -223,40 +223,36 @@ impl SlabAllocator {
         self.allocate_slab_for_class(class_id)
     }
 
-    /// Allocate a new slab for a class.
+    /// Add free slabs to a class until a slot in it can be allocated. Returns
+    /// `None` only when the pool has no free slab; the caller then evicts.
     ///
-    /// This is lock-free: multiple threads can concurrently allocate slabs
-    /// for different (or even the same) classes. If two threads allocate
-    /// slabs for the same class simultaneously, both slabs are added and
-    /// used - this is intentional to avoid lock contention.
+    /// Takes no lock across classes: several threads can add slabs to
+    /// different classes, or to the same one, at once.
     fn allocate_slab_for_class(&self, class_id: u8) -> Option<(u32, u32)> {
         let class = self.classes.get(class_id as usize)?;
 
-        // Take a free slab from the pool. `Retry` means another thread was
-        // stealing at the same moment, not that the pool is empty: returning
-        // `None` on it sends the caller to slab eviction, which discards a
-        // slab of live items while free slabs remain. Only `Empty` says the
-        // pool has none. Each `Retry` means another steal made progress, so
-        // the loop is lock-free.
-        let slab_ptr = loop {
-            match self.free_slabs.steal() {
-                crossbeam_deque::Steal::Success(ptr) => break ptr,
+        loop {
+            let slab_ptr = match self.free_slabs.steal() {
+                crossbeam_deque::Steal::Success(ptr) => ptr,
+                // Another thread took a slab at the same moment.
                 crossbeam_deque::Steal::Retry => continue,
                 crossbeam_deque::Steal::Empty => return None,
+            };
+
+            // Update memory usage
+            self.memory_used
+                .fetch_add(self.slab_size, Ordering::Relaxed);
+
+            // Add the slab to the class (internally synchronized via slabs write lock)
+            unsafe {
+                class.add_slab(slab_ptr, self.slab_size);
             }
-        };
 
-        // Update memory usage
-        self.memory_used
-            .fetch_add(self.slab_size, Ordering::Relaxed);
-
-        // Add the slab to the class (internally synchronized via slabs write lock)
-        unsafe {
-            class.add_slab(slab_ptr, self.slab_size);
+            // Other writers can take every slot of the new slab first.
+            if let Some(slot) = class.allocate() {
+                return Some(slot);
+            }
         }
-
-        // Now allocate from the class (lock-free)
-        class.allocate()
     }
 
     /// Retire an item that has been removed from the hashtable, or never
@@ -773,7 +769,7 @@ impl SlabAllocator {
         value_len: usize,
         ttl: Duration,
         hashtable: &H,
-        mut demote: D,
+        demote: D,
     ) -> Option<(SlabLocation, *mut u8, usize)>
     where
         H: Hashtable,
@@ -786,45 +782,12 @@ impl SlabAllocator {
         let class_id = self.select_class(item_size)?;
         let class = self.classes.get(class_id as usize)?;
 
-        // Try direct allocation first
-        if let Some((slab_id, slot_index, value_ptr, item_size)) =
-            class.begin_write_item(key, value_len, ttl)
-        {
-            let location = SlabLocation::new(class_id, slab_id, slot_index);
-            return Some((location, value_ptr, item_size));
-        }
-
-        // Need to allocate a new slab or evict
-        // First try allocating a new slab
-        if self.allocate_slab_for_class(class_id).is_some() {
-            // Try allocation again
-            if let Some((slab_id, slot_index, value_ptr, item_size)) =
-                class.begin_write_item(key, value_len, ttl)
-            {
-                let location = SlabLocation::new(class_id, slab_id, slot_index);
-                return Some((location, value_ptr, item_size));
-            }
-        }
-
-        // Check if eviction is enabled
-        if self.eviction_strategy.is_none() {
-            return None;
-        }
-
-        // Try slab-level eviction
-        if self.eviction_strategy.has_slab_eviction()
-            && self.try_slab_eviction_with_demoter(hashtable, &mut demote)
-        {
-            // Eviction freed some slots, try allocation again
-            if let Some((slab_id, slot_index, value_ptr, item_size)) =
-                class.begin_write_item(key, value_len, ttl)
-            {
-                let location = SlabLocation::new(class_id, slab_id, slot_index);
-                return Some((location, value_ptr, item_size));
-            }
-        }
-
-        None
+        let (slab_id, slot_index) =
+            self.allocate_with_eviction_and_demoter(class_id, hashtable, demote)?;
+        let (value_ptr, item_size) =
+            class.begin_write_item(slab_id, slot_index, key, value_len, ttl);
+        let location = SlabLocation::new(class_id, slab_id, slot_index);
+        Some((location, value_ptr, item_size))
     }
 
     /// Finalize a two-phase write operation.
