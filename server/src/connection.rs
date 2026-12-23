@@ -4061,6 +4061,42 @@ mod tests {
         }
     }
 
+    /// The replies for a value received straight into a segment, which
+    /// `commit_streamed` writes.
+    #[test]
+    fn a_failed_segment_commit_reports_a_client_error_with_its_text() {
+        use memcache_proto::binary::Opcode;
+        let reply = |reply: CommitReply, error: CacheError| {
+            let mut conn = Connection::new(1024 * 1024);
+            conn.write_commit_reply(&reply, Err(error));
+            conn.pending_write_data().to_vec()
+        };
+        let ascii = |noreply| CommitReply::MemcacheAscii { noreply };
+        let binary = |opcode| CommitReply::MemcacheBinary { opcode, opaque: 7 };
+        let (client, other) = (CacheError::ValueTooLong, CacheError::OutOfMemory);
+
+        assert_eq!(reply(CommitReply::Resp, client), b"-ERR value too long\r\n");
+        assert_eq!(
+            reply(CommitReply::Resp, other),
+            b"-ERR Failed to store value\r\n"
+        );
+        assert_eq!(
+            reply(ascii(false), client),
+            b"CLIENT_ERROR value too long\r\n"
+        );
+        assert_eq!(reply(ascii(false), other), b"NOT_STORED\r\n");
+        assert_eq!(reply(ascii(true), client), b"");
+        assert_eq!(
+            binary_statuses(&reply(binary(Opcode::Set), client)),
+            [0x0004]
+        );
+        assert_eq!(
+            binary_statuses(&reply(binary(Opcode::Set), other)),
+            [0x0005]
+        );
+        assert_eq!(reply(binary(Opcode::SetQ), client), b"");
+    }
+
     #[test]
     fn every_binary_status_reply_fits_push_binary_reply() {
         use memcache_proto::binary::{BinaryResponse, Opcode, Status};
