@@ -2168,12 +2168,11 @@ mod tests {
     /// one sees the other's.
     #[cfg(not(feature = "shuttle"))]
     #[test]
+    #[cfg_attr(miri, ignore = "Miri rejects parking_lot's futex call on Linux")]
     fn racing_writes_leave_three_segments_without_a_pin() {
         use std::sync::{Arc, Barrier};
         const THREADS: usize = 8;
-        // Under Miri each round takes a large fraction of a second.
-        let rounds = if cfg!(miri) { 10 } else { 200 };
-        for round in 0..rounds {
+        for round in 0..200 {
             let layer = Arc::new(pin_test_layer(0));
             let barrier = Arc::new(Barrier::new(THREADS));
             let handles: Vec<_> = (0..THREADS)
