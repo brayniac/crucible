@@ -6,7 +6,7 @@ The packages need glibc 2.34 or later: Debian 12, Ubuntu 22.04, RHEL 9, Amazon L
 
 ## Download
 
-Set the version and the package for your system:
+Set `VERSION` to the release and `PACKAGE` to the file for your system from this table. The example is for Debian or Ubuntu on x86_64.
 
 | System | x86_64 | ARM64 |
 |---|---|---|

@@ -9,7 +9,9 @@ on:
     branches: [main]
     paths:
       - .github/workflows/release.yml
+      - Cargo.toml
       - server/Cargo.toml
+      - server/config/example.toml
 
 env:
   CARGO_TERM_COLOR: always
@@ -126,7 +128,10 @@ jobs:
 
       - name: Build .rpm package
         run: |
-          cargo generate-rpm -p ${{ matrix.crate }}
+          # An rpm version cannot contain "-"; "~" sorts before the release.
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' server/Cargo.toml | head -1 | tr - '~')
+          cargo generate-rpm -p ${{ matrix.crate }} \
+            --set-metadata "version = \"$VERSION\""
           RPM_FILE=$(find target/generate-rpm -name '${{ matrix.package }}*.rpm' | head -1)
           echo "RPM_FILE=$RPM_FILE" >> $GITHUB_ENV
           echo "Built: $RPM_FILE"
@@ -170,7 +175,10 @@ jobs:
 
       - name: Build .rpm package
         run: |
-          cargo generate-rpm -p ${{ matrix.crate }} --target aarch64-unknown-linux-gnu
+          # An rpm version cannot contain "-"; "~" sorts before the release.
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' server/Cargo.toml | head -1 | tr - '~')
+          cargo generate-rpm -p ${{ matrix.crate }} --target aarch64-unknown-linux-gnu \
+            --set-metadata "version = \"$VERSION\""
           RPM_FILE=$(find target/aarch64-unknown-linux-gnu/generate-rpm -name '${{ matrix.package }}*.rpm' | head -1)
           echo "RPM_FILE=$RPM_FILE" >> $GITHUB_ENV
           echo "Built: $RPM_FILE"
@@ -189,8 +197,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The oldest supported release of each family: the packages need glibc
-        # 2.34 or later.
+        # The oldest release of each family with glibc 2.34 or later, which the
+        # packages need.
         image: ['debian:12', 'ubuntu:22.04', 'rockylinux:9', 'amazonlinux:2023']
         arch: [amd64, arm64]
     steps:
@@ -231,11 +239,24 @@ jobs:
 
       - name: Write checksums
         working-directory: packages
-        run: sha256sum *.deb *.rpm | tee SHA256SUMS
+        # GitHub replaces "~", which prerelease packages have in their names,
+        # with "." in the names of release assets.
+        run: |
+          for f in *~*; do
+            [ -e "$f" ] || continue
+            mv "$f" "$(printf %s "$f" | tr '~' .)"
+          done
+          sha256sum -- *.deb *.rpm | tee SHA256SUMS
 
-      # A release that already exists keeps its notes.
+      # If the release exists, its notes are kept. If this job creates it, set
+      # the notes afterwards with `gh release edit`.
       - name: Attach the packages
         run: |
+          case "$GITHUB_REF_NAME" in
+            *-*) prerelease=true ;;
+            *) prerelease=false ;;
+          esac
           gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 \
-            || gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes
+            || gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
+              --generate-notes --prerelease="$prerelease"
           gh release upload "$GITHUB_REF_NAME" packages/* --clobber
