@@ -15,7 +15,7 @@ struct Args {
     /// Path to configuration file
     config: Option<PathBuf>,
 
-    /// Print default configuration and exit
+    /// Print an example configuration and exit
     #[arg(long)]
     print_config: bool,
 }
@@ -24,7 +24,7 @@ fn main() {
     let args = Args::parse();
 
     if args.print_config {
-        print_default_config();
+        print_example_config();
         return;
     }
 
@@ -58,7 +58,7 @@ fn main() {
     }
 }
 
-fn print_default_config() {
+fn print_example_config() {
     let config = r#"# Crucible Proxy Configuration
 
 [proxy]

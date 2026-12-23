@@ -10,16 +10,31 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 use clap::Parser;
 use server::admin::{self, AdminConfig};
 use server::banner::{BannerConfig, print_banner};
-use server::cli::{Args, DEFAULT_CONFIG, NO_CONFIG_HINT};
 use server::config::{CacheBackend, Config, DiskIoBackendConfig, EvictionPolicy};
 use server::logging;
+use std::path::PathBuf;
 use std::time::Duration;
+
+/// The example configuration that the packages install.
+const EXAMPLE_CONFIG: &str = include_str!("../../config/example.toml");
+
+#[derive(Parser)]
+#[command(name = "crucible-server", version)]
+#[command(about = "High-performance cache server")]
+struct Args {
+    /// Path to configuration file
+    config: Option<PathBuf>,
+
+    /// Print an example configuration and exit
+    #[arg(long)]
+    print_config: bool,
+}
 
 fn main() {
     let args = Args::parse();
 
     if args.print_config {
-        print!("{}", DEFAULT_CONFIG);
+        print!("{EXAMPLE_CONFIG}");
         return;
     }
 
@@ -32,7 +47,9 @@ fn main() {
             }
         },
         None => {
-            eprintln!("{}", NO_CONFIG_HINT);
+            eprintln!(
+                "No config file specified. Usage: crucible-server <path> (see --print-config for an example)"
+            );
             std::process::exit(1);
         }
     };

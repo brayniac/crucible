@@ -7,7 +7,6 @@ pub mod admin;
 pub mod affinity;
 pub mod async_native;
 pub mod banner;
-pub mod cli;
 pub mod config;
 pub mod connection;
 pub mod disk_io;

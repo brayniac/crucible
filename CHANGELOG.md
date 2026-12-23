@@ -7,13 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
-- `crucible-server --version` (and `crucible-proxy --version`, `ping-server --version`) prints the
-  version; before, the flag was rejected
-- `crucible-server --print-config` prints the example configuration, which loads; before, it printed
-  a one-line hint to stderr and printed no configuration
-- The message for a missing configuration file named `--config <path>`, which does not exist. The
-  path is a positional argument: `crucible-server <path>`
+### Added
+- `--version` on `crucible-server`, `crucible-proxy` and `ping-server`
 
 ### Changed
 - **The server refuses to start when a segment cannot hold an item of `max_value_size`.** With the
@@ -47,6 +42,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   key exceeds `segment_size`, and answered `OK` or `STORED`; in v0.4.1 a SET of 64 KiB or more
   answered with an out-of-memory error. The proxy's cache reaches it with a response larger than
   `cache.segment_size`. Affects v0.4.1, v0.5.0 and v0.5.1
+- `crucible-server --print-config` printed a one-line hint to stderr and no configuration. It now
+  prints the example configuration to stdout. Affects v0.4.1, v0.5.0 and v0.5.1
+- Started without a configuration path, `crucible-server` and `crucible-proxy` said to use
+  `--config <path>`, a flag that neither has. The message now shows the path as an argument:
+  `crucible-server <path>`. Affects v0.4.1, v0.5.0 and v0.5.1
 
 ## [0.5.1] - 2026-12-22
 
