@@ -2297,7 +2297,7 @@ mod tests {
         }
     }
 
-    /// A write of one new key, named for messages: SET or ADD.
+    /// A write of one new key, named for messages.
     type Write = (&'static str, fn(&SegCache, &[u8], &[u8]) -> CacheResult<()>);
 
     fn set_for_an_hour(cache: &SegCache, key: &[u8], value: &[u8]) -> CacheResult<()> {
@@ -2308,8 +2308,19 @@ mod tests {
         Cache::add(cache, key, value, Some(Duration::from_secs(3600)))
     }
 
-    /// SET and ADD, for the tests that write only keys that are absent.
-    const WRITES: [Write; 2] = [("set", set_for_an_hour), ("add", add_for_an_hour)];
+    fn stream_for_an_hour(cache: &SegCache, key: &[u8], value: &[u8]) -> CacheResult<()> {
+        let mut reservation =
+            Cache::begin_segment_set(cache, key, value.len(), Some(Duration::from_secs(3600)))?;
+        reservation.value_mut().copy_from_slice(value);
+        Cache::commit_segment_set(cache, &mut reservation)
+    }
+
+    /// The writes of a new key, for the tests that write only absent keys.
+    const WRITES: [Write; 3] = [
+        ("set", set_for_an_hour),
+        ("add", add_for_an_hour),
+        ("streamed set", stream_for_an_hour),
+    ];
 
     /// Writes `range` of distinct keys of 8 bytes with 100-byte values,
     /// asserting every write is accepted.

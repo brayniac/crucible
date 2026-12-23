@@ -830,6 +830,30 @@ impl TtlLayer {
         }
     }
 
+    /// Mark the item at `location` deleted. Returns its segment, or `None`
+    /// if `location` is another pool's or from an earlier incarnation of the
+    /// segment.
+    fn mark_item_deleted(&self, location: ItemLocation) -> Option<u32> {
+        if location.pool_id() != self.pool.pool_id() {
+            return None;
+        }
+        let (_, segment_id, incarnation, offset) = location.unpack(self.pool.layout());
+        let segment = self.pool.get(segment_id)?;
+        super::mark_if_current(segment, incarnation, || {
+            if let Some(data) = segment.header_ptr(offset, BasicHeader::SIZE)
+                && let Some(header) = unsafe { BasicHeader::try_from_ptr(data) }
+            {
+                let key_start =
+                    offset as usize + BasicHeader::SIZE + header.optional_len() as usize;
+                let key_len = header.key_len() as usize;
+                if let Some(key) = segment.data_slice(key_start as u32, key_len) {
+                    let _ = segment.mark_deleted(offset, key);
+                }
+            }
+        })
+        .then_some(segment_id)
+    }
+
     /// Try to free a segment if it has no live items.
     ///
     /// This is called after `mark_deleted` to eagerly reclaim segments that
@@ -1812,28 +1836,7 @@ impl Layer for TtlLayer {
     }
 
     fn mark_deleted(&self, location: ItemLocation) {
-        if location.pool_id() != self.pool.pool_id() {
-            return;
-        }
-
-        let (_, segment_id, _, offset) = location.unpack(self.pool.layout());
-        if let Some(segment) = self.pool.get(segment_id) {
-            // We need the key to mark deleted.
-            // Get it from the segment header.
-            if let Some(data) = segment.header_ptr(offset, BasicHeader::SIZE)
-                && let Some(header) = unsafe { BasicHeader::try_from_ptr(data) }
-            {
-                let key_start =
-                    offset as usize + BasicHeader::SIZE + header.optional_len() as usize;
-                let key_len = header.key_len() as usize;
-                if let Some(key) = segment.data_slice(key_start as u32, key_len) {
-                    let _ = segment.mark_deleted(offset, key);
-
-                    // Try to free segment if now empty
-                    self.try_free_empty_segment(segment_id);
-                }
-            }
-        }
+        self.mark_deleted_and_free_empty(location);
     }
 
     fn item_ttl(&self, location: ItemLocation) -> Option<Duration> {
@@ -1980,24 +1983,11 @@ impl Layer for TtlLayer {
     }
 
     fn mark_deleted_and_free_empty(&self, location: ItemLocation) {
-        if location.pool_id() != self.pool.pool_id() {
-            return;
-        }
-
-        let (_, segment_id, _, offset) = location.unpack(self.pool.layout());
-        if let Some(segment) = self.pool.get(segment_id)
-            && let Some(data) = segment.header_ptr(offset, BasicHeader::SIZE)
-            && let Some(header) = unsafe { BasicHeader::try_from_ptr(data) }
-        {
-            let key_start = offset as usize + BasicHeader::SIZE + header.optional_len() as usize;
-            let key_len = header.key_len() as usize;
-            if let Some(key) = segment.data_slice(key_start as u32, key_len) {
-                let _ = segment.mark_deleted(offset, key);
-                // Whole segments only. Compacting a partly-used segment into
-                // its predecessor is the expensive half and is what
-                // `mark_deleted_and_compact` adds.
-                self.try_free_empty_segment(segment_id);
-            }
+        if let Some(segment_id) = self.mark_item_deleted(location) {
+            // Whole segments only. Compacting a partly-used segment into
+            // its predecessor is the expensive half and is what
+            // `mark_deleted_and_compact` adds.
+            self.try_free_empty_segment(segment_id);
         }
     }
 
@@ -2011,33 +2001,10 @@ impl Layer for TtlLayer {
         location: ItemLocation,
         hashtable: &H,
     ) -> bool {
-        if location.pool_id() != self.pool.pool_id() {
+        let Some(segment_id) = self.mark_item_deleted(location) else {
             return false;
-        }
-
-        let (_, segment_id, _, offset) = location.unpack(self.pool.layout());
-        if let Some(segment) = self.pool.get(segment_id) {
-            // Mark the item as deleted (same as mark_deleted)
-            if let Some(data) = segment.header_ptr(offset, BasicHeader::SIZE)
-                && let Some(header) = unsafe { BasicHeader::try_from_ptr(data) }
-            {
-                let key_start =
-                    offset as usize + BasicHeader::SIZE + header.optional_len() as usize;
-                let key_len = header.key_len() as usize;
-                if let Some(key) = segment.data_slice(key_start as u32, key_len) {
-                    let _ = segment.mark_deleted(offset, key);
-
-                    // Try to free segment if now empty
-                    if self.try_free_empty_segment(segment_id) {
-                        return false;
-                    }
-
-                    // Try compaction with predecessor
-                    return self.try_compact_segment(segment_id, hashtable);
-                }
-            }
-        }
-        false
+        };
+        !self.try_free_empty_segment(segment_id) && self.try_compact_segment(segment_id, hashtable)
     }
 }
 
@@ -2358,6 +2325,34 @@ mod tests {
         }
 
         /// A hot item must be *removed* by the non-demoting path, not ghosted.
+        /// Two writers that found the same tail full write to one new segment.
+        #[test]
+        fn writers_that_found_the_same_tail_full_share_a_new_segment() {
+            let layer = TtlLayerBuilder::new()
+                .layer_id(0)
+                .pool_id(0)
+                .segment_size(64 * 1024)
+                .heap_size(8 * 64 * 1024)
+                .spare_capacity(0)
+                .build()
+                .expect("layer");
+            let ttl = Duration::from_secs(3600);
+            let bucket = layer.buckets.get_bucket_index(ttl);
+            let first = layer
+                .allocate_segment_for_bucket(bucket, ttl, None)
+                .unwrap();
+            let free = layer.free_segment_count();
+            let second = layer
+                .allocate_segment_for_bucket(bucket, ttl, Some(first))
+                .unwrap();
+            assert_ne!(second, first);
+            assert_eq!(
+                layer.allocate_segment_for_bucket(bucket, ttl, Some(first)),
+                Ok(second)
+            );
+            assert_eq!(layer.free_segment_count(), free - 1);
+        }
+
         #[test]
         fn eviction_demotes_an_item_over_the_threshold() {
             let layer = create_demoting_test_layer();

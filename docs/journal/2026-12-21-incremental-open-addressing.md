@@ -56,7 +56,8 @@ subtree has an empty slot. The paper has no implementation and no measurements.
   not apply.
 - The table hashes a key to 2 buckets of 8 slots, one cache line each. An
   insert takes an empty slot in the emptier bucket, else a ghost's slot, else
-  fails with `HashTableFull`. It never moves an entry.
+  failed with `HashTableFull` when this was measured; since CRUCIBLE-19 it
+  evicts the least-read entry in the two buckets. It never moves an entry.
 
 ### Replacing entries raises the refusal rate
 

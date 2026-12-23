@@ -1189,9 +1189,7 @@ mod tests {
 
     /// A writer that found `seen_tail` full and reserved a replacement uses
     /// the tail another writer appended since, rather than appending a
-    /// second segment behind it. Concurrent writers that each appended one
-    /// left all but the last nearly empty; four writers storing 1.3 MB in
-    /// 512 KiB segments took from 3 to 14 of them.
+    /// second segment behind it, which would leave the first nearly empty.
     #[test]
     fn append_segment_after_uses_a_tail_appended_since() {
         let pool = create_test_pool();

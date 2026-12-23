@@ -449,11 +449,11 @@ impl Layer for FifoLayer {
             return;
         }
 
-        let (_, segment_id, _, offset) = location.unpack(self.pool.layout());
-        if let Some(segment) = self.pool.get(segment_id) {
-            // We need the key to mark deleted, but we don't have it here.
-            // This is a limitation - mark_deleted needs to be called with key.
-            // For now, we skip the key verification by getting it from the segment.
+        let (_, segment_id, incarnation, offset) = location.unpack(self.pool.layout());
+        let Some(segment) = self.pool.get(segment_id) else {
+            return;
+        };
+        super::mark_if_current(segment, incarnation, || {
             if let Some(data) = segment.header_ptr(offset, TtlHeader::SIZE)
                 && let Some(header) = unsafe { TtlHeader::try_from_ptr(data) }
             {
@@ -463,7 +463,7 @@ impl Layer for FifoLayer {
                     let _ = segment.mark_deleted(offset, key);
                 }
             }
-        }
+        });
     }
 
     fn item_ttl(&self, location: ItemLocation) -> Option<Duration> {

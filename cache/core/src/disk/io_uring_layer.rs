@@ -1130,7 +1130,7 @@ impl Layer for IoUringDiskLayer {
             return;
         }
 
-        let (_, segment_id, _, offset) = location.unpack(self.pool.layout());
+        let (_, segment_id, incarnation, offset) = location.unpack(self.pool.layout());
         // Can only mark deleted if write buffer is present. The flag write
         // pins the buffer, which needs a segment reference held around it;
         // see the `buffer_pin` module.
@@ -1138,7 +1138,10 @@ impl Layer for IoUringDiskLayer {
             && segment.has_write_buffer()
             && self.pin_for_read(segment)
         {
-            segment.mark_deleted_at_offset(offset);
+            // The segment can have been rewritten since `location` was read.
+            if segment.incarnation() == incarnation {
+                segment.mark_deleted_at_offset(offset);
+            }
             self.release_segment_ref(segment);
         }
     }

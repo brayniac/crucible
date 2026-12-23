@@ -92,15 +92,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   v0.4.1, v0.5.0 and v0.5.1
 - With the segment backend, a compaction or merge eviction that moved an item whose key was
   overwritten or deleted at the same moment left the moved copy counted as live, so
-  `resident_items` stayed one too high for each such race. With `policy = "s3fifo"`, a demotion
+  its segment was not freed when it emptied, and in v0.5.0 and v0.5.1 `resident_items` stayed one
+  too high for each such race. With `policy = "s3fifo"`, a demotion
   from the first layer in the same race left its copy live and unreadable. The proxy's cache had
   this too. Affects v0.4.1, v0.5.0 and v0.5.1
 - An ADD that raced another write of the same key could leave its entry indexed while freeing the
   item the entry named, so a later read of the key could find a freed item. It happened when a
   read of the key raised its frequency at the same moment. If a concurrent SET had already
   displaced the ADD's entry, the item was freed twice. Affects v0.4.1, v0.5.0 and v0.5.1
-- A SET that returned success while an ADD of the same absent key ran could leave no entry for the
+- A SET that returned success while one ADD of the same absent key ran could leave no entry for the
   key, so the value it stored was not readable. Affects v0.5.0 and v0.5.1
+- With the segment backend, a write that was delayed after replacing or evicting an item could, if the
+  item's segment was evicted and refilled meanwhile, delete another key's item. Affects v0.4.1,
+  v0.5.0 and v0.5.1
 - Memcache binary: a SET of 64 KiB or more got no reply until the client sent more bytes, with every
   backend, when its last bytes arrived without the server parsing them (the io_uring receive path) or
   when it arrived alone in one read. Affects v0.4.1, v0.5.0 and v0.5.1

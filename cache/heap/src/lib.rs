@@ -353,9 +353,8 @@ impl HeapCache {
         let (result, displaced) =
             self.hashtable
                 .insert_if_absent_pinned(key, slot_loc.to_location(), &verifier, |_| Some(()));
-        // Free each entry the ADD unlinked: another key's, evicted from a
-        // full hashtable, or a racing write's entry for this key. Any of
-        // them can be a hash, list or set.
+        // Free each entry the ADD unlinked to make room in a full hashtable.
+        // Any of them can be a hash, list or set.
         for old_loc in displaced.locations() {
             self.deallocate_typed_slot(TypedLocation::from_location(old_loc));
         }

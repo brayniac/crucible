@@ -193,7 +193,11 @@ Examples:
 - 10M items → `hashtable_power = 24` (16M buckets)
 - 100M items → `hashtable_power = 28` (256M buckets)
 
-Undersized hashtables cause high collision rates. Oversized wastes memory.
+A key can be stored only in its candidate buckets, 8 slots each. When they are
+full, a write evicts the least-read entry in them, whatever the free memory, so
+an undersized hashtable lowers the hit rate. With the segment backend,
+`cache_hashtable_evictions` counts these evictions. An oversized hashtable
+wastes memory.
 
 ## Monitoring
 

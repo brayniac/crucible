@@ -1059,10 +1059,8 @@ impl<H: Hashtable> TieredCache<H> {
         crate::segment::interpose::fire(crate::segment::interpose::SET_BEFORE_PUBLISH);
 
         // Insert into hashtable (ADD semantics). Every entry the ADD
-        // unlinked is released here whatever its result: another key's,
-        // evicted because the candidate buckets were full, or a racing
-        // write's entry for this key. `pin` is held until the entry is
-        // published; see `set`.
+        // unlinked to make room is released here whatever its result. `pin`
+        // is held until the entry is published; see `set`.
         let (result, displaced) =
             self.hashtable
                 .insert_if_absent_pinned(key, location.to_location(), &verifier, |_| Some(()));
@@ -1078,9 +1076,6 @@ impl<H: Hashtable> TieredCache<H> {
         match result {
             Ok(()) => {
                 crate::key_memo::clear_unresolved_after_publish();
-                if let Some(unresolved) = displaced.unresolved() {
-                    crate::key_memo::need_resolve(key, unresolved);
-                }
                 Ok(())
             }
             Err(e) => {
@@ -3535,6 +3530,15 @@ mod tests {
                 .create_key_verifier()
                 .verify(b"key", live.to_location(), false),
             "the current incarnation must still resolve"
+        );
+
+        // Retiring the stale location leaves the item now at its offset.
+        cache.supersede_at(stale_raw);
+        assert!(
+            cache
+                .create_key_verifier()
+                .verify(b"key", live.to_location(), false),
+            "a stale location's delete reached the current item"
         );
     }
 
@@ -6193,6 +6197,67 @@ mod tests {
             drop(hook);
             assert!(ran.get(), "the hook must have run");
             assert_eq!(cache.get(b"parked").as_deref(), Some(&[b'p'; 512][..]));
+        }
+
+        /// An ADD refused because a SET published the key first frees the
+        /// item it wrote.
+        #[test]
+        fn a_refused_add_leaves_no_live_item() {
+            let cache = single_ttl_layer_cache();
+            let ran = Rc::new(Cell::new(false));
+            let flag = Rc::clone(&ran);
+            let cache_ptr: *const TieredCache<MultiChoiceHashtable> = &cache;
+            let hook = interpose::install(Box::new(move |phase| {
+                if phase != interpose::SET_BEFORE_PUBLISH || flag.replace(true) {
+                    return;
+                }
+                // SAFETY: `cache` outlives `hook`, which uninstalls this.
+                let cache = unsafe { &*cache_ptr };
+                cache.set(b"key", b"set", b"", TTL).expect("set");
+            }));
+            assert_eq!(
+                cache.add(b"key", b"add", b"", TTL),
+                Err(CacheError::KeyExists)
+            );
+            drop(hook);
+            assert!(ran.get(), "the hook must have run");
+            assert_eq!(cache.get(b"key").as_deref(), Some(&b"set"[..]));
+            assert_eq!(cache.resident_items(), 1);
+        }
+
+        /// Retiring a location whose segment has been evicted and refilled
+        /// leaves the item now at its offset, under every reclaim policy.
+        #[test]
+        fn a_stale_location_does_not_delete_the_item_that_reused_its_offset() {
+            let cache = single_ttl_layer_cache();
+            let value = vec![b'v'; 4096];
+            cache.set(b"k000000", &value, b"", TTL).expect("set");
+            let (stale, _) = cache
+                .hashtable
+                .lookup(b"k000000", &cache.create_key_verifier())
+                .expect("present");
+            let CacheLayer::Ttl(layer) = &cache.layers[0] else {
+                unreachable!("layer 0 is the TTL layer");
+            };
+            let item = ItemLocation::from_location(stale);
+            let (_, segment_id, incarnation, offset) = item.unpack(layer.pool().layout());
+            let segment = layer.pool().get(segment_id).expect("segment");
+            // Keys of one length, so items land at the same offsets.
+            let reused_by = (1..10_000)
+                .map(|i| format!("k{i:06}"))
+                .find(|key| {
+                    cache.set(key.as_bytes(), &value, b"", TTL).expect("set");
+                    segment.incarnation() != incarnation
+                        && segment.verify_key_at_offset(offset, key.as_bytes(), false)
+                })
+                .expect("the segment was refilled");
+
+            let resident = cache.resident_items();
+            cache.mark_deleted_at(stale);
+            cache.mark_deleted_at_free_empty(stale);
+            cache.mark_deleted_at_with_compact(stale);
+            assert_eq!(cache.resident_items(), resident);
+            assert!(cache.contains(reused_by.as_bytes()));
         }
 
         #[test]

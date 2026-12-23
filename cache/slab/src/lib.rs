@@ -455,8 +455,7 @@ impl SlabCache {
                 .insert_if_absent_pinned(key, location, &verifier, |evicted| {
                     self.pin_evicted_slot(evicted)
                 });
-        // Every entry the ADD unlinked: another key's, evicted from a full
-        // hashtable, or a racing write's entry for this key.
+        // Every entry the ADD unlinked to make room in a full hashtable.
         let own_taken = displaced.own_taken();
         for (_, superseded) in displaced {
             self.retire_superseded(superseded);
@@ -2579,7 +2578,7 @@ mod tests {
         }
     }
 
-    /// A write of one new key, named for messages: SET or ADD.
+    /// A write of one new key, named for messages.
     type Write = (
         &'static str,
         fn(&SlabCache, &[u8], &[u8]) -> Result<(), CacheError>,
@@ -2593,8 +2592,18 @@ mod tests {
         Cache::add(cache, key, value, Some(Duration::from_secs(3600)))
     }
 
-    /// SET and ADD, for the tests that write only keys that are absent.
-    const WRITES: [Write; 2] = [("set", set_for_an_hour), ("add", add_for_an_hour)];
+    fn stream_for_an_hour(cache: &SlabCache, key: &[u8], value: &[u8]) -> Result<(), CacheError> {
+        let mut reservation = cache.begin_slab_set(key, value.len(), Duration::from_secs(3600))?;
+        reservation.value_mut().copy_from_slice(value);
+        cache.commit_slab_set(reservation)
+    }
+
+    /// The writes of a new key, for the tests that write only absent keys.
+    const WRITES: [Write; 3] = [
+        ("set", set_for_an_hour),
+        ("add", add_for_an_hour),
+        ("streamed set", stream_for_an_hour),
+    ];
 
     /// Items the slabs hold, over every class.
     fn slab_items(cache: &SlabCache) -> u64 {

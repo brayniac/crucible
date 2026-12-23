@@ -13,14 +13,15 @@ use crate::location::Location;
 /// Holds one entry without allocating. More than one only when concurrent
 /// inserts of the same absent key each published an entry.
 ///
-/// An insert that found no free slot for a new key also unlinks another
-/// key's entry to take its slot; that entry is among the entries too, and
+/// An insert that found no free slot also unlinks the coldest entry in its
+/// key's candidate buckets to take its slot; that entry is among the entries too, and
 /// [`Self::evicted`] names it. The caller releases its storage as for any
 /// other unlinked entry.
 ///
 /// An insert or [`Hashtable::resolve`] that met an entry whose key must be
 /// read from disk also reports it in [`Self::unresolved`].
 #[derive(Debug, PartialEq, Eq)]
+#[must_use = "the storage of each unlinked entry must be released"]
 pub struct Displaced<G> {
     entries: smallvec::SmallVec<[(Location, G); 1]>,
     unresolved: Option<Location>,
@@ -51,21 +52,24 @@ impl<G> Displaced<G> {
         self.unresolved
     }
 
-    /// Add another key's entry that an insert unlinked to take its slot.
+    /// Add the entry an insert unlinked to take its slot.
     pub fn push_evicted(&mut self, location: Location, guard: G) {
         self.evicted = Some(location);
         self.entries.push((location, guard));
     }
 
-    /// The entry of another key that an insert unlinked because the new
-    /// key's candidate buckets had no free slot. It is also among the
-    /// entries [`Self::locations`] and the iterator return.
+    /// The entry an insert unlinked because its key's candidate buckets had
+    /// no free slot, the last one if it evicted twice. Usually another
+    /// key's; a SET can evict one a racing write of its own key published.
+    /// It is also among the entries [`Self::locations`] and the iterator
+    /// return.
     pub fn evicted(&self) -> Option<Location> {
         self.evicted
     }
 
     /// Whether an ADD's own entry was published and then unlinked by
-    /// another write of the key, which retires its item. The ADD reports
+    /// another write that kept an entry in another slot. That write retires
+    /// the ADD's item. The ADD reports
     /// `KeyExists`, and its caller must not free the item. See
     /// [`Hashtable::insert_if_absent_pinned`].
     pub fn own_taken(&self) -> bool {
