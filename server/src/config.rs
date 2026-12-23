@@ -743,8 +743,10 @@ fn default_cache_backend() -> CacheBackend {
 pub const SEGMENT_ITEM_OVERHEAD: usize =
     cache_core::TtlHeader::SIZE + cache_core::TtlHeader::MAX_KEY_LEN;
 
-/// The item alignment of the segment backend's pools. A segment holds an item
-/// of at most its size rounded down to this.
+/// The item alignment of the segment backend's RAM pools. A segment holds an
+/// item of at most its size rounded down to this. Disk pools align to 512, so
+/// when `segment_size` is not a multiple of 512, an item near the limit can
+/// fit in RAM and not on disk; it is then dropped instead of demoted.
 const SEGMENT_ITEM_ALIGN: usize = 8;
 
 /// The largest item, header and key included, that an empty segment of
@@ -1406,7 +1408,7 @@ mod tests {
 
     /// A segment-backend `max_value_size` must leave room in a segment for
     /// the header and the longest key, measured against the segment size
-    /// rounded down to the 8-byte item alignment (CRUCIBLE-21).
+    /// rounded down to the 8-byte item alignment.
     #[test]
     fn test_validate_max_value_size_leaves_room_for_header_and_key() {
         let mut config = minimal_config();

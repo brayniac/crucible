@@ -1756,6 +1756,31 @@ mod tests {
         layer.mark_deleted(wrong_location);
     }
 
+    /// A segment whose size is not a multiple of the item alignment holds an
+    /// item of at most its size rounded down.
+    #[test]
+    fn test_item_between_the_stride_and_the_capacity_is_refused() {
+        let max = 64 * 1024;
+        let layer = FifoLayerBuilder::new()
+            .layer_id(0)
+            .pool_id(0)
+            .segment_size(max + 7)
+            .heap_size(10 * (max + 7))
+            .spare_capacity(0)
+            .build()
+            .expect("Failed to create test layer");
+        let free = layer.free_segment_count();
+        let ttl = Duration::from_secs(60);
+        let value = vec![b'v'; max - TtlHeader::SIZE];
+
+        assert_eq!(
+            layer.write_item(b"k", &value, b"", ttl),
+            Err(CacheError::ItemTooLarge { size: max + 1, max })
+        );
+        assert_eq!(layer.free_segment_count(), free);
+        assert!(layer.write_item(b"k", &value[1..], b"", ttl).is_ok());
+    }
+
     #[test]
     fn test_optional_too_long() {
         let layer = create_test_layer();

@@ -2089,7 +2089,9 @@ impl<H: Hashtable> TieredCache<H> {
                         Ordering::Relaxed,
                     );
                 } else {
-                    // Target write failed (staging pool exhausted), discard item
+                    // Target write failed (no free segment or write buffer, or
+                    // the item is larger than a target segment): discard the
+                    // item
                     stats.demotion_failures.fetch_add(1, Ordering::Relaxed);
                     hashtable.remove(key, old_location);
                 }
@@ -3089,7 +3091,7 @@ mod tests {
 
     /// An item one byte larger than an empty segment holds is refused with
     /// `ItemTooLarge`, takes no segment, and leaves the resident item
-    /// readable; an item of exactly that size is accepted (CRUCIBLE-21).
+    /// readable; an item of exactly that size is accepted.
     fn check_oversized_item_is_refused(layer: CacheLayer) {
         let id = layer.layer_id();
         let (max, header) = layer_item_limits(&layer);
@@ -3197,7 +3199,7 @@ mod tests {
 
     /// Through the cache, an oversized write is refused before the eviction
     /// pass, so a full layer 0 loses no items to make room the item cannot
-    /// use, and no segment is taken (CRUCIBLE-21). `write` makes the
+    /// use, and no segment is taken. `write` makes the
     /// oversized write against a cache whose layer 0 is at its eviction
     /// threshold and which holds the key `resident0000`.
     fn check_oversized_write_evicts_nothing(

@@ -3,7 +3,7 @@
 # The heap backend uses the system allocator for item storage.
 # Each item is individually heap-allocated, which:
 # - Avoids segment fragmentation
-# - Supports any item size (no segment_size limit)
+# - Does not need an item to fit in a segment
 # - Uses S3-FIFO eviction by default, or approximate LFU
 # - Has per-item allocator overhead
 
@@ -31,8 +31,10 @@ hashtable_power = 24
 # 0 = disable, default: 1000 (1ms).
 # set_retry_timeout_us = 1000
 
-# Largest value a command may carry (default 1MB). Must be less than
-# segment_size (default 8MB), which the heap backend does not otherwise use.
+# Largest value accepted (default 1MB). Memcache binary commands are checked
+# only when the value is 64 KiB or more. Must be less than segment_size
+# (default 8MB). The heap backend uses segment_size only in startup checks;
+# heap_size must be at least segment_size.
 # max_value_size = "1MB"
 
 # Disk tier: not supported by this backend. `[cache.disk] enabled = true` is

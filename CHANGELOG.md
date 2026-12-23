@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A write that the cache refuses because of the request, such as a value too long for the backend,
   is answered with the reason: RESP `-ERR <text>`, memcache ASCII `CLIENT_ERROR <text>`, memcache
   binary "invalid arguments". The replies this replaces:
-  - RESP commands other than SET: `-ERR cache error`. `-WRONGTYPE` replies do not change
+  - RESP INCR, DECR, INCRBY, DECRBY and APPEND: `-ERR cache error`
   - Memcache ASCII: `SERVER_ERROR out of memory` for ADD, REPLACE and CAS, and `SERVER_ERROR` for
     APPEND, PREPEND, INCR and DECR
   - Memcache binary Add, Replace, Increment and Decrement: "out of memory"

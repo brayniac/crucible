@@ -3208,7 +3208,7 @@ mod tests {
     }
 
     /// An item larger than a segment is reported to the client and is not
-    /// queued for retry: no eviction makes room for it (CRUCIBLE-21). Each
+    /// queued for retry: no eviction makes room for it. Each
     /// retry of an `OutOfMemory` set runs the cache's eviction pass again.
     #[test]
     fn test_resp_set_item_too_large_returns_error_without_retry() {

@@ -50,8 +50,9 @@ heap_size = "4GB"
 segment_size = "8MB"
 
 # Maximum value size (all backends)
-# The server refuses a command whose value is larger than this with an error,
-# before storing any of it. APPEND and PREPEND can grow a stored value past it.
+# The server refuses a larger value with an error, before storing any of it.
+# Memcache binary commands are checked only when the value is 64 KiB or more.
+# APPEND and PREPEND can grow a stored value past the limit.
 # Must be less than segment_size. For the segment backend,
 # max_value_size plus 265 bytes (the largest item header and a 255-byte key;
 # 268 with the `validation` feature) must fit in segment_size rounded down to
