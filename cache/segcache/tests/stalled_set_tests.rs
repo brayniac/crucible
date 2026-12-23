@@ -175,8 +175,7 @@ fn s3fifo_stalled_set_that_completes_stores_its_value_intact() {
 /// streamed SETs. Once streamed SETs hold every other segment, a further
 /// `begin_segment_set` returns `Unsupported`, which tells the caller to
 /// receive the value into its own buffer and `set` it, and plain SETs keep
-/// succeeding. A streamed SET that adds to a segment already held is
-/// still accepted.
+/// succeeding.
 #[test]
 fn s3fifo_more_stalled_sets_than_segments_fall_back_and_sets_succeed() {
     // 64 segments: a small queue of 6, so 3 can be held.
@@ -225,4 +224,44 @@ fn s3fifo_more_stalled_sets_than_segments_fall_back_and_sets_succeed() {
         .begin_segment_set(b"after", STALLED_LEN, TTL)
         .expect("reserve after the stalled SETs ended");
     drop(r);
+}
+
+/// A streamed SET into a segment another streamed SET already holds pins no
+/// further segment, so it is accepted even when no more segments can be held.
+#[test]
+fn s3fifo_streamed_set_into_a_held_segment_is_accepted_at_the_limit() {
+    let c = cache(64, s3fifo());
+    let mut open = Vec::new();
+    let mut key = 0usize;
+    // Hold 3 of the small queue's 6 segments, the most it allows.
+    for s in 0..3 {
+        open.push(
+            c.begin_segment_set(format!("stalled{s}").as_bytes(), STALLED_LEN, TTL)
+                .expect("reserve"),
+        );
+        if s < 2 {
+            for _ in 0..(SEGMENT / VALUE_LEN) {
+                c.set(format!("fill{key}").as_bytes(), &value(key), TTL.unwrap())
+                    .expect("fill set");
+                key += 1;
+            }
+        }
+    }
+    // The third is in the current segment, which this one shares.
+    let shared = c
+        .begin_segment_set(b"shared", 1024, TTL)
+        .expect("a reservation in a segment already held");
+    // A segment's worth of SETs moves the write segment on; the next
+    // streamed SET would hold a 4th segment and is refused.
+    for _ in 0..(SEGMENT / VALUE_LEN) {
+        c.set(format!("fill{key}").as_bytes(), &value(key), TTL.unwrap())
+            .expect("fill set");
+        key += 1;
+    }
+    assert!(matches!(
+        c.begin_segment_set(b"fourth", STALLED_LEN, TTL),
+        Err(cache_core::CacheError::Unsupported)
+    ));
+    drop(shared);
+    drop(open);
 }

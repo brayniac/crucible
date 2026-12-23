@@ -31,11 +31,12 @@ use std::time::Duration;
 /// Segments a two-phase write leaves free of append pins.
 ///
 /// A pinned segment cannot be reused until the write ends, and evicting it
-/// only condemns it. Eviction keeps working while three segments are
-/// unpinned: the `Live` tail, a `Sealed` head that eviction can free
+/// only condemns it. Eviction keeps working while three segments are free of
+/// append pins and of readers that hold on (readers are not counted here): the `Live` tail, a `Sealed` head that eviction can free
 /// (`FifoChain::pop` refuses when head and tail are the same segment), and a
 /// free segment, so that freeing the head lifts the free count above
-/// `TieredCache`'s default eviction threshold of one. With fewer, every SET
+/// `TieredCache`'s default eviction threshold of one; a cache built with a
+/// higher `TieredCacheBuilder::eviction_threshold` needs that many more. With fewer, every SET
 /// fails until a write ends, so `begin_write_item` refuses a pin that would
 /// leave fewer with `CacheError::Unsupported`, which callers answer by
 /// receiving the value into their own buffer and calling `set`.
@@ -578,8 +579,9 @@ impl Layer for FifoLayer {
                     continue;
                 }
 
-                // Counted after the pin, so two writers racing for the last
-                // segment both see each other's pin and neither overshoots.
+                // Counted after the pin, so of two writers racing for the last
+                // segments at least one sees the other's pin, and they cannot
+                // both take them.
                 // Spares are never pinned and `reserve` never hands one out,
                 // so the scan must find that many more unpinned segments.
                 let spares = self.pool.spare_capacity() as usize;
@@ -805,7 +807,7 @@ impl FifoLayerBuilder {
 
         // No spares unless asked for. The spare queue is for compaction,
         // which this layer never does, and `MemoryPool::reserve` does not
-        // draw on it: the pool's default of 4 spares took that many segments
+        // draw on it: the pool's default of 4 spares took up to that many segments
         // out of a small queue for good. An S3-FIFO small queue of 6 had 3
         // segments to cycle through, so one streamed SET holding a segment
         // left too few for eviction to free any.
