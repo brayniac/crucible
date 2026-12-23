@@ -4629,6 +4629,7 @@ mod loom_tests {
 /// `disk::io_uring_layer::tests::release_read_completes_the_handoff_and_returns_the_buffer_once`.
 #[cfg(all(test, feature = "shuttle", not(feature = "loom")))]
 mod shuttle_tests {
+    use super::APPEND_PIN;
     use crate::state::{INVALID_SEGMENT_ID, Metadata, State};
     use crate::sync::shuttle_iters;
     use shuttle::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};

@@ -1750,10 +1750,10 @@ mod tests {
         assert_eq!(bucket.segment_count(), 4);
     }
 
-    /// Each condition of `detach_empty_segment` refuses on its own, for the
-    /// head and for a segment behind it.
+    /// `detach_empty_segment` refuses a live segment, one of another bucket
+    /// and one that is held, at the head and behind it.
     #[test]
-    fn detach_empty_segment_checks_bucket_state_references_and_items() {
+    fn detach_empty_segment_checks_bucket_state_and_references() {
         use crate::segment::SegmentKeyVerify;
         let pool = create_test_pool();
         let bucket = TtlBucket::new(Duration::from_secs(100), 12);

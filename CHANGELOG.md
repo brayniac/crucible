@@ -46,6 +46,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   compaction then discarded the items it had already moved. A write that finished just before the
   compaction could also leave more items than fit in the new segment, and those left over were lost.
   Affects v0.4.1 and v0.5.0
+- With the segment backend, items could still be read after their TTL. A DELETE that compacted two
+  segments, or a `merge` eviction pass, could give the new segment a later expiry than its items
+  had, if one of the old segments was freed and reused at that moment. Affects v0.4.1 and v0.5.0
 - With `[cache.disk] io_backend = "mmap"`, the disk tier stored almost nothing after a restart,
   because a file that already existed at `path` was opened with no free space. The tier now starts
   empty and uses the whole file. Any existing file at `path` is overwritten; before, one with

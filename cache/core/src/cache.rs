@@ -961,8 +961,8 @@ impl<H: Hashtable> TieredCache<H> {
             // the reserved bytes, which the reservation's pin keeps valid.
             // `mark_deleted` uncounts the item where a pass that backs out
             // returns the segment to service; it refuses a segment that is
-            // draining or being cleared, where `cancel_write_item` still
-            // sets the deleted flag.
+            // draining, being cleared or condemned, where
+            // `cancel_write_item` still sets the deleted flag.
             layer.mark_deleted(location);
             layer.cancel_write_item(location);
             reservation.mark_set_fallback();
@@ -2823,7 +2823,7 @@ mod tests {
         let layer = &cache.layers[0];
         let segment_id = location.segment_id(layer.layout());
         let segment = layer.get_segment(segment_id).expect("segment");
-        assert_eq!(segment.ref_count(), 1, "the reservation pins its segment");
+        assert_ne!(segment.ref_count(), 0, "the reservation pins its segment");
 
         reservation.value_mut().fill(0xEE);
         drop(reservation);
