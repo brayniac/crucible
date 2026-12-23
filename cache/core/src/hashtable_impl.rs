@@ -6014,7 +6014,7 @@ mod loom_tests {
     /// other's entry; the SET's keeps the higher slot, the ADD's, and
     /// unlinks its own, while the ADD withdraws its own. A writer that then
     /// finds no entry left publishes again, here by running its whole
-    /// operation. Before that check, the SET returned Ok with no entry.
+    /// operation. Without that check, the SET returns Ok with no entry.
     #[test]
     fn loom_a_set_and_an_add_that_see_each_other_keep_one_entry() {
         loom::model(|| {
@@ -6062,6 +6062,138 @@ mod loom_tests {
                 1,
                 "SET unlinked {set_unlinked:?}, ADD returned {add:?}"
             );
+        });
+    }
+
+    /// A one-choice table whose bucket for [`KEY`] is full, with `KEY`'s
+    /// entry at `SRC` the coldest (frequency 0) and seven fillers of
+    /// frequency 5 beside it, and a key that shares the bucket and whose
+    /// SET therefore evicts `KEY`'s entry in pass 5. Returns the table and
+    /// that key.
+    ///
+    /// One choice keeps the scans to eight slots. The writer's key is not one the oracle can name;
+    /// no other entry carries its tag, so its insert never consults the
+    /// verifier, and [`writer_entries`] counts its entry by tag and location.
+    fn bucket_where_a_set_evicts_key(oracle: &KeyOracle) -> (Arc<MultiChoiceHashtable>, Vec<u8>) {
+        let ht = MultiChoiceHashtable::with_choices(4, 1);
+        let key_hash = ht.hash_key(KEY);
+        let key_tag = MultiChoiceHashtable::tag_from_hash(key_hash);
+        let bucket = ht.bucket_indices(key_hash)[0];
+        let writer = (0..)
+            .map(|i| format!("w{i}").into_bytes())
+            .find(|k| {
+                let hash = ht.hash_key(k);
+                ht.bucket_indices(hash)[0] == bucket
+                    && MultiChoiceHashtable::tag_from_hash(hash) != key_tag
+            })
+            .unwrap();
+        let writer_tag = MultiChoiceHashtable::tag_from_hash(ht.hash_key(&writer));
+        let filler_tag = (1..=0xFFF)
+            .find(|t| *t != key_tag && *t != writer_tag)
+            .unwrap();
+        oracle.place(SRC, KEY);
+        for slot in 0..Hashbucket::NUM_ITEM_SLOTS {
+            let packed = if slot == 0 {
+                Hashbucket::pack(key_tag, 0, KeyOracle::location(SRC))
+            } else {
+                Hashbucket::pack(filler_tag, 5, Location::new(0x100 + slot as u64))
+            };
+            ht.bucket(bucket).items[slot].store(packed, Ordering::Release);
+        }
+        (Arc::new(ht), writer)
+    }
+
+    /// The pass-5 models' runner. Unbounded, the eight-slot scans and the
+    /// aging that follows an eviction did not finish in ten minutes. The
+    /// races need one preemption: the evictor loads `KEY`'s word, the other
+    /// thread unlinks or moves the entry, and the evictor's exchange runs.
+    fn eviction_model() -> loom::model::Builder {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(3);
+        builder
+    }
+
+    /// A SET of `writer` at `NEW` into the full bucket. Returns the
+    /// location of the entry it evicted.
+    fn set_evicting(
+        ht: &MultiChoiceHashtable,
+        writer: &[u8],
+        oracle: &KeyOracle,
+    ) -> Option<Location> {
+        <MultiChoiceHashtable as Hashtable>::insert_pinned(
+            ht,
+            writer,
+            KeyOracle::location(NEW),
+            oracle,
+            |_| (),
+            |_| Some(()),
+        )
+        .expect("a SET into a full bucket evicts")
+        .evicted()
+    }
+
+    /// Entries for `writer` at `NEW`.
+    fn writer_entries(ht: &MultiChoiceHashtable, writer: &[u8]) -> usize {
+        let hash = ht.hash_key(writer);
+        let tag = MultiChoiceHashtable::tag_from_hash(hash);
+        let bucket = ht.bucket(ht.bucket_indices(hash)[0]);
+        bucket
+            .items
+            .iter()
+            .map(|slot| slot.load(Ordering::Acquire))
+            .filter(|&p| {
+                p != 0
+                    && Hashbucket::tag(p) == tag
+                    && Hashbucket::location(p) == KeyOracle::location(NEW)
+            })
+            .count()
+    }
+
+    /// A pass-5 eviction of `KEY`'s entry racing a DELETE of `KEY`: exactly
+    /// one of them unlinks the entry, so its item is retired once, and the
+    /// SET's entry is published.
+    #[test]
+    fn loom_a_hashtable_eviction_racing_a_delete_unlinks_the_entry_once() {
+        eviction_model().check(|| {
+            let oracle = Arc::new(KeyOracle::new());
+            let (ht, writer) = bucket_where_a_set_evicts_key(&oracle);
+
+            let ht1 = ht.clone();
+            let delete = thread::spawn(move || ht_remove(&ht1, KEY, KeyOracle::location(SRC)));
+            let evicted = set_evicting(&ht, &writer, &oracle);
+            let deleted = delete.join().unwrap();
+
+            assert_ne!(
+                deleted,
+                evicted == Some(KeyOracle::location(SRC)),
+                "DELETE unlinked: {deleted}; SET evicted {evicted:?}"
+            );
+            assert_eq!(KeyOracle::drain_live_entries(&ht), 0);
+            assert_eq!(writer_entries(&ht, &writer), 1);
+        });
+    }
+
+    /// A pass-5 eviction of `KEY`'s entry racing a relocation of `KEY` from
+    /// `SRC` to `DST`: the eviction unlinks the entry wherever it is, and
+    /// reports the location it unlinked. Reporting `SRC` after the entry
+    /// moved to `DST` would retire the old copy and leave the new one live
+    /// with no entry.
+    #[test]
+    fn loom_a_hashtable_eviction_racing_a_relocation_reports_where_it_unlinked() {
+        eviction_model().check(|| {
+            let oracle = Arc::new(KeyOracle::new());
+            let (ht, writer) = bucket_where_a_set_evicts_key(&oracle);
+
+            let ht1 = ht.clone();
+            let o1 = oracle.clone();
+            let relocate = thread::spawn(move || o1.drain_relocate(&ht1, SRC, DST));
+            let evicted = set_evicting(&ht, &writer, &oracle);
+            let relinked = relocate.join().unwrap();
+
+            let expected = KeyOracle::location(if relinked { DST } else { SRC });
+            assert_eq!(evicted, Some(expected), "relinked: {relinked}");
+            assert_eq!(KeyOracle::drain_live_entries(&ht), 0);
+            assert_eq!(writer_entries(&ht, &writer), 1);
         });
     }
 
