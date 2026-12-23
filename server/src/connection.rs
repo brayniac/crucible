@@ -319,9 +319,9 @@ const MAX_BINARY_EXTRAS_AND_KEY: usize = u8::MAX as usize + u16::MAX as usize;
 
 /// Whether `data` starts a memcache binary request that is not a storage
 /// command and whose body is longer than extras and key can be. Such a
-/// request cannot be valid, and waiting for its body would buffer up to the
-/// header's limit. A storage command's value is bounded by `max_value_size`,
-/// which the parser and the streaming path apply.
+/// request cannot be valid, and the parser would wait for its whole body. A
+/// storage command's value is bounded by `max_value_size`, which the parser
+/// and the streaming path apply.
 fn binary_body_is_too_long(data: &[u8]) -> bool {
     use memcache_proto::binary::{HEADER_SIZE, Opcode};
     if data.len() < HEADER_SIZE {
@@ -1300,8 +1300,8 @@ impl Connection {
                     }
 
                     let checkpoint = self.checkpoint();
-                    // The parser does not report `noreply` for a SET, ADD, REPLACE
-                    // or CAS, so it is read from the command line.
+                    // The parser does not report `noreply` for every command, so
+                    // it is read from the command line.
                     let noreply = matches!(
                         cmd,
                         memcache_proto::Command::Set { .. }
@@ -1312,6 +1312,8 @@ impl Connection {
                             | memcache_proto::Command::Decr { .. }
                             | memcache_proto::Command::Append { .. }
                             | memcache_proto::Command::Prepend { .. }
+                            | memcache_proto::Command::Delete { .. }
+                            | memcache_proto::Command::FlushAll
                     ) && command_line_has_noreply(data);
                     let (close, retry) = execute_memcache(
                         &cmd,
@@ -1349,24 +1351,8 @@ impl Connection {
                     // Extract values before consuming buffer
                     let key = header.key.to_vec();
                     let prefix_len = value_prefix.len();
-                    let noreply = header.noreply;
-                    let ttl = if header.exptime == 0 {
-                        None
-                    } else if header.exptime <= 60 * 60 * 24 * 30 {
-                        // Seconds from now (up to 30 days)
-                        Some(Duration::from_secs(header.exptime as u64))
-                    } else {
-                        // Unix timestamp - calculate duration from now
-                        let now = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs();
-                        if header.exptime as u64 > now {
-                            Some(Duration::from_secs(header.exptime as u64 - now))
-                        } else {
-                            Some(Duration::from_secs(1)) // Already expired, minimal TTL
-                        }
-                    };
+                    let noreply = command_line_has_noreply(data);
+                    let ttl = crate::execute::memcache_ttl(header.exptime);
 
                     // Try segment-based reservation first (true zero-copy)
                     match cache.begin_segment_set(&key, value_len, ttl) {
@@ -1797,21 +1783,7 @@ impl Connection {
                     let opcode = header.opcode;
                     let opaque = header.opaque;
                     let expiration = header.expiration;
-                    let ttl = if header.expiration == 0 {
-                        None
-                    } else if header.expiration <= 60 * 60 * 24 * 30 {
-                        Some(Duration::from_secs(header.expiration as u64))
-                    } else {
-                        let now = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs();
-                        if header.expiration as u64 > now {
-                            Some(Duration::from_secs(header.expiration as u64 - now))
-                        } else {
-                            Some(Duration::from_secs(1))
-                        }
-                    };
+                    let ttl = crate::execute::memcache_ttl(header.expiration);
 
                     // Calculate how much of the header we've consumed
                     // total_consumed includes header + value, we only want header for now
@@ -3224,7 +3196,7 @@ mod tests {
         fn flush(&self) {}
     }
 
-    /// A cache whose `set` first reports the key at `unknown()` as only on
+    /// A cache whose `set` or `add` first reports the key at `unknown()` as only on
     /// disk, as `TieredCache` does through its verifier, then stores.
     struct UnknownOnceCache {
         sets: std::sync::atomic::AtomicUsize,
@@ -3262,6 +3234,15 @@ mod tests {
                 return Err(cache_core::CacheError::KeyUnresolved(unknown()));
             }
             Ok(())
+        }
+
+        fn add(
+            &self,
+            key: &[u8],
+            value: &[u8],
+            ttl: Option<std::time::Duration>,
+        ) -> Result<(), cache_core::CacheError> {
+            self.set(key, value, ttl)
         }
 
         fn delete(&self, _key: &[u8]) -> bool {
@@ -4175,6 +4156,18 @@ mod tests {
             format!("append nokey 0 0 {} noreply\r\n{small}\r\n", small.len()),
             "append absent".into(),
         ));
+        for command in [
+            "delete nokey noreply",
+            "flush_all noreply",
+            "incr kept 1 noreply\r\ndecr kept 1 noreply",
+            "cas nokey 0 0 1 1 noreply\r\n1",
+        ] {
+            cases.push((format!("{command}\r\n"), command.into()));
+        }
+        cases.push((
+            format!("set a 0 0 {} NOREPLY\r\n{larger}\r\n", larger.len()),
+            "large set, upper case".into(),
+        ));
         for (command, what) in cases {
             for chunk in [100, 70_000, 4 * 1024 * 1024] {
                 let input = format!("{command}get kept\r\n");
@@ -4185,6 +4178,92 @@ mod tests {
                     "{what}, chunk {chunk}"
                 );
             }
+        }
+    }
+
+    /// An expiration above 30 days is a Unix timestamp, for a value on either
+    /// side of the streaming threshold.
+    #[test]
+    fn memcache_expirations_above_30_days_are_timestamps() {
+        let expiry = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as u32
+            + 100;
+        let check = |cache: &segcache::SegCache, what: String| {
+            let ttl = cache.ttl(b"k").unwrap_or_else(|| panic!("{what}: no TTL"));
+            assert!(
+                (80..=100).contains(&ttl.as_secs()),
+                "{what}: TTL is {ttl:?}"
+            );
+        };
+        let mut extras = [0u8; 8];
+        extras[4..].copy_from_slice(&expiry.to_be_bytes());
+        for len in [10, 70_000] {
+            let value = vec![b'v'; len];
+            for opcode in [OP_SETQ, OP_ADD, OP_REPLACE] {
+                let cache = segment_cache();
+                if opcode == OP_REPLACE {
+                    cache.set(b"k", b"1", Duration::from_secs(9999)).unwrap();
+                }
+                let input = binary_request(opcode, &extras, b"k", &value);
+                replies_in_chunks(&cache, &input, input.len());
+                check(&cache, format!("opcode {opcode:#x}, {len} bytes"));
+            }
+        }
+        for len in [10, 70_000] {
+            let cache = segment_cache();
+            let mut input = format!("set k 0 {expiry} {len}\r\n").into_bytes();
+            input.extend(vec![b'v'; len]);
+            input.extend_from_slice(b"\r\n");
+            replies_in_chunks(&cache, &input, input.len());
+            check(&cache, format!("ASCII set, {len} bytes"));
+        }
+    }
+
+    /// A large ADD that waits on a disk key runs again as the request that
+    /// arrived: its opaque, key, value and expiration are kept.
+    #[test]
+    fn large_binary_add_waiting_on_a_disk_key_runs_again_whole() {
+        let value = vec![b'v'; 70_000];
+        let extras = [0, 0, 0, 0, 0, 0, 0, 60];
+        let cache = UnknownOnceCache {
+            sets: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let mut conn = Connection::new(1024 * 1024);
+        let request = binary_request(OP_ADD, &extras, b"k", &value);
+        let mut buf = TestRecvBuf::new(&request);
+        process_with_memo(&mut conn, &mut buf, &cache);
+        match &conn.suspended {
+            Some(Suspended::Command(command)) => assert!(command[..] == request[..]),
+            _ => panic!("the command did not suspend"),
+        }
+        assert!(conn.pending_write_data().is_empty());
+
+        conn.key_memo.record(unknown(), Some(b"another".to_vec()));
+        let memo = conn.key_memo.clone();
+        cache_core::with_key_memo(&memo, || conn.resume(&cache));
+        assert!(conn.suspended.is_none());
+        let reply = conn.pending_write_data();
+        assert_eq!(binary_statuses(reply), [0]);
+        assert_eq!(reply[12..16], 7u32.to_be_bytes(), "opaque");
+    }
+
+    /// A `noreply` SET that waits for memory stays silent however it ends.
+    #[test]
+    fn ascii_noreply_set_that_is_retried_sends_no_reply() {
+        let cache = FailingSetCache {
+            error: cache_core::CacheError::OutOfMemory,
+        };
+        for (line, expected) in [
+            (&b"set a 0 0 1 noreply\r\n1\r\n"[..], &b""[..]),
+            (b"set a 0 0 1\r\n1\r\n", b"STORED\r\n"),
+        ] {
+            let mut conn = Connection::with_retry(1024 * 1024, false);
+            conn.process_from(&mut TestRecvBuf::new(line), &cache);
+            assert!(conn.has_pending_retry());
+            conn.abandon_retry();
+            assert_eq!(conn.pending_write_data(), expected);
         }
     }
 
@@ -4280,7 +4359,7 @@ mod tests {
 
     #[test]
     fn incrby_and_decrby_with_the_smallest_i64_are_answered() {
-        for command in ["INCRBY", "DECRBY"] {
+        for (command, expected) in [("INCRBY", ":0\r\n"), ("DECRBY", ":9223372036854775808\r\n")] {
             let cache = segment_cache();
             let input = format!(
                 "*3\r\n${}\r\n{command}\r\n$1\r\nk\r\n$20\r\n{}\r\n",
@@ -4288,7 +4367,7 @@ mod tests {
                 i64::MIN
             );
             let out = replies_in_chunks(&cache, input.as_bytes(), input.len());
-            assert!(!out.is_empty(), "{command} got no reply");
+            assert_eq!(String::from_utf8_lossy(&out), expected, "{command}");
         }
     }
 

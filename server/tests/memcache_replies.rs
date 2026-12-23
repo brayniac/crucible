@@ -229,23 +229,20 @@ fn replies_queued_before_quit_are_delivered() {
     }
 }
 
-/// A client that never reads does not keep a closing connection open.
+/// A connection with no reply waiting closes at once.
 #[test]
 #[serial]
-fn closing_connection_does_not_wait_for_a_stalled_client() {
+fn quit_closes_the_connection_without_a_delay() {
     let server = TestServer::start(segment_cache());
-    let mut stream = send_gets_then(&server, 4, b"quit\r\n");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
-    // Longer than the server waits for a client to take its replies.
-    thread::sleep(Duration::from_secs(8));
-    let started = Instant::now();
-    match read_to_close(&mut stream) {
-        Ok(total) => assert!(total < 4 * big_get_reply_len(), "{total}"),
-        Err(e) => panic!(
-            "the connection was still open after {:?}: {e}",
-            started.elapsed()
-        ),
+    for request in [&b"quit\r\n"[..], b"version\r\nquit\r\n"] {
+        let mut stream = server.connect();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let started = Instant::now();
+        stream.write_all(request).unwrap();
+        read_to_close(&mut stream).expect("the server closes the connection");
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(2), "closed after {elapsed:?}");
     }
 }

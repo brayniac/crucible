@@ -1286,6 +1286,26 @@ pub fn execute_resp_data_structures<C: Cache + HashCache + ListCache + SetCache>
     }
 }
 
+/// The TTL that a memcache expiration field asks for: none for 0, that many
+/// seconds up to 30 days, and the time until a Unix timestamp above that. A
+/// timestamp that has passed gives one second.
+pub(crate) fn memcache_ttl(expiration: u32) -> Option<Duration> {
+    const MAX_RELATIVE_SECS: u32 = 60 * 60 * 24 * 30;
+    if expiration == 0 {
+        return None;
+    }
+    if expiration <= MAX_RELATIVE_SECS {
+        return Some(Duration::from_secs(expiration as u64));
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    Some(Duration::from_secs(
+        (expiration as u64).saturating_sub(now).max(1),
+    ))
+}
+
 /// Execute a Memcache ASCII command against the cache.
 /// Returns true if the connection should be closed.
 #[inline]
@@ -1350,11 +1370,7 @@ pub fn execute_memcache<C: Cache>(
             key, exptime, data, ..
         } => {
             SETS.increment();
-            let ttl = if *exptime == 0 {
-                None
-            } else {
-                Some(Duration::from_secs(*exptime as u64))
-            };
+            let ttl = memcache_ttl(*exptime);
 
             match cache.set(key, data, ttl) {
                 Ok(()) => {
@@ -1395,11 +1411,7 @@ pub fn execute_memcache<C: Cache>(
             key, exptime, data, ..
         } => {
             SETS.increment();
-            let ttl = if *exptime == 0 {
-                None
-            } else {
-                Some(Duration::from_secs(*exptime as u64))
-            };
+            let ttl = memcache_ttl(*exptime);
 
             match cache.add(key, data, ttl) {
                 Ok(()) => {
@@ -1419,11 +1431,7 @@ pub fn execute_memcache<C: Cache>(
             key, exptime, data, ..
         } => {
             SETS.increment();
-            let ttl = if *exptime == 0 {
-                None
-            } else {
-                Some(Duration::from_secs(*exptime as u64))
-            };
+            let ttl = memcache_ttl(*exptime);
 
             match cache.replace(key, data, ttl) {
                 Ok(()) => {
@@ -1447,11 +1455,7 @@ pub fn execute_memcache<C: Cache>(
             ..
         } => {
             SETS.increment();
-            let ttl = if *exptime == 0 {
-                None
-            } else {
-                Some(Duration::from_secs(*exptime as u64))
-            };
+            let ttl = memcache_ttl(*exptime);
 
             match cache.cas(key, data, ttl, *cas_unique) {
                 Ok(true) => {
@@ -1672,11 +1676,7 @@ pub fn execute_memcache_binary<C: Cache>(
             ..
         } => {
             SETS.increment();
-            let ttl = if *expiration == 0 {
-                None
-            } else {
-                Some(Duration::from_secs(*expiration as u64))
-            };
+            let ttl = memcache_ttl(*expiration);
 
             match cache.set(key, value, ttl) {
                 Ok(()) => {
@@ -1721,11 +1721,7 @@ pub fn execute_memcache_binary<C: Cache>(
             ..
         } => {
             SETS.increment();
-            let ttl = if *expiration == 0 {
-                None
-            } else {
-                Some(Duration::from_secs(*expiration as u64))
-            };
+            let ttl = memcache_ttl(*expiration);
 
             match cache.set(key, value, ttl) {
                 Ok(()) => {}
@@ -1766,11 +1762,7 @@ pub fn execute_memcache_binary<C: Cache>(
             ..
         } => {
             SETS.increment();
-            let ttl = if *expiration == 0 {
-                None
-            } else {
-                Some(Duration::from_secs(*expiration as u64))
-            };
+            let ttl = memcache_ttl(*expiration);
 
             match cache.add(key, value, ttl) {
                 Ok(()) => BinaryResponse::encode_stored(buf, Opcode::Add, *opaque, 0),
@@ -1791,11 +1783,7 @@ pub fn execute_memcache_binary<C: Cache>(
             ..
         } => {
             SETS.increment();
-            let ttl = if *expiration == 0 {
-                None
-            } else {
-                Some(Duration::from_secs(*expiration as u64))
-            };
+            let ttl = memcache_ttl(*expiration);
 
             match cache.replace(key, value, ttl) {
                 Ok(()) => BinaryResponse::encode_stored(buf, Opcode::Replace, *opaque, 0),
@@ -1883,11 +1871,7 @@ pub fn execute_memcache_binary<C: Cache>(
             opaque,
             ..
         } => {
-            let ttl = if *expiration == 0 {
-                None
-            } else {
-                Some(Duration::from_secs(*expiration as u64))
-            };
+            let ttl = memcache_ttl(*expiration);
 
             match cache.increment(key, *delta, Some(*initial), ttl) {
                 Ok(new_val) => {
@@ -1911,11 +1895,7 @@ pub fn execute_memcache_binary<C: Cache>(
             opaque,
             ..
         } => {
-            let ttl = if *expiration == 0 {
-                None
-            } else {
-                Some(Duration::from_secs(*expiration as u64))
-            };
+            let ttl = memcache_ttl(*expiration);
 
             match cache.decrement(key, *delta, Some(*initial), ttl) {
                 Ok(new_val) => {

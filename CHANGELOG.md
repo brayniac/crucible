@@ -28,22 +28,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     backends do: RESP `-ERR Failed to store value`, memcache ASCII `NOT_STORED`, memcache binary
     "not stored"
 - Memcache replies that changed on the wire:
-  - ASCII `set`, `add`, `replace`, `cas`, `append`, `prepend`, `incr` and `decr` with `noreply` send
-    nothing, errors included. Before, an error was sent, and a `set` of under 64 KiB sent `STORED`
-    when it succeeded; either put every later reply one place out of step
+  - ASCII commands with `noreply` send no reply, errors included: `set`, `add`, `replace`, `cas`,
+    `append`, `prepend`, `incr`, `decr`, `delete` and `flush_all`. Before, errors were sent, and
+    `set` under 64 KiB, `add`, `replace`, `cas`, `delete` and `flush_all` sent their normal reply.
+    Each such reply put every later one a place out of step. A request that the server cannot parse
+    still gets an error
   - Binary SETQ and the other quiet storage commands send nothing when they succeed and an error
     when they fail. Before, a SETQ of 64 KiB or more that the cache refused after its value arrived
-    got no reply, and one that the cache could not take under memory pressure got a success reply
+    got no reply. One that the cache drops for lack of memory sends nothing; it sent a success reply
+  - Binary INCRQ, DECRQ and FLUSHQ send nothing when they succeed. Before, they sent a reply
   - Binary GET, GETK, GETQ and GETKQ whose disk read fails or finds no item: "not found" for GET
     and GETK, nothing for the quiet ones. Before, nothing was sent
   - Binary APPEND and PREPEND run. Before, they answered "unknown command" unless the value was 64 KiB
     or more, when they ran as SET
   - Binary requests over `max_value_size` answer "value too large" whatever their size
-- A connection that the server closes, after `quit` or a protocol error, first waits up to 5 seconds
-  for the client to take the replies queued for it
 - A memcache binary request that is not a storage command and claims a body longer than 65,790
-  bytes, the most that extras and key can take, closes the connection. Before, the server buffered
-  the body, up to 1 GiB for one connection
+  bytes, the most that extras and key can take, closes the connection
 - Releases have `.deb` and `.rpm` packages for x86_64 and ARM64 attached, with `SHA256SUMS`. They
   are not signed. The apt and yum repositories that the install instructions named do not exist; see
   `docs/INSTALL.md`
@@ -58,6 +58,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   when it arrived alone in one read. Affects v0.4.1, v0.5.0 and v0.5.1
 - Memcache binary: an ADD, REPLACE, APPEND or PREPEND of 64 KiB or more ran as a SET. An ADD of
   70,000 bytes overwrote an existing key. Affects v0.4.1, v0.5.0 and v0.5.1
+- Memcache: an expiration time given as a Unix timestamp was read as a number of seconds from now,
+  so the item did not expire when asked to. ASCII and binary commands with a value under 64 KiB had
+  this, and binary INCR and DECR that create a counter. Affects v0.4.1, v0.5.0 and v0.5.1
+- On macOS, replies still queued when the server closed a connection, after `quit` for example,
+  were lost. Affects v0.4.1, v0.5.0 and v0.5.1
 - Memcache binary: `max_value_size` was not applied to a value under 64 KiB, so with a limit of
   1,000 a SET of 5,000 bytes was stored. In v0.4.1 it was not applied to a value of 64 KiB or more
   either. Affects v0.4.1, v0.5.0 and v0.5.1

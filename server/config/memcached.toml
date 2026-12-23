@@ -43,7 +43,7 @@ policy = "lra"
 # Memcached: check stats for bytes
 heap_size = "4GB"
 
-# Slab size - determines maximum item size
+# Slab size - the largest item is somewhat smaller than this
 # Memcached default max item size: 1MB
 # Increase if you have larger objects
 slab_size = "16MB"
