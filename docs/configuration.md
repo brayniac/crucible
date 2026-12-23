@@ -56,7 +56,10 @@ segment_size = "8MB"
 # Must be less than segment_size. For the segment backend,
 # max_value_size plus 265 bytes (the largest item header and a 255-byte key;
 # 268 with the `validation` feature) must fit in segment_size rounded down to
-# a multiple of 8; the server refuses to start otherwise.
+# a multiple of 8; the server refuses to start otherwise. For the slab
+# backend, max_value_size plus 263 bytes must fit the largest slab class,
+# which is smaller than segment_size (896,480 bytes for a 1MB slab), and
+# must not exceed 16 MiB - 1; the server refuses to start otherwise.
 max_value_size = "1MB"
 
 # Hashtable size: 2^power buckets

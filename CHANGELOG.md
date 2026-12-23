@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **The server refuses to start with `backend = "slab"` when `max_value_size` is more than the
+  largest slab class holds.** That is the largest class of `slab_size`, less 263 bytes of item header
+  and a 255-byte key, and at most 16,777,215 bytes. For a 1 MB slab the largest class is 896,480
+  bytes, so the default `max_value_size` of 1 MB no longer starts. Before, the server started and
+  refused every SET above the largest class
 - **The server refuses to start when a segment cannot hold an item of `max_value_size`.** With the
   segment backend, `max_value_size` plus 265 bytes of item header and key (268 with the `validation`
   feature) must fit in `segment_size` rounded down to a multiple of 8. Before, it only had to be less
@@ -31,6 +36,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `FifoLayer` refuses 64 bytes of optional data with `OptionalTooLong`; it panicked
 
 ### Fixed
+- With the slab backend and a `slab_size` over 16 MiB, a value of 16 MiB or more was stored with its
+  length truncated to 24 bits and read back short: a SET of 16,777,221 bytes answered success and a
+  GET returned 5 bytes. It is now refused as too long. Affects v0.4.1, v0.5.0 and v0.5.1
 - With the segment backend, one write of an item larger than a segment (its header, key and value
   together) took every free segment and left each empty, and could evict items first. It then failed
   as if memory were full. It is now refused before anything is evicted or allocated. APPEND and

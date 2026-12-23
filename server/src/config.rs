@@ -1015,6 +1015,28 @@ impl Config {
             .into());
         }
 
+        // A slab holds each item in the smallest class that fits it, so the
+        // largest class bounds the item. A SET above it is refused whatever
+        // `max_value_size` says.
+        if self.cache.backend == CacheBackend::Slab {
+            let slab = slab_cache::SlabCacheConfig {
+                slab_size: self.cache.segment_size,
+                ..Default::default()
+            };
+            let longest = slab.max_value_len(slab_cache::MAX_KEY_LEN);
+            if self.cache.max_value_size > longest {
+                return Err(format!(
+                    "max_value_size ({}) is more than the {} bytes the largest slab class of \
+                     slab_size ({}) holds with a {}-byte key",
+                    self.cache.max_value_size,
+                    longest,
+                    self.cache.segment_size,
+                    slab_cache::MAX_KEY_LEN
+                )
+                .into());
+            }
+        }
+
         if !(1..=50).contains(&self.cache.small_queue_percent) {
             return Err(format!(
                 "small_queue_percent ({}) must be between 1 and 50",
@@ -1426,6 +1448,44 @@ mod tests {
                 "segment_size {segment_size}: unexpected error: {err}"
             );
         }
+    }
+
+    /// A slab-backend `max_value_size` must fit the largest slab class,
+    /// which is smaller than the slab: 896,480 bytes for a 1 MiB slab.
+    #[test]
+    fn test_validate_slab_max_value_size_fits_the_largest_class() {
+        let mut config = minimal_config();
+        config.cache.backend = CacheBackend::Slab;
+        config.cache.segment_size = 1024 * 1024;
+        let longest = 896_480 - slab_cache::HEADER_SIZE - 255;
+
+        config.cache.max_value_size = longest;
+        assert!(config.validate().is_ok());
+
+        config.cache.max_value_size = longest + 1;
+        let err = config.validate().unwrap_err();
+        assert!(
+            err.to_string().contains("largest slab class"),
+            "unexpected error: {err}"
+        );
+
+        // The default max_value_size does not fit a 1 MiB slab either.
+        config.cache.max_value_size = default_max_value_size();
+        assert!(config.validate().is_err());
+    }
+
+    /// A slab larger than the item header can record holds values no longer
+    /// than that.
+    #[test]
+    fn test_validate_slab_max_value_size_fits_the_item_header() {
+        let mut config = minimal_config();
+        config.cache.backend = CacheBackend::Slab;
+        config.cache.segment_size = 64 * 1024 * 1024;
+        config.cache.heap_size = 128 * 1024 * 1024;
+        config.cache.max_value_size = slab_cache::MAX_VALUE_LEN + 1;
+        assert!(config.validate().is_err());
+        config.cache.max_value_size = slab_cache::MAX_VALUE_LEN - 300;
+        assert!(config.validate().is_ok());
     }
 
     #[test]
