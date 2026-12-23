@@ -2324,7 +2324,6 @@ mod tests {
             }
         }
 
-        /// A hot item must be *removed* by the non-demoting path, not ghosted.
         /// Two writers that found the same tail full write to one new segment.
         #[test]
         fn writers_that_found_the_same_tail_full_share_a_new_segment() {
@@ -2353,6 +2352,7 @@ mod tests {
             assert_eq!(layer.free_segment_count(), free - 1);
         }
 
+        /// A hot item must be *removed* by the non-demoting path, not ghosted.
         #[test]
         fn eviction_demotes_an_item_over_the_threshold() {
             let layer = create_demoting_test_layer();

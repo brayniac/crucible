@@ -297,7 +297,8 @@ pub trait Hashtable: Send + Sync {
     /// each then unlinks every entry for the key except the one at the
     /// highest slot position, possibly its own. So `location` may be among
     /// the displaced entries, and an entry published by another insert may be
-    /// too.
+    /// too. Two entries can remain when a third write overwrites one of them
+    /// in its slot before the scan that would have unlinked it.
     ///
     /// `pin_evicted` is called for the entry evicted to make room. Its key
     /// is usually not `key`, so it must not check the key. The same retry

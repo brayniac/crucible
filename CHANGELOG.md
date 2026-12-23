@@ -99,13 +99,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An ADD that raced another write of the same key could leave its entry indexed while freeing the
   item the entry named, so a later read of the key could find a freed item. It happened when a
   read of the key raised its frequency at the same moment. If a concurrent SET had already
-  displaced the ADD's entry, the item was freed twice. An ADD whose entry a concurrent SET removed in
-  favour of its own now answers that the key exists. Affects v0.4.1, v0.5.0 and v0.5.1
+  displaced the ADD's entry, the item was freed twice. An ADD that reused an evicted
+  key's slot now also answers that the key exists when a concurrent SET stored it. Affects v0.4.1,
+  v0.5.0 and v0.5.1
 - A SET that returned success while one ADD of the same absent key ran could leave no entry for the
   key, so the value it stored was not readable. Affects v0.5.0 and v0.5.1
-- With the segment backend, a write that was delayed after replacing or evicting an item could, if the
-  item's segment was evicted and refilled meanwhile, delete another key's item. Affects v0.4.1,
-  v0.5.0 and v0.5.1
+- With the segment backend, an overwrite or DELETE that was delayed after removing an item's entry
+  could, if the item's segment was evicted and refilled meanwhile, delete another key's item. Items
+  on an mmap disk tier still have this. Affects v0.4.1, v0.5.0 and v0.5.1
 - Memcache binary: a SET of 64 KiB or more got no reply until the client sent more bytes, with every
   backend, when its last bytes arrived without the server parsing them (the io_uring receive path) or
   when it arrived alone in one read. Affects v0.4.1, v0.5.0 and v0.5.1
