@@ -32,13 +32,14 @@ use std::time::Duration;
 ///
 /// A pinned segment cannot be reused until the write ends, and evicting it
 /// only condemns it. Eviction keeps working while three segments are
-/// unpinned: the `Live` tail, a `Sealed` head to evict (`FifoChain::pop`
-/// refuses when head and tail are the same segment), and one free segment
-/// beyond `TieredCache`'s default eviction threshold of one. With fewer,
-/// every SET fails until a write ends, so `begin_write_item` refuses a pin
-/// that would leave fewer with `CacheError::Unsupported`, which callers
-/// answer by receiving the value into their own buffer and calling `set`.
-pub(crate) const MIN_UNPINNED_SEGMENTS: usize = 3;
+/// unpinned: the `Live` tail, a `Sealed` head that eviction can free
+/// (`FifoChain::pop` refuses when head and tail are the same segment), and a
+/// free segment, so that freeing the head lifts the free count above
+/// `TieredCache`'s default eviction threshold of one. With fewer, every SET
+/// fails until a write ends, so `begin_write_item` refuses a pin that would
+/// leave fewer with `CacheError::Unsupported`, which callers answer by
+/// receiving the value into their own buffer and calling `set`.
+const MIN_UNPINNED_SEGMENTS: usize = 3;
 
 /// A FIFO-organized layer for admission filtering.
 ///
@@ -145,16 +146,17 @@ impl FifoLayer {
         self.allocate_segment()
     }
 
-    /// The number of this layer's segments that hold at least one append pin,
-    /// i.e. that a two-phase write is still receiving into.
+    /// Whether at least `n` of this layer's segments hold no append pin, i.e.
+    /// are not being received into by a two-phase write.
     ///
-    /// A scan of the pool, one load per segment. It runs once per two-phase
-    /// write, which the server uses only for large values.
-    fn append_pinned_segments(&self) -> usize {
+    /// Scans the pool and stops at the `n`th, so it costs about `n` loads
+    /// unless most segments are pinned.
+    fn has_unpinned_segments(&self, n: usize) -> bool {
         (0..self.pool.segment_count() as u32)
             .filter_map(|id| self.pool.get(id))
-            .filter(|segment| segment.append_pins_seqcst() > 0)
-            .count()
+            .filter(|segment| segment.append_pins_seqcst() == 0)
+            .nth(n.saturating_sub(1))
+            .is_some()
     }
 
     /// Get current time as coarse seconds.
@@ -578,9 +580,10 @@ impl Layer for FifoLayer {
 
                 // Counted after the pin, so two writers racing for the last
                 // segment both see each other's pin and neither overshoots.
-                // Spares are left out: `reserve` never hands one out.
-                let usable = self.pool.segment_count() - self.pool.spare_capacity() as usize;
-                if self.append_pinned_segments() + MIN_UNPINNED_SEGMENTS > usable {
+                // Spares are never pinned and `reserve` never hands one out,
+                // so the scan must find that many more unpinned segments.
+                let spares = self.pool.spare_capacity() as usize;
+                if !self.has_unpinned_segments(MIN_UNPINNED_SEGMENTS + spares) {
                     segment.unpin_for_append();
                     return Err(CacheError::Unsupported);
                 }

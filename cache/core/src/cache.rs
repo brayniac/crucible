@@ -872,6 +872,10 @@ impl<H: Hashtable> TieredCache<H> {
     /// reservation with [`Self::cancel_segment_set`] rather than dropping
     /// it. The reservation holds a reference on its segment until it is
     /// dropped.
+    ///
+    /// Returns `Unsupported` when a Layer 0 that cannot reuse a reserved
+    /// segment until the reservation ends has too few segments left to keep
+    /// evicting; receive the value into a buffer and call [`Self::set`].
     pub fn begin_segment_set(
         &self,
         key: &[u8],
