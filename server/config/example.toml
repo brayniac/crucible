@@ -1,11 +1,11 @@
 # Crucible Server Example Configuration
 #
 # This is a general-purpose configuration suitable for most workloads.
-# For specific use cases, see:
+# For specific use cases, see these files in server/config/ of the repository:
 #   - redis.toml    - Redis-compatible configuration
 #   - memcached.toml - Memcached-compatible configuration
 #   - heap.toml     - Heap backend (no segment fragmentation)
-#   - slab.toml     - Slab allocator with per-object LRU
+#   - slab.toml     - Slab allocator with slab-level eviction
 
 # Shutdown configuration
 [shutdown]
@@ -68,15 +68,15 @@ max_value_size = "1MB"
 hashtable_power = 16
 
 # Maximum time (microseconds) to retry a SET that failed due to eviction
-# pressure. Only applies to the async server (crucible-server-async).
-# When the cache is full and readers hold pinned segments, the async handler
+# pressure. When the cache is full and readers hold pinned segments, the server
 # can sleep and retry instead of silently dropping the item.
 # Set to 0 to disable (silent drop immediately). Default: 1000 (1ms).
 # set_retry_timeout_us = 1000
 
 # Disk tier - extend cache capacity beyond RAM (optional)
 # When enabled, evicted items are demoted to disk instead of discarded.
-# See disk-tier.toml for a full example with all options.
+# See server/config/disk-tier.toml in the repository for a full example with
+# all options.
 # Uncomment to enable:
 # [cache.disk]
 # enabled = true

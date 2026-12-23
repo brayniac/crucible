@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `--version` on `crucible-server`, `crucible-proxy` and `ping-server`
+
 ### Changed
 - **The server refuses to start with `backend = "slab"` when `max_value_size` is more than the
   largest slab class holds.** That is the largest class of `slab_size`, less 263 bytes of item header
@@ -77,6 +80,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   key exceeds `segment_size`, and answered `OK` or `STORED`; in v0.4.1 a SET of 64 KiB or more
   answered with an out-of-memory error. The proxy's cache reaches it with a response larger than
   `cache.segment_size`. Affects v0.4.1, v0.5.0 and v0.5.1
+- `crucible-server --print-config` printed a one-line hint to stderr and no configuration. It now
+  prints the example configuration to stdout. Affects v0.4.1, v0.5.0 and v0.5.1
+- Started without a configuration path, `crucible-server` and `crucible-proxy` said to use
+  `--config <path>`, a flag that neither has. The message now shows the path as an argument:
+  `crucible-server <path>`. Affects v0.4.1, v0.5.0 and v0.5.1
 
 ## [0.5.1] - 2026-12-22
 

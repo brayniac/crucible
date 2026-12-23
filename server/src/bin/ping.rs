@@ -11,7 +11,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 
 #[derive(Parser)]
-#[command(name = "ping-server")]
+#[command(name = "ping-server", version)]
 #[command(about = "Minimal PING/PONG server for I/O benchmarking")]
 struct Args {
     /// Config file path (optional, CLI args override config)
