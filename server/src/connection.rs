@@ -283,8 +283,9 @@ fn scan_bulk_strings(data: &[u8], count: usize, max_len: usize) -> OptionsScan {
                 OptionsScan::Incomplete
             };
         };
-        // The whole line is waited for before its length is judged, so that
-        // the reply to a bad length does not depend on where a read ends.
+        // The whole line is waited for before its length is judged, so a bad
+        // length ended by `\r\n` within 20 bytes gets the same reply wherever
+        // a read ends.
         match digits.get(cr + 1) {
             None => return OptionsScan::Incomplete,
             Some(b'\n') => {}
