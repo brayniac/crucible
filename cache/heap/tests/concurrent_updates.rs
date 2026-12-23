@@ -260,3 +260,18 @@ fn concurrent_hincrby_of_a_present_field_all_count() {
     );
     assert_eq!(wrong, 0, "{wrong} of {ROUNDS} rounds lost an increment");
 }
+
+/// HSETs of different fields that create one hash all land in it.
+#[test]
+fn concurrent_hsets_creating_one_hash_all_land() {
+    let cache = cache();
+    let wrong = race(
+        &cache,
+        |_| {},
+        |t, key| {
+            cache.hset(key, &[b'a' + t as u8], b"1", TTL).unwrap();
+        },
+        |key| cache.hlen(key).unwrap() == THREADS,
+    );
+    assert_eq!(wrong, 0, "{wrong} of {ROUNDS} rounds lost a field");
+}
