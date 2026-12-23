@@ -27,6 +27,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A SET of 64 KiB or more that is refused once its value has arrived, which the slab and heap
     backends do: RESP `-ERR Failed to store value`, memcache ASCII `NOT_STORED`, memcache binary
     "not stored"
+- Memcache replies that changed on the wire:
+  - ASCII `set`, `add`, `replace`, `cas`, `append`, `prepend`, `incr` and `decr` with `noreply` send
+    nothing, errors included. Before, an error was sent, and a `set` of under 64 KiB sent `STORED`
+    when it succeeded; either put every later reply one place out of step
+  - Binary SETQ and the other quiet storage commands send nothing when they succeed and an error
+    when they fail. Before, a SETQ of 64 KiB or more that the cache refused after its value arrived
+    got no reply, and one that the cache could not take under memory pressure got a success reply
+  - Binary GET, GETK, GETQ and GETKQ whose disk read fails or finds no item: "not found" for GET
+    and GETK, nothing for the quiet ones. Before, nothing was sent
+  - Binary APPEND and PREPEND run. Before, they answered "unknown command" unless the value was 64 KiB
+    or more, when they ran as SET
+  - Binary requests over `max_value_size` answer "value too large" whatever their size
+- A connection that the server closes, after `quit` or a protocol error, first waits up to 5 seconds
+  for the client to take the replies queued for it
+- A memcache binary request that is not a storage command and claims a body longer than 65,790
+  bytes, the most that extras and key can take, closes the connection. Before, the server buffered
+  the body, up to 1 GiB for one connection
 - Releases have `.deb` and `.rpm` packages for x86_64 and ARM64 attached, with `SHA256SUMS`. They
   are not signed. The apt and yum repositories that the install instructions named do not exist; see
   `docs/INSTALL.md`
@@ -36,6 +53,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `FifoLayer` refuses 64 bytes of optional data with `OptionalTooLong`; it panicked
 
 ### Fixed
+- Memcache binary: a SET of 64 KiB or more got no reply until the client sent more bytes, with every
+  backend, when its last bytes arrived without the server parsing them (the io_uring receive path) or
+  when it arrived alone in one read. Affects v0.4.1, v0.5.0 and v0.5.1
+- Memcache binary: an ADD, REPLACE, APPEND or PREPEND of 64 KiB or more ran as a SET. An ADD of
+  70,000 bytes overwrote an existing key. Affects v0.4.1, v0.5.0 and v0.5.1
+- Memcache binary: `max_value_size` was not applied to a value under 64 KiB, so with a limit of
+  1,000 a SET of 5,000 bytes was stored. In v0.4.1 it was not applied to a value of 64 KiB or more
+  either. Affects v0.4.1, v0.5.0 and v0.5.1
 - With the slab backend and a `slab_size` over 16 MiB, a value of 16 MiB or more was stored with its
   length truncated to 24 bits and read back short: a SET of 16,777,221 bytes answered success and a
   GET returned 5 bytes. It is now refused as too long. Affects v0.4.1, v0.5.0 and v0.5.1

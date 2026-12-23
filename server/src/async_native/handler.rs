@@ -358,7 +358,7 @@ async fn handle_connection<C: Cache>(
         // Backpressure: if write queue is full, drain pending writes first.
         if !connection.should_read() && connection.has_pending_write() {
             let pending_before = connection.pending_write_len();
-            if drain_pending(&conn, &mut connection, cfg.slot_size, true)
+            if drain_pending(&conn, &mut connection, cfg.slot_size, true, false)
                 .await
                 .is_err()
             {
@@ -399,6 +399,9 @@ async fn handle_connection<C: Cache>(
             let sink_bytes = conn.take_recv_sink();
             if sink_bytes > 0 {
                 connection.advance_streaming_recv(sink_bytes);
+                // The sink can take the last bytes of a value, which leaves
+                // nothing for the parser to run on.
+                cache_core::with_key_memo(&key_memo, || connection.commit_received_value(&*cache));
             }
             // Process any overflow data in the accumulator (trailing CRLF, next commands).
             let processed = conn.try_with_data(|data| {
@@ -448,7 +451,7 @@ async fn handle_connection<C: Cache>(
                 connection.key_memo.clear();
                 DISK_READ_ERRORS.increment();
                 MISSES.increment();
-                connection.write_miss_response();
+                connection.write_miss_response(&pending_info.response_ctx);
             }
         }
         if connection.key_memo.is_empty() {
@@ -460,7 +463,7 @@ async fn handle_connection<C: Cache>(
 
         // Drain pending responses.
         if connection.has_pending_write()
-            && drain_pending(&conn, &mut connection, cfg.slot_size, false)
+            && drain_pending(&conn, &mut connection, cfg.slot_size, false, false)
                 .await
                 .is_err()
         {
@@ -508,7 +511,7 @@ async fn handle_connection<C: Cache>(
             }
             // Drain the retry's response.
             if connection.has_pending_write()
-                && drain_pending(&conn, &mut connection, cfg.slot_size, false)
+                && drain_pending(&conn, &mut connection, cfg.slot_size, false, false)
                     .await
                     .is_err()
             {
@@ -517,11 +520,12 @@ async fn handle_connection<C: Cache>(
         }
 
         if consumed == 0 {
+            close_after_draining(&conn, &mut connection, cfg.slot_size).await;
             break;
         }
 
         if connection.should_close() {
-            conn.close();
+            close_after_draining(&conn, &mut connection, cfg.slot_size).await;
             break;
         }
     }
@@ -740,12 +744,13 @@ async fn submit_and_await_disk_read<'c, C: Cache>(
             dio.read_buffer_pool.release(buffer);
         }
     };
+    let response_ctx = &pending_info.response_ctx;
     let miss_on_error = |connection: &mut Connection, e: &dyn std::fmt::Display| {
         connection.key_memo.clear();
         DISK_READ_ERRORS.increment();
         MISSES.increment();
         tracing::warn!(segment_id, pool_id, "Disk read failed: {e}");
-        connection.write_miss_response();
+        connection.write_miss_response(response_ctx);
     };
 
     // 1. Allocate aligned read buffer.
@@ -760,7 +765,7 @@ async fn submit_and_await_disk_read<'c, C: Cache>(
                 DISK_READ_ERRORS.increment();
                 MISSES.increment();
                 connection.key_memo.clear();
-                connection.write_miss_response();
+                connection.write_miss_response(response_ctx);
                 return Ok(());
             }
         }
@@ -779,7 +784,7 @@ async fn submit_and_await_disk_read<'c, C: Cache>(
             "disk read longer than its buffer"
         );
         connection.key_memo.clear();
-        connection.write_miss_response();
+        connection.write_miss_response(response_ctx);
         release_buffer(buffer);
         return Ok(());
     }
@@ -862,14 +867,14 @@ async fn submit_and_await_disk_read<'c, C: Cache>(
         Ok(None) => {
             DISK_READ_MISSES.increment();
             MISSES.increment();
-            connection.write_miss_response();
+            connection.write_miss_response(response_ctx);
         }
         Err(e) => miss_on_error(connection, &e),
     }
 
     // 4. Drain the response.
     if connection.has_pending_write()
-        && drain_pending(conn, connection, slot_size, false)
+        && drain_pending(conn, connection, slot_size, false, false)
             .await
             .is_err()
     {
@@ -1026,11 +1031,16 @@ impl SendGuard for BytesGuard {
 /// queueing responses as fast as it can build them. Awaiting also parks the
 /// task, which is what lets the worker's event loop block on a completion
 /// rather than spin.
+///
+/// When `await_all` is true, every send is awaited to completion, so the
+/// function returns only once the client has taken everything (or the
+/// connection failed).
 async fn drain_pending(
     conn: &ConnCtx,
     connection: &mut Connection,
     slot_size: usize,
     must_yield: bool,
+    await_all: bool,
 ) -> Result<(), ()> {
     let mut need_yield = must_yield;
 
@@ -1054,7 +1064,7 @@ async fn drain_pending(
                 if need_yield {
                     match conn.send(data) {
                         Ok(fut) => {
-                            need_yield = false;
+                            need_yield = await_all;
                             if fut.await.is_err() {
                                 connection.advance_write(advanced);
                                 return Err(());
@@ -1113,7 +1123,7 @@ async fn drain_pending(
                     if need_yield {
                         match conn.send(&part[offset..end]) {
                             Ok(fut) => {
-                                need_yield = false;
+                                need_yield = await_all;
                                 if fut.await.is_err() {
                                     connection.advance_write(advanced + offset);
                                     return Err(());
@@ -1147,7 +1157,7 @@ async fn drain_pending(
             let result = if need_yield {
                 match conn.send_parts().submit_batch_await(batch) {
                     Ok((_, fut)) => {
-                        need_yield = false;
+                        need_yield = await_all;
                         if fut.await.is_err() {
                             connection.advance_write(advanced);
                             return Err(());
@@ -1181,6 +1191,48 @@ async fn drain_pending(
 
         connection.advance_write(advanced);
     }
+}
+
+/// How long a closing connection waits for its client to take the replies
+/// still queued for it.
+const CLOSE_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Close the connection once the client has taken the replies queued for it,
+/// or after [`CLOSE_DRAIN_TIMEOUT`] if it does not take them.
+///
+/// The io_uring backend closes a connection only after the sends queued on it
+/// have completed, however long that takes. The mio backend makes one
+/// nonblocking attempt to write what is queued and discards the rest, so a
+/// client that is slow to read loses replies. Awaiting every send, and then an
+/// empty send queued behind the earlier ones on the mio backend, makes both
+/// backends deliver or give up after the timeout.
+async fn close_after_draining(conn: &ConnCtx, connection: &mut Connection, slot_size: usize) {
+    let drained = async {
+        while connection.has_pending_write() {
+            let pending_before = connection.pending_write_len();
+            if drain_pending(conn, connection, slot_size, true, true)
+                .await
+                .is_err()
+            {
+                return;
+            }
+            if connection.pending_write_len() >= pending_before && connection.has_pending_write() {
+                yield_once().await;
+            }
+        }
+        if ringline::backend() == ringline::Backend::Mio
+            && let Ok(barrier) = conn.send(&[])
+        {
+            let _ = barrier.await;
+        }
+    };
+    if ringline::timeout(CLOSE_DRAIN_TIMEOUT, drained)
+        .await
+        .is_err()
+    {
+        tracing::debug!("client did not take its replies before the connection closed");
+    }
+    conn.close();
 }
 
 /// Yield once to the executor, allowing it to process pending CQEs.

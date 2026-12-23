@@ -31,8 +31,7 @@ hashtable_power = 24
 # 0 = disable, default: 1000 (1ms).
 # set_retry_timeout_us = 1000
 
-# Largest value accepted (default 1MB). Memcache binary commands are checked
-# only when the value is 64 KiB or more. Must be less than segment_size
+# Largest value accepted (default 1MB). Must be less than segment_size
 # (default 8MB). The heap backend uses segment_size only in startup checks;
 # heap_size must be at least segment_size.
 # max_value_size = "1MB"

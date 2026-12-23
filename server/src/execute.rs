@@ -1808,6 +1808,42 @@ pub fn execute_memcache_binary<C: Cache>(
                 }
             }
         }
+        BinaryCommand::Append {
+            key, value, opaque, ..
+        } => {
+            SETS.increment();
+            match cache.append(key, value) {
+                Ok(_) => BinaryResponse::encode_stored(buf, Opcode::Append, *opaque, 0),
+                Err(cache_core::CacheError::KeyNotFound) => BinaryResponse::encode_error(
+                    buf,
+                    Opcode::Append,
+                    *opaque,
+                    memcache_proto::binary::Status::ItemNotStored,
+                ),
+                Err(e) => {
+                    count_set_error();
+                    encode_binary_cache_error(buf, &e, Opcode::Append, *opaque)
+                }
+            }
+        }
+        BinaryCommand::Prepend {
+            key, value, opaque, ..
+        } => {
+            SETS.increment();
+            match cache.prepend(key, value) {
+                Ok(_) => BinaryResponse::encode_stored(buf, Opcode::Prepend, *opaque, 0),
+                Err(cache_core::CacheError::KeyNotFound) => BinaryResponse::encode_error(
+                    buf,
+                    Opcode::Prepend,
+                    *opaque,
+                    memcache_proto::binary::Status::ItemNotStored,
+                ),
+                Err(e) => {
+                    count_set_error();
+                    encode_binary_cache_error(buf, &e, Opcode::Prepend, *opaque)
+                }
+            }
+        }
         BinaryCommand::Delete { key, opaque, .. } => {
             DELETES.increment();
             if cache.delete(key) {
