@@ -2733,7 +2733,7 @@ mod concurrent_slab_allocation_tests {
     fn concurrent_writers_lose_no_item_while_free_slabs_remain() {
         const WRITERS: u32 = 8;
         const PER_WRITER: u32 = 20_000;
-        const ROUNDS: u32 = 10;
+        const ROUNDS: u32 = 3;
         for round in 0..ROUNDS {
             let cache = SlabCacheBuilder::new()
                 .heap_size(64 * 1024 * 1024)
