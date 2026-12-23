@@ -87,19 +87,9 @@ unsafe fn write_bulk_string(buf: &mut [u8], value: &[u8]) -> usize {
 #[inline]
 /// Count a failed write, unless the command is waiting on a disk key read:
 /// that attempt's result is discarded and the command runs again.
-fn count_set_error(error: &cache_core::CacheError) {
+fn count_set_error() {
     if !cache_core::key_memo::waiting() {
         SET_ERRORS.increment();
-        crate::metrics::count_write_error_cause(error);
-    }
-}
-
-/// Count the cause of a write error that is handed to the retry path. The
-/// retry is counted in `SET_ERRORS` only if it is abandoned, but each
-/// refused attempt counts toward its cause.
-fn count_retried_set_error(error: &cache_core::CacheError) {
-    if !cache_core::key_memo::waiting() {
-        crate::metrics::count_write_error_cause(error);
     }
 }
 
@@ -186,7 +176,6 @@ pub fn execute_resp<C: Cache>(
                                 | cache_core::CacheError::HashTableFull
                         )
                     {
-                        count_retried_set_error(&e);
                         return Some(PendingSetRetry {
                             key: key.to_vec(),
                             value: value.to_vec(),
@@ -195,7 +184,7 @@ pub fn execute_resp<C: Cache>(
                             quiet: false,
                         });
                     }
-                    count_set_error(&e);
+                    count_set_error();
                     if e.is_client_error() {
                         // Client validation errors should be reported so the
                         // caller can fix the request.
@@ -1335,7 +1324,6 @@ pub fn execute_memcache<C: Cache>(
                                 | cache_core::CacheError::HashTableFull
                         )
                     {
-                        count_retried_set_error(&e);
                         return (
                             false,
                             Some(PendingSetRetry {
@@ -1347,7 +1335,7 @@ pub fn execute_memcache<C: Cache>(
                             }),
                         );
                     }
-                    count_set_error(&e);
+                    count_set_error();
                     if e.is_client_error() {
                         write_buf.extend_from_slice(b"CLIENT_ERROR ");
                         write_buf.extend_from_slice(e.to_string().as_bytes());
@@ -1376,8 +1364,8 @@ pub fn execute_memcache<C: Cache>(
                 Err(cache_core::CacheError::KeyExists) => {
                     write_buf.extend_from_slice(b"NOT_STORED\r\n");
                 }
-                Err(e) => {
-                    count_set_error(&e);
+                Err(_) => {
+                    count_set_error();
                     write_buf.extend_from_slice(MC_SERVER_ERROR_OOM);
                 }
             }
@@ -1400,8 +1388,8 @@ pub fn execute_memcache<C: Cache>(
                 Err(cache_core::CacheError::KeyNotFound) => {
                     write_buf.extend_from_slice(b"NOT_STORED\r\n");
                 }
-                Err(e) => {
-                    count_set_error(&e);
+                Err(_) => {
+                    count_set_error();
                     write_buf.extend_from_slice(MC_SERVER_ERROR_OOM);
                 }
             }
@@ -1434,9 +1422,9 @@ pub fn execute_memcache<C: Cache>(
                     // Key doesn't exist
                     write_buf.extend_from_slice(b"NOT_FOUND\r\n");
                 }
-                Err(e) => {
+                Err(_) => {
                     // Other error (e.g., out of memory)
-                    count_set_error(&e);
+                    count_set_error();
                     write_buf.extend_from_slice(MC_SERVER_ERROR_OOM);
                 }
             }
@@ -1660,7 +1648,6 @@ pub fn execute_memcache_binary<C: Cache>(
                                 | cache_core::CacheError::HashTableFull
                         )
                     {
-                        count_retried_set_error(&e);
                         return (
                             false,
                             Some(PendingSetRetry {
@@ -1672,7 +1659,7 @@ pub fn execute_memcache_binary<C: Cache>(
                             }),
                         );
                     }
-                    count_set_error(&e);
+                    count_set_error();
                     let len = if e.is_client_error() {
                         BinaryResponse::encode_invalid_arguments(buf, Opcode::Set, *opaque)
                     } else {
@@ -1707,7 +1694,6 @@ pub fn execute_memcache_binary<C: Cache>(
                                 | cache_core::CacheError::HashTableFull
                         )
                     {
-                        count_retried_set_error(&e);
                         return (
                             false,
                             Some(PendingSetRetry {
@@ -1719,7 +1705,7 @@ pub fn execute_memcache_binary<C: Cache>(
                             }),
                         );
                     }
-                    count_set_error(&e);
+                    count_set_error();
                     if e.is_client_error() {
                         let len =
                             BinaryResponse::encode_invalid_arguments(buf, Opcode::Set, *opaque);
@@ -1748,8 +1734,8 @@ pub fn execute_memcache_binary<C: Cache>(
                 Err(cache_core::CacheError::KeyExists) => {
                     BinaryResponse::encode_exists(buf, Opcode::Add, *opaque)
                 }
-                Err(e) => {
-                    count_set_error(&e);
+                Err(_) => {
+                    count_set_error();
                     BinaryResponse::encode_out_of_memory(buf, Opcode::Add, *opaque)
                 }
             }
@@ -1773,8 +1759,8 @@ pub fn execute_memcache_binary<C: Cache>(
                 Err(cache_core::CacheError::KeyNotFound) => {
                     BinaryResponse::encode_not_found(buf, Opcode::Replace, *opaque)
                 }
-                Err(e) => {
-                    count_set_error(&e);
+                Err(_) => {
+                    count_set_error();
                     BinaryResponse::encode_out_of_memory(buf, Opcode::Replace, *opaque)
                 }
             }
