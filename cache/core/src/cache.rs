@@ -6734,5 +6734,48 @@ mod tests {
             assert_eq!(cache.get(b"other").as_deref(), Some(&b"value"[..]));
             assert!((0..15).any(|i| cache.contains(format!("fill{i:02}").as_bytes())));
         }
+
+        /// A layer-0 demotion whose key is deleted between the copy into
+        /// layer 1 and the move of its entry leaves no live, unindexed copy.
+        ///
+        /// The demoter's `cas_location` fails because the entry is gone, and
+        /// the demoter marks the copy deleted. Without that, layer 1 counts
+        /// the copy as live and no entry names it.
+        #[test]
+        fn a_demotion_whose_key_is_deleted_meanwhile_leaves_no_live_copy() {
+            let cache = create_test_cache();
+            let value = vec![b'v'; 4096];
+            // 4 KiB items, 15 per 64 KiB segment: two segments' worth, each
+            // read once so that it demotes.
+            for i in 0..30 {
+                let key = format!("fill{i:02}");
+                cache.set(key.as_bytes(), &value, b"", TTL).expect("set");
+                assert!(cache.get(key.as_bytes()).is_some());
+            }
+            assert_eq!(cache.resident_items(), 30);
+
+            // FIFO eviction takes the oldest segment, whose first item is
+            // `fill00`: the first demotion is of that key.
+            let ran = Rc::new(Cell::new(false));
+            let flag = Rc::clone(&ran);
+            let cache_ptr: *const TieredCache<MultiChoiceHashtable> = &cache;
+            let hook = interpose::install(Box::new(move |phase| {
+                if phase != interpose::SET_BEFORE_PUBLISH || flag.replace(true) {
+                    return;
+                }
+                // SAFETY: `cache` outlives `hook`, which uninstalls this.
+                assert!(unsafe { &*cache_ptr }.delete(b"fill00"));
+            }));
+            assert!(cache.evict_from_layer(0), "layer 0 must evict");
+            drop(hook);
+            assert!(ran.get(), "the hook must have run");
+
+            assert!(cache.get(b"fill00").is_none());
+            let readable = (0..30)
+                .filter(|i| cache.contains(format!("fill{i:02}").as_bytes()))
+                .count() as u64;
+            assert_eq!(readable, 29, "only the deleted key is gone");
+            assert_eq!(cache.resident_items(), readable);
+        }
     }
 }
