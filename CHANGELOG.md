@@ -87,6 +87,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `holds_other_key`
 
 ### Fixed
+- With the segment backend and any policy but `s3fifo`, SETs could fail with out-of-memory on
+  nearly every request once each segment in use held items of a different TTL range, and kept
+  failing until one of those segments expired, which a segment of items with no TTL never does. A
+  heap of n segments (n of 8 or more) reached this with n - 5 distinct TTL ranges in use: 3 on an
+  8 MiB heap of 1 MiB segments, 27 on 32 MiB. When no TTL range has two segments, eviction now
+  takes the oldest segment, as it takes any other. Affects v0.2.0 to v0.5.1
 - A RESP SET with a value of 64 KiB or more ignored its `EX`, `PX`, `NX` and `XX` options: it stored
   the value with the default TTL, replaced a key that `NX` should have kept, answered the options
   as a separate command with `-ERR Protocol error: expected Redis RESP protocol`, and discarded any
