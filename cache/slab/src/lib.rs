@@ -441,7 +441,8 @@ impl SlabCache {
                 .write_item(class_id, slab_id, slot_index, key, value, ttl);
         }
 
-        // Insert into hashtable using insert_if_absent
+        // Index the item unless the key is present, evicting another key's
+        // entry if the candidate buckets are full.
         let location = SlabLocation::new(class_id, slab_id, slot_index).to_location();
         let verifier = self.tiered_verifier();
 
@@ -2595,8 +2596,8 @@ mod tests {
     /// item's slab slot is freed.
     ///
     /// 2^8 buckets of 8 slots (2,048 entries) over a 16 MiB heap that holds
-    /// about 100,000 of these items. Before the fix every write after the
-    /// table filled a key's candidate buckets returned `HashTableFull`.
+    /// about 100,000 of these items. Without pass 5 of the insert, every
+    /// write that finds its candidate buckets full returns `HashTableFull`.
     #[test]
     fn a_full_hashtable_evicts_rather_than_refusing_writes() {
         const SLOTS: u32 = (1 << 8) * 8;

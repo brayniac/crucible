@@ -2349,9 +2349,9 @@ mod tests {
     /// the slot count leaves the recent keys readable and every resident
     /// item indexed.
     ///
-    /// Before the fix every write after the table filled its candidate
-    /// buckets returned `HashTableFull`, and the item it had written stayed
-    /// in its segment, deleted.
+    /// Without pass 5 of the insert, every write that finds its candidate
+    /// buckets full returns `HashTableFull`, and the item it wrote stays in
+    /// its segment, deleted.
     #[test]
     fn a_full_hashtable_evicts_rather_than_refusing_writes() {
         for write in WRITES {
@@ -2396,9 +2396,9 @@ mod tests {
     /// and segment eviction removes segments whose items the hashtable had
     /// already evicted: almost no live item is lost to it.
     ///
-    /// Before the fix, refused writes filled the heap with deleted items
-    /// and segment eviction then discarded live items to make room for
-    /// more refused writes.
+    /// Without pass 5 of the insert, refused writes fill the heap with
+    /// deleted items and segment eviction then discards live items to make
+    /// room for more refused writes.
     #[test]
     fn a_full_hashtable_keeps_accepting_writes_after_the_heap_fills() {
         let policies = [

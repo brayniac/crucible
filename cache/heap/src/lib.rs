@@ -370,7 +370,7 @@ impl HeapCache {
             Err(e) if displaced.own_taken() => Err(e),
             Err(e) => {
                 // Not indexed: the key is present, or its entry must be read
-                // from disk first, or the hashtable is full.
+                // from disk first.
                 self.bytes_used.fetch_sub(item_size, Ordering::Relaxed);
                 self.storage.deallocate(slot_loc);
                 Err(e)
@@ -3707,9 +3707,9 @@ mod tests {
     /// item's slot and bytes are released.
     ///
     /// 2^8 buckets of 8 slots (2,048 entries) under a 64 MiB limit that
-    /// these items would never reach. Before the fix a write whose two
-    /// buckets were full returned `HashTableFull`, which happens well before
-    /// every slot of the table is used.
+    /// these items would never reach. Without pass 5 of the insert, a write
+    /// whose two buckets are full returns `HashTableFull`, which happens
+    /// well before every slot of the table is used.
     #[test]
     fn a_full_hashtable_evicts_rather_than_refusing_writes() {
         const SLOTS: u32 = (1 << 8) * 8;
