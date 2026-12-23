@@ -639,8 +639,9 @@ impl TtlBucket {
     /// Evict and remove the head segment from this bucket.
     ///
     /// The head must be `Sealed` and must not be the bucket's only segment:
-    /// a sole segment is the newest in the bucket, and only expiry takes it
-    /// ([`Self::evict_expired_head`]).
+    /// a sole segment is the newest in the bucket, and only expiry
+    /// ([`Self::evict_expired_head`]) or, when no bucket holds two segments,
+    /// [`Self::evict_sole_segment`] takes it.
     ///
     /// Returns the segment ID in Draining state (ready for clearing).
     /// The caller is responsible for waiting for readers, clearing items,
@@ -715,6 +716,42 @@ impl TtlBucket {
         if head == self.tail.load(Ordering::Acquire) {
             segment.cas_metadata(State::Live, State::Sealed, None, None);
         }
+        self.evict_head_locked(pool, true)
+    }
+
+    /// Evict `segment_id` if it is this bucket's only segment, sealing it
+    /// first if it is the Live write target.
+    ///
+    /// For eviction when no bucket holds two segments. Without it, a layer
+    /// whose usable segments are each the sole segment of a different TTL
+    /// bucket has nothing eviction may take, and every write that needs
+    /// headroom fails with `OutOfMemory` until one of those segments
+    /// expires -- never, for a bucket with no expiry (CRUCIBLE-56).
+    ///
+    /// Sealing the tail is what [`Self::evict_expired_head`] does to an
+    /// expired sole segment; a writer that finds it sealed allocates a new
+    /// segment for the bucket.
+    ///
+    /// Returns the segment ID in Draining state, as `evict_head_segment`.
+    pub fn evict_sole_segment<P: RamPool>(
+        &self,
+        pool: &P,
+        segment_id: u32,
+    ) -> Result<u32, TtlBucketError>
+    where
+        P::Segment: Segment,
+    {
+        let _guard = self.chain_mutex.lock();
+
+        let head = self.head.load(Ordering::Acquire);
+        if head == INVALID_SEGMENT_ID {
+            return Err(TtlBucketError::EmptyBucket);
+        }
+        if head != segment_id || head != self.tail.load(Ordering::Acquire) {
+            return Err(TtlBucketError::InvalidState);
+        }
+        let segment = pool.get(head).ok_or(TtlBucketError::InvalidSegmentId)?;
+        segment.cas_metadata(State::Live, State::Sealed, None, None);
         self.evict_head_locked(pool, true)
     }
 
