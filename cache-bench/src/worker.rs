@@ -178,6 +178,12 @@ fn run_worker_with<C: Cache, K: Clock>(
     // other workers to finish prefill is not counted as lag.
     let mut schedule: Option<Schedule> = None;
 
+    // Command roll of the request that is generated and not yet issued. Its
+    // key is in `key_buf` and, for a SET, its value in `value_buf`. Generating
+    // a request before waiting for its due time keeps that work out of its
+    // response time when the worker is on schedule.
+    let mut pending: Option<u8> = None;
+
     // Main loop
     loop {
         let phase = shared.phase();
@@ -191,6 +197,18 @@ fn run_worker_with<C: Cache, K: Clock>(
             Phase::Warmup | Phase::Running => {}
         }
 
+        let roll = pending.unwrap_or_else(|| {
+            let key_id = rng.random_range(0..key_count);
+            write_key(&mut key_buf, key_id);
+            let roll: u8 = rng.random_range(0..100);
+            if (get_threshold..set_threshold).contains(&roll) {
+                // Regenerate the value for variety.
+                rng.fill_bytes(&mut value_buf);
+            }
+            roll
+        });
+        pending = Some(roll);
+
         // Scheduling. The rate is re-read every request so a change made
         // through the limiter applies from the next request; see
         // `Schedule::set_rate`. A change to 0 drops the schedule, and a change
@@ -198,7 +216,7 @@ fn run_worker_with<C: Cache, K: Clock>(
         let rate = ratelimiter.map_or(0, DynamicRateLimiter::rate);
         schedule = match (schedule, rate) {
             (_, 0) => None,
-            (None, rate) => Some(Schedule::new(clock.now_ns(), rate, threads)),
+            (None, rate) => Some(Schedule::new(clock.now_ns(), rate, threads, id)),
             (Some(mut s), rate) => {
                 s.set_rate(rate);
                 Some(s)
@@ -219,13 +237,8 @@ fn run_worker_with<C: Cache, K: Clock>(
         if let Some(s) = schedule.as_mut() {
             s.advance();
         }
+        pending = None;
 
-        // Generate random key
-        let key_id = rng.random_range(0..key_count);
-        write_key(&mut key_buf, key_id);
-
-        // Roll command
-        let roll: u8 = rng.random_range(0..100);
         let recording = phase == Phase::Running;
 
         if roll < get_threshold {
@@ -245,8 +258,7 @@ fn run_worker_with<C: Cache, K: Clock>(
                 recorder.record(&recorder.get, due_ns, start, end);
             }
         } else if roll < set_threshold {
-            // SET — regenerate value for variety
-            rng.fill_bytes(&mut value_buf);
+            // SET
             let start = clock.now_ns();
             let result = cache.set(&key_buf, &value_buf, None);
             let end = clock.now_ns();
@@ -271,6 +283,12 @@ fn run_worker_with<C: Cache, K: Clock>(
                 recorder.record(&recorder.delete, due_ns, start, end);
             }
         }
+    }
+
+    if let Some(s) = &schedule {
+        recorder
+            .not_issued
+            .fetch_add(s.overdue(clock.now_ns()), Ordering::Relaxed);
     }
 }
 
@@ -324,6 +342,7 @@ mod tests {
         stall_at: u64,
         stall_ns: u64,
         rate_at_stall: Option<u64>,
+        run_at_stall: bool,
         stop_after: u64,
     }
 
@@ -334,6 +353,9 @@ mod tests {
                 self.clock.fetch_add(self.stall_ns, Ordering::Relaxed);
                 if let (Some(rl), Some(rate)) = (&self.limiter, self.rate_at_stall) {
                     rl.set_rate(rate);
+                }
+                if self.run_at_stall {
+                    self.shared.set_phase(Phase::Running);
                 }
             }
             if n == self.stop_after {
@@ -405,6 +427,7 @@ mod tests {
         delete: Pair,
         all: Pair,
         max_lag_ns: AtomicU64,
+        not_issued: AtomicU64,
     }
 
     impl Hists {
@@ -421,6 +444,7 @@ mod tests {
                 delete: op(&self.delete),
                 all: op(&self.all),
                 max_lag_ns: &self.max_lag_ns,
+                not_issued: &self.not_issued,
             }
         }
     }
@@ -478,10 +502,24 @@ delete = 10
     /// Run one worker to completion against a `StallingCache` and return its
     /// histograms. `rate` of 0 runs without a limiter.
     fn run(rate: u64, stall_at: u64, stall_ns: u64, rate_at_stall: Option<u64>) -> Hists {
+        let h = run_from(Phase::Running, rate, stall_at, stall_ns, rate_at_stall);
+        assert_eq!(total(&h.all.service), 200);
+        h
+    }
+
+    /// As `run`, starting in `phase`. A run that starts in `Warmup` moves to
+    /// `Running` during the stalled operation.
+    fn run_from(
+        phase: Phase,
+        rate: u64,
+        stall_at: u64,
+        stall_ns: u64,
+        rate_at_stall: Option<u64>,
+    ) -> Hists {
         let config = config();
         let clock = Arc::new(AtomicU64::new(0));
         let shared = Arc::new(SharedState::new());
-        shared.set_phase(Phase::Running);
+        shared.set_phase(phase);
         let limiter = (rate > 0).then(|| Arc::new(DynamicRateLimiter::new(rate)));
         let cache = Arc::new(StallingCache {
             clock: clock.clone(),
@@ -491,6 +529,7 @@ delete = 10
             stall_at,
             stall_ns,
             rate_at_stall,
+            run_at_stall: phase == Phase::Warmup,
             stop_after: 200,
         });
         let hists = Hists::default();
@@ -504,7 +543,6 @@ delete = 10
             &TestClock(clock),
             &hists.recorder(),
         );
-        assert_eq!(total(&hists.all.service), 200);
         hists
     }
 
@@ -554,7 +592,7 @@ delete = 10
     }
 
     #[test]
-    fn a_rate_change_while_behind_keeps_the_backlog_and_respaces_after_it() {
+    fn a_rate_change_while_behind_keeps_the_next_due_time_and_respaces_the_backlog() {
         // As above, but the stalled operation also lowers the rate to 100/s.
         // Request 10 keeps its due time of 10 ms; after it requests are 10 ms
         // apart, due at 20, 30, 40, 50, 60 ms. The worker resumes at 59 ms, so
@@ -564,6 +602,66 @@ delete = 10
         assert_eq!(at_least(&h.all.service, MS / 2), 1);
         assert_eq!(at_least(&h.all.response, MS / 2), 6);
         assert_eq!(h.max_lag_ns.load(Ordering::Relaxed), 49 * MS);
+    }
+
+    #[test]
+    fn warmup_operations_are_not_recorded_and_their_backlog_is() {
+        // Operations 1..=10 run in warmup and the 10th stalls for 50 ms. The
+        // 49 requests due during the stall are issued in the running phase.
+        let h = run_from(Phase::Warmup, 1000, 10, 50 * MS, None);
+
+        assert_eq!(total(&h.all.service), 190);
+        assert_eq!(at_least(&h.all.service, MS / 2), 0);
+        assert_eq!(total(&h.all.response), 190);
+        assert_eq!(at_least(&h.all.response, MS / 2), 49);
+    }
+
+    #[test]
+    fn requests_due_and_not_issued_when_the_run_ends_are_counted() {
+        // Operation 200 is due at 199 ms and stalls for 50 ms; the run stops
+        // at 249 ms with requests 200..=249 due.
+        let h = run(1000, 200, 50 * MS, None);
+
+        assert_eq!(total(&h.all.response), 200);
+        assert_eq!(h.not_issued.load(Ordering::Relaxed), 50);
+    }
+
+    #[test]
+    fn a_rate_change_from_zero_starts_a_schedule_due_now() {
+        // 9 operations at time 0 with no schedule; the 10th takes 50 ms and
+        // sets 1000/s. The next request is due when it ends, so none is late.
+        let config = config();
+        let clock = Arc::new(AtomicU64::new(0));
+        let shared = Arc::new(SharedState::new());
+        shared.set_phase(Phase::Running);
+        let limiter = Arc::new(DynamicRateLimiter::new(0));
+        let cache = Arc::new(StallingCache {
+            clock: clock.clone(),
+            shared: shared.clone(),
+            limiter: Some(limiter.clone()),
+            ops: AtomicU64::new(0),
+            stall_at: 10,
+            stall_ns: 50 * MS,
+            rate_at_stall: Some(1000),
+            run_at_stall: false,
+            stop_after: 200,
+        });
+        let h = Hists::default();
+        run_worker_with(
+            0,
+            &config,
+            &cache,
+            &shared,
+            Some(&limiter),
+            None,
+            &TestClock(clock.clone()),
+            &h.recorder(),
+        );
+
+        assert_eq!(total(&h.all.response), 190);
+        assert_eq!(h.max_lag_ns.load(Ordering::Relaxed), 0);
+        // 190 requests 1 ms apart, the first at 50 ms.
+        assert_eq!(clock.load(Ordering::Relaxed), 239 * MS);
     }
 
     #[test]

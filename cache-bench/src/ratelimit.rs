@@ -6,11 +6,8 @@
 //! at `anchor + n * threads / rate` seconds. A worker that falls behind issues
 //! the late requests immediately and they keep their original due times, so
 //! the time a request spent waiting to be issued shows up in its response
-//! time (see `worker.rs`).
-//!
-//! This replaced a token bucket that started full and held one second of
-//! tokens: after a stall the worker drew the missed requests from the bucket
-//! in a burst, and nothing recorded that they had been late.
+//! time (see `worker.rs`). Worker `id` starts `id / rate` seconds after the
+//! first, so the workers' requests interleave at the aggregate rate.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -67,13 +64,15 @@ pub struct Schedule {
 }
 
 impl Schedule {
-    /// Start a schedule whose first request is due at `now_ns`.
+    /// Start the schedule of worker `id`, whose first request is due
+    /// `id / rate` seconds after `now_ns`.
     ///
     /// `rate` is the aggregate rate; this worker's share is `rate / threads`.
-    pub fn new(now_ns: u64, rate: u64, threads: usize) -> Self {
+    pub fn new(now_ns: u64, rate: u64, threads: usize, id: usize) -> Self {
         assert!(rate > 0, "a schedule needs a non-zero rate");
+        let offset = id as u128 * 1_000_000_000 / rate as u128;
         Self {
-            anchor_ns: now_ns,
+            anchor_ns: now_ns.saturating_add(offset.min(u64::MAX as u128) as u64),
             n: 0,
             rate,
             threads: threads.max(1) as u64,
@@ -88,6 +87,17 @@ impl Schedule {
             .saturating_add(offset.min(u64::MAX as u128) as u64)
     }
 
+    /// Requests due at or before `now_ns` that have not been issued.
+    pub fn overdue(&self, now_ns: u64) -> u64 {
+        if now_ns < self.next_due_ns() {
+            return 0;
+        }
+        let elapsed = (now_ns - self.anchor_ns) as u128;
+        let due =
+            ((elapsed + 1) * self.rate as u128).div_ceil(self.threads as u128 * 1_000_000_000);
+        due.min(u64::MAX as u128) as u64 - self.n
+    }
+
     /// Mark the next request as issued.
     #[inline]
     pub fn advance(&mut self) {
@@ -98,10 +108,12 @@ impl Schedule {
     ///
     /// The next unissued request keeps the due time it had under the old
     /// rate, and the requests after it are spaced at the new rate from there.
-    /// Requests already due stay due: a worker that is behind when the rate
-    /// changes keeps its backlog, and its lag is not reset. Lowering the rate
-    /// does not forgive late requests, and raising it does not pull the next
-    /// request earlier.
+    /// Raising the rate does not pull the next request earlier.
+    ///
+    /// For a worker that is behind, "from there" is in the past. The lag of
+    /// the next request is unchanged, but the late requests after it get new
+    /// due times, so lowering the rate shrinks the backlog and raising it
+    /// grows the backlog.
     pub fn set_rate(&mut self, rate: u64) {
         assert!(rate > 0, "a schedule needs a non-zero rate");
         if rate == self.rate {
@@ -128,7 +140,7 @@ mod tests {
     #[test]
     fn due_times_are_absolute_and_split_across_threads() {
         // 1000/s across 4 threads: each worker is due every 4 ms.
-        let mut s = Schedule::new(5_000, 1000, 4);
+        let mut s = Schedule::new(5_000, 1000, 4, 0);
         let mut dues = Vec::new();
         for _ in 0..4 {
             dues.push(s.next_due_ns());
@@ -138,11 +150,44 @@ mod tests {
     }
 
     #[test]
+    fn workers_interleave_at_the_aggregate_rate() {
+        // 1000/s across 4 threads: one request per ms over all workers.
+        let mut dues = Vec::new();
+        for id in 0..4 {
+            let mut s = Schedule::new(0, 1000, 4, id);
+            for _ in 0..2 {
+                dues.push(s.next_due_ns());
+                s.advance();
+            }
+        }
+        dues.sort_unstable();
+        let expected: Vec<u64> = (0..8).map(|i| i * 1_000_000).collect();
+        assert_eq!(dues, expected);
+    }
+
+    #[test]
+    fn overdue_matches_the_due_times() {
+        for (rate, threads) in [(3, 1), (1000, 4), (7, 3), (2_000_000_000, 1)] {
+            let s = Schedule::new(5, rate, threads, 0);
+            let interval = threads as u64 * 1_000_000_000 / rate;
+            for now in [0, 4, 5, 5 + interval, 4 + interval, 5 + 10 * interval] {
+                let mut counted = 0;
+                let mut probe = s;
+                while probe.next_due_ns() <= now {
+                    counted += 1;
+                    probe.advance();
+                }
+                assert_eq!(s.overdue(now), counted, "rate {rate} now {now}");
+            }
+        }
+    }
+
+    #[test]
     fn due_times_do_not_drift_with_uneven_intervals() {
         // 3/s on one thread: the interval is 333_333_333.3 ns. Summing a
         // truncated interval would lose 1 ns per request; the absolute
         // formula lands on exactly 1 s every third request.
-        let mut s = Schedule::new(0, 3, 1);
+        let mut s = Schedule::new(0, 3, 1, 0);
         for _ in 0..3_000 {
             s.advance();
         }
@@ -151,7 +196,7 @@ mod tests {
 
     #[test]
     fn rate_change_keeps_the_next_due_time_and_respaces_after_it() {
-        let mut s = Schedule::new(0, 1000, 1); // 1 ms apart
+        let mut s = Schedule::new(0, 1000, 1, 0); // 1 ms apart
         for _ in 0..10 {
             s.advance();
         }
@@ -170,7 +215,7 @@ mod tests {
 
     #[test]
     fn setting_the_same_rate_changes_nothing() {
-        let mut s = Schedule::new(7, 1000, 2);
+        let mut s = Schedule::new(7, 1000, 2, 0);
         s.advance();
         let before = s;
         s.set_rate(1000);

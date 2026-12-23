@@ -736,6 +736,10 @@ fn print_summary(config: &Config) {
             "  largest lag:  {:.1} us (latest any request was issued after its scheduled start)",
             metrics::MAX_LAG_NS.load(Ordering::Relaxed) as f64 / 1000.0
         );
+        eprintln!(
+            "  not issued:   {} (due when the run ended; in no latency row)",
+            metrics::NOT_ISSUED.load(Ordering::Relaxed)
+        );
         eprintln!();
         eprintln!("  service time:  operation start to end");
         eprintln!("  response time: scheduled start to end");

@@ -109,6 +109,10 @@ pub static DELETE_RESPONSE_LATENCY: AtomicHistogram = AtomicHistogram::new(7, 64
 /// after its scheduled start a request was issued. Non-zero only with a rate.
 pub static MAX_LAG_NS: AtomicU64 = AtomicU64::new(0);
 
+/// Requests that were due when the run ended and were never issued. They are in
+/// no histogram.
+pub static NOT_ISSUED: AtomicU64 = AtomicU64::new(0);
+
 /// Service and response histograms for one operation type.
 pub struct OpLatency<'a> {
     pub service: &'a AtomicHistogram,
@@ -123,6 +127,7 @@ pub struct Recorder<'a> {
     pub delete: OpLatency<'a>,
     pub all: OpLatency<'a>,
     pub max_lag_ns: &'a AtomicU64,
+    pub not_issued: &'a AtomicU64,
 }
 
 impl Recorder<'static> {
@@ -145,6 +150,7 @@ impl Recorder<'static> {
                 response: &ALL_RESPONSE_LATENCY,
             },
             max_lag_ns: &MAX_LAG_NS,
+            not_issued: &NOT_ISSUED,
         }
     }
 }
