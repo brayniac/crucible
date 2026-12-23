@@ -65,10 +65,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Memcache binary: an ADD, REPLACE, APPEND or PREPEND of 64 KiB or more ran as a SET. An ADD of
   70,000 bytes overwrote an existing key. Affects v0.4.1, v0.5.0 and v0.5.1
 - Memcache: an expiration time given as a Unix timestamp was read as a number of seconds from now,
-  so the item did not expire when asked to. ASCII and binary commands with a value under 64 KiB had
-  this, and binary INCR and DECR that create a counter. Affects v0.4.1, v0.5.0 and v0.5.1
+  so the item did not expire when asked to. ASCII `add`, `replace` and `cas` had this, as did ASCII
+  `set` and binary commands with a value under 64 KiB, and binary INCR and DECR that create a
+  counter. Affects v0.4.1, v0.5.0 and v0.5.1
 - On macOS, replies still queued when the server closed a connection, after `quit` for example,
-  were lost. Affects v0.4.1, v0.5.0 and v0.5.1
+  were lost. Affects v0.5.0 and v0.5.1
 - Memcache binary: `max_value_size` was not applied to a value under 64 KiB, so with a limit of
   1,000 a SET of 5,000 bytes was stored. In v0.4.1 it was not applied to a value of 64 KiB or more
   either. Affects v0.4.1, v0.5.0 and v0.5.1

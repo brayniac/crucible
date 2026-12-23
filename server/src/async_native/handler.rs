@@ -1204,8 +1204,8 @@ async fn drain_all_pending(conn: &ConnCtx, connection: &mut Connection, slot_siz
         {
             return;
         }
-        // No progress means that the send pool is exhausted: let completions
-        // free it.
+        // No progress means that the send pool or send slab is exhausted: let
+        // completions free it.
         if connection.pending_write_len() >= pending_before && connection.has_pending_write() {
             yield_once().await;
         }

@@ -3922,7 +3922,10 @@ mod tests {
         req
     }
 
+    const OP_SET: u8 = 0x01;
     const OP_ADD: u8 = 0x02;
+    const OP_INCREMENT: u8 = 0x05;
+    const OP_DECREMENT: u8 = 0x06;
     const OP_REPLACE: u8 = 0x03;
     const OP_SETQ: u8 = 0x11;
     const OP_ADDQ: u8 = 0x12;
@@ -4201,7 +4204,7 @@ mod tests {
         extras[4..].copy_from_slice(&expiry.to_be_bytes());
         for len in [10, 70_000] {
             let value = vec![b'v'; len];
-            for opcode in [OP_SETQ, OP_ADD, OP_REPLACE] {
+            for opcode in [OP_SET, OP_SETQ, OP_ADD, OP_REPLACE] {
                 let cache = segment_cache();
                 if opcode == OP_REPLACE {
                     cache.set(b"k", b"1", Duration::from_secs(9999)).unwrap();
@@ -4211,13 +4214,33 @@ mod tests {
                 check(&cache, format!("opcode {opcode:#x}, {len} bytes"));
             }
         }
-        for len in [10, 70_000] {
+        for opcode in [OP_INCREMENT, OP_DECREMENT] {
+            // Extras: delta, initial value, expiration.
+            let mut extras = [0u8; 20];
+            extras[16..].copy_from_slice(&expiry.to_be_bytes());
             let cache = segment_cache();
-            let mut input = format!("set k 0 {expiry} {len}\r\n").into_bytes();
-            input.extend(vec![b'v'; len]);
-            input.extend_from_slice(b"\r\n");
+            let input = binary_request(opcode, &extras, b"k", b"");
             replies_in_chunks(&cache, &input, input.len());
-            check(&cache, format!("ASCII set, {len} bytes"));
+            check(&cache, format!("opcode {opcode:#x}"));
+        }
+        for len in [10, 70_000] {
+            for verb in ["set", "add", "replace", "cas"] {
+                let cache = segment_cache();
+                let mut unique = String::new();
+                if verb == "replace" || verb == "cas" {
+                    cache.set(b"k", b"1", Duration::from_secs(9999)).unwrap();
+                }
+                if verb == "cas" {
+                    let (_, cas) = Cache::get_with_cas(&cache, b"k").unwrap();
+                    unique = format!(" {cas}");
+                }
+                let mut input = format!("{verb} k 0 {expiry} {len}{unique}\r\n").into_bytes();
+                input.extend(vec![b'v'; len]);
+                input.extend_from_slice(b"\r\n");
+                let out = replies_in_chunks(&cache, &input, input.len());
+                assert_eq!(String::from_utf8_lossy(&out), "STORED\r\n", "{verb}");
+                check(&cache, format!("ASCII {verb}, {len} bytes"));
+            }
         }
     }
 
