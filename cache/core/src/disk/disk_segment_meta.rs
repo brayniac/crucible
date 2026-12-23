@@ -753,8 +753,7 @@ impl Segment for DiskSegmentMeta {
         // old tag.
         //
         // Naming the destinations is load-bearing twice over: a
-        // chain-pointer-only rewrite that stays in `Locked` is mid-life (the
-        // eleven identity CASes in `organization/` take exactly that shape),
+        // chain-pointer-only rewrite that stays in `Locked` is mid-life,
         // and `Locked -> AwaitingRelease` is #133's deferral, where nothing
         // has been cleared and the incarnation ends later at
         // `AwaitingRelease -> Free`. Keying on the source state alone would
@@ -1501,8 +1500,7 @@ mod tests {
         );
 
         // A chain-pointer-only rewrite that stays in Locked is mid-life, not
-        // the end of an incarnation. Eleven identity CASes in organization/
-        // take this shape; if one ever ran against a Locked neighbour, keying
+        // the end of an incarnation. If one ran against a Locked neighbour, keying
         // the bump on the source state alone would advance the tag twice in
         // one lifetime.
         let before = seg.incarnation();

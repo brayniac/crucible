@@ -196,6 +196,23 @@ where
     A: Fn(State) -> bool,
     B: FnOnce(),
 {
+    try_acquire_pin_of(1, ref_count, metadata, admits, back_out)
+}
+
+/// [`try_acquire_pin`] adding `weight` to `ref_count`: 1 for a reader,
+/// `1 + APPEND_PIN` for an append.
+#[inline]
+pub(crate) fn try_acquire_pin_of<A, B>(
+    weight: u32,
+    ref_count: &AtomicU32,
+    metadata: &AtomicU64,
+    admits: A,
+    back_out: B,
+) -> bool
+where
+    A: Fn(State) -> bool,
+    B: FnOnce(),
+{
     // `Acquire`: a pure fast path whose answer is re-derived below, ordered
     // against nothing this thread has stored yet.
     if !admits(Metadata::unpack(metadata.load(Ordering::Acquire)).state) {
@@ -208,7 +225,7 @@ where
     // total order forbids it -- and pairing a SeqCst `fetch_add` with an
     // `Acquire` re-check buys nothing, because both accesses have to sit in
     // the one total order. See [`Segment::ref_count_seqcst`] (#129).
-    ref_count.fetch_add(1, Ordering::SeqCst);
+    ref_count.fetch_add(weight, Ordering::SeqCst);
 
     #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
     interpose::fire(interpose::ACQUIRE_AFTER_INCREMENT);
@@ -284,6 +301,11 @@ pub(crate) mod interpose {
     /// `TtlLayer::try_free_empty_segment`: after the segment passed its
     /// checks and was seen as its bucket's head, before it is detached.
     pub(crate) const FREE_EMPTY_BEFORE_DETACH: u8 = 10;
+    /// `TtlLayer::try_compact_segment` and `try_merge_eviction`: after the
+    /// sources were chosen, before the first is moved to `Relinking`.
+    pub(crate) const RELOCATE_BEFORE_CLAIM: u8 = 11;
+    /// `SliceSegment::cas_metadata`: after the word was read, before the CAS.
+    pub(crate) const CAS_AFTER_LOAD: u8 = 12;
 
     /// What a test installs: called with the phase.
     pub(crate) type Hook = Box<dyn FnMut(u8)>;

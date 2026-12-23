@@ -2303,9 +2303,9 @@ mod tests {
     /// stored, not deleted, and cannot be read, and the number of segments
     /// evicted.
     fn writes_and_deletes_on_a_large_table() -> (u64, u64) {
-        // About 1.3 MB of items. An 8 MiB heap of 16 segments still evicts
-        // whole segments now and then, while freed segments wait for their
-        // readers; 32 MiB does not.
+        // About 1.3 MB of items. An 8 MiB heap of 16 segments evicts now and
+        // then, because each writer that finds a segment full allocates its
+        // own replacement; 32 MiB does not.
         let cache = SegCacheBuilder::new()
             .heap_size(32 * 1024 * 1024)
             .segment_size(512 * 1024)
@@ -2364,10 +2364,9 @@ mod tests {
     /// Concurrent writes and deletes on a table where nothing is evicted
     /// neither panic nor lose a stored key.
     ///
-    /// A DELETE compacted segments that a SET had reserved space in but not
-    /// written, or written but not indexed: the first failed an assertion in
-    /// `append_item`, the second lost the key. Each is a narrow window, so
-    /// one run rarely meets it; set `CRUCIBLE_STRESS_RUNS` to repeat it.
+    /// The DELETEs compact segments while SETs are between reserving space in
+    /// them and indexing the item. The window is narrow, so one run rarely
+    /// meets it; set `CRUCIBLE_STRESS_RUNS` to repeat it.
     #[test]
     fn concurrent_writes_and_deletes_lose_no_key() {
         let runs: u32 = std::env::var("CRUCIBLE_STRESS_RUNS")

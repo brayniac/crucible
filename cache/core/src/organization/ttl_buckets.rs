@@ -617,25 +617,36 @@ impl TtlBucket {
         self.evict_head_locked(pool, false)
     }
 
-    /// Evict the head segment if it is still `expected`.
+    /// Detach `segment_id` if it is a sealed segment of this bucket with no
+    /// live items and no references.
     ///
-    /// For a caller that chose the segment by id and frees it without
-    /// sweeping it. The head is read under the chain mutex: a compaction or
-    /// merge can replace the head with its spare after the caller looked,
-    /// and `evict_head_segment` would detach the spare instead.
-    pub fn evict_head_segment_if<P: RamPool>(
+    /// For a caller that frees the segment without sweeping it. The checks
+    /// are made under the chain mutex, which every link and unlink of the
+    /// bucket's segments takes, so the segment cannot be reused after them.
+    pub fn detach_empty_segment<P: RamPool>(
         &self,
         pool: &P,
-        expected: u32,
+        segment_id: u32,
     ) -> Result<u32, TtlBucketError>
     where
         P::Segment: Segment,
     {
         let _guard = self.chain_mutex.lock();
-        if self.head.load(Ordering::Acquire) != expected {
+        let segment = pool
+            .get(segment_id)
+            .ok_or(TtlBucketError::InvalidSegmentId)?;
+        if segment.bucket_id() != Some(self.index)
+            || segment.state() != State::Sealed
+            || segment.ref_count_seqcst() > 0
+            || segment.live_items() > 0
+        {
             return Err(TtlBucketError::InvalidState);
         }
-        self.evict_head_locked(pool, false)
+        if self.head.load(Ordering::Acquire) == segment_id {
+            self.evict_head_locked(pool, false)
+        } else {
+            self.remove_locked(segment_id, pool)
+        }
     }
 
     /// Evict the head segment if its segment-level expiry has passed at
@@ -747,7 +758,14 @@ impl TtlBucket {
         P::Segment: Segment,
     {
         let _guard = self.chain_mutex.lock();
+        self.remove_locked(segment_id, pool)
+    }
 
+    /// [`Self::remove_segment`] with the chain mutex already held.
+    fn remove_locked<P: RamPool>(&self, segment_id: u32, pool: &P) -> Result<u32, TtlBucketError>
+    where
+        P::Segment: Segment,
+    {
         let head = self.head.load(Ordering::Acquire);
         if segment_id == head {
             return Err(TtlBucketError::CannotRemoveHead);

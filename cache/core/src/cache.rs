@@ -1022,6 +1022,8 @@ impl<H: Hashtable> TieredCache<H> {
         // Write to Layer 0
         let layer = self.layers.first().ok_or(CacheError::OutOfMemory)?;
         let (location, pin) = layer.write_item_pinned(key, value, optional, ttl)?;
+        #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+        crate::segment::interpose::fire(crate::segment::interpose::SET_BEFORE_PUBLISH);
 
         // Insert into hashtable (ADD semantics). `pin` is held until the
         // entry is published; see `set`.
@@ -1078,6 +1080,8 @@ impl<H: Hashtable> TieredCache<H> {
         // Write to Layer 0
         let layer = self.layers.first().ok_or(CacheError::OutOfMemory)?;
         let (location, pin) = layer.write_item_pinned(key, value, optional, ttl)?;
+        #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+        crate::segment::interpose::fire(crate::segment::interpose::SET_BEFORE_PUBLISH);
 
         // Update in hashtable. `pin` is held until the entry is published;
         // see `set`.
@@ -1411,6 +1415,8 @@ impl<H: Hashtable> TieredCache<H> {
         // Write to Layer 0
         let write_layer = self.layers.first().ok_or(CacheError::OutOfMemory)?;
         let (new_location, pin) = write_layer.write_item_pinned(key, value, optional, ttl)?;
+        #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+        crate::segment::interpose::fire(crate::segment::interpose::SET_BEFORE_PUBLISH);
 
         // Publish by swapping the slot only if it still holds the location we
         // checked the token against — this is the linearization point. A
@@ -2041,6 +2047,8 @@ impl<H: Hashtable> TieredCache<H> {
                 if let Ok((new_location, pin)) =
                     target_layer.write_item_pinned(key, value, optional, ttl)
                 {
+                    #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+                    crate::segment::interpose::fire(crate::segment::interpose::SET_BEFORE_PUBLISH);
                     // Atomically update hashtable to point to new location
                     // preserve_freq=true to keep the frequency counter.
                     // `pin` is held until the entry is published; see `set`.
@@ -5712,9 +5720,9 @@ mod tests {
         /// header write. Meanwhile a large SET seals its segment and a DELETE
         /// of the segment's other item compacts it with its sealed
         /// predecessor. The compaction scans to `write_offset`, which covers
-        /// the reservation. Before the fix it read the zeroed header there
-        /// as an item with an empty key and failed `append_item`'s
-        /// assertion, which aborts a release build.
+        /// the reservation; the zeroed header there parses as an item with an
+        /// empty key, which fails `append_item`'s assertion and aborts a
+        /// release build.
         #[test]
         fn delete_does_not_compact_a_segment_with_a_reservation_unwritten() {
             let cache = compact_under_a_set(interpose::APPEND_AFTER_RESERVE);
@@ -5724,10 +5732,9 @@ mod tests {
         /// A DELETE that compacts the segment a SET has written to, before
         /// the SET has published its hashtable entry, must not lose the item.
         ///
-        /// The compaction finds no entry for `parked`, so it does not carry
-        /// it to the spare, and frees the segment. Before the fix the SET
-        /// then published an entry into the freed segment, and returned
-        /// `Ok` for a key no read could find.
+        /// A compaction that ran would find no entry for `parked`, leave it
+        /// out of the spare and free the segment. The SET would then publish
+        /// an entry into the freed segment and return `Ok`.
         #[test]
         fn delete_does_not_compact_away_an_item_not_yet_published() {
             let cache = compact_under_a_set(interpose::SET_BEFORE_PUBLISH);
@@ -5738,10 +5745,8 @@ mod tests {
         /// whose SET has not indexed it yet must not lose the item.
         ///
         /// Three sealed segments are the merge candidates, the last holding
-        /// `parked`. The pass finds no entry for `parked`, so before the fix
-        /// it did not carry it to the spare and freed its segment; the SET
-        /// then indexed an item in a freed segment. Now the pass merges the
-        /// first two candidates and leaves the held one in place.
+        /// `parked`, which no entry names yet. The pass merges the first two
+        /// and leaves the held one in place.
         #[test]
         fn merge_eviction_does_not_drop_an_item_not_yet_published() {
             let ttl = TtlLayerBuilder::new()
@@ -5803,8 +5808,8 @@ mod tests {
         /// The DELETE of `s1`'s last item passes `try_free_empty_segment`'s
         /// checks. Before it detaches `s1`, a DELETE in `s2` compacts the
         /// pair, and the spare holding `s2`'s survivor becomes the head.
-        /// Before the fix the first DELETE then evicted whatever was the
-        /// head, and freed the spare without removing its items' entries.
+        /// Freeing the spare would leave its items' entries pointing at a
+        /// freed segment.
         #[test]
         fn freeing_an_empty_head_does_not_free_the_spare_that_replaced_it() {
             let cache = single_ttl_layer_cache();
@@ -5859,6 +5864,641 @@ mod tests {
                 "the survivor relocated to the spare must stay readable"
             );
             assert_eq!(cache.get(b"big").map(|v| v.len()), Some(SEGMENT - 1024));
+        }
+
+        /// `compact_under_a_set` for any write: `prepare` runs first, then
+        /// `write` with the compaction at `SET_BEFORE_PUBLISH`.
+        fn compact_under_a_write(
+            prepare: impl FnOnce(&TieredCache<MultiChoiceHashtable>),
+            write: impl FnOnce(&TieredCache<MultiChoiceHashtable>),
+        ) {
+            let cache = single_ttl_layer_cache();
+            prepare(&cache);
+            let (s2, last_in_s2) = two_sparse_segments(&cache);
+            let ran = Rc::new(Cell::new(false));
+            let flag = Rc::clone(&ran);
+            let cache_ptr: *const TieredCache<MultiChoiceHashtable> = &cache;
+            let hook = interpose::install(Box::new(move |phase| {
+                if phase != interpose::SET_BEFORE_PUBLISH || flag.replace(true) {
+                    return;
+                }
+                // SAFETY: `cache` outlives `hook`, which uninstalls this.
+                seal_and_compact(unsafe { &*cache_ptr }, s2, &last_in_s2);
+            }));
+            write(&cache);
+            drop(hook);
+            assert!(ran.get(), "the hook must have run");
+            assert_eq!(cache.get(b"parked").as_deref(), Some(&[b'p'; 512][..]));
+        }
+
+        #[test]
+        fn delete_does_not_compact_away_an_added_item_not_yet_published() {
+            compact_under_a_write(
+                |_| {},
+                |c| c.add(b"parked", &[b'p'; 512], b"", TTL).expect("add"),
+            );
+        }
+
+        #[test]
+        fn delete_does_not_compact_away_a_replacement_not_yet_published() {
+            compact_under_a_write(
+                |c| c.set(b"parked", b"old", b"", TTL).expect("set"),
+                |c| {
+                    c.replace(b"parked", &[b'p'; 512], b"", TTL)
+                        .expect("replace")
+                },
+            );
+        }
+
+        #[test]
+        fn delete_does_not_compact_away_a_cas_not_yet_published() {
+            compact_under_a_write(
+                |c| c.set(b"parked", b"old", b"", TTL).expect("set"),
+                |c| {
+                    let (_, token) = c.get_with_cas(b"parked").expect("gets");
+                    let stored = c.cas(b"parked", &[b'p'; 512], b"", TTL, token);
+                    assert_eq!(stored, Ok(true));
+                },
+            );
+        }
+
+        /// A demotion's copy in the main layer is held like a SET's item.
+        #[test]
+        fn delete_does_not_compact_away_a_demoted_item_not_yet_published() {
+            let small = FifoLayerBuilder::new()
+                .layer_id(0)
+                .pool_id(0)
+                .segment_size(SEGMENT)
+                .heap_size(4 * SEGMENT)
+                .config(
+                    LayerConfig::new()
+                        .with_next_layer(1)
+                        .with_demotion_threshold(1),
+                )
+                .build()
+                .expect("fifo layer");
+            let main = TtlLayerBuilder::new()
+                .layer_id(1)
+                .pool_id(1)
+                .segment_size(SEGMENT)
+                .heap_size(16 * SEGMENT)
+                .spare_capacity(2)
+                .build()
+                .expect("ttl layer");
+            let cache = TieredCacheBuilder::new(Arc::new(MultiChoiceHashtable::new(12)))
+                .with_fifo_layer(small)
+                .with_ttl_layer(main)
+                .build();
+            let put = |cache: &TieredCache<MultiChoiceHashtable>, key: &[u8], value: &[u8]| {
+                let loc = cache.layers[1]
+                    .write_item(key, value, b"", TTL)
+                    .expect("write");
+                let verifier = cache.create_key_verifier();
+                cache
+                    .hashtable
+                    .insert(key, loc.to_location(), &verifier)
+                    .expect("insert");
+                loc.segment_id(cache.layers[1].layout())
+            };
+            let value = vec![b'v'; 4096];
+            let keys: Vec<(String, u32)> = (0..20)
+                .map(|i| {
+                    let key = format!("fill{i:02}");
+                    let segment = put(&cache, key.as_bytes(), &value);
+                    (key, segment)
+                })
+                .collect();
+            let (s1, s2) = (keys[0].1, keys[19].1);
+            assert_ne!(s1, s2);
+            for (key, _) in keys[1..19].iter() {
+                assert!(cache.delete(key.as_bytes()));
+            }
+
+            cache.set(b"parked", &[b'p'; 512], b"", TTL).expect("set");
+            for _ in 0..4 {
+                assert!(cache.get(b"parked").is_some());
+            }
+            cache
+                .set(b"seal", &vec![b'b'; SEGMENT - 256], b"", TTL)
+                .expect("seal");
+
+            let ran = Rc::new(Cell::new(false));
+            let flag = Rc::clone(&ran);
+            let cache_ptr: *const TieredCache<MultiChoiceHashtable> = &cache;
+            let hook = interpose::install(Box::new(move |phase| {
+                if phase != interpose::SET_BEFORE_PUBLISH || flag.replace(true) {
+                    return;
+                }
+                // SAFETY: `cache` outlives `hook`, which uninstalls this.
+                let cache = unsafe { &*cache_ptr };
+                assert_ne!(put(cache, b"big", &vec![b'b'; SEGMENT - 1024]), s2);
+                assert!(cache.delete(b"fill19"));
+            }));
+            assert!(cache.evict_from_layer(0));
+            drop(hook);
+            assert!(ran.get(), "the demoter must have run");
+            assert_eq!(cache.get(b"parked").as_deref(), Some(&[b'p'; 512][..]));
+        }
+
+        /// A transition whose state still matches is made although another
+        /// field of the word changed between the read and the CAS.
+        #[test]
+        fn cas_metadata_survives_a_concurrent_chain_pointer_change() {
+            let cache = single_ttl_layer_cache();
+            let CacheLayer::Ttl(layer) = &cache.layers[0] else {
+                unreachable!()
+            };
+            let segment = layer.pool().get(0).expect("segment");
+            assert!(segment.try_reserve());
+            let ptr: *const SliceSegment<'static> = segment;
+            let ran = Rc::new(Cell::new(false));
+            let flag = Rc::clone(&ran);
+            let hook = interpose::install(Box::new(move |phase| {
+                if phase == interpose::CAS_AFTER_LOAD && !flag.replace(true) {
+                    // SAFETY: the pool outlives `hook`.
+                    unsafe { &*ptr }.set_chain_ids(None, Some(5));
+                }
+            }));
+            assert!(segment.cas_metadata(State::Reserved, State::Relinking, None, None));
+            drop(hook);
+            assert!(ran.get());
+            assert_eq!(
+                (segment.state(), segment.prev()),
+                (State::Relinking, Some(5))
+            );
+        }
+
+        /// A chain pointer rewrite is made although the segment's state
+        /// changed between the read and the CAS.
+        #[test]
+        fn set_chain_ids_survives_a_concurrent_state_change() {
+            let cache = single_ttl_layer_cache();
+            let CacheLayer::Ttl(layer) = &cache.layers[0] else {
+                unreachable!()
+            };
+            let segment = layer.pool().get(0).expect("segment");
+            assert!(segment.try_reserve());
+            let ptr: *const SliceSegment<'static> = segment;
+            let ran = Rc::new(Cell::new(false));
+            let flag = Rc::clone(&ran);
+            let hook = interpose::install(Box::new(move |phase| {
+                if phase == interpose::CAS_AFTER_LOAD && !flag.replace(true) {
+                    // SAFETY: the pool outlives `hook`.
+                    let segment = unsafe { &*ptr };
+                    assert!(segment.cas_metadata(State::Reserved, State::Relinking, None, None));
+                }
+            }));
+            segment.set_chain_ids(None, Some(5));
+            drop(hook);
+            assert!(ran.get());
+            assert_eq!(
+                (segment.state(), segment.prev()),
+                (State::Relinking, Some(5))
+            );
+        }
+
+        /// A merge pass that meets a held segment starts the next pass after
+        /// it. Otherwise every pass until the holder lets go meets it again
+        /// and evicts the bucket's head whole.
+        #[test]
+        fn a_held_segment_does_not_stop_later_merge_passes() {
+            let ttl = TtlLayerBuilder::new()
+                .layer_id(0)
+                .pool_id(0)
+                .segment_size(SEGMENT)
+                .heap_size(16 * SEGMENT)
+                .spare_capacity(2)
+                .config(
+                    LayerConfig::new()
+                        .with_ghosts(true)
+                        .with_eviction_strategy(EvictionStrategy::Merge(MergeConfig::new())),
+                )
+                .build()
+                .expect("ttl layer");
+            let cache = TieredCacheBuilder::new(Arc::new(MultiChoiceHashtable::new(12)))
+                .with_ttl_layer(ttl)
+                .build();
+            let value = vec![b'v'; 4096];
+            let keys: Vec<String> = (0..150).map(|i| format!("fill{i:03}")).collect();
+            let mut held = None;
+            for (i, key) in keys.iter().enumerate() {
+                if i == 35 {
+                    held = Some(cache.begin_segment_set(b"open", 512, TTL).expect("reserve"));
+                }
+                cache.set(key.as_bytes(), &value, b"", TTL).expect("set");
+            }
+            // Read by location order: segment -> its keys.
+            let mut chain: Vec<(u32, Vec<&String>)> = Vec::new();
+            for key in &keys {
+                let id = segment_of(&cache, key.as_bytes()).expect("indexed");
+                match chain.last_mut() {
+                    Some((last, held)) if *last == id => held.push(key),
+                    _ => chain.push((id, vec![key])),
+                }
+            }
+            assert!(chain.len() >= 9);
+            // The first pass merges segments 0 and 1 and leaves the cursor
+            // on segment 2; hold it.
+            assert!(cache.evict_from_layer(0));
+            let open = held.as_ref().expect("reserved").location();
+            assert_eq!(open.segment_id(cache.layers[0].layout()), chain[2].0);
+            for _ in 0..3 {
+                assert!(cache.evict_from_layer(0));
+            }
+            let kept = chain
+                .iter()
+                .filter(|(_, keys)| keys.iter().any(|k| cache.contains(k.as_bytes())))
+                .count();
+            drop(held);
+            // One whole-segment eviction, of the head the first pass wrote,
+            // then two merges, which keep some of every segment.
+            assert_eq!(kept, chain.len() - 2, "segments with a surviving key");
+        }
+
+        /// A predecessor recycled into another bucket before compaction
+        /// claims it is not taken for the predecessor.
+        #[test]
+        fn compaction_backs_out_when_its_predecessor_was_recycled() {
+            let cache = single_ttl_layer_cache();
+            let value = vec![b'v'; 4096];
+            let keys: Vec<String> = (0..20).map(|i| format!("fill{i:02}")).collect();
+            for key in &keys {
+                cache.set(key.as_bytes(), &value, b"", TTL).expect("set");
+            }
+            let s1 = segment_of(&cache, keys[0].as_bytes()).expect("first key");
+            let (in_s1, in_s2): (Vec<_>, Vec<_>) = keys
+                .iter()
+                .partition(|k| segment_of(&cache, k.as_bytes()) == Some(s1));
+            for key in in_s1[1..].iter().chain(&in_s2[2..]) {
+                assert!(cache.delete(key.as_bytes()));
+            }
+            cache
+                .set(b"big", &vec![b'b'; SEGMENT - 1024], b"", TTL)
+                .expect("big");
+            let ran = Rc::new(Cell::new(false));
+            let flag = Rc::clone(&ran);
+            let cache_ptr: *const TieredCache<MultiChoiceHashtable> = &cache;
+            let last_in_s1 = in_s1[0].clone();
+            let hook = interpose::install(Box::new(move |phase| {
+                if phase != interpose::RELOCATE_BEFORE_CLAIM || flag.replace(true) {
+                    return;
+                }
+                // SAFETY: `cache` outlives `hook`, which uninstalls this.
+                let cache = unsafe { &*cache_ptr };
+                assert!(cache.delete(last_in_s1.as_bytes()));
+                let CacheLayer::Ttl(layer) = &cache.layers[0] else {
+                    unreachable!()
+                };
+                // Reserve segments until the freed one comes round.
+                let mut others = Vec::new();
+                loop {
+                    let id = layer.pool().reserve().expect("a free segment");
+                    if id == s1 {
+                        break;
+                    }
+                    others.push(id);
+                }
+                let other_ttl = Duration::from_secs(100);
+                let index = layer.buckets().get_bucket_index(other_ttl);
+                let bucket = layer.buckets().get_bucket_by_index(index);
+                for id in [s1, others.pop().expect("a second segment")] {
+                    let segment = layer.pool().get(id).expect("segment");
+                    segment.set_expire_at(crate::clock::now_unix_secs() + 100);
+                    segment.set_bucket_id(index as u16);
+                    bucket.append_segment(id, layer.pool()).expect("append");
+                    if id == s1 {
+                        let loc = layer.write_item(b"other", b"value", b"", other_ttl);
+                        let verifier = cache.create_key_verifier();
+                        cache
+                            .hashtable
+                            .insert(b"other", loc.expect("write").to_location(), &verifier)
+                            .expect("insert");
+                        assert_eq!(segment_of(cache, b"other"), Some(s1));
+                    }
+                }
+                for id in others {
+                    layer.pool().release(id);
+                }
+            }));
+            assert!(cache.delete(in_s2[0].as_bytes()));
+            drop(hook);
+            assert!(ran.get(), "the hook must have run");
+            assert_eq!(cache.get(b"other").as_deref(), Some(&b"value"[..]));
+            assert!(cache.contains(in_s2[1].as_bytes()), "s2's survivor");
+        }
+
+        /// An item committed to a source between the size check and the
+        /// claim can make the live items too large for the spare.
+        #[test]
+        fn compaction_backs_out_when_its_sources_outgrew_the_spare() {
+            let cache = single_ttl_layer_cache();
+            let value = vec![b'v'; 4096];
+            let keys: Vec<String> = (0..20).map(|i| format!("fill{i:02}")).collect();
+            for key in &keys {
+                cache.set(key.as_bytes(), &value, b"", TTL).expect("set");
+            }
+            let s1 = segment_of(&cache, keys[0].as_bytes()).expect("first key");
+            let (in_s1, in_s2): (Vec<_>, Vec<_>) = keys
+                .iter()
+                .partition(|k| segment_of(&cache, k.as_bytes()) == Some(s1));
+            for key in in_s1[8..].iter().chain(&in_s2[2..]) {
+                assert!(cache.delete(key.as_bytes()));
+            }
+            let mut streamed = cache
+                .begin_segment_set(b"streamed", 40 * 1024, TTL)
+                .expect("reserve");
+            cache
+                .set(b"big", &vec![b'b'; SEGMENT - 1024], b"", TTL)
+                .expect("big");
+            let ran = Rc::new(Cell::new(false));
+            let flag = Rc::clone(&ran);
+            let cache_ptr: *const TieredCache<MultiChoiceHashtable> = &cache;
+            let mut streamed = Some({
+                streamed.value_mut().fill(b's');
+                streamed
+            });
+            let hook = interpose::install(Box::new(move |phase| {
+                if phase != interpose::RELOCATE_BEFORE_CLAIM || flag.replace(true) {
+                    return;
+                }
+                // SAFETY: `cache` outlives `hook`, which uninstalls this.
+                let cache = unsafe { &*cache_ptr };
+                let mut streamed = streamed.take().expect("once");
+                cache.commit_segment_set(&mut streamed).expect("commit");
+            }));
+            assert!(cache.delete(in_s2[0].as_bytes()));
+            drop(hook);
+            assert!(ran.get(), "the hook must have run");
+            assert_eq!(cache.get(b"streamed").map(|v| v.len()), Some(40 * 1024));
+            for key in in_s1[..8].iter().chain([&in_s2[1]]) {
+                assert!(cache.contains(key.as_bytes()), "{key}");
+            }
+        }
+
+        /// An empty head freed and reused as a compaction's spare, and the
+        /// head again, is not freed by the DELETE that saw it empty.
+        #[test]
+        fn freeing_an_empty_head_does_not_free_it_after_it_was_reused() {
+            let cache = single_ttl_layer_cache();
+            let value = vec![b'v'; 4096];
+            let keys: Vec<String> = (0..40).map(|i| format!("fill{i:02}")).collect();
+            let mut chain: Vec<(u32, Vec<String>)> = Vec::new();
+            for key in &keys {
+                cache.set(key.as_bytes(), &value, b"", TTL).expect("set");
+                let id = segment_of(&cache, key.as_bytes()).expect("indexed");
+                match chain.last_mut() {
+                    Some((last, held)) if *last == id => held.push(key.clone()),
+                    _ => chain.push((id, vec![key.clone()])),
+                }
+            }
+            assert_eq!(chain.len(), 3);
+            cache
+                .set(b"big", &vec![b'b'; SEGMENT - 1024], b"", TTL)
+                .expect("big");
+            // Leave one item in s1; s2 keeps nine and s3 all, too many to
+            // compact until the hook's deletes.
+            for key in &chain[0].1[1..] {
+                assert!(cache.delete(key.as_bytes()));
+            }
+            let s1 = chain[0].0;
+            let ran = Rc::new(Cell::new(false));
+            let flag = Rc::clone(&ran);
+            let cache_ptr: *const TieredCache<MultiChoiceHashtable> = &cache;
+            let (in_s2, in_s3) = (chain[1].1.clone(), chain[2].1.clone());
+            let survivor = in_s3.last().expect("a key").clone();
+            let hook = interpose::install(Box::new(move |phase| {
+                if phase != interpose::FREE_EMPTY_BEFORE_DETACH || flag.replace(true) {
+                    return;
+                }
+                // SAFETY: `cache` outlives `hook`, which uninstalls this.
+                let cache = unsafe { &*cache_ptr };
+                let CacheLayer::Ttl(layer) = &cache.layers[0] else {
+                    unreachable!()
+                };
+                // Another thread frees the empty segment first.
+                assert!(layer.try_emergency_evict(cache.hashtable.as_ref()));
+                assert_ne!(layer.pool().get(s1).unwrap().state(), State::Sealed);
+                // It is the next one a compaction reserves.
+                let mut others = Vec::new();
+                loop {
+                    let id = layer.pool().reserve().expect("a free segment");
+                    if id == s1 {
+                        break;
+                    }
+                    others.push(id);
+                }
+                layer.pool().release(s1);
+                for key in &in_s2[1..] {
+                    if layer.pool().get(s1).unwrap().state() == State::Sealed {
+                        break;
+                    }
+                    cache.delete(key.as_bytes());
+                }
+                for key in &in_s3[..in_s3.len() - 1] {
+                    if layer.pool().get(s1).unwrap().state() == State::Sealed {
+                        break;
+                    }
+                    cache.delete(key.as_bytes());
+                }
+                assert_eq!(layer.pool().get(s1).unwrap().state(), State::Sealed);
+                let index = layer.pool().get(s1).unwrap().bucket_id().unwrap();
+                let bucket = layer.buckets().get_bucket_by_index(index as usize);
+                assert_eq!(bucket.head(), Some(s1), "reused as the head");
+                for id in others {
+                    layer.pool().release(id);
+                }
+            }));
+            assert!(cache.delete(chain[0].1[0].as_bytes()));
+            drop(hook);
+            assert!(ran.get(), "the hook must have run");
+            assert!(
+                cache.contains(survivor.as_bytes()),
+                "an item in the reused segment"
+            );
+        }
+
+        /// A write still open in the predecessor alone stops the compaction.
+        #[test]
+        fn delete_does_not_compact_a_predecessor_with_an_open_write() {
+            let cache = single_ttl_layer_cache();
+            let mut open = cache.begin_segment_set(b"open", 512, TTL).expect("reserve");
+            let (s2, last_in_s2) = two_sparse_segments(&cache);
+            assert_ne!(open.location().segment_id(cache.layers[0].layout()), s2);
+            cache.set(b"kept", b"value", b"", TTL).expect("set");
+            assert_eq!(segment_of(&cache, b"kept"), Some(s2));
+            seal_and_compact(&cache, s2, &last_in_s2);
+            assert_eq!(cache.stats().compactions.load(Ordering::Relaxed), 0);
+            open.value_mut().fill(b'o');
+            cache.commit_segment_set(&mut open).expect("commit");
+            assert_eq!(cache.get(b"open").as_deref(), Some(&[b'o'; 512][..]));
+        }
+
+        /// A `merge` cache whose first bucket holds four full segments and a
+        /// live one. Returns it with the first four segments, oldest first, and
+        /// a write left open in segment `held`.
+        fn merge_cache(
+            min_segments: usize,
+            held: usize,
+        ) -> (
+            TieredCache<MultiChoiceHashtable>,
+            Vec<u32>,
+            crate::SegmentReservation,
+        ) {
+            let merge = MergeConfig::new()
+                .with_target_ratio(0.3)
+                .with_min_segments(min_segments);
+            let ttl = TtlLayerBuilder::new()
+                .layer_id(0)
+                .pool_id(0)
+                .segment_size(SEGMENT)
+                .heap_size(16 * SEGMENT)
+                .spare_capacity(2)
+                .config(
+                    LayerConfig::new()
+                        .with_ghosts(true)
+                        .with_eviction_strategy(EvictionStrategy::Merge(merge)),
+                )
+                .build()
+                .expect("ttl layer");
+            let cache = TieredCacheBuilder::new(Arc::new(MultiChoiceHashtable::new(12)))
+                .with_ttl_layer(ttl)
+                .build();
+            let value = vec![b'v'; 4096];
+            let mut segments: Vec<u32> = Vec::new();
+            let mut open = None;
+            for i in 0..65 {
+                if i == held * 15 + 5 {
+                    open = Some(cache.begin_segment_set(b"open", 512, TTL).expect("reserve"));
+                }
+                let key = format!("fill{i:02}");
+                cache.set(key.as_bytes(), &value, b"", TTL).expect("set");
+                let id = segment_of(&cache, key.as_bytes()).expect("indexed");
+                if segments.last() != Some(&id) {
+                    segments.push(id);
+                }
+            }
+            assert_eq!(segments.len(), 5);
+            segments.pop();
+            let open = open.expect("reserved");
+            assert_eq!(
+                open.location().segment_id(cache.layers[0].layout()),
+                segments[held]
+            );
+            (cache, segments, open)
+        }
+
+        /// With one usable candidate left a pass evicts a whole segment, which
+        /// frees one; merging one segment into a spare would free none.
+        #[test]
+        fn a_merge_left_with_one_candidate_still_frees_a_segment() {
+            let (cache, _, _open) = merge_cache(2, 1);
+            let CacheLayer::Ttl(layer) = &cache.layers[0] else {
+                unreachable!()
+            };
+            let index = layer.buckets().get_bucket_index(TTL);
+            let bucket = layer.buckets().get_bucket_by_index(index);
+            let before = bucket.segment_count();
+            assert!(cache.evict_from_layer(0));
+            assert_eq!(bucket.segment_count(), before - 1);
+        }
+
+        /// The merged segment expires with the candidates it was made from,
+        /// not with a held one that stayed in place.
+        #[test]
+        fn a_merge_does_not_take_the_expiry_of_a_held_candidate() {
+            let (cache, segments, _open) = merge_cache(3, 2);
+            let CacheLayer::Ttl(layer) = &cache.layers[0] else {
+                unreachable!()
+            };
+            let held = layer.pool().get(segments[2]).expect("segment");
+            let expire_at = layer.pool().get(segments[0]).expect("segment").expire_at();
+            held.set_expire_at(expire_at - 1000);
+            assert!(cache.evict_from_layer(0));
+            let index = layer.buckets().get_bucket_index(TTL);
+            let head = layer
+                .buckets()
+                .get_bucket_by_index(index)
+                .head()
+                .expect("head");
+            assert!(!segments.contains(&head), "the head is the merged segment");
+            assert!(layer.pool().get(head).expect("head").expire_at() >= expire_at);
+        }
+
+        /// A GET still reading a candidate does not stop a merge: the merged
+        /// segment is condemned and its last reader frees it.
+        #[test]
+        fn a_reader_does_not_stop_a_merge() {
+            let (cache, segments, open) = merge_cache(2, 3);
+            let read = cache.layers[0].get_segment(segments[1]).expect("segment");
+            assert!(read.try_acquire_read());
+            assert!(cache.evict_from_layer(0));
+            read.release_read();
+            drop(open);
+            assert!(
+                (0..15).any(|i| cache.contains(format!("fill{i:02}").as_bytes())),
+                "the pass prunes the oldest segment, and does not evict it whole"
+            );
+        }
+
+        /// A candidate recycled into another bucket before a merge claims it
+        /// is not merged.
+        #[test]
+        fn a_merge_leaves_out_a_candidate_that_was_recycled() {
+            let (cache, segments, open) = merge_cache(3, 3);
+            let ran = Rc::new(Cell::new(false));
+            let flag = Rc::clone(&ran);
+            let cache_ptr: *const TieredCache<MultiChoiceHashtable> = &cache;
+            let recycled = segments[2];
+            let hook = interpose::install(Box::new(move |phase| {
+                if phase != interpose::RELOCATE_BEFORE_CLAIM || flag.replace(true) {
+                    return;
+                }
+                // SAFETY: `cache` outlives `hook`, which uninstalls this.
+                let cache = unsafe { &*cache_ptr };
+                let CacheLayer::Ttl(layer) = &cache.layers[0] else {
+                    unreachable!()
+                };
+                for i in 0..65 {
+                    let key = format!("fill{i:02}");
+                    if segment_of(cache, key.as_bytes()) == Some(recycled) {
+                        cache.delete(key.as_bytes());
+                    }
+                }
+                let mut others = Vec::new();
+                loop {
+                    let id = layer.pool().reserve_spare().expect("a free segment");
+                    if id == recycled {
+                        break;
+                    }
+                    others.push(id);
+                }
+                let other_ttl = Duration::from_secs(100);
+                let index = layer.buckets().get_bucket_index(other_ttl);
+                let bucket = layer.buckets().get_bucket_by_index(index);
+                for id in [recycled, others.pop().expect("a second segment")] {
+                    let segment = layer.pool().get(id).expect("segment");
+                    segment.set_expire_at(crate::clock::now_unix_secs() + 100);
+                    segment.set_bucket_id(index as u16);
+                    bucket.append_segment(id, layer.pool()).expect("append");
+                    if id == recycled {
+                        let loc = layer.write_item(b"other", b"value", b"", other_ttl);
+                        let verifier = cache.create_key_verifier();
+                        cache
+                            .hashtable
+                            .insert(b"other", loc.expect("write").to_location(), &verifier)
+                            .expect("insert");
+                    }
+                }
+                for id in others {
+                    layer.pool().release(id);
+                }
+            }));
+            assert!(cache.evict_from_layer(0));
+            drop(hook);
+            drop(open);
+            assert!(ran.get(), "the hook must have run");
+            assert_eq!(cache.get(b"other").as_deref(), Some(&b"value"[..]));
+            assert!((0..15).any(|i| cache.contains(format!("fill{i:02}").as_bytes())));
         }
     }
 }

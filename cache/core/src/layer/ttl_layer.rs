@@ -634,6 +634,9 @@ impl TtlLayer {
             spare.set_bucket_id(bucket_idx);
         }
 
+        #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+        crate::segment::interpose::fire(crate::segment::interpose::RELOCATE_BEFORE_CLAIM);
+
         // Transition src_a and src_b to Relinking (allows reads, signals modification)
         if !src_a.cas_metadata(State::Sealed, State::Relinking, None, None) {
             self.pool.release(spare_id);
@@ -655,14 +658,25 @@ impl TtlLayer {
         // a source sealed under a writer can still hold a reservation whose
         // header is unwritten, or an item no entry names yet. The scan below
         // would copy the first as an item with an empty key and drop the
-        // second. Readers hold the same count and cannot be told apart, so
-        // any reference backs the pass out; compaction is opportunistic and
-        // the next delete retries it.
+        // second. Back out; compaction is opportunistic and the next delete
+        // retries it. A reader does not stop the pass: the source is condemned
+        // and its last reader frees it.
         //
         // The other half of a Dekker pair with `try_acquire_pin`: a pin taken
         // before the seal is seen here, and a pin released before this load
         // published its entry first.
-        if src_a.ref_count_seqcst() > 0 || src_b.ref_count_seqcst() > 0 {
+        //
+        // The rest repeats what was read before the claim. `src_a` can have
+        // been freed and reused elsewhere since, which would fail the splice
+        // after the items had moved, and a writer can have added an item that
+        // no longer fits the spare.
+        let live = src_a.live_bytes() + src_b.live_bytes();
+        if src_a.append_pins_seqcst() > 0
+            || src_b.append_pins_seqcst() > 0
+            || src_a.next() != Some(segment_id)
+            || src_b.bucket_id() != Some(bucket.index())
+            || live > max_combined
+        {
             src_a.cas_metadata(State::Relinking, State::Sealed, None, None);
             src_b.cas_metadata(State::Relinking, State::Sealed, None, None);
             self.pool.release(spare_id);
@@ -835,17 +849,12 @@ impl TtlLayer {
             return false;
         }
 
-        // Try to remove from chain (handles head vs non-head). The head is
-        // checked again under the chain mutex: after the check here, a
-        // compaction can replace this segment with its spare, and the spare
-        // holds live items that nothing below would sweep.
-        let removed_id = if bucket.head() == Some(segment_id) {
-            #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
-            crate::segment::interpose::fire(crate::segment::interpose::FREE_EMPTY_BEFORE_DETACH);
-            bucket.evict_head_segment_if(&self.pool, segment_id).ok()
-        } else {
-            bucket.remove_segment(segment_id, &self.pool).ok()
-        };
+        // The checks above are repeated under the chain mutex: since then the
+        // segment can have been freed and reused, and hold live items that
+        // nothing below would sweep.
+        #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+        crate::segment::interpose::fire(crate::segment::interpose::FREE_EMPTY_BEFORE_DETACH);
+        let removed_id = bucket.detach_empty_segment(&self.pool, segment_id).ok();
 
         if let Some(id) = removed_id {
             if let Some(seg) = self.pool.get(id) {
@@ -1203,6 +1212,9 @@ impl TtlLayer {
             spare.set_bucket_id(bid);
         }
 
+        #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+        crate::segment::interpose::fire(crate::segment::interpose::RELOCATE_BEFORE_CLAIM);
+
         // Transition all candidates: Sealed → Relinking
         for (i, &cand_id) in candidates.iter().enumerate() {
             if let Some(seg) = self.pool.get(cand_id) {
@@ -1233,14 +1245,26 @@ impl TtlLayer {
         // commit sees this state change and writes the item again.
         crate::sync::fence(std::sync::atomic::Ordering::SeqCst);
 
-        // A referenced candidate may hold a writer's reservation or an item
+        // A candidate with an append pin may hold a writer's reservation or an item
         // whose entry is not published yet, which the scan below would
         // misparse or drop (see `try_compact_segment`). Only the prefix
         // before the first one is merged; the rest go back to `Sealed`.
         // A prefix keeps the run contiguous, which `replace_segments` needs.
         let pinned = candidates
             .iter()
-            .position(|&id| self.pool.get(id).is_some_and(|s| s.ref_count_seqcst() > 0))
+            .enumerate()
+            .position(|(i, &id)| {
+                // A candidate freed and reused since the chain was walked is
+                // no longer the one after its predecessor.
+                let relinked = i > 0
+                    && self
+                        .pool
+                        .get(candidates[i - 1])
+                        .is_some_and(|prev| prev.next() != Some(id));
+                self.pool.get(id).is_some_and(|s| {
+                    relinked || s.bucket_id() != Some(bucket.index()) || s.append_pins_seqcst() > 0
+                })
+            })
             .unwrap_or(candidates.len());
         if pinned < candidates.len() {
             for &cand_id in &candidates[pinned..] {
@@ -1248,8 +1272,16 @@ impl TtlLayer {
                     seg.cas_metadata(State::Relinking, State::Sealed, None, None);
                 }
             }
+            let after = self.pool.get(candidates[pinned]).and_then(|s| s.next());
             candidates.truncate(pinned);
             if candidates.len() < merge_config.min_segments.min(2) {
+                // The next pass starts after the held segment, or every pass
+                // until its holder lets go would stop here again.
+                if let Some(next) = after
+                    && let Some(seg) = self.pool.get(next)
+                {
+                    bucket.set_merge_cursor(next, seg.generation());
+                }
                 for &cand_id in &candidates {
                     if let Some(seg) = self.pool.get(cand_id) {
                         seg.cas_metadata(State::Relinking, State::Sealed, None, None);

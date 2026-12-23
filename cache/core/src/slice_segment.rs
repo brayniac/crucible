@@ -151,6 +151,21 @@ pub struct SliceSegment<'a> {
     _lifetime: std::marker::PhantomData<&'a u8>,
 }
 
+/// What an append pin adds to `ref_count` on top of its reference: the low 20
+/// bits count references, the high 12 bits append pins.
+const APPEND_PIN: u32 = 1 << 20;
+
+/// `ValueRef` release hook of an append pin; the drop then releases its
+/// reference.
+///
+/// # Safety
+///
+/// `ref_count` points to the pinned segment's `ref_count`.
+unsafe fn release_append_pin(ref_count: *const (), _: u64) {
+    // SAFETY: per this function's contract.
+    unsafe { &*(ref_count as *const AtomicU32) }.fetch_sub(APPEND_PIN, Ordering::SeqCst);
+}
+
 // SAFETY: Segment synchronizes access via atomics
 unsafe impl<'a> Send for SliceSegment<'a> {}
 unsafe impl<'a> Sync for SliceSegment<'a> {}
@@ -274,17 +289,28 @@ impl<'a> SliceSegment<'a> {
     /// receiving are not handed to another segment's items. Returns `false`,
     /// holding nothing, if the segment is not `Live`.
     pub(crate) fn try_pin_for_append(&self) -> bool {
-        crate::segment::try_acquire_pin(
+        crate::segment::try_acquire_pin_of(
+            1 + APPEND_PIN,
             &self.ref_count,
             &self.metadata,
             |state| state == State::Live,
-            || self.release_ref(),
+            || self.unpin_for_append(),
         )
+    }
+
+    /// The number of append pins (`try_pin_for_append`) held, ordered like
+    /// `ref_count_seqcst`. A pass that relocates items backs out of a segment
+    /// with one; readers do not stop it.
+    pub(crate) fn append_pins_seqcst(&self) -> u32 {
+        self.ref_count.load(Ordering::SeqCst) / APPEND_PIN
     }
 
     /// Release a reference taken by `try_pin_for_append` when no item was
     /// reserved under it.
     pub(crate) fn unpin_for_append(&self) {
+        // The reference goes last: it is what keeps the segment from being
+        // freed, and its release completes a deferred free.
+        self.ref_count.fetch_sub(APPEND_PIN, Ordering::SeqCst);
         self.release_ref();
     }
 
@@ -310,6 +336,11 @@ impl<'a> SliceSegment<'a> {
                 &self.metadata as *const AtomicU64,
                 self.free_queue,
                 self.id,
+            )
+            .with_release_hook(
+                release_append_pin,
+                &self.ref_count as *const AtomicU32 as *const (),
+                0,
             )
         }
     }
@@ -1029,11 +1060,11 @@ impl Segment for SliceSegment<'_> {
     }
 
     fn ref_count(&self) -> u32 {
-        self.ref_count.load(Ordering::Acquire)
+        self.ref_count.load(Ordering::Acquire) % APPEND_PIN
     }
 
     fn ref_count_seqcst(&self) -> u32 {
-        self.ref_count.load(Ordering::SeqCst)
+        self.ref_count.load(Ordering::SeqCst) % APPEND_PIN
     }
 
     fn state(&self) -> State {
@@ -1171,8 +1202,7 @@ impl Segment for SliceSegment<'_> {
             // Naming the destinations is load-bearing twice over:
             //
             // * a chain-pointer-only rewrite that stays in `Locked` is mid-life,
-            //   and eleven identity CASes in `organization/` take exactly that
-            //   shape;
+            //   not a recycle;
             // * `Locked -> AwaitingRelease` is the #133 deferral -- the evictor
             //   claimed `Locked`, found readers still holding the segment, and is
             //   handing it back. Nothing has been cleared and the readers' pins
@@ -1206,13 +1236,15 @@ impl Segment for SliceSegment<'_> {
             // Everything else -- chain-pointer rewrites, `Locked -> Reserved`,
             // `Reserved -> Free`, the `Relinking` shuffles -- is either mid-life
             // or already exclusive, and stays `AcqRel`. Blanket-SeqCst here would
-            // be noise on the merge paths' eleven identity CASes.
+            // be noise on the merge paths.
             let (success, failure) =
                 if crate::state::transition_excludes_readers(expected_state, new_state) {
                     (Ordering::SeqCst, Ordering::SeqCst)
                 } else {
                     (Ordering::AcqRel, Ordering::Acquire)
                 };
+            #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+            crate::segment::interpose::fire(crate::segment::interpose::CAS_AFTER_LOAD);
             match self
                 .metadata
                 .compare_exchange(current, new_meta.pack(), success, failure)
@@ -2664,8 +2696,7 @@ mod tests {
         );
 
         // A chain-pointer-only rewrite that stays in Locked is mid-life, not
-        // the end of an incarnation. Eleven identity CASes in organization/
-        // take this shape; if one ever ran against a Locked neighbour, keying
+        // the end of an incarnation. If one ran against a Locked neighbour, keying
         // the bump on the source state alone would advance the tag twice in
         // one lifetime.
         let before = segment.incarnation();
@@ -5045,6 +5076,72 @@ mod shuttle_tests {
                     State::AwaitingRelease,
                     "the segment stranded in AwaitingRelease with ref_count == 0"
                 );
+            },
+            shuttle_iters(50_000),
+        );
+    }
+
+    /// **A compaction that scans a segment sees every pinned append finished
+    /// and indexed.**
+    ///
+    /// The writer pins while the segment is `Live`, reserves, writes, indexes
+    /// its item, then releases. Another thread seals the segment; the pass
+    /// claims it `Sealed -> Relinking` and reads `ref_count`. If it reads
+    /// zero, every reservation it can see is written and indexed.
+    ///
+    /// Reading `ref_count` before the claim, or releasing the pin before the
+    /// index store, reddens this model. It is a mirror: the production calls
+    /// are pinned by `cache::tests::compaction_races`.
+    #[test]
+    fn shuttle_a_compaction_never_scans_an_unindexed_append() {
+        shuttle::check_random(
+            || {
+                let m = Arc::new(AtomicU64::new(Metadata::new(State::Live).pack()));
+                let rc = Arc::new(AtomicU32::new(0));
+                let reserved = Arc::new(AtomicU32::new(0));
+                let indexed = Arc::new(AtomicU32::new(0));
+
+                let writer = {
+                    let (m, rc) = (Arc::clone(&m), Arc::clone(&rc));
+                    let (reserved, indexed) = (Arc::clone(&reserved), Arc::clone(&indexed));
+                    thread::spawn(move || {
+                        let live = |m: &AtomicU64| {
+                            Metadata::unpack(m.load(Ordering::SeqCst)).state == State::Live
+                        };
+                        if !live(&m) {
+                            return;
+                        }
+                        rc.fetch_add(1, Ordering::SeqCst);
+                        if live(&m) {
+                            reserved.store(1, Ordering::SeqCst);
+                            indexed.store(1, Ordering::SeqCst);
+                        }
+                        model_release_ref(&rc, &m);
+                    })
+                };
+                let sealer = {
+                    let m = Arc::clone(&m);
+                    thread::spawn(move || model_cas_state(&m, State::Live, State::Sealed))
+                };
+
+                if model_cas_state(&m, State::Sealed, State::Relinking)
+                    && rc.load(Ordering::SeqCst) == 0
+                {
+                    let write_offset = reserved.load(Ordering::SeqCst);
+                    assert_eq!(
+                        indexed.load(Ordering::SeqCst),
+                        write_offset,
+                        "scanned an append that is not indexed"
+                    );
+                    thread::yield_now();
+                    assert_eq!(
+                        reserved.load(Ordering::SeqCst),
+                        write_offset,
+                        "an append was reserved after the pass counted no references"
+                    );
+                }
+                writer.join().unwrap();
+                sealer.join().unwrap();
             },
             shuttle_iters(50_000),
         );
