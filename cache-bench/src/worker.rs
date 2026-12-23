@@ -1,6 +1,7 @@
 //! Worker thread for in-process cache benchmarking.
 
-use crate::config::Config;
+use crate::config::{Config, OnHit};
+use crate::keygen::KeySource;
 use crate::metrics;
 use crate::ratelimit::{DynamicRateLimiter, Schedule};
 
@@ -149,7 +150,8 @@ fn run_worker_with<C: Cache, K: Clock>(
     metrics::set_thread_shard(id);
 
     let key_len = config.workload.keyspace.length;
-    let key_count = config.workload.keyspace.count;
+    let key_source = KeySource::new(&config.workload.keyspace);
+    let on_hit = config.workload.values.on_hit;
     let value_len = config.workload.values.length;
     let get_threshold = config.workload.commands.get;
     let set_threshold = get_threshold + config.workload.commands.set;
@@ -198,7 +200,7 @@ fn run_worker_with<C: Cache, K: Clock>(
         }
 
         let roll = pending.unwrap_or_else(|| {
-            let key_id = rng.random_range(0..key_count);
+            let key_id = key_source.next(&mut rng);
             write_key(&mut key_buf, key_id);
             let roll: u8 = rng.random_range(0..100);
             if (get_threshold..set_threshold).contains(&roll) {
@@ -243,9 +245,7 @@ fn run_worker_with<C: Cache, K: Clock>(
 
         if roll < get_threshold {
             // GET
-            let start = clock.now_ns();
-            let hit = cache.with_value(&key_buf, |_| ()).is_some();
-            let end = clock.now_ns();
+            let (hit, start, end) = get_value(clock, cache.as_ref(), &key_buf, on_hit);
 
             if recording {
                 metrics::GET_COUNT.increment();
@@ -289,6 +289,67 @@ fn run_worker_with<C: Cache, K: Clock>(
         recorder
             .not_issued
             .fetch_add(s.overdue(clock.now_ns()), Ordering::Relaxed);
+    }
+}
+
+/// Sum every byte of `value`, eight at a time. The result goes to
+/// `black_box` so the loads are not removed.
+#[inline]
+fn checksum(value: &[u8]) -> u64 {
+    let (chunks, rest) = value.as_chunks::<8>();
+    let mut sum = 0u64;
+    for c in chunks {
+        sum = sum.wrapping_add(u64::from_le_bytes(*c));
+    }
+    for &b in rest {
+        sum = sum.wrapping_add(b as u64);
+    }
+    sum
+}
+
+/// One GET. Returns whether it hit, and the start and end of the lookup on
+/// `clock`.
+///
+/// With `OnHit::None` the lookup ends when `with_value` returns. With
+/// `OnHit::Read` a hit ends it on entry to the closure, before the value is
+/// read, so the interval also leaves out the release of the item reference.
+/// A miss ends at the return of `with_value` in both.
+#[inline]
+fn get_value<C: Cache, K: Clock>(
+    clock: &K,
+    cache: &C,
+    key: &[u8],
+    on_hit: OnHit,
+) -> (bool, u64, u64) {
+    get_value_with(clock, cache, key, on_hit, |sum| {
+        std::hint::black_box(sum);
+    })
+}
+
+/// `get_value` with the checksum handed to `sink` instead of `black_box`.
+#[inline]
+fn get_value_with<C: Cache, K: Clock>(
+    clock: &K,
+    cache: &C,
+    key: &[u8],
+    on_hit: OnHit,
+    sink: impl FnOnce(u64),
+) -> (bool, u64, u64) {
+    let start = clock.now_ns();
+    let found = match on_hit {
+        OnHit::None => {
+            let hit = cache.with_value(key, |_| ()).is_some();
+            return (hit, start, clock.now_ns());
+        }
+        OnHit::Read => cache.with_value(key, |v| {
+            let found = clock.now_ns();
+            sink(checksum(v));
+            found
+        }),
+    };
+    match found {
+        Some(found) => (true, start, found),
+        None => (false, start, clock.now_ns()),
     }
 }
 
@@ -343,6 +404,8 @@ mod tests {
         stall_ns: u64,
         rate_at_stall: Option<u64>,
         run_at_stall: bool,
+        /// A GET hits, and releasing the item takes this long. `None` misses.
+        hit_release_ns: Option<u64>,
         stop_after: u64,
     }
 
@@ -370,12 +433,15 @@ mod tests {
             None
         }
 
-        fn with_value<F, R>(&self, _key: &[u8], _f: F) -> Option<R>
+        fn with_value<F, R>(&self, _key: &[u8], f: F) -> Option<R>
         where
             F: FnOnce(&[u8]) -> R,
         {
             self.op();
-            None
+            let release_ns = self.hit_release_ns?;
+            let r = f(b"value");
+            self.clock.fetch_add(release_ns, Ordering::Relaxed);
+            Some(r)
         }
 
         fn get_value_ref(&self, _key: &[u8]) -> Option<ValueRef> {
@@ -530,6 +596,7 @@ delete = 10
             stall_ns,
             rate_at_stall,
             run_at_stall: phase == Phase::Warmup,
+            hit_release_ns: None,
             stop_after: 200,
         });
         let hists = Hists::default();
@@ -644,6 +711,7 @@ delete = 10
             stall_ns: 50 * MS,
             rate_at_stall: Some(1000),
             run_at_stall: false,
+            hit_release_ns: None,
             stop_after: 200,
         });
         let h = Hists::default();
@@ -674,5 +742,125 @@ delete = 10
         assert_eq!(total(&h.all.response), 10);
         assert_eq!(at_least(&h.all.response, MS / 2), 1);
         assert_eq!(h.max_lag_ns.load(Ordering::Relaxed), 0);
+    }
+
+    /// Three GET hits at 1000/s, each followed by 50 ms in which the cache
+    /// releases the item.
+    fn run_hits(on_hit: OnHit) -> Hists {
+        let mut config = config();
+        config.workload.commands.get = 100;
+        config.workload.commands.set = 0;
+        config.workload.commands.delete = 0;
+        config.workload.values.on_hit = on_hit;
+        let clock = Arc::new(AtomicU64::new(0));
+        let shared = Arc::new(SharedState::new());
+        shared.set_phase(Phase::Running);
+        let limiter = DynamicRateLimiter::new(1000);
+        let cache = Arc::new(StallingCache {
+            clock: clock.clone(),
+            shared: shared.clone(),
+            limiter: None,
+            ops: AtomicU64::new(0),
+            stall_at: 0,
+            stall_ns: 0,
+            rate_at_stall: None,
+            run_at_stall: false,
+            hit_release_ns: Some(50 * MS),
+            stop_after: 3,
+        });
+        let h = Hists::default();
+        run_worker_with(
+            0,
+            &config,
+            &cache,
+            &shared,
+            Some(&limiter),
+            None,
+            &TestClock(clock),
+            &h.recorder(),
+        );
+        assert_eq!(total(&h.get.service), 3);
+        h
+    }
+
+    #[test]
+    fn read_mode_ends_a_hit_at_the_value_and_delays_the_next_request() {
+        // Requests are due at 0, 1 and 2 ms and start at 0, 50 and 100 ms.
+        // A hit ends at the value, so service time is 0 and response time is
+        // 0, 49 and 98 ms.
+        let h = run_hits(OnHit::Read);
+        assert_eq!(at_least(&h.get.service, 1), 0);
+        assert_eq!(at_least(&h.get.response, MS), 2);
+        assert_eq!(at_least(&h.get.response, 60 * MS), 1);
+
+        // The call returns 50 ms later, so service time is 50 ms and response
+        // time is 50, 99 and 148 ms.
+        let h = run_hits(OnHit::None);
+        assert_eq!(at_least(&h.get.service, 49 * MS), 3);
+        assert_eq!(at_least(&h.get.response, 49 * MS), 3);
+        assert_eq!(at_least(&h.get.response, 120 * MS), 1);
+    }
+
+    fn heap() -> heap_cache::HeapCache {
+        heap_cache::HeapCache::builder()
+            .memory_limit(16 << 20)
+            .hashtable_power(12)
+            .build()
+            .expect("heap cache")
+    }
+
+    #[test]
+    fn checksum_covers_every_byte() {
+        for len in 0..40usize {
+            let v: Vec<u8> = (0..len).map(|i| (i * 7 + 1) as u8).collect();
+            let base = checksum(&v);
+            for i in 0..len {
+                let mut w = v.clone();
+                w[i] ^= 0x80;
+                assert_ne!(checksum(&w), base, "len {len}: byte {i} not read");
+            }
+        }
+    }
+
+    #[test]
+    fn read_mode_consumes_whole_value() {
+        let cache = heap();
+        let clock = MonotonicClock::new();
+        // 61 bytes: not a multiple of 8, so the tail path is exercised.
+        let value: Vec<u8> = (0..61u8)
+            .map(|i| i.wrapping_mul(3).wrapping_add(5))
+            .collect();
+        cache.set(b"key", &value, None).unwrap();
+
+        let mut got = None;
+        let (hit, ..) = get_value_with(&clock, &cache, b"key", OnHit::Read, |s| got = Some(s));
+        assert!(hit);
+        assert_eq!(got, Some(checksum(&value)));
+    }
+
+    #[test]
+    fn read_mode_latency_excludes_the_read() {
+        let cache = heap();
+        cache.set(b"key", b"value", None).unwrap();
+        let time = Arc::new(AtomicU64::new(7));
+        let clock = TestClock(time.clone());
+        // Reading the value takes 50 ms on the test clock.
+        let got = get_value_with(&clock, &cache, b"key", OnHit::Read, |_| {
+            time.fetch_add(50 * MS, Ordering::Relaxed);
+        });
+        assert_eq!(got, (true, 7, 7));
+        assert_eq!(clock.now_ns(), 7 + 50 * MS);
+    }
+
+    #[test]
+    fn none_mode_does_not_read_and_miss_is_a_miss() {
+        let cache = heap();
+        let clock = MonotonicClock::new();
+        cache.set(b"key", b"value", None).unwrap();
+        let mut called = false;
+        let (hit, ..) = get_value_with(&clock, &cache, b"key", OnHit::None, |_| called = true);
+        assert!(hit && !called);
+        let (hit, ..) = get_value_with(&clock, &cache, b"absent", OnHit::Read, |_| called = true);
+        assert!(!hit && !called);
     }
 }

@@ -6,6 +6,7 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 mod cachers;
 mod config;
+mod keygen;
 mod metrics;
 mod ratelimit;
 mod replay;
@@ -678,7 +679,20 @@ fn print_config(config: &Config) {
         "  keyspace:   {} keys x {} bytes",
         config.workload.keyspace.count, config.workload.keyspace.length,
     );
+    match config.workload.keyspace.distribution {
+        config::KeyDistribution::Uniform => eprintln!("  key dist:   uniform"),
+        config::KeyDistribution::Zipf => eprintln!(
+            "  key dist:   zipf (exponent {})",
+            config.workload.keyspace.zipf_exponent
+        ),
+    }
     eprintln!("  values:     {} bytes", config.workload.values.length);
+    match config.workload.values.on_hit {
+        config::OnHit::None => eprintln!("  on_hit:     none (a GET ends when the call returns)"),
+        config::OnHit::Read => {
+            eprintln!("  on_hit:     read (a GET hit ends at the value, before the read)")
+        }
+    }
     eprintln!();
 }
 
@@ -790,7 +804,7 @@ fn print_latency_summary(label: &str, kind: &str, hist: &AtomicHistogram) {
     let max = max_percentile(hist) / 1000.0;
 
     eprintln!(
-        "  {label:<6} {kind:<8} (us): p50={p50:.1}  p90={p90:.1}  p99={p99:.1}  p999={p999:.1}  max={max:.1}",
+        "  {label:<6} {kind:<8} (us): p50={p50:.3}  p90={p90:.3}  p99={p99:.3}  p999={p999:.3}  max={max:.3}",
     );
 }
 
