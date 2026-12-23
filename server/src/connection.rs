@@ -5577,8 +5577,10 @@ mod tests {
         let cache = segment_cache();
         cache.set(b"k", b"old", Duration::from_secs(3600)).unwrap();
         for len in [1000, 70_000] {
-            let mut conn = Connection::default();
-            conn.resp_version = RespVersion::Resp3;
+            let mut conn = Connection {
+                resp_version: RespVersion::Resp3,
+                ..Default::default()
+            };
             let request = resp_set_with(&value_of(len), &[b"NX"]);
             conn.process_from(&mut TestRecvBuf::new(&request), &cache);
             assert_eq!(conn.pending_write_data(), b"_\r\n", "{len} bytes");
