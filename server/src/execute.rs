@@ -1919,7 +1919,7 @@ mod tests {
 
     /// RESP APPENDs from 4 threads to one absent key each land once: the
     /// key is created by one of them and the others append to it.
-    fn concurrent_appends_to_an_absent_key_all_land(cache: &(impl Cache + Sync)) {
+    fn concurrent_appends_to_an_absent_key_all_land(cache: &impl Cache) {
         const THREADS: usize = 4;
         const ROUNDS: usize = 20_000;
         let start = Barrier::new(THREADS + 1);
