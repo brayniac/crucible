@@ -3686,6 +3686,22 @@ mod tests {
         assert!(cache.data_structures_enabled());
     }
 
+    /// A write of one new key, named for messages: SET, ADD or HSET.
+    type Write = (
+        &'static str,
+        fn(&HeapCache, &[u8], &[u8]) -> CacheResult<()>,
+    );
+
+    const SET: Write = ("set", |cache, key, value| {
+        Cache::set(cache, key, value, None)
+    });
+    const ADD: Write = ("add", |cache, key, value| {
+        Cache::add(cache, key, value, None)
+    });
+    const HSET: Write = ("hset", |cache, key, value| {
+        cache.hset(key, b"field", value, None).map(|_| ())
+    });
+
     /// With every slot of a key's candidate buckets taken, a write evicts
     /// the coldest entry there instead of being refused, and the evicted
     /// item's slot and bytes are released.
@@ -3697,11 +3713,15 @@ mod tests {
     #[test]
     fn a_full_hashtable_evicts_rather_than_refusing_writes() {
         const SLOTS: u32 = (1 << 8) * 8;
-        for policy in [
+        let policies = [
             EvictionPolicy::S3Fifo,
             EvictionPolicy::Lfu,
             EvictionPolicy::Random,
-        ] {
+        ];
+        for (policy, (name, write)) in policies
+            .into_iter()
+            .flat_map(|policy| [SET, ADD].map(|write| (policy, write)))
+        {
             let cache = HeapCache::builder()
                 .eviction_policy(policy)
                 .hashtable_power(8)
@@ -3712,8 +3732,8 @@ mod tests {
             let writes = 10 * SLOTS;
             for i in 0..writes {
                 let key = format!("k{i:07}");
-                Cache::set(&cache, key.as_bytes(), &value, None)
-                    .unwrap_or_else(|e| panic!("{policy:?}: set of key {i} refused: {e}"));
+                write(&cache, key.as_bytes(), &value)
+                    .unwrap_or_else(|e| panic!("{policy:?}: {name} of key {i} refused: {e}"));
             }
 
             let readable = |range: std::ops::Range<u32>| -> Vec<u32> {
@@ -3725,19 +3745,119 @@ mod tests {
             let found = readable(writes - recent..writes).len() as u32;
             assert!(
                 found * 10 >= recent * 9,
-                "{policy:?}: {found} of the last {recent} keys readable"
+                "{policy:?} {name}: {found} of the last {recent} keys readable"
             );
 
             // Every occupied slot is indexed, and deleting every indexed key
             // leaves no slot and no byte accounted.
             let indexed = readable(0..writes);
-            assert_eq!(cache.len(), indexed.len(), "{policy:?}");
+            assert_eq!(cache.len(), indexed.len(), "{policy:?} {name}");
             for i in indexed {
                 assert!(cache.delete_item(format!("k{i:07}").as_bytes()));
             }
-            assert_eq!(cache.len(), 0, "{policy:?}: slots leaked");
-            assert_eq!(cache.bytes_used(), 0, "{policy:?}: bytes leaked");
+            assert_eq!(cache.len(), 0, "{policy:?} {name}: slots leaked");
+            assert_eq!(cache.bytes_used(), 0, "{policy:?} {name}: bytes leaked");
         }
+    }
+
+    /// Strings written into a full table evict hashes, and hashes written
+    /// into a table full of strings evict strings. The evicted value's slot
+    /// and bytes are released in its own storage.
+    ///
+    /// Hash storage holds a quarter of the slot count, 512 here, so the
+    /// table is filled with 512 hashes and strings for the rest. LFU evicts
+    /// only when a storage is full; S3-FIFO keeps unread strings to its
+    /// small queue, a tenth of the slots, so the table would never fill.
+    #[test]
+    fn a_full_hashtable_evicts_across_value_types() {
+        const SLOTS: u32 = (1 << 8) * 8;
+        const HASHES: u32 = SLOTS / 4;
+        let value = [0x5Au8; 100];
+        let new_cache = || {
+            HeapCache::builder()
+                .eviction_policy(EvictionPolicy::Lfu)
+                .hashtable_power(8)
+                .memory_limit(64 * 1024 * 1024)
+                .data_structures(true)
+                .build()
+                .expect("cache")
+        };
+        let write_all = |cache: &HeapCache, (name, write): Write, prefix: &str, n: u32| {
+            for i in 0..n {
+                let key = format!("{prefix}{i:07}");
+                write(cache, key.as_bytes(), &value)
+                    .unwrap_or_else(|e| panic!("{name} of {key} refused: {e}"));
+            }
+        };
+        // A hash is found through `hexists`; `contains_key` finds strings.
+        let readable = |cache: &HeapCache, prefix: &str, n: u32| -> Vec<String> {
+            (0..n)
+                .map(|i| format!("{prefix}{i:07}"))
+                .filter(|key| {
+                    if prefix == "h" {
+                        cache.hexists(key.as_bytes(), b"field") == Ok(true)
+                    } else {
+                        cache.contains_key(key.as_bytes())
+                    }
+                })
+                .collect()
+        };
+        // Every occupied slot is indexed, and deleting every indexed key
+        // leaves no slot and no byte accounted. `delete_item` deletes a
+        // string; a hash goes with its last field.
+        let check_and_drain = |cache: &HeapCache, label: &str, indexed: Vec<String>| {
+            assert_eq!(cache.len(), indexed.len(), "{label}");
+            for key in &indexed {
+                let deleted = if key.starts_with('h') {
+                    cache.hdel(key.as_bytes(), &[b"field"]) == Ok(1)
+                } else {
+                    cache.delete_item(key.as_bytes())
+                };
+                assert!(deleted, "{label}: {key}");
+            }
+            assert_eq!(cache.len(), 0, "{label}: slots leaked");
+            assert_eq!(cache.bytes_used(), 0, "{label}: bytes leaked");
+        };
+
+        for write in [SET, ADD] {
+            let label = format!("{} after hashes", write.0);
+            let cache = new_cache();
+            write_all(&cache, HSET, "h", HASHES);
+            write_all(&cache, SET, "s", SLOTS - HASHES);
+            write_all(&cache, write, "b", 10 * SLOTS);
+            let hashes = readable(&cache, "h", HASHES);
+            assert!(
+                hashes.len() * 10 < HASHES as usize,
+                "{label}: {} of {HASHES} hashes left",
+                hashes.len()
+            );
+            let mut indexed = hashes;
+            indexed.extend(readable(&cache, "s", SLOTS - HASHES));
+            indexed.extend(readable(&cache, "b", 10 * SLOTS));
+            check_and_drain(&cache, &label, indexed);
+        }
+
+        let label = "hashes after strings";
+        let cache = new_cache();
+        write_all(&cache, SET, "s", SLOTS);
+        write_all(&cache, HSET, "h", HASHES);
+        // Pass 5 also evicts earlier hashes, which are as cold.
+        let hashes = readable(&cache, "h", HASHES);
+        assert!(
+            hashes.len() * 4 >= HASHES as usize * 3,
+            "{label}: {} of {HASHES} hashes readable",
+            hashes.len()
+        );
+        let strings = readable(&cache, "s", SLOTS);
+        assert!(
+            strings.len() + hashes.len() <= SLOTS as usize,
+            "{label}: {} strings and {} hashes in {SLOTS} entries",
+            strings.len(),
+            hashes.len()
+        );
+        let mut indexed = hashes;
+        indexed.extend(strings);
+        check_and_drain(&cache, label, indexed);
     }
 
     /// Concurrent writers into a full hashtable, with reads and deletes of
@@ -3746,44 +3866,48 @@ mod tests {
     #[test]
     fn concurrent_writes_into_a_full_hashtable_leak_nothing() {
         const SLOTS: u32 = (1 << 8) * 8;
-        let cache = HeapCache::builder()
-            .eviction_policy(EvictionPolicy::Lfu)
-            .hashtable_power(8)
-            .memory_limit(64 * 1024 * 1024)
-            .build()
-            .expect("cache");
-        let writers = 4u32;
-        let per_writer = 5 * SLOTS / writers;
-        std::thread::scope(|scope| {
-            for w in 0..writers {
-                let cache = &cache;
-                scope.spawn(move || {
-                    let value = [0x5Au8; 100];
-                    for i in 0..per_writer {
-                        let key = format!("k{:07}", w * per_writer + i);
-                        Cache::set(cache, key.as_bytes(), &value, None).expect("set");
-                        // Read and delete recent keys, so evictions race
-                        // reads that pin the item and deletes that unlink it.
-                        if i >= 8 {
-                            let old = format!("k{:07}", w * per_writer + i - 8);
-                            let _ = cache.get_item(old.as_bytes());
-                            if i % 5 == 0 {
-                                cache.delete_item(old.as_bytes());
+        for (name, write) in [SET, ADD] {
+            let cache = HeapCache::builder()
+                .eviction_policy(EvictionPolicy::Lfu)
+                .hashtable_power(8)
+                .memory_limit(64 * 1024 * 1024)
+                .build()
+                .expect("cache");
+            let writers = 4u32;
+            let per_writer = 5 * SLOTS / writers;
+            std::thread::scope(|scope| {
+                for w in 0..writers {
+                    let cache = &cache;
+                    scope.spawn(move || {
+                        let value = [0x5Au8; 100];
+                        for i in 0..per_writer {
+                            let key = format!("k{:07}", w * per_writer + i);
+                            write(cache, key.as_bytes(), &value)
+                                .unwrap_or_else(|e| panic!("{name} refused: {e:?}"));
+                            // Read and delete recent keys, so evictions race
+                            // reads that pin the item and deletes that unlink
+                            // it.
+                            if i >= 8 {
+                                let old = format!("k{:07}", w * per_writer + i - 8);
+                                let _ = cache.get_item(old.as_bytes());
+                                if i % 5 == 0 {
+                                    cache.delete_item(old.as_bytes());
+                                }
                             }
                         }
-                    }
-                });
-            }
-        });
+                    });
+                }
+            });
 
-        let indexed: Vec<u32> = (0..writers * per_writer)
-            .filter(|i| cache.contains_key(format!("k{i:07}").as_bytes()))
-            .collect();
-        assert_eq!(cache.len(), indexed.len());
-        for i in indexed {
-            assert!(cache.delete_item(format!("k{i:07}").as_bytes()));
+            let indexed: Vec<u32> = (0..writers * per_writer)
+                .filter(|i| cache.contains_key(format!("k{i:07}").as_bytes()))
+                .collect();
+            assert_eq!(cache.len(), indexed.len(), "{name}");
+            for i in indexed {
+                assert!(cache.delete_item(format!("k{i:07}").as_bytes()));
+            }
+            assert_eq!(cache.len(), 0, "{name}: slots leaked");
+            assert_eq!(cache.bytes_used(), 0, "{name}: bytes leaked");
         }
-        assert_eq!(cache.len(), 0, "slots leaked");
-        assert_eq!(cache.bytes_used(), 0, "bytes leaked");
     }
 }

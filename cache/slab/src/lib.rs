@@ -2565,6 +2565,31 @@ mod tests {
         }
     }
 
+    /// A write of one new key, named for messages: SET or ADD.
+    type Write = (
+        &'static str,
+        fn(&SlabCache, &[u8], &[u8]) -> Result<(), CacheError>,
+    );
+
+    fn set_for_an_hour(cache: &SlabCache, key: &[u8], value: &[u8]) -> Result<(), CacheError> {
+        Cache::set(cache, key, value, Some(Duration::from_secs(3600)))
+    }
+
+    fn add_for_an_hour(cache: &SlabCache, key: &[u8], value: &[u8]) -> Result<(), CacheError> {
+        Cache::add(cache, key, value, Some(Duration::from_secs(3600)))
+    }
+
+    /// SET and ADD, for the tests that write only keys that are absent.
+    const WRITES: [Write; 2] = [("set", set_for_an_hour), ("add", add_for_an_hour)];
+
+    /// Items the slabs hold, over every class.
+    fn slab_items(cache: &SlabCache) -> u64 {
+        (0..cache.allocator.num_classes())
+            .filter_map(|class| cache.class_stats(class as u8))
+            .map(|stats| stats.item_count)
+            .sum()
+    }
+
     /// With every slot of a key's candidate buckets taken, a write evicts
     /// the coldest entry there instead of being refused, and the evicted
     /// item's slab slot is freed.
@@ -2575,48 +2600,42 @@ mod tests {
     #[test]
     fn a_full_hashtable_evicts_rather_than_refusing_writes() {
         const SLOTS: u32 = (1 << 8) * 8;
-        let cache = SlabCacheBuilder::new()
-            .heap_size(16 * 1024 * 1024)
-            .slab_size(1024 * 1024)
-            .hashtable_power(8)
-            .build()
-            .expect("cache");
-        let value = [0x5Au8; 100];
-        let ttl = Duration::from_secs(3600);
-        let writes = 10 * SLOTS;
-        for i in 0..writes {
-            let key = format!("k{i:07}");
-            cache
-                .set_item(key.as_bytes(), &value, ttl)
-                .unwrap_or_else(|e| panic!("set of key {i} refused: {e}"));
-        }
+        for (name, write) in WRITES {
+            let cache = SlabCacheBuilder::new()
+                .heap_size(16 * 1024 * 1024)
+                .slab_size(1024 * 1024)
+                .hashtable_power(8)
+                .build()
+                .expect("cache");
+            let value = [0x5Au8; 100];
+            let writes = 10 * SLOTS;
+            for i in 0..writes {
+                let key = format!("k{i:07}");
+                write(&cache, key.as_bytes(), &value)
+                    .unwrap_or_else(|e| panic!("{name} of key {i} refused: {e}"));
+            }
 
-        let readable = |range: std::ops::Range<u32>| -> Vec<u32> {
-            range
-                .filter(|i| cache.contains_key(format!("k{i:07}").as_bytes()))
-                .collect()
-        };
-        let recent = SLOTS / 20;
-        let found = readable(writes - recent..writes).len() as u32;
-        assert!(
-            found * 10 >= recent * 9,
-            "{found} of the last {recent} keys readable"
-        );
+            let readable = |range: std::ops::Range<u32>| -> Vec<u32> {
+                range
+                    .filter(|i| cache.contains_key(format!("k{i:07}").as_bytes()))
+                    .collect()
+            };
+            let recent = SLOTS / 20;
+            let found = readable(writes - recent..writes).len() as u32;
+            assert!(
+                found * 10 >= recent * 9,
+                "{name}: {found} of the last {recent} keys readable"
+            );
 
-        // Every item a slab holds is indexed, and deleting every indexed key
-        // leaves none.
-        let items = || -> u64 {
-            (0..cache.allocator.num_classes())
-                .filter_map(|class| cache.class_stats(class as u8))
-                .map(|stats| stats.item_count)
-                .sum()
-        };
-        let indexed = readable(0..writes);
-        assert_eq!(items(), indexed.len() as u64);
-        for i in indexed {
-            assert!(cache.delete_item(format!("k{i:07}").as_bytes()));
+            // Every item a slab holds is indexed, and deleting every indexed
+            // key leaves none.
+            let indexed = readable(0..writes);
+            assert_eq!(slab_items(&cache), indexed.len() as u64, "{name}");
+            for i in indexed {
+                assert!(cache.delete_item(format!("k{i:07}").as_bytes()));
+            }
+            assert_eq!(slab_items(&cache), 0, "{name}: slab slots leaked");
         }
-        assert_eq!(items(), 0, "slab slots leaked");
     }
 
     /// Concurrent writers into a full hashtable, with reads and deletes of
@@ -2625,51 +2644,47 @@ mod tests {
     #[test]
     fn concurrent_writes_into_a_full_hashtable_leak_nothing() {
         const SLOTS: u32 = (1 << 8) * 8;
-        let cache = SlabCacheBuilder::new()
-            .heap_size(16 * 1024 * 1024)
-            .slab_size(1024 * 1024)
-            .hashtable_power(8)
-            .build()
-            .expect("cache");
-        let writers = 4u32;
-        let per_writer = 5 * SLOTS / writers;
-        std::thread::scope(|scope| {
-            for w in 0..writers {
-                let cache = &cache;
-                scope.spawn(move || {
-                    let value = [0x5Au8; 100];
-                    for i in 0..per_writer {
-                        let key = format!("k{:07}", w * per_writer + i);
-                        cache
-                            .set_item(key.as_bytes(), &value, Duration::from_secs(3600))
-                            .expect("set");
-                        // Read and delete recent keys, so evictions race
-                        // reads that pin the item and deletes that unlink it.
-                        if i >= 8 {
-                            let old = format!("k{:07}", w * per_writer + i - 8);
-                            let _ = cache.get_item(old.as_bytes());
-                            if i % 5 == 0 {
-                                cache.delete_item(old.as_bytes());
+        for (name, write) in WRITES {
+            let cache = SlabCacheBuilder::new()
+                .heap_size(16 * 1024 * 1024)
+                .slab_size(1024 * 1024)
+                .hashtable_power(8)
+                .build()
+                .expect("cache");
+            let writers = 4u32;
+            let per_writer = 5 * SLOTS / writers;
+            std::thread::scope(|scope| {
+                for w in 0..writers {
+                    let cache = &cache;
+                    scope.spawn(move || {
+                        let value = [0x5Au8; 100];
+                        for i in 0..per_writer {
+                            let key = format!("k{:07}", w * per_writer + i);
+                            write(cache, key.as_bytes(), &value)
+                                .unwrap_or_else(|e| panic!("{name} refused: {e:?}"));
+                            // Read and delete recent keys, so evictions race
+                            // reads that pin the item and deletes that unlink
+                            // it.
+                            if i >= 8 {
+                                let old = format!("k{:07}", w * per_writer + i - 8);
+                                let _ = cache.get_item(old.as_bytes());
+                                if i % 5 == 0 {
+                                    cache.delete_item(old.as_bytes());
+                                }
                             }
                         }
-                    }
-                });
-            }
-        });
+                    });
+                }
+            });
 
-        let items = || -> u64 {
-            (0..cache.allocator.num_classes())
-                .filter_map(|class| cache.class_stats(class as u8))
-                .map(|stats| stats.item_count)
-                .sum()
-        };
-        let indexed: Vec<u32> = (0..writers * per_writer)
-            .filter(|i| cache.contains_key(format!("k{i:07}").as_bytes()))
-            .collect();
-        assert_eq!(items(), indexed.len() as u64);
-        for i in indexed {
-            assert!(cache.delete_item(format!("k{i:07}").as_bytes()));
+            let indexed: Vec<u32> = (0..writers * per_writer)
+                .filter(|i| cache.contains_key(format!("k{i:07}").as_bytes()))
+                .collect();
+            assert_eq!(slab_items(&cache), indexed.len() as u64, "{name}");
+            for i in indexed {
+                assert!(cache.delete_item(format!("k{i:07}").as_bytes()));
+            }
+            assert_eq!(slab_items(&cache), 0, "{name}: slab slots leaked");
         }
-        assert_eq!(items(), 0, "slab slots leaked");
     }
 }

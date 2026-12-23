@@ -2297,15 +2297,28 @@ mod tests {
         }
     }
 
+    /// A write of one new key, named for messages: SET or ADD.
+    type Write = (&'static str, fn(&SegCache, &[u8], &[u8]) -> CacheResult<()>);
+
+    fn set_for_an_hour(cache: &SegCache, key: &[u8], value: &[u8]) -> CacheResult<()> {
+        Cache::set(cache, key, value, Some(Duration::from_secs(3600)))
+    }
+
+    fn add_for_an_hour(cache: &SegCache, key: &[u8], value: &[u8]) -> CacheResult<()> {
+        Cache::add(cache, key, value, Some(Duration::from_secs(3600)))
+    }
+
+    /// SET and ADD, for the tests that write only keys that are absent.
+    const WRITES: [Write; 2] = [("set", set_for_an_hour), ("add", add_for_an_hour)];
+
     /// Writes `range` of distinct keys of 8 bytes with 100-byte values,
     /// asserting every write is accepted.
-    fn write_distinct(cache: &SegCache, range: std::ops::Range<u32>) {
+    fn write_distinct(cache: &SegCache, range: std::ops::Range<u32>, (name, write): Write) {
         let value = [0x5Au8; 100];
         for i in range {
             let key = format!("k{i:07}");
-            cache
-                .set(key.as_bytes(), &value, Duration::from_secs(3600))
-                .unwrap_or_else(|e| panic!("set of key {i} refused: {e}"));
+            write(cache, key.as_bytes(), &value)
+                .unwrap_or_else(|e| panic!("{name} of key {i} refused: {e}"));
         }
     }
 
@@ -2341,39 +2354,42 @@ mod tests {
     /// in its segment, deleted.
     #[test]
     fn a_full_hashtable_evicts_rather_than_refusing_writes() {
-        let cache = small_table_cache(EvictionPolicy::default());
-        let writes = 10 * SMALL_TABLE_SLOTS;
-        write_distinct(&cache, 0..writes);
+        for write in WRITES {
+            let name = write.0;
+            let cache = small_table_cache(EvictionPolicy::default());
+            let writes = 10 * SMALL_TABLE_SLOTS;
+            write_distinct(&cache, 0..writes, write);
 
-        let stats = Cache::internal_stats(&cache).expect("stats");
-        assert_eq!(stats.evictions, 0, "the heap never filled");
-        assert!(
-            stats.hashtable_evictions >= u64::from(writes - SMALL_TABLE_SLOTS),
-            "writes past the table's size evict entries: {}",
-            stats.hashtable_evictions
-        );
+            let stats = Cache::internal_stats(&cache).expect("stats");
+            assert_eq!(stats.evictions, 0, "{name}: the heap never filled");
+            assert!(
+                stats.hashtable_evictions >= u64::from(writes - SMALL_TABLE_SLOTS),
+                "{name}: writes past the table's size evict entries: {}",
+                stats.hashtable_evictions
+            );
 
-        // An entry survives about one table's worth of later writes on
-        // average, so nearly all of the last 5% of a table are present.
-        let recent = SMALL_TABLE_SLOTS / 20;
-        let found = readable_range(&cache, writes - recent..writes);
-        assert!(
-            found * 10 >= u64::from(recent) * 9,
-            "{found} of the last {recent} keys readable"
-        );
+            // An entry survives about one table's worth of later writes on
+            // average, so nearly all of the last 5% of a table are present.
+            let recent = SMALL_TABLE_SLOTS / 20;
+            let found = readable_range(&cache, writes - recent..writes);
+            assert!(
+                found * 10 >= u64::from(recent) * 9,
+                "{name}: {found} of the last {recent} keys readable"
+            );
 
-        // No item is live without an entry, and none is indexed twice.
-        let indexed = readable_range(&cache, 0..writes);
-        assert_eq!(cache.inner.resident_items(), indexed);
-        assert_eq!(
-            indexed + stats.hashtable_evictions,
-            u64::from(writes),
-            "every write is either indexed or was evicted from the table"
-        );
-        for i in 0..writes {
-            cache.delete(format!("k{i:07}").as_bytes());
+            // No item is live without an entry, and none is indexed twice.
+            let indexed = readable_range(&cache, 0..writes);
+            assert_eq!(cache.inner.resident_items(), indexed, "{name}");
+            assert_eq!(
+                indexed + stats.hashtable_evictions,
+                u64::from(writes),
+                "{name}: every write is either indexed or was evicted from the table"
+            );
+            for i in 0..writes {
+                cache.delete(format!("k{i:07}").as_bytes());
+            }
+            assert_eq!(cache.inner.resident_items(), 0, "{name}: live items leaked");
         }
-        assert_eq!(cache.inner.resident_items(), 0, "live items leaked");
     }
 
     /// Past the point where the heap fills, new keys are still accepted,
@@ -2385,18 +2401,22 @@ mod tests {
     /// more refused writes.
     #[test]
     fn a_full_hashtable_keeps_accepting_writes_after_the_heap_fills() {
-        for policy in [
+        let policies = [
             EvictionPolicy::default(),
             EvictionPolicy::Fifo,
             EvictionPolicy::Random,
             EvictionPolicy::Merge(MergeConfig::default()),
-        ] {
-            let label = format!("{policy:?}");
+        ];
+        for (policy, write) in policies
+            .into_iter()
+            .flat_map(|policy| WRITES.map(|write| (policy.clone(), write)))
+        {
+            let label = format!("{policy:?} {}", write.0);
             let cache = small_table_cache(policy);
             // Key and value bytes alone pass twice the heap.
             let writes = 200_000;
             assert!(writes as usize * (8 + 100) > 2 * 8 * 1024 * 1024);
-            write_distinct(&cache, 0..writes);
+            write_distinct(&cache, 0..writes, write);
 
             // Measured when this test was written: zero segment evictions
             // for all four policies. Each evicted item is marked deleted
@@ -2436,40 +2456,42 @@ mod tests {
     #[test]
     fn concurrent_writes_into_a_full_hashtable_leak_nothing() {
         const SLOTS: u32 = SMALL_TABLE_SLOTS;
-        let cache = small_table_cache(EvictionPolicy::default());
-        let writers = 4u32;
-        let per_writer = 5 * SLOTS / writers;
-        std::thread::scope(|scope| {
-            for w in 0..writers {
-                let cache = &cache;
-                scope.spawn(move || {
-                    let value = [0x5Au8; 100];
-                    for i in 0..per_writer {
-                        let key = format!("k{:07}", w * per_writer + i);
-                        cache
-                            .set(key.as_bytes(), &value, Duration::from_secs(3600))
-                            .expect("set");
-                        // Read and delete recent keys, so evictions race
-                        // reads that pin the item and deletes that unlink it.
-                        if i >= 8 {
-                            let old = format!("k{:07}", w * per_writer + i - 8);
-                            let _ = cache.get(old.as_bytes());
-                            if i % 5 == 0 {
-                                cache.delete(old.as_bytes());
+        for (name, write) in WRITES {
+            let cache = small_table_cache(EvictionPolicy::default());
+            let writers = 4u32;
+            let per_writer = 5 * SLOTS / writers;
+            std::thread::scope(|scope| {
+                for w in 0..writers {
+                    let cache = &cache;
+                    scope.spawn(move || {
+                        let value = [0x5Au8; 100];
+                        for i in 0..per_writer {
+                            let key = format!("k{:07}", w * per_writer + i);
+                            write(cache, key.as_bytes(), &value)
+                                .unwrap_or_else(|e| panic!("{name} refused: {e:?}"));
+                            // Read and delete recent keys, so evictions race
+                            // reads that pin the item and deletes that unlink
+                            // it.
+                            if i >= 8 {
+                                let old = format!("k{:07}", w * per_writer + i - 8);
+                                let _ = cache.get(old.as_bytes());
+                                if i % 5 == 0 {
+                                    cache.delete(old.as_bytes());
+                                }
                             }
                         }
-                    }
-                });
-            }
-        });
+                    });
+                }
+            });
 
-        let written = writers * per_writer;
-        let indexed = readable_range(&cache, 0..written);
-        assert_eq!(cache.inner.resident_items(), indexed);
-        for i in 0..written {
-            cache.delete(format!("k{i:07}").as_bytes());
+            let written = writers * per_writer;
+            let indexed = readable_range(&cache, 0..written);
+            assert_eq!(cache.inner.resident_items(), indexed, "{name}");
+            for i in 0..written {
+                cache.delete(format!("k{i:07}").as_bytes());
+            }
+            assert_eq!(cache.inner.resident_items(), 0, "{name}: live items leaked");
         }
-        assert_eq!(cache.inner.resident_items(), 0, "live items leaked");
     }
 
     /// One run of four writers on a 2^16-bucket table, each reading and
