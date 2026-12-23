@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Releases have `.deb` and `.rpm` packages for x86_64 and ARM64 attached, with `SHA256SUMS`. They
+  are not signed. The apt and yum repositories that the install instructions named do not exist; see
+  `docs/INSTALL.md`
+
 ## [0.5.1] - 2026-12-22
 
 ### Upgrading
