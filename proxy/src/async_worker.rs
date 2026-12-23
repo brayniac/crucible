@@ -414,45 +414,16 @@ async fn process_command(
             nx,
             xx,
         } => {
+            // The local cache only ever holds values read from the backend, so
+            // a SET, stored or not, removes the key and never writes it.
             cache.delete(key);
-
-            let result = if *nx {
-                backend.set_nx(*key, *value).await.map(|was_set| {
-                    if was_set {
-                        Value::SimpleString(Bytes::from_static(b"OK"))
-                    } else {
-                        Value::Null
-                    }
-                })
-            } else if let Some(secs) = ex {
-                // SET with XX + EX is not directly supported by typed methods;
-                // for simplicity we ignore XX here since it's rare for proxies.
-                if *xx {
-                    forward_raw_value(backend, cmd).await
-                } else {
-                    backend
-                        .set_ex(*key, *value, *secs)
-                        .await
-                        .map(|()| Value::SimpleString(Bytes::from_static(b"OK")))
-                }
-            } else if let Some(ms) = px {
-                if *xx {
-                    forward_raw_value(backend, cmd).await
-                } else {
-                    backend
-                        .set_px(*key, *value, *ms)
-                        .await
-                        .map(|()| Value::SimpleString(Bytes::from_static(b"OK")))
-                }
-            } else if *xx {
-                forward_raw_value(backend, cmd).await
-            } else {
-                backend
-                    .set(*key, *value)
-                    .await
-                    .map(|()| Value::SimpleString(Bytes::from_static(b"OK")))
-            };
-
+            let ex = ex.map(|secs| secs.to_string());
+            let px = px.map(|ms| ms.to_string());
+            let req = set_request(key, value, ex.as_deref(), px.as_deref(), *nx, *xx);
+            let result = backend.cmd(&req).await;
+            // A GET on another connection may have read the old value from the
+            // backend and cached it while this SET was in flight.
+            cache.delete(key);
             send_result(client, result)
         }
 
@@ -833,41 +804,40 @@ fn send_result(client: &ConnCtx, result: Result<Value, ringline_redis::Error>) -
     }
 }
 
+/// The SET sent to the backend for a client's SET: every option the client
+/// gave, in the order EX, PX, NX, XX. The backend answers the combinations it
+/// does not accept, such as EX with PX or NX with XX, with an error, as it
+/// would for the client.
+fn set_request<'a>(
+    key: &'a [u8],
+    value: &'a [u8],
+    ex: Option<&'a str>,
+    px: Option<&'a str>,
+    nx: bool,
+    xx: bool,
+) -> resp_proto::Request<'a> {
+    let mut req = resp_proto::Request::cmd(b"SET").arg(key).arg(value);
+    if let Some(secs) = ex {
+        req = req.arg(b"EX").arg(secs.as_bytes());
+    }
+    if let Some(ms) = px {
+        req = req.arg(b"PX").arg(ms.as_bytes());
+    }
+    if nx {
+        req = req.arg(b"NX");
+    }
+    if xx {
+        req = req.arg(b"XX");
+    }
+    req
+}
+
 /// Forward a command to the backend using raw `cmd()` and return the raw Value.
 /// Used for commands with complex flags not covered by typed methods.
 async fn forward_raw_value(
     backend: &mut Client,
     cmd: &Command<'_>,
 ) -> Result<Value, ringline_redis::Error> {
-    // SET with EX/PX needs special handling: the numeric values are formatted
-    // into stack buffers here so they live long enough for the request.
-    if let Command::Set {
-        key,
-        value,
-        ex,
-        px,
-        nx,
-        xx,
-    } = cmd
-    {
-        let ex_str = ex.map(|s| s.to_string());
-        let px_str = px.map(|s| s.to_string());
-        let mut req = resp_proto::Request::cmd(b"SET").arg(key).arg(value);
-        if let Some(ref s) = ex_str {
-            req = req.arg(b"EX" as &[u8]).arg(s.as_bytes());
-        }
-        if let Some(ref s) = px_str {
-            req = req.arg(b"PX" as &[u8]).arg(s.as_bytes());
-        }
-        if *nx {
-            req = req.arg(b"NX" as &[u8]);
-        }
-        if *xx {
-            req = req.arg(b"XX" as &[u8]);
-        }
-        return backend.cmd(&req).await;
-    }
-
     let req = build_request(cmd);
     backend.cmd(&req).await
 }
@@ -876,7 +846,7 @@ async fn forward_raw_value(
 fn build_request<'a>(cmd: &Command<'a>) -> resp_proto::Request<'a> {
     match cmd {
         Command::Get { key } => resp_proto::Request::get(key),
-        Command::Set { .. } => unreachable!("SET is handled directly in forward_raw_value"),
+        Command::Set { .. } => unreachable!("SET is sent with set_request"),
         Command::Del { key } => resp_proto::Request::del(key),
         Command::Config { subcommand, args } => {
             let mut req = resp_proto::Request::cmd(b"CONFIG").arg(subcommand);
