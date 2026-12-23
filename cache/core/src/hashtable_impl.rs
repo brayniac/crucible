@@ -1633,7 +1633,8 @@ impl MultiChoiceHashtable {
     ///   only this scan saw is left.
     /// - An entry for the key is higher: withdraw this one, and return
     ///   `false`. The caller still owns the item and runs the write again,
-    ///   replacing an entry in place.
+    ///   replacing an entry in place or publishing a new one if none is
+    ///   left.
     /// - This entry is the highest: unlink every lower one. Done.
     ///
     /// So a write never removes another entry in favour of one that is not

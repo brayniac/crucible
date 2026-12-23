@@ -310,6 +310,9 @@ mod tests {
         }
         assert!(holds_other(b"other"));
         assert!(!holds_other(b"key"));
+        // The same class, slab and slot under the disk pool's id.
+        let on_disk = SlabLocation::with_pool(2, class_id, slab_id, slot).to_location();
+        assert!(!SlabTieredVerifier::new(&allocator, 0).holds_other_key(b"other", on_disk));
         allocator.release_write_ref(class_id, slab_id);
     }
 

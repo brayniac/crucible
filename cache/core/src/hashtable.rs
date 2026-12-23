@@ -295,9 +295,10 @@ pub trait Hashtable: Send + Sync {
     /// of an absent key publishes one, and an insert that finds the key
     /// replaces an entry in place. After either, the insert scans
     /// the key's slots. If an entry for the key is above its own, it
-    /// withdraws its own and runs again, replacing that entry in place;
-    /// otherwise it unlinks every entry below its own. An entry published by
-    /// another write may therefore be among the displaced entries.
+    /// withdraws its own and runs again, replacing an entry in place or
+    /// publishing a new one if none is left; otherwise it unlinks every
+    /// entry below its own. An entry published by another write may
+    /// therefore be among the displaced entries.
     ///
     /// Remaining exceptions:
     ///
@@ -312,9 +313,11 @@ pub trait Hashtable: Send + Sync {
     /// - Two ADDs can both return `Ok` when a third write replaces one's
     ///   entry in place and unlinks the other's before the first scans.
     /// - A location that does not change when its storage is reused can come
-    ///   to hold another key's item with the same tag between a write's
-    ///   check of its own entry ([`KeyVerifier::holds_other_key`]) and its
-    ///   withdrawal of that entry, which then removes the other key's.
+    ///   to hold another key's item with the same tag. If that happens after
+    ///   a write's check of its own entry
+    ///   ([`KeyVerifier::holds_other_key`]), or the item cannot be read at
+    ///   that check, the write takes the entry for its own: it can remove
+    ///   it, or keep it and remove its key's other entries.
     /// - [`Hashtable::resolve`] keeps the highest entry whoever wrote it, so
     ///   an ADD can withdraw the entry it kept.
     ///
