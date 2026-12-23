@@ -272,8 +272,8 @@ impl State {
 /// `Relinking -> AwaitingRelease` (the merge paths).
 ///
 /// False for everything else except leaving `Live` (see the last section):
-/// `Sealed -> Relinking` does not change admission, the eleven chain-pointer identity CASes in
-/// `organization/` do not change state at all, `Locked -> Reserved` and
+/// `Sealed -> Relinking` does not change admission, a chain-pointer rewrite does
+/// not change state at all, `Locked -> Reserved` and
 /// `Reserved -> Free` are already exclusive, and `Draining -> Sealed` (the
 /// chain's revert) *widens*. Marking those `SeqCst` would be noise.
 ///

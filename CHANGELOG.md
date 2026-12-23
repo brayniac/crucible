@@ -26,7 +26,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   warning with `io_backend = "mmap"`
 - Library: `FilePoolBuilder::create_new` is removed. An existing file is always overwritten
 
+### Security
+- With the segment backend, a DELETE could abort the server when another client's SET was writing
+  to the same segment. The DELETE compacted the segment and copied the SET's space before its item
+  was written. Compaction now skips a segment that a write holds. Affects v0.4.1 and v0.5.0
+
 ### Fixed
+- With the segment backend, a SET could return success for a key that no read then found. A DELETE
+  that compacted the segment, or a `merge` eviction pass, ran between the SET writing its item and
+  indexing it, and freed the item. Neither pass now moves a segment that a SET is still writing to
+  or indexing. Eviction of a whole segment can still remove an item that was just stored. Affects
+  v0.4.1 and v0.5.0
+- With the segment backend, a DELETE could free a segment of live items, which no read then found.
+  The DELETE emptied the oldest segment in a TTL bucket while another DELETE compacted that
+  segment into a new one, and the first DELETE then freed the new segment. Affects v0.4.1 and v0.5.0
+- With the segment backend, a DELETE that compacted two segments could make the keys of both
+  unreadable. A concurrent change to a neighbouring segment could leave its link to a freed segment
+  in place, or the neighbour could be freed and reused before the compaction claimed it, and the
+  compaction then discarded the items it had already moved. A write that finished just before the
+  compaction could also leave more items than fit in the new segment, and those left over were lost.
+  Affects v0.4.1 and v0.5.0
+- With the segment backend, items could still be read after their TTL. A DELETE that compacted two
+  segments, or a `merge` eviction pass, could give the new segment a later expiry than its items
+  had, if one of the old segments was freed and reused at that moment. Affects v0.4.1 and v0.5.0
 - With `[cache.disk] io_backend = "mmap"`, the disk tier stored almost nothing after a restart,
   because a file that already existed at `path` was opened with no free space. The tier now starts
   empty and uses the whole file. Any existing file at `path` is overwritten; before, one with

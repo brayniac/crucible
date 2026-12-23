@@ -274,12 +274,7 @@ impl FifoChain {
         if new_head != INVALID_SEGMENT_ID
             && let Some(new_head_segment) = pool.get(new_head)
         {
-            new_head_segment.cas_metadata(
-                new_head_segment.state(),
-                new_head_segment.state(),
-                None,
-                Some(INVALID_SEGMENT_ID),
-            );
+            new_head_segment.set_chain_ids(None, Some(INVALID_SEGMENT_ID));
         }
 
         Ok(head)
@@ -342,12 +337,7 @@ impl FifoChain {
             if new_head != INVALID_SEGMENT_ID
                 && let Some(new_head_seg) = pool.get(new_head)
             {
-                new_head_seg.cas_metadata(
-                    new_head_seg.state(),
-                    new_head_seg.state(),
-                    None,
-                    Some(INVALID_SEGMENT_ID),
-                );
+                new_head_seg.set_chain_ids(None, Some(INVALID_SEGMENT_ID));
             }
         } else {
             // Removing from middle - walk from head to find predecessor
@@ -357,22 +347,12 @@ impl FifoChain {
                 let next_id = prev_seg.next().unwrap_or(INVALID_SEGMENT_ID);
                 if next_id == segment_id {
                     // Found predecessor - unlink target
-                    prev_seg.cas_metadata(
-                        prev_seg.state(),
-                        prev_seg.state(),
-                        Some(target_next),
-                        None,
-                    );
+                    prev_seg.set_chain_ids(Some(target_next), None);
                     // Update successor's prev pointer
                     if target_next != INVALID_SEGMENT_ID
                         && let Some(next_seg) = pool.get(target_next)
                     {
-                        next_seg.cas_metadata(
-                            next_seg.state(),
-                            next_seg.state(),
-                            None,
-                            Some(prev_id),
-                        );
+                        next_seg.set_chain_ids(None, Some(prev_id));
                     }
                     break;
                 }

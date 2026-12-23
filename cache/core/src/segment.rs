@@ -196,6 +196,23 @@ where
     A: Fn(State) -> bool,
     B: FnOnce(),
 {
+    try_acquire_pin_of(1, ref_count, metadata, admits, back_out)
+}
+
+/// [`try_acquire_pin`] adding `weight` to `ref_count`: 1 for a reader,
+/// `1 + APPEND_PIN` for an append.
+#[inline]
+pub(crate) fn try_acquire_pin_of<A, B>(
+    weight: u32,
+    ref_count: &AtomicU32,
+    metadata: &AtomicU64,
+    admits: A,
+    back_out: B,
+) -> bool
+where
+    A: Fn(State) -> bool,
+    B: FnOnce(),
+{
     // `Acquire`: a pure fast path whose answer is re-derived below, ordered
     // against nothing this thread has stored yet.
     if !admits(Metadata::unpack(metadata.load(Ordering::Acquire)).state) {
@@ -208,7 +225,7 @@ where
     // total order forbids it -- and pairing a SeqCst `fetch_add` with an
     // `Acquire` re-check buys nothing, because both accesses have to sit in
     // the one total order. See [`Segment::ref_count_seqcst`] (#129).
-    ref_count.fetch_add(1, Ordering::SeqCst);
+    ref_count.fetch_add(weight, Ordering::SeqCst);
 
     #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
     interpose::fire(interpose::ACQUIRE_AFTER_INCREMENT);
@@ -274,6 +291,24 @@ pub(crate) mod interpose {
     /// The disk and TTL layers' plain writes: after the write segment was
     /// chosen, before it is pinned and appended to.
     pub(crate) const WRITE_BEFORE_APPEND: u8 = 7;
+    /// `SliceSegment::append_with_header`: after the space was reserved
+    /// (`write_offset` already covers it), before the header is written. A
+    /// scan to `write_offset` from here meets bytes that are not an item.
+    pub(crate) const APPEND_AFTER_RESERVE: u8 = 8;
+    /// `TieredCache::set`: after the item is written to its segment, before
+    /// its hashtable entry is published.
+    pub(crate) const SET_BEFORE_PUBLISH: u8 = 9;
+    /// `TtlLayer::try_free_empty_segment`: after the segment passed its
+    /// checks and was seen as its bucket's head, before it is detached.
+    pub(crate) const FREE_EMPTY_BEFORE_DETACH: u8 = 10;
+    /// `TtlLayer::try_compact_segment` and `try_merge_eviction`: after the
+    /// sources were chosen, before the first is moved to `Relinking`.
+    pub(crate) const RELOCATE_BEFORE_CLAIM: u8 = 11;
+    /// `SliceSegment::cas_metadata`: after the word was read, before the CAS.
+    pub(crate) const CAS_AFTER_LOAD: u8 = 12;
+    /// `TtlLayer::try_compact_segment`: after the claimed sources' append pins
+    /// were read, before their live bytes are.
+    pub(crate) const COMPACT_AFTER_PINS: u8 = 13;
 
     /// What a test installs: called with the phase.
     pub(crate) type Hook = Box<dyn FnMut(u8)>;
@@ -537,7 +572,9 @@ pub trait Segment: SegmentKeyVerify + Send + Sync {
     /// Get the total bytes used by live items.
     fn live_bytes(&self) -> u32;
 
-    /// Get the current reference count (active readers).
+    /// Get the current reference count: zero only when no reader or writer
+    /// holds the segment. `SliceSegment` adds more than one for an append in
+    /// progress, so a nonzero value is not a number of readers.
     ///
     /// `Acquire`. Use this for statistics, diagnostics, and heuristic scans --
     /// anywhere a stale answer is merely suboptimal. When the answer *gates* an
@@ -614,6 +651,8 @@ pub trait Segment: SegmentKeyVerify + Send + Sync {
     ///
     /// # Returns
     /// `true` if the CAS succeeded, `false` if expected state didn't match.
+    /// `SliceSegment` retries when only another field changed meanwhile;
+    /// `DiskSegmentMeta` makes one attempt and returns `false`.
     fn cas_metadata(
         &self,
         expected_state: State,
@@ -621,6 +660,22 @@ pub trait Segment: SegmentKeyVerify + Send + Sync {
         new_next: Option<u32>,
         new_prev: Option<u32>,
     ) -> bool;
+
+    /// Rewrite the chain pointers (`None` keeps one) and leave the state as
+    /// it is, whatever it is.
+    ///
+    /// For the chain's own pointer rewrites, made under the bucket's chain
+    /// mutex while other threads may change the segment's state. Reading
+    /// the state for an identity `cas_metadata` and losing the CAS to such a
+    /// change drops the rewrite.
+    fn set_chain_ids(&self, new_next: Option<u32>, new_prev: Option<u32>) {
+        loop {
+            let state = self.state();
+            if self.cas_metadata(state, state, new_next, new_prev) {
+                return;
+            }
+        }
+    }
 
     /// Try to free a segment stuck in `AwaitingRelease` state.
     ///
