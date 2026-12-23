@@ -306,6 +306,9 @@ pub(crate) mod interpose {
     pub(crate) const RELOCATE_BEFORE_CLAIM: u8 = 11;
     /// `SliceSegment::cas_metadata`: after the word was read, before the CAS.
     pub(crate) const CAS_AFTER_LOAD: u8 = 12;
+    /// `TtlLayer::try_compact_segment`: after the claimed sources' append pins
+    /// were read, before their live bytes are.
+    pub(crate) const COMPACT_AFTER_PINS: u8 = 13;
 
     /// What a test installs: called with the phase.
     pub(crate) type Hook = Box<dyn FnMut(u8)>;
@@ -569,7 +572,9 @@ pub trait Segment: SegmentKeyVerify + Send + Sync {
     /// Get the total bytes used by live items.
     fn live_bytes(&self) -> u32;
 
-    /// Get the current reference count (active readers).
+    /// Get the current reference count: zero only when no reader or writer
+    /// holds the segment. `SliceSegment` adds more than one for an append in
+    /// progress, so a nonzero value is not a number of readers.
     ///
     /// `Acquire`. Use this for statistics, diagnostics, and heuristic scans --
     /// anywhere a stale answer is merely suboptimal. When the answer *gates* an
@@ -646,6 +651,8 @@ pub trait Segment: SegmentKeyVerify + Send + Sync {
     ///
     /// # Returns
     /// `true` if the CAS succeeded, `false` if expected state didn't match.
+    /// `SliceSegment` retries when only another field changed meanwhile;
+    /// `DiskSegmentMeta` makes one attempt and returns `false`.
     fn cas_metadata(
         &self,
         expected_state: State,

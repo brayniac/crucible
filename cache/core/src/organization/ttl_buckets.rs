@@ -1750,6 +1750,35 @@ mod tests {
         assert_eq!(bucket.segment_count(), 4);
     }
 
+    /// Each condition of `detach_empty_segment` refuses on its own, for the
+    /// head and for a segment behind it.
+    #[test]
+    fn detach_empty_segment_checks_bucket_state_references_and_items() {
+        use crate::segment::SegmentKeyVerify;
+        let pool = create_test_pool();
+        let bucket = TtlBucket::new(Duration::from_secs(100), 12);
+        let segs: Vec<u32> = (0..3).map(|_| pool.reserve().unwrap()).collect();
+        for &seg in &segs {
+            pool.get(seg).unwrap().set_bucket_id(12);
+            bucket.append_segment(seg, &pool).unwrap();
+        }
+        let refused = Err(TtlBucketError::InvalidState);
+        assert_eq!(bucket.detach_empty_segment(&pool, segs[2]), refused, "live");
+        for &seg in &segs[..2] {
+            let segment = pool.get(seg).unwrap();
+            segment.set_bucket_id(13);
+            assert_eq!(bucket.detach_empty_segment(&pool, seg), refused, "bucket");
+            segment.set_bucket_id(12);
+            assert!(segment.try_acquire_read());
+            assert_eq!(bucket.detach_empty_segment(&pool, seg), refused, "held");
+            segment.release_read();
+        }
+        assert_eq!(bucket.segment_count(), 3);
+        assert_eq!(bucket.detach_empty_segment(&pool, segs[1]), Ok(segs[1]));
+        assert_eq!(bucket.detach_empty_segment(&pool, segs[0]), Ok(segs[0]));
+        assert_eq!(bucket.head(), Some(segs[2]));
+    }
+
     #[test]
     fn test_remove_segment() {
         let pool = create_test_pool();

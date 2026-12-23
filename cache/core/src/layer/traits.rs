@@ -59,8 +59,8 @@ pub trait Layer: Send + Sync {
     ///
     /// A caller that publishes the location in the hashtable holds the
     /// reference until it has. A pass that relocates a segment's items
-    /// (compaction, merge eviction) backs out of a segment with references,
-    /// so it cannot scan the item before its entry exists and drop it.
+    /// (compaction, merge eviction) backs out of a segment with an append
+    /// pin, so it cannot scan the item before its entry exists and drop it.
     ///
     /// The default takes no reference: only layers that relocate items need
     /// one.

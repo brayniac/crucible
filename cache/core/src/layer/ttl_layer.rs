@@ -25,7 +25,7 @@ use crate::memory_pool::{MemoryPool, MemoryPoolBuilder};
 use crate::organization::{TtlBucket, TtlBuckets};
 use crate::pool::RamPool;
 use crate::segment::{Segment, SegmentGuard, SegmentKeyVerify};
-use crate::slice_segment::SliceSegment;
+use crate::slice_segment::{MAX_APPEND_PINS, SliceSegment};
 use crate::state::State;
 use std::time::Duration;
 
@@ -623,17 +623,6 @@ impl TtlLayer {
             }
         };
 
-        // Set up spare segment with the earlier expire_at (min of src_a and src_b)
-        let src_a_expire = src_a.expire_at();
-        let src_b_expire = src_b.expire_at();
-        let min_expire = src_a_expire.min(src_b_expire);
-        spare.set_expire_at(min_expire);
-
-        // Copy bucket_id to spare
-        if let Some(bucket_idx) = src_a.bucket_id() {
-            spare.set_bucket_id(bucket_idx);
-        }
-
         #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
         crate::segment::interpose::fire(crate::segment::interpose::RELOCATE_BEFORE_CLAIM);
 
@@ -666,13 +655,16 @@ impl TtlLayer {
         // before the seal is seen here, and a pin released before this load
         // published its entry first.
         //
-        // The rest repeats what was read before the claim. `src_a` can have
+        // The rest repeats checks made before the claim. `src_a` can have
         // been freed and reused elsewhere since, which would fail the splice
         // after the items had moved, and a writer can have added an item that
-        // no longer fits the spare.
+        // no longer fits the spare. `live` is read after the pins: a writer
+        // adds its item to it before it releases its pin.
+        let pinned = src_a.append_pins_seqcst() > 0 || src_b.append_pins_seqcst() > 0;
+        #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+        crate::segment::interpose::fire(crate::segment::interpose::COMPACT_AFTER_PINS);
         let live = src_a.live_bytes() + src_b.live_bytes();
-        if src_a.append_pins_seqcst() > 0
-            || src_b.append_pins_seqcst() > 0
+        if pinned
             || src_a.next() != Some(segment_id)
             || src_b.bucket_id() != Some(bucket.index())
             || live > max_combined
@@ -682,6 +674,10 @@ impl TtlLayer {
             self.pool.release(spare_id);
             return false;
         }
+
+        // Taken from the claimed sources, which cannot be reused now.
+        spare.set_expire_at(src_a.expire_at().min(src_b.expire_at()));
+        spare.set_bucket_id(bucket.index());
 
         // Helper to copy items from a source segment to the spare
         let copy_items = |src: &SliceSegment<'static>, src_id: u32| {
@@ -1196,22 +1192,6 @@ impl TtlLayer {
             }
         };
 
-        // Set spare's expire_at = min(candidate.expire_at)
-        let mut min_expire = u32::MAX;
-        for &cand_id in &candidates {
-            if let Some(seg) = self.pool.get(cand_id) {
-                min_expire = min_expire.min(seg.expire_at());
-            }
-        }
-        spare.set_expire_at(min_expire);
-
-        // Copy bucket_id to spare
-        if let Some(seg) = self.pool.get(candidates[0])
-            && let Some(bid) = seg.bucket_id()
-        {
-            spare.set_bucket_id(bid);
-        }
-
         #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
         crate::segment::interpose::fire(crate::segment::interpose::RELOCATE_BEFORE_CLAIM);
 
@@ -1245,8 +1225,8 @@ impl TtlLayer {
         // commit sees this state change and writes the item again.
         crate::sync::fence(std::sync::atomic::Ordering::SeqCst);
 
-        // A candidate with an append pin may hold a writer's reservation or an item
-        // whose entry is not published yet, which the scan below would
+        // A candidate with an append pin may hold a writer's reservation or an
+        // item whose entry is not published yet, which the scan below would
         // misparse or drop (see `try_compact_segment`). Only the prefix
         // before the first one is merged; the rest go back to `Sealed`.
         // A prefix keeps the run contiguous, which `replace_segments` needs.
@@ -1290,16 +1270,18 @@ impl TtlLayer {
                 self.pool.release(spare_id);
                 return self.evict_selected_or_demote(hashtable, demoter);
             }
-            // The spare's deadline was taken over every candidate; a dropped
-            // one may have been the earliest.
-            let min_expire = candidates
-                .iter()
-                .filter_map(|&id| self.pool.get(id))
-                .map(|seg| seg.expire_at())
-                .min()
-                .unwrap_or(u32::MAX);
-            spare.set_expire_at(min_expire);
         }
+
+        // Taken from the claimed candidates that are left, which cannot be
+        // reused now.
+        let min_expire = candidates
+            .iter()
+            .filter_map(|&id| self.pool.get(id))
+            .map(|seg| seg.expire_at())
+            .min()
+            .unwrap_or(u32::MAX);
+        spare.set_expire_at(min_expire);
+        spare.set_bucket_id(bucket.index());
 
         // ---- Phase A: scan the chain once, memoizing every live item.
         //
@@ -1889,9 +1871,10 @@ impl Layer for TtlLayer {
                 }
 
                 // Try to reserve space for the item (no per-item TTL)
-                if let Some((offset, item_size, value_ptr)) =
-                    segment.begin_append(key, value_len, optional)
-                {
+                let reserved = (segment.append_pins_seqcst() <= MAX_APPEND_PINS)
+                    .then(|| segment.begin_append(key, value_len, optional))
+                    .flatten();
+                if let Some((offset, item_size, value_ptr)) = reserved {
                     let location = ItemLocation::new(
                         self.pool.layout(),
                         self.pool.pool_id(),

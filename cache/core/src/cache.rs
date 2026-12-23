@@ -959,8 +959,11 @@ impl<H: Hashtable> TieredCache<H> {
         {
             // The sweep did not take the entry. Write the item again from
             // the reserved bytes, which the reservation's pin keeps valid.
-            // `cancel_write_item` sets the deleted flag in any state;
-            // `mark_deleted` refuses the states that lead here.
+            // `mark_deleted` uncounts the item where a pass that backs out
+            // returns the segment to service; it refuses a segment that is
+            // draining or being cleared, where `cancel_write_item` still
+            // sets the deleted flag.
+            layer.mark_deleted(location);
             layer.cancel_write_item(location);
             reservation.mark_set_fallback();
             let value = reservation.value().to_vec();
@@ -6331,6 +6334,195 @@ mod tests {
             open.value_mut().fill(b'o');
             cache.commit_segment_set(&mut open).expect("commit");
             assert_eq!(cache.get(b"open").as_deref(), Some(&[b'o'; 512][..]));
+        }
+
+        /// A SET that finishes while the pass checks its sources, after the
+        /// size check before the claim, is counted in the size check or stops
+        /// the pass. Its item does not fit the spare.
+        #[test]
+        fn compaction_counts_an_item_finished_during_its_checks() {
+            let cache = single_ttl_layer_cache();
+            let value = vec![b'v'; 4096];
+            let keys: Vec<String> = (0..20).map(|i| format!("fill{i:02}")).collect();
+            for key in &keys {
+                cache.set(key.as_bytes(), &value, b"", TTL).expect("set");
+            }
+            let s1 = segment_of(&cache, keys[0].as_bytes()).expect("first key");
+            let (in_s1, in_s2): (Vec<_>, Vec<_>) = keys
+                .iter()
+                .partition(|k| segment_of(&cache, k.as_bytes()) == Some(s1));
+            for key in &in_s1[8..] {
+                assert!(cache.delete(key.as_bytes()));
+            }
+            let (parked_tx, parked_rx) = std::sync::mpsc::channel();
+            let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                let writer_cache = &cache;
+                scope.spawn(move || {
+                    let mut parked = false;
+                    let hook = interpose::install(Box::new(move |phase| {
+                        if phase == interpose::APPEND_AFTER_RESERVE && !parked {
+                            parked = true;
+                            parked_tx.send(()).unwrap();
+                            // An error means the main thread is unwinding.
+                            let _ = go_rx.recv();
+                        }
+                    }));
+                    let stored = writer_cache.set(b"parked", &[b'p'; 20 * 1024], b"", TTL);
+                    drop(hook);
+                    let _ = done_tx.send(stored);
+                });
+                parked_rx.recv().unwrap();
+                cache
+                    .set(b"big", &vec![b'b'; SEGMENT - 1024], b"", TTL)
+                    .expect("big");
+                let ran = Rc::new(Cell::new(false));
+                let flag = Rc::clone(&ran);
+                let hook = interpose::install(Box::new(move |phase| {
+                    if phase == interpose::COMPACT_AFTER_PINS && !flag.replace(true) {
+                        go_tx.send(()).unwrap();
+                        done_rx.recv().unwrap().expect("parked set");
+                    }
+                }));
+                assert!(cache.delete(in_s2[0].as_bytes()));
+                drop(hook);
+                assert!(ran.get(), "the hook must have run");
+            });
+            assert_eq!(cache.get(b"parked").map(|v| v.len()), Some(20 * 1024));
+            for key in in_s1[..8].iter().chain(&in_s2[1..]) {
+                assert!(cache.contains(key.as_bytes()), "{key}");
+            }
+        }
+
+        /// 2^20 readers of a segment, as many as an append pin adds, do not
+        /// read as none.
+        #[test]
+        #[cfg_attr(miri, ignore = "a million references")]
+        fn a_segment_with_as_many_readers_as_a_pin_weighs_is_not_freed() {
+            let cache = single_ttl_layer_cache();
+            cache.set(b"held", &[b'h'; 1024], b"", TTL).expect("set");
+            let id = segment_of(&cache, b"held").expect("indexed");
+            let CacheLayer::Ttl(layer) = &cache.layers[0] else {
+                unreachable!()
+            };
+            let segment = layer.pool().get(id).expect("segment");
+            let held: Vec<_> = (0..1 << 20)
+                .map(|_| cache.get_value_ref(b"held").expect("hit"))
+                .collect();
+            assert_ne!(segment.ref_count(), 0);
+            assert_ne!(segment.ref_count_seqcst(), 0);
+            let value = vec![b'v'; 4096];
+            for i in 0..600 {
+                let _ = cache.set(format!("fill{i:03}").as_bytes(), &value, b"", TTL);
+            }
+            assert!(!cache.contains(b"held"), "the segment was evicted");
+            assert_eq!(&held[0][..], &[b'h'; 1024][..]);
+            drop(held);
+            assert_eq!(segment.state(), State::Free, "the last reader frees it");
+        }
+
+        /// A segment with `MAX_APPEND_PINS` streamed SETs open takes no more:
+        /// the next one goes to another segment.
+        #[test]
+        fn a_segment_takes_a_bounded_number_of_open_writes() {
+            let ttl = TtlLayerBuilder::new()
+                .layer_id(0)
+                .pool_id(0)
+                .segment_size(8 * SEGMENT)
+                .heap_size(32 * SEGMENT)
+                .build()
+                .expect("ttl layer");
+            let cache = TieredCacheBuilder::new(Arc::new(MultiChoiceHashtable::new(12)))
+                .with_ttl_layer(ttl)
+                .build();
+            let max = crate::slice_segment::MAX_APPEND_PINS as usize;
+            let open: Vec<_> = (0..max + 1)
+                .map(|i| {
+                    cache
+                        .begin_segment_set(format!("open{i:04}").as_bytes(), 8, TTL)
+                        .expect("reserve")
+                })
+                .collect();
+            let segment = |i: usize| open[i].location().segment_id(cache.layers[0].layout());
+            assert_eq!(segment(0), segment(max - 1));
+            assert_ne!(segment(0), segment(max));
+        }
+
+        /// The spare takes the expiry its sources have once claimed: a source
+        /// can be freed and reused, with another expiry, before that.
+        #[test]
+        fn compaction_takes_the_expiry_of_the_claimed_sources() {
+            let cache = single_ttl_layer_cache();
+            let (s2, last_in_s2) = two_sparse_segments(&cache);
+            cache.set(b"kept", b"value", b"", TTL).expect("set");
+            assert_eq!(segment_of(&cache, b"kept"), Some(s2));
+            let CacheLayer::Ttl(layer) = &cache.layers[0] else {
+                unreachable!()
+            };
+            let source: *const SliceSegment<'static> = layer.pool().get(s2).expect("segment");
+            let earlier = layer.pool().get(s2).expect("segment").expire_at() - 1000;
+            let hook = interpose::install(Box::new(move |phase| {
+                if phase == interpose::RELOCATE_BEFORE_CLAIM {
+                    // SAFETY: the pool outlives `hook`.
+                    unsafe { &*source }.set_expire_at(earlier);
+                }
+            }));
+            seal_and_compact(&cache, s2, &last_in_s2);
+            drop(hook);
+            let spare = segment_of(&cache, b"kept").expect("indexed");
+            assert_ne!(spare, s2, "compacted");
+            assert_eq!(layer.pool().get(spare).unwrap().expire_at(), earlier);
+        }
+
+        /// As `compaction_takes_the_expiry_of_the_claimed_sources`, for a merge.
+        #[test]
+        fn a_merge_takes_the_expiry_of_the_claimed_candidates() {
+            let (cache, segments, _open) = merge_cache(2, 3);
+            let CacheLayer::Ttl(layer) = &cache.layers[0] else {
+                unreachable!()
+            };
+            let candidate: *const SliceSegment<'static> =
+                layer.pool().get(segments[1]).expect("segment");
+            let earlier = layer.pool().get(segments[1]).unwrap().expire_at() - 1000;
+            let hook = interpose::install(Box::new(move |phase| {
+                if phase == interpose::RELOCATE_BEFORE_CLAIM {
+                    // SAFETY: the pool outlives `hook`.
+                    unsafe { &*candidate }.set_expire_at(earlier);
+                }
+            }));
+            assert!(cache.evict_from_layer(0));
+            drop(hook);
+            let index = layer.buckets().get_bucket_index(TTL);
+            let bucket = layer.buckets().get_bucket_by_index(index);
+            let head = bucket.head().expect("head");
+            assert!(!segments.contains(&head), "the head is the merged segment");
+            assert_eq!(layer.pool().get(head).unwrap().expire_at(), earlier);
+        }
+
+        /// A streamed SET whose commit meets a claimed segment stores its item
+        /// again, and leaves nothing counted in the segment the pass gives back.
+        #[test]
+        fn a_commit_that_writes_again_uncounts_its_first_item() {
+            let cache = single_ttl_layer_cache();
+            let mut open = cache
+                .begin_segment_set(b"open", 2048, TTL)
+                .expect("reserve");
+            open.value_mut().fill(b'o');
+            let id = open.location().segment_id(cache.layers[0].layout());
+            cache
+                .set(b"big", &vec![b'b'; SEGMENT - 1024], b"", TTL)
+                .expect("big");
+            let CacheLayer::Ttl(layer) = &cache.layers[0] else {
+                unreachable!()
+            };
+            let segment = layer.pool().get(id).expect("segment");
+            assert!(segment.cas_metadata(State::Sealed, State::Relinking, None, None));
+            cache.commit_segment_set(&mut open).expect("commit");
+            assert!(segment.cas_metadata(State::Relinking, State::Sealed, None, None));
+            assert_ne!(segment_of(&cache, b"open"), Some(id));
+            assert_eq!(cache.get(b"open").as_deref(), Some(&[b'o'; 2048][..]));
+            assert_eq!((segment.live_items(), segment.live_bytes()), (0, 0));
         }
 
         /// A `merge` cache whose first bucket holds four full segments and a

@@ -81,7 +81,7 @@ impl Default for CasRetryConfig {
 /// - `metadata`: Packed state + chain pointers (AtomicU64)
 /// - `write_offset`: Next write position (AtomicU32)
 /// - `live_items`, `live_bytes`: Statistics (AtomicU32)
-/// - `ref_count`: Active readers (AtomicU32)
+/// - `ref_count`: References and append pins (AtomicU32)
 ///
 /// # TTL Models
 ///
@@ -102,7 +102,8 @@ pub struct SliceSegment<'a> {
     /// Bytes used by non-deleted items.
     live_bytes: AtomicU32,
 
-    /// Reference count for active readers.
+    /// References held by readers and writers, plus `APPEND_PIN` for each
+    /// append pin. Zero only when nothing is held.
     ref_count: AtomicU32,
 
     /// Segment ID within its pool.
@@ -151,9 +152,16 @@ pub struct SliceSegment<'a> {
     _lifetime: std::marker::PhantomData<&'a u8>,
 }
 
-/// What an append pin adds to `ref_count` on top of its reference: the low 20
-/// bits count references, the high 12 bits append pins.
+/// What an append pin adds to `ref_count` on top of its reference.
+///
+/// A gate that needs the segment unreferenced tests the whole word against
+/// zero. `append_pins_seqcst` divides by this; 2^20 readers of one segment
+/// also read as a pin there, which only makes a relocating pass back out.
 const APPEND_PIN: u32 = 1 << 20;
+
+/// Append pins on one segment at which a two-phase write takes the segment for
+/// full. 4096 pins would overflow `ref_count` and read as none.
+pub(crate) const MAX_APPEND_PINS: u32 = 2048;
 
 /// `ValueRef` release hook of an append pin; the drop then releases its
 /// reference.
@@ -1060,11 +1068,11 @@ impl Segment for SliceSegment<'_> {
     }
 
     fn ref_count(&self) -> u32 {
-        self.ref_count.load(Ordering::Acquire) % APPEND_PIN
+        self.ref_count.load(Ordering::Acquire)
     }
 
     fn ref_count_seqcst(&self) -> u32 {
-        self.ref_count.load(Ordering::SeqCst) % APPEND_PIN
+        self.ref_count.load(Ordering::SeqCst)
     }
 
     fn state(&self) -> State {
@@ -1199,7 +1207,7 @@ impl Segment for SliceSegment<'_> {
             // makes a stale location stop resolving -- and no thread can observe
             // the new state paired with the old tag.
             //
-            // Naming the destinations is load-bearing twice over:
+            // The destinations are named for two reasons:
             //
             // * a chain-pointer-only rewrite that stays in `Locked` is mid-life,
             //   not a recycle;
@@ -5085,12 +5093,13 @@ mod shuttle_tests {
     /// and indexed.**
     ///
     /// The writer pins while the segment is `Live`, reserves, writes, indexes
-    /// its item, then releases. Another thread seals the segment; the pass
-    /// claims it `Sealed -> Relinking` and reads `ref_count`. If it reads
-    /// zero, every reservation it can see is written and indexed.
+    /// its item, then releases the pin and then its reference. Another thread
+    /// seals the segment; the pass claims it `Sealed -> Relinking` and reads
+    /// the pins. If there are none, every reservation it can see is written
+    /// and indexed.
     ///
-    /// Reading `ref_count` before the claim, or releasing the pin before the
-    /// index store, reddens this model. It is a mirror: the production calls
+    /// Reading the pins before the claim, or releasing the pin before the
+    /// index store, fails this model. It is a mirror: the production calls
     /// are pinned by `cache::tests::compaction_races`.
     #[test]
     fn shuttle_a_compaction_never_scans_an_unindexed_append() {
@@ -5111,11 +5120,12 @@ mod shuttle_tests {
                         if !live(&m) {
                             return;
                         }
-                        rc.fetch_add(1, Ordering::SeqCst);
+                        rc.fetch_add(1 + APPEND_PIN, Ordering::SeqCst);
                         if live(&m) {
                             reserved.store(1, Ordering::SeqCst);
                             indexed.store(1, Ordering::SeqCst);
                         }
+                        rc.fetch_sub(APPEND_PIN, Ordering::SeqCst);
                         model_release_ref(&rc, &m);
                     })
                 };
@@ -5125,7 +5135,7 @@ mod shuttle_tests {
                 };
 
                 if model_cas_state(&m, State::Sealed, State::Relinking)
-                    && rc.load(Ordering::SeqCst) == 0
+                    && rc.load(Ordering::SeqCst) / APPEND_PIN == 0
                 {
                     let write_offset = reserved.load(Ordering::SeqCst);
                     assert_eq!(
@@ -5137,7 +5147,7 @@ mod shuttle_tests {
                     assert_eq!(
                         reserved.load(Ordering::SeqCst),
                         write_offset,
-                        "an append was reserved after the pass counted no references"
+                        "an append was reserved after the pass counted no pins"
                     );
                 }
                 writer.join().unwrap();
