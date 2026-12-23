@@ -276,30 +276,58 @@ impl TtlLayer {
         self.pool.reset_all();
     }
 
-    /// Allocate a new segment and add it to the specified bucket.
-    fn allocate_segment_for_bucket(&self, bucket_index: usize, ttl: Duration) -> CacheResult<u32> {
+    /// Make sure the bucket's tail is writable after a writer found
+    /// `seen_tail` full or unwritable, and return the segment to write to:
+    /// a new segment appended to the bucket, or the tail another writer
+    /// appended since `seen_tail` was read.
+    fn allocate_segment_for_bucket(
+        &self,
+        bucket_index: usize,
+        ttl: Duration,
+        seen_tail: Option<u32>,
+    ) -> CacheResult<u32> {
+        let bucket = self.buckets.get_bucket_by_index(bucket_index);
+        let now = Self::now_secs();
+        let writable = |segment: &SliceSegment<'static>| Self::is_writable(segment, now);
+        let cache_write_segment = |segment_id: u32| {
+            if bucket_index < self.current_write_segments.len() {
+                self.current_write_segments[bucket_index]
+                    .store(segment_id, std::sync::atomic::Ordering::Release);
+            }
+        };
+
+        // Checked before reserving too, so a writer that lost the race does
+        // not take a segment from the pool, or fail when it is empty.
+        if let Some(tail) = bucket.tail()
+            && Some(tail) != seen_tail
+            && self.pool.get(tail).is_some_and(writable)
+        {
+            cache_write_segment(tail);
+            return Ok(tail);
+        }
+
         // Reserve a segment from the pool
         let segment_id = self.pool.reserve().ok_or(CacheError::OutOfMemory)?;
 
         let segment = self.pool.get(segment_id).ok_or(CacheError::OutOfMemory)?;
 
         // Set segment expiration time
-        let expire_at = crate::clock::deadline(Self::now_secs(), ttl);
+        let expire_at = crate::clock::deadline(now, ttl);
         segment.set_expire_at(expire_at);
 
         // Track which bucket this segment belongs to
         segment.set_bucket_id(bucket_index as u16);
 
-        // Add to bucket
-        let bucket = self.buckets.get_bucket_by_index(bucket_index);
-        match bucket.append_segment(segment_id, &self.pool) {
-            Ok(()) => {
-                // Update cached write segment for this bucket
-                if bucket_index < self.current_write_segments.len() {
-                    self.current_write_segments[bucket_index]
-                        .store(segment_id, std::sync::atomic::Ordering::Release);
-                }
+        match bucket.append_segment_after(segment_id, seen_tail, &self.pool, writable) {
+            Ok(None) => {
+                cache_write_segment(segment_id);
                 Ok(segment_id)
+            }
+            Ok(Some(tail)) => {
+                // Another writer appended first.
+                self.pool.release(segment_id);
+                cache_write_segment(tail);
+                Ok(tail)
             }
             Err(_) => {
                 // Failed to add to bucket, release the segment
@@ -355,7 +383,7 @@ impl TtlLayer {
         }
 
         // Need to allocate new segment - use bucket's TTL
-        self.allocate_segment_for_bucket(bucket_index, bucket.ttl())
+        self.allocate_segment_for_bucket(bucket_index, bucket.ttl(), bucket.tail())
     }
 
     /// Evict a detached segment: sweep its items out of the hashtable, then
@@ -1733,7 +1761,7 @@ impl Layer for TtlLayer {
             // Allocate a new segment (next iteration will use it)
             let bucket_index = self.buckets.get_bucket_index(ttl);
             let bucket = self.buckets.get_bucket_by_index(bucket_index);
-            self.allocate_segment_for_bucket(bucket_index, bucket.ttl())?;
+            self.allocate_segment_for_bucket(bucket_index, bucket.ttl(), Some(segment_id))?;
         }
     }
 
@@ -1908,7 +1936,7 @@ impl Layer for TtlLayer {
             // Allocate a new segment
             let bucket_index = self.buckets.get_bucket_index(ttl);
             let bucket = self.buckets.get_bucket_by_index(bucket_index);
-            self.allocate_segment_for_bucket(bucket_index, bucket.ttl())?;
+            self.allocate_segment_for_bucket(bucket_index, bucket.ttl(), Some(segment_id))?;
         }
     }
 

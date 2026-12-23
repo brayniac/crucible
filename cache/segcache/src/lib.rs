@@ -2446,13 +2446,9 @@ mod tests {
                     let value = [0x5Au8; 100];
                     for i in 0..per_writer {
                         let key = format!("k{:07}", w * per_writer + i);
-                        // Four writers can exhaust the eviction attempts of
-                        // an 8 MiB heap, which is not what this tests; any
-                        // other refusal fails it.
-                        match cache.set(key.as_bytes(), &value, Duration::from_secs(3600)) {
-                            Ok(()) | Err(CacheError::OutOfMemory) => {}
-                            Err(e) => panic!("set refused: {e:?}"),
-                        }
+                        cache
+                            .set(key.as_bytes(), &value, Duration::from_secs(3600))
+                            .expect("set");
                         // Read and delete recent keys, so evictions race
                         // reads that pin the item and deletes that unlink it.
                         if i >= 8 {
