@@ -5,8 +5,8 @@
 //! 2. The caller writes the value directly into the slot's value area
 //! 3. The reservation is committed to finalize the operation
 //!
-//! If a reservation is dropped without committing, the slot is returned
-//! to the free list.
+//! A reservation that is not committed must be passed to
+//! `SlabCache::cancel_slab_set`. Dropping it does not free its slot.
 
 use std::time::Duration;
 
@@ -36,8 +36,9 @@ use crate::location::SlabLocation;
 ///
 /// # Cancellation
 ///
-/// If the reservation is dropped without calling `commit()` (e.g., connection
-/// closed during receive), the reserved slot is returned to the free list.
+/// If the value cannot be received (e.g., the connection closed), pass the
+/// reservation to `SlabCache::cancel_slab_set`. Dropping it instead leaves its
+/// slot in use, and its slab cannot be evicted.
 #[derive(Debug)]
 pub struct SlabReservation {
     /// Item location in the slab (class_id, slab_id, slot_index).

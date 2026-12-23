@@ -226,8 +226,8 @@ impl SlabAllocator {
     /// Add free slabs to a class until a slot in it can be allocated. Returns
     /// `None` only when the pool has no free slab; the caller then evicts.
     ///
-    /// Takes no lock across classes: several threads can add slabs to
-    /// different classes, or to the same one, at once.
+    /// Threads adding slabs to different classes do not block each other.
+    /// `add_slab` serializes additions to one class.
     fn allocate_slab_for_class(&self, class_id: u8) -> Option<(u32, u32)> {
         let class = self.classes.get(class_id as usize)?;
 
@@ -784,8 +784,10 @@ impl SlabAllocator {
 
         let (slab_id, slot_index) =
             self.allocate_with_eviction_and_demoter(class_id, hashtable, demote)?;
+        // SAFETY: the slot was just allocated from this class, and the class was
+        // selected for `item_size`.
         let (value_ptr, item_size) =
-            class.begin_write_item(slab_id, slot_index, key, value_len, ttl);
+            unsafe { class.begin_write_item(slab_id, slot_index, key, value_len, ttl) };
         let location = SlabLocation::new(class_id, slab_id, slot_index);
         Some((location, value_ptr, item_size))
     }

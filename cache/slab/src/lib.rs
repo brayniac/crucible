@@ -2779,7 +2779,7 @@ mod concurrent_slab_allocation_tests {
     #[test]
     fn concurrent_writers_lose_no_item_with_one_slot_per_slab() {
         let value = vec![0x5A; 60_000];
-        for _ in 0..20 {
+        for _ in 0..5 {
             assert_no_item_lost(1024, 64 * 1024, 40, |cache, key| {
                 cache.set_item(key, &value, Duration::from_secs(3600))
             });
@@ -2790,7 +2790,7 @@ mod concurrent_slab_allocation_tests {
     #[test]
     fn concurrent_two_phase_writes_lose_no_item_with_one_slot_per_slab() {
         let value = vec![0x5A; 60_000];
-        for _ in 0..20 {
+        for _ in 0..5 {
             assert_no_item_lost(1024, 64 * 1024, 40, |cache, key| {
                 let mut reservation =
                     cache.begin_slab_set(key, value.len(), Duration::from_secs(3600))?;

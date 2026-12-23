@@ -1169,13 +1169,16 @@ impl SlabClass {
     /// pointer, then calls `finalize_write_item` to update statistics and make
     /// the slot readable.
     ///
-    /// The caller has allocated the slot with `allocate` and holds the write ref
-    /// that took, and the item fits the class's slot size.
+    /// # Safety
+    ///
+    /// The caller allocated the slot with `allocate`, still holds the write ref
+    /// that took, and has not published the slot. The item fits the class's
+    /// slot size.
     ///
     /// The returned pointer is valid until `finalize_write_item` or
     /// `cancel_write_item` is called. The caller must not hold the pointer
     /// after those calls.
-    pub fn begin_write_item(
+    pub unsafe fn begin_write_item(
         &self,
         slab_id: u32,
         slot_index: u32,
