@@ -124,6 +124,18 @@ enum Superseded<'a> {
     Unpinned,
 }
 
+/// What a read-modify-write read, for [`SlabCache::replace_at`] to check
+/// that the key's entry still names it.
+enum ReadItem {
+    /// A RAM item, and a copy of its value.
+    Ram(Vec<u8>),
+    /// An item in the disk tier. Its location carries the segment's 6-bit
+    /// incarnation, so it can name a newer item of the key only after the
+    /// segment has been reused 64 times between the read and the swap; that
+    /// is not checked.
+    Disk,
+}
+
 /// Memcached-style slab allocator cache.
 ///
 /// Uses a traditional slab allocator with slab-level eviction.
@@ -450,9 +462,16 @@ impl SlabCache {
                 .write_item(class_id, slab_id, slot_index, key, value, ttl);
         }
 
-        // Index the item unless the key is present, evicting another key's
-        // entry if the candidate buckets are full.
-        let location = SlabLocation::new(class_id, slab_id, slot_index).to_location();
+        self.index_if_absent(key, SlabLocation::new(class_id, slab_id, slot_index))
+    }
+
+    /// Index the written item at `slab_loc` unless `key` is present,
+    /// evicting another key's entry if the candidate buckets are full, and
+    /// release its write ref. Retires the item if it is not indexed. The
+    /// caller holds `add_locks` for `key`.
+    fn index_if_absent(&self, key: &[u8], slab_loc: SlabLocation) -> CacheResult<()> {
+        let (class_id, slab_id, slot_index) = slab_loc.unpack();
+        let location = slab_loc.to_location();
         let verifier = self.tiered_verifier();
 
         let (result, displaced) =
@@ -556,6 +575,18 @@ impl SlabCache {
     /// it. The caller holds the slab's write ref, and indexes the item or
     /// retires it.
     fn write_new_item(&self, key: &[u8], value: &[u8], ttl: Duration) -> CacheResult<SlabLocation> {
+        self.write_new_item_with_demoter(key, value, ttl, self.disk_demoter())
+    }
+
+    /// `write_new_item`, offering each item an eviction takes to `demote`
+    /// (see [`SlabAllocator::evict_slab_with_demoter`]).
+    fn write_new_item_with_demoter(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        ttl: Duration,
+        demote: impl FnMut(&crate::class::EvictedItem<'_>) -> bool,
+    ) -> CacheResult<SlabLocation> {
         // Validate key length
         if key.len() > 255 {
             return Err(CacheError::KeyTooLong);
@@ -576,7 +607,7 @@ impl SlabCache {
         // Allocate slot (may evict). This acquires a write ref on the slab.
         let (slab_id, slot_index) = self
             .allocator
-            .allocate_with_eviction_and_demoter(class_id, &*self.hashtable, self.disk_demoter())
+            .allocate_with_eviction_and_demoter(class_id, &*self.hashtable, demote)
             .ok_or(CacheError::OutOfMemory)?;
 
         // Write item
@@ -624,24 +655,25 @@ impl SlabCache {
     }
 
     /// Read `key`'s item for a read-modify-write: the location its entry
-    /// names, `f` applied to its value, and the item pinned for
-    /// [`Self::replace_at`]. `None` if the key is absent or its item has
-    /// expired.
+    /// names, `f` applied to its value, and what [`Self::replace_at`] needs
+    /// to tell whether the entry still names that item. `None` if the key is
+    /// absent or its item has expired.
     ///
-    /// A slab location names a slot, not a version of the item in it, so
-    /// the pin is what makes the location identify the item read: until it
-    /// drops, the slot cannot be freed and reused for a newer item of the
-    /// key, which a compare-and-swap on the location would not tell apart.
+    /// The item is pinned only while `f` runs. Holding the pin while the
+    /// new item is allocated would stop an eviction that allocation starts
+    /// from draining the old item's slab.
     ///
-    /// A lookup can return an entry whose slot another write frees before
-    /// it is pinned. That is not an absent key, and the lookup runs again.
-    /// An entry that still names the same unpinnable item after
-    /// `PIN_ATTEMPTS` lookups is treated as absent, as `get_item` does.
+    /// A lookup can return an entry whose slot another write frees, or
+    /// whose slab is being drained, before it is pinned. The lookup then
+    /// runs again. An entry that still names the same unpinnable item after
+    /// `PIN_ATTEMPTS` lookups is treated as absent, as `get_item` does; an
+    /// ADD of the key then fails while the entry is indexed, and the
+    /// read-modify-write starts over.
     fn read_for_update<R>(
         &self,
         key: &[u8],
         f: impl FnOnce(&[u8]) -> R,
-    ) -> Option<(cache_core::Location, R, Superseded<'_>)> {
+    ) -> Option<(cache_core::Location, R, ReadItem)> {
         let verifier = self.tiered_verifier();
         let mut f = Some(f);
         let mut last = None;
@@ -658,13 +690,14 @@ impl SlabCache {
                     // Counts as a read for eviction, as `get_item` does.
                     self.allocator.touch_slab(slab_loc);
                     // SAFETY: the pin holds a live item.
-                    let result = (f.take().expect("read once"))(unsafe { pin.header().value() });
-                    return Some((location, result, Superseded::Ram(slab_loc, pin)));
+                    let value = unsafe { pin.header().value() };
+                    let result = (f.take().expect("read once"))(value);
+                    return Some((location, result, ReadItem::Ram(value.to_vec())));
                 }
             } else if pool_id == self.disk_pool_id {
                 if let Some(value) = self.get_from_disk(key, location) {
                     let result = (f.take().expect("read once"))(&value);
-                    return Some((location, result, Superseded::Disk(location)));
+                    return Some((location, result, ReadItem::Disk));
                 }
                 // Expired or unreadable on disk, and still indexed: ADD would
                 // find the entry and refuse. Remove it, matched on its exact
@@ -691,28 +724,89 @@ impl SlabCache {
     }
 
     /// Store `value` for `key` only if the key's entry still names
-    /// `expected`, the item a read-modify-write read and `superseded` pins
-    /// (see [`Self::read_for_update`]). Returns `Ok(false)`, storing nothing,
-    /// if another write replaced or removed that entry first.
+    /// `expected` and the item there is the one `read` describes (see
+    /// [`Self::read_for_update`]). Returns `Ok(false)`, storing nothing, if
+    /// another write replaced or removed that entry first.
+    ///
+    /// A slab location names a slot, not a version of the item in it: once
+    /// the item read is retired, its slot can be reused for a newer item of
+    /// the same key, and a compare-and-swap on the location alone would not
+    /// tell them apart. So the new item is written first, then the item at
+    /// `expected` is pinned again and its value compared with the value
+    /// read, and the swap is made under that pin, which keeps the slot from
+    /// being reused until the swap is done.
+    ///
+    /// Comparing the value is enough for a read-modify-write. If the slot
+    /// now holds a newer item of the key with the same value, the result
+    /// computed from it is the same, so storing it is the same as running
+    /// the update after that newer write. The old item's TTL does not enter
+    /// into it: the new item's TTL comes from the command, not from the old
+    /// item.
     fn replace_at(
         &self,
         key: &[u8],
         expected: cache_core::Location,
-        superseded: Superseded<'_>,
+        read: ReadItem,
         value: &[u8],
         ttl: Duration,
     ) -> CacheResult<bool> {
-        let slab_loc = self.write_new_item(key, value, ttl)?;
+        // Set when the allocation's own eviction takes the item read.
+        let evicted_read = std::cell::Cell::new(false);
+        let mut disk_demoter = self.disk_demoter();
+        let demote = |item: &crate::class::EvictedItem<'_>| {
+            if disk_demoter(item) {
+                return true;
+            }
+            if let ReadItem::Ram(old_value) = &read
+                && item.key == key
+                && SlabLocation::from_location(expected).unpack()
+                    == (item.class_id, item.slab_id, item.slot_index)
+                && item.value == old_value.as_slice()
+            {
+                // Removed here, so that a `true` tells this eviction apart
+                // from a DELETE by another client.
+                evicted_read.set(self.hashtable.remove(key, expected));
+                return true;
+            }
+            false
+        };
+        let slab_loc = self.write_new_item_with_demoter(key, value, ttl, demote)?;
         let (class_id, slab_id, _) = slab_loc.unpack();
         let location = slab_loc.to_location();
 
-        if !self.hashtable.cas_location(key, expected, location, true) {
-            drop(superseded);
+        if evicted_read.get() {
+            // Making room for the new item evicted the item read, and the
+            // eviction freed it. Without this, the update would fail as if
+            // the key had been deleted. Store the new item as an ADD: if
+            // another write created the key since the eviction, it ran after
+            // this update, and keeps its value.
+            let _add = self.add_locks.lock(key);
+            return match self.index_if_absent(key, slab_loc) {
+                Ok(()) | Err(CacheError::KeyExists) => Ok(true),
+                Err(e) => Err(e),
+            };
+        }
+
+        let superseded = match read {
+            ReadItem::Ram(old_value) => {
+                let old = SlabLocation::from_location(expected);
+                self.allocator
+                    .pin_item(old, key)
+                    // SAFETY: the pin holds a live item.
+                    .filter(|pin| unsafe { pin.header().value() } == old_value.as_slice())
+                    .map(|pin| Superseded::Ram(old, pin))
+            }
+            ReadItem::Disk => Some(Superseded::Disk(expected)),
+        };
+
+        let Some(superseded) =
+            superseded.filter(|_| self.hashtable.cas_location(key, expected, location, true))
+        else {
             // The write ref keeps the slab in this class while the slot is freed.
             self.allocator.retire_held_item(slab_loc);
             self.allocator.release_write_ref(class_id, slab_id);
             return Ok(false);
-        }
+        };
         // The entry was replaced in place; settle removes any duplicate a
         // concurrent write of the key published meanwhile. The write ref is
         // held until then, because settling can publish the entry again.
@@ -747,9 +841,9 @@ impl SlabCache {
     ) -> CacheResult<R> {
         loop {
             match self.read_for_update(key, |value| update(Some(value))) {
-                Some((location, result, superseded)) => {
+                Some((location, result, read)) => {
                     let (value, out) = result?;
-                    if self.replace_at(key, location, superseded, &value, ttl)? {
+                    if self.replace_at(key, location, read, &value, ttl)? {
                         return Ok(out);
                     }
                 }
@@ -1567,21 +1661,22 @@ mod tests {
     }
 
     /// A read-modify-write whose item was replaced, and whose slot was then
-    /// reused for a newer item of the same key, does not store: the slot is
-    /// pinned from the read on, so it is not reused while the update can
-    /// still compare against its location.
+    /// reused for a newer item of the same key with another value, does not
+    /// store: the swap compares the value at the location with the value
+    /// read.
     #[test]
     fn a_stale_update_does_not_store_over_a_reused_slot() {
         let cache = create_test_cache();
         let ttl = Duration::from_secs(3600);
         cache.set_item(b"counter", b"0", ttl).unwrap();
 
-        let (location, _, superseded) = cache.read_for_update(b"counter", |_| ()).unwrap();
+        let (location, _, read) = cache.read_for_update(b"counter", |_| ()).unwrap();
         // Update until the key's entry names the slot read above again, which
         // happens once a freed slot is reused (free slots are reused in FIFO
         // order, after the rest of the slab), or 100,000 times.
         let verifier = cache.tiered_verifier();
         let mut count = 0;
+        let mut reused = false;
         while count < 100_000 {
             count += 1;
             assert_eq!(cache.increment(b"counter", 1, None, Some(ttl)), Ok(count));
@@ -1591,12 +1686,14 @@ mod tests {
                 .map(|(l, _)| l)
                 == Some(location)
             {
+                reused = true;
                 break;
             }
         }
+        assert!(reused, "the slot was never reused; the test checks nothing");
 
         assert_eq!(
-            cache.replace_at(b"counter", location, superseded, b"1", ttl),
+            cache.replace_at(b"counter", location, read, b"1", ttl),
             Ok(false)
         );
         let value = count.to_string();
