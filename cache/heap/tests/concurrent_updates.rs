@@ -275,3 +275,30 @@ fn concurrent_hsets_creating_one_hash_all_land() {
     );
     assert_eq!(wrong, 0, "{wrong} of {ROUNDS} rounds lost a field");
 }
+
+/// Of HSETNXs of one field from every thread, exactly one sets it, and the
+/// field holds that thread's value.
+#[test]
+fn concurrent_hsetnx_of_one_field_sets_it_once() {
+    use std::sync::Mutex;
+    let cache = cache();
+    let winners = Mutex::new(Vec::new());
+    let wrong = race(
+        &cache,
+        |_| winners.lock().unwrap().clear(),
+        |t, key| {
+            if cache.hsetnx(key, b"f", &[b'a' + t as u8], TTL).unwrap() {
+                winners.lock().unwrap().push(t);
+            }
+        },
+        |key| {
+            let winners = winners.lock().unwrap();
+            winners.len() == 1
+                && cache.hget(key, b"f").unwrap() == Some(vec![b'a' + winners[0] as u8])
+        },
+    );
+    assert_eq!(
+        wrong, 0,
+        "{wrong} of {ROUNDS} rounds did not set the field exactly once"
+    );
+}

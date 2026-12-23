@@ -1774,22 +1774,23 @@ impl HashCache for HeapCache {
             return Err(CacheError::Unsupported);
         }
         let ttl = ttl.unwrap_or(self.default_ttl);
-        let (idx, generation, _created) = self.get_or_create_typed(key, ValueType::Hash, ttl)?;
-
-        // Check if field exists first
-        if let Some(true) = self.hash_storage.hexists(idx, generation, field) {
-            return Ok(false);
-        }
-
-        match self.hash_storage.hset(idx, generation, field, value) {
-            Some((created, bytes_delta)) => {
-                if bytes_delta > 0 {
-                    self.bytes_used
-                        .fetch_add(bytes_delta as usize, Ordering::Relaxed);
-                }
-                Ok(created > 0)
+        loop {
+            let (idx, generation, _created) =
+                self.get_or_create_typed(key, ValueType::Hash, ttl)?;
+            // The check and the set of the field happen under one lock.
+            // `None`: the hash was deleted or replaced since the lookup.
+            let Some((set, bytes_delta)) = self.hash_storage.hsetnx(idx, generation, field, value)
+            else {
+                continue;
+            };
+            if bytes_delta > 0 {
+                self.bytes_used
+                    .fetch_add(bytes_delta as usize, Ordering::Relaxed);
+            } else if bytes_delta < 0 {
+                self.bytes_used
+                    .fetch_sub((-bytes_delta) as usize, Ordering::Relaxed);
             }
-            None => Err(CacheError::KeyNotFound),
+            return Ok(set);
         }
     }
 

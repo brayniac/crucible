@@ -413,6 +413,11 @@ impl SetStorage {
             return None;
         }
         let guard = slot.data.read();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return None;
+        }
         guard.as_ref().map(|data| data.key.to_vec())
     }
 
@@ -452,6 +457,11 @@ impl SetStorage {
         }
 
         let mut guard = slot.data.write();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return None;
+        }
         let data = guard.as_mut()?;
 
         let mut added = 0;
@@ -476,6 +486,11 @@ impl SetStorage {
         }
 
         let mut guard = slot.data.write();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return None;
+        }
         let data = guard.as_mut()?;
 
         let mut removed = 0;
@@ -498,6 +513,11 @@ impl SetStorage {
         }
 
         let guard = slot.data.read();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return None;
+        }
         let data = guard.as_ref()?;
 
         // Check expiration
@@ -516,6 +536,11 @@ impl SetStorage {
         }
 
         let guard = slot.data.read();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return None;
+        }
         let data = guard.as_ref()?;
 
         // Check expiration
@@ -534,6 +559,11 @@ impl SetStorage {
         }
 
         let guard = slot.data.read();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return None;
+        }
         let data = guard.as_ref()?;
 
         // Check expiration
@@ -552,6 +582,11 @@ impl SetStorage {
         }
 
         let guard = slot.data.read();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return None;
+        }
         let data = guard.as_ref()?;
 
         // Check expiration
@@ -572,6 +607,11 @@ impl SetStorage {
         }
 
         let mut guard = slot.data.write();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return None;
+        }
         let data = guard.as_mut()?;
 
         // Check expiration
@@ -597,6 +637,11 @@ impl SetStorage {
         }
 
         let mut guard = slot.data.write();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return None;
+        }
         let data = guard.as_mut()?;
 
         // Check expiration
@@ -626,6 +671,11 @@ impl SetStorage {
         }
 
         let guard = slot.data.read();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return None;
+        }
         let data = guard.as_ref()?;
 
         // Check expiration
@@ -646,6 +696,11 @@ impl SetStorage {
         }
 
         let guard = slot.data.read();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return false;
+        }
         match guard.as_ref() {
             Some(data) => data.key.as_ref() == key,
             None => false,
@@ -660,6 +715,11 @@ impl SetStorage {
         }
 
         let guard = slot.data.read();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return None;
+        }
         let data = guard.as_ref()?;
         Some(data.members.is_empty())
     }
@@ -672,6 +732,11 @@ impl SetStorage {
         }
 
         let guard = slot.data.read();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return None;
+        }
         let data = guard.as_ref()?;
 
         // Base size: key + metadata

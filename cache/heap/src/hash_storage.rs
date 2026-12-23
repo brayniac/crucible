@@ -407,6 +407,11 @@ impl HashStorage {
             return None;
         }
         let guard = slot.data.read();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return None;
+        }
         guard.as_ref().map(|data| data.key.to_vec())
     }
 
@@ -453,6 +458,11 @@ impl HashStorage {
         }
 
         let mut guard = slot.data.write();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return None;
+        }
         let data = guard.as_mut()?;
 
         // Calculate size of new field+value
@@ -469,6 +479,46 @@ impl HashStorage {
         };
 
         Some((created, bytes_delta))
+    }
+
+    /// Set a field only if the hash has no such field, as one update under
+    /// the slot's write lock, so of concurrent calls for one field exactly
+    /// one sets it. A field of a hash that has expired counts as absent.
+    ///
+    /// Returns whether the field was set and the change in bytes, or `None`
+    /// if the slot is invalid.
+    pub fn hsetnx(
+        &self,
+        idx: u32,
+        expected_gen: u16,
+        field: &[u8],
+        value: &[u8],
+    ) -> Option<(bool, isize)> {
+        let slot = self.get(idx)?;
+        if slot.generation() != expected_gen {
+            return None;
+        }
+
+        let mut guard = slot.data.write();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return None;
+        }
+        let data = guard.as_mut()?;
+
+        let expired = data.expire_at != 0 && is_expired(data.expire_at);
+        if !expired && data.fields.contains(field) {
+            return Some((false, 0));
+        }
+        // Sizes as `hset` counts them.
+        let new_size = field.len() + value.len() + 16;
+        let bytes_delta = match data.fields.get(field) {
+            Some(old_value) => new_size as isize - (field.len() + old_value.len() + 16) as isize,
+            None => new_size as isize,
+        };
+        data.fields.set(field, value);
+        Some((true, bytes_delta))
     }
 
     /// Add `delta` to a field holding a decimal integer, as one update
@@ -537,6 +587,11 @@ impl HashStorage {
         }
 
         let guard = slot.data.read();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return None;
+        }
         let data = guard.as_ref()?;
 
         // Check expiration
@@ -555,6 +610,11 @@ impl HashStorage {
         }
 
         let guard = slot.data.read();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return None;
+        }
         let data = guard.as_ref()?;
 
         // Check expiration
@@ -583,6 +643,11 @@ impl HashStorage {
         }
 
         let mut guard = slot.data.write();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return None;
+        }
         let data = guard.as_mut()?;
 
         let mut removed = 0;
@@ -604,6 +669,11 @@ impl HashStorage {
         }
 
         let guard = slot.data.read();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return None;
+        }
         let data = guard.as_ref()?;
 
         // Check expiration
@@ -622,6 +692,11 @@ impl HashStorage {
         }
 
         let guard = slot.data.read();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return None;
+        }
         let data = guard.as_ref()?;
 
         // Check expiration
@@ -640,6 +715,11 @@ impl HashStorage {
         }
 
         let guard = slot.data.read();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return None;
+        }
         let data = guard.as_ref()?;
 
         // Check expiration
@@ -658,6 +738,11 @@ impl HashStorage {
         }
 
         let guard = slot.data.read();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return None;
+        }
         let data = guard.as_ref()?;
 
         // Check expiration
@@ -678,6 +763,11 @@ impl HashStorage {
         }
 
         let guard = slot.data.read();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return false;
+        }
         match guard.as_ref() {
             Some(data) => data.key.as_ref() == key,
             None => false,
@@ -692,6 +782,11 @@ impl HashStorage {
         }
 
         let guard = slot.data.read();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return None;
+        }
         let data = guard.as_ref()?;
         Some(data.fields.is_empty())
     }
@@ -704,6 +799,11 @@ impl HashStorage {
         }
 
         let guard = slot.data.read();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return None;
+        }
         let data = guard.as_ref()?;
 
         // Base size: key + metadata
