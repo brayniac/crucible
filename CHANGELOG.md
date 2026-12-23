@@ -87,6 +87,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `holds_other_key`
 
 ### Fixed
+- A RESP SET with a value of 64 KiB or more ignored its `EX`, `PX`, `NX` and `XX` options: it stored
+  the value with the default TTL, replaced a key that `NX` should have kept, and answered the options
+  as a separate command with `-ERR Protocol error: expected Redis RESP protocol`. A SET refused as
+  too large did the same with its options. Such a SET now gets the options, TTL and reply a smaller
+  SET gets. A large SET with options is received into a buffer, so it costs one copy of the value
+  more than one without. Affects v0.2.0 to v0.5.1
 - With `policy = "s3fifo"`, SETs could fail with out-of-memory while a large SET was still being
   received, until that SET ended. A large SET that would leave the small queue too few segments to
   evict is now received into a buffer and stored when it completes, as on the slab and heap

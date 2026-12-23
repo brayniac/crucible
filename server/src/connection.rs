@@ -113,6 +113,8 @@ enum StreamingState {
         /// Bytes remaining to drain, including the trailing CRLF for RESP and
         /// memcache ASCII
         remaining: usize,
+        /// RESP SET option arguments after the value still to discard
+        options: usize,
     },
     /// Receiving value data directly into segment memory (true zero-copy) - RESP protocol
     ReceivingSegment {
@@ -121,12 +123,16 @@ enum StreamingState {
         /// Bytes received so far
         received: usize,
     },
-    /// Receiving value data into Vec buffer (fallback, one extra copy) - RESP protocol
+    /// Receiving value data into Vec buffer (one extra copy) - RESP protocol:
+    /// a SET the backend has no segment reservation for, and every SET with
+    /// options, which follow the value and are parsed once it has arrived
     ReceivingVec {
         /// Pre-allocated buffer for the value
         reservation: SetReservation,
         /// Bytes received so far
         received: usize,
+        /// Option arguments after the value (EX, PX, NX, XX and their values)
+        options: usize,
     },
     /// Receiving value data into segment for memcache ASCII protocol
     MemcacheAsciiSegment {
@@ -211,6 +217,12 @@ pub(crate) enum Suspended {
         reservation: SetReservation,
         reply: CommitReply,
     },
+    /// A large RESP SET with options, received into a buffer, whose store
+    /// returned `KeyUnresolved`. It runs again once the key is read.
+    BufferedSet {
+        reservation: SetReservation,
+        options: SetOptions,
+    },
     /// A stored write whose duplicate resolution is pending
     /// (`KeyMemo::pending_resolve`). Its response is written; no further
     /// command runs until `Cache::resolve_key` leaves nothing pending.
@@ -227,6 +239,98 @@ pub(crate) enum CommitReply {
         opcode: memcache_proto::binary::Opcode,
         opaque: u32,
     },
+}
+
+/// The options of a RESP SET, parsed after its value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SetOptions {
+    ex: Option<u64>,
+    px: Option<u64>,
+    nx: bool,
+    xx: bool,
+}
+
+/// How far the option arguments after a large RESP SET's value have arrived.
+#[derive(Debug, PartialEq, Eq)]
+enum OptionsScan {
+    /// More bytes are needed.
+    Incomplete,
+    /// The options end this many bytes into the data.
+    Complete(usize),
+    /// The bytes are not a sequence of bulk strings.
+    Malformed,
+}
+
+/// Find the end of `count` RESP bulk strings at the start of `data`, each no
+/// longer than `max_len`.
+fn scan_bulk_strings(data: &[u8], count: usize, max_len: usize) -> OptionsScan {
+    // Longer than any length line a valid bulk string has: `$`, 20 digits.
+    const MAX_LEN_LINE: usize = 21;
+    let mut pos = 0;
+    for _ in 0..count {
+        let Some(&first) = data.get(pos) else {
+            return OptionsScan::Incomplete;
+        };
+        if first != b'$' {
+            return OptionsScan::Malformed;
+        }
+        let digits = &data[pos + 1..];
+        let Some(cr) = digits.iter().take(MAX_LEN_LINE).position(|&b| b == b'\r') else {
+            return if digits.len() >= MAX_LEN_LINE {
+                OptionsScan::Malformed
+            } else {
+                OptionsScan::Incomplete
+            };
+        };
+        let Some(len) = std::str::from_utf8(&digits[..cr])
+            .ok()
+            .filter(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|d| d.parse::<usize>().ok())
+            .filter(|&len| len <= max_len)
+        else {
+            return OptionsScan::Malformed;
+        };
+        match digits.get(cr + 1) {
+            None => return OptionsScan::Incomplete,
+            Some(b'\n') => {}
+            Some(_) => return OptionsScan::Malformed,
+        }
+        pos += 1 + cr + 2 + len;
+        match data.get(pos..pos + 2) {
+            None => return OptionsScan::Incomplete,
+            Some(b"\r\n") => pos += 2,
+            Some(_) => return OptionsScan::Malformed,
+        }
+    }
+    OptionsScan::Complete(pos)
+}
+
+/// Parse the option arguments of a SET, `bytes`, `count` bulk strings, as a
+/// SET with a value under the streaming threshold would be, so that a large
+/// SET gets the same options and the same errors.
+fn parse_set_options(
+    count: usize,
+    bytes: &[u8],
+    parse_options: &ParseOptions,
+) -> Result<SetOptions, resp_proto::ParseError> {
+    let mut request = format!("*{}\r\n$3\r\nSET\r\n$0\r\n\r\n$0\r\n\r\n", count + 3).into_bytes();
+    request.extend_from_slice(bytes);
+    match RespCommand::parse_with_options(&request, parse_options) {
+        Ok((RespCommand::Set { ex, px, nx, xx, .. }, _)) => Ok(SetOptions { ex, px, nx, xx }),
+        Ok(_) | Err(resp_proto::ParseError::Incomplete) => Err(resp_proto::ParseError::Protocol(
+            "invalid SET options".to_string(),
+        )),
+        Err(e) => Err(e),
+    }
+}
+
+/// The number of elements in the RESP array that starts `data`, a request
+/// `parse_streaming` has read as far as a SET's value.
+fn resp_array_len(data: &[u8]) -> usize {
+    data[1..]
+        .iter()
+        .take_while(|b| b.is_ascii_digit())
+        .fold(0, |n, &b| n * 10 + usize::from(b - b'0'))
 }
 
 /// What [`Connection::finish_command`] did with a command.
@@ -742,6 +846,12 @@ impl Connection {
             Some(Suspended::BufferedCommit { reservation, reply }) => {
                 self.commit_buffered(cache, reservation, reply);
             }
+            Some(Suspended::BufferedSet {
+                reservation,
+                options,
+            }) => {
+                self.run_buffered_set(cache, reservation, options);
+            }
             Some(Suspended::Resolve) => {
                 if let Some((key, _)) = self.key_memo.pending_resolve() {
                     cache.resolve_key(&key);
@@ -771,6 +881,8 @@ impl Connection {
             Some(Suspended::BufferedCommit { reply, .. }) => {
                 self.write_commit_reply(&reply, Err(CacheError::SegmentNotAccessible));
             }
+            // As a small SET's `Suspended::Command` is answered.
+            Some(Suspended::BufferedSet { .. }) => self.write_disk_read_error(&[]),
         }
         self.key_memo.clear();
     }
@@ -903,8 +1015,9 @@ impl Connection {
             // This must be checked before we borrow data for parsing
             let len_before = buf.len();
             if self.continue_streaming_recv(buf, cache) {
-                // A commit waiting on a key read: nothing after it runs yet.
-                if self.suspended.is_some() {
+                // A commit waiting on a key read, or a SET waiting to retry:
+                // nothing after it runs yet.
+                if self.suspended.is_some() || self.pending_retry.is_some() {
                     break;
                 }
                 if buf.len() == len_before {
@@ -1001,6 +1114,24 @@ impl Connection {
                     let ttl = header.ttl().unwrap_or(Duration::from_secs(3600));
                     let key = header.key.to_vec(); // Copy key before consuming
                     let prefix_len = value_prefix.len();
+                    // The options (EX, PX, NX, XX) follow the value, so
+                    // `header` has none of them; they are parsed once the
+                    // value has arrived. A segment reservation is placed by
+                    // its TTL, which is not known yet, and its commit cannot
+                    // be made conditional, so such a SET is received into a
+                    // buffer and run as a small SET is.
+                    let options = resp_array_len(data).saturating_sub(3);
+                    if options > 0 {
+                        let mut reservation = SetReservation::new(&key, value_len, &[], ttl);
+                        reservation.value_mut()[..prefix_len].copy_from_slice(value_prefix);
+                        buf.consume(header_consumed + prefix_len);
+                        self.streaming_state = StreamingState::ReceivingVec {
+                            reservation,
+                            received: prefix_len,
+                            options,
+                        };
+                        continue;
+                    }
 
                     // Try segment-based reservation first (true zero-copy)
                     match cache.begin_segment_set(&key, value_len, Some(ttl)) {
@@ -1035,6 +1166,7 @@ impl Connection {
                             self.streaming_state = StreamingState::ReceivingVec {
                                 reservation,
                                 received: prefix_len,
+                                options: 0,
                             };
                         }
                         Err(e) => {
@@ -1062,6 +1194,7 @@ impl Connection {
                             // Transition to draining state
                             self.streaming_state = StreamingState::Draining {
                                 remaining: remaining_to_drain,
+                                options: 0,
                             };
                         }
                     }
@@ -1082,6 +1215,9 @@ impl Connection {
                         .extend_from_slice(len_buf.format(max_value_size).as_bytes());
                     self.write_buf.extend_from_slice(b" byte limit\r\n");
 
+                    // The array length, read before the header is consumed.
+                    let options = resp_array_len(buf.as_slice()).saturating_sub(3);
+
                     // Consume the header + prefix we've already seen
                     buf.consume(header_consumed + value_prefix_len);
 
@@ -1092,21 +1228,12 @@ impl Connection {
                     // Transition to draining state
                     self.streaming_state = StreamingState::Draining {
                         remaining: remaining_to_drain,
+                        options,
                     };
                 }
                 Ok(ParseProgress::Incomplete) => break,
                 Err(e) => {
-                    PROTOCOL_ERRORS.increment();
-                    let msg = e.to_string();
-                    if msg.contains("expected array") {
-                        self.write_buf.extend_from_slice(
-                            b"-ERR Protocol error: expected Redis RESP protocol\r\n",
-                        );
-                    } else {
-                        self.write_buf.extend_from_slice(b"-ERR ");
-                        self.write_buf.extend_from_slice(msg.as_bytes());
-                        self.write_buf.extend_from_slice(b"\r\n");
-                    }
+                    self.write_resp_parse_error(&e);
                     // Reset streaming state on error
                     self.streaming_state = StreamingState::None;
                     // Consume all remaining data on error
@@ -1122,16 +1249,96 @@ impl Connection {
     ///
     /// Returns true if a value was being drained.
     fn drain_refused_value(&mut self, buf: &mut dyn RecvBuf) -> bool {
-        let StreamingState::Draining { remaining } = &mut self.streaming_state else {
+        let StreamingState::Draining { remaining, options } = &mut self.streaming_state else {
             return false;
         };
         let n = buf.len().min(*remaining);
         *remaining -= n;
-        if *remaining == 0 {
-            self.streaming_state = StreamingState::None;
-        }
         buf.consume(n);
+        if *remaining > 0 {
+            return true;
+        }
+        if *options > 0 {
+            // A refused RESP SET's options follow its value: discard them
+            // too, so that they are not run as the next command.
+            match scan_bulk_strings(
+                buf.as_slice(),
+                *options,
+                self.resp_parse_options.max_bulk_string_len,
+            ) {
+                OptionsScan::Incomplete => return true,
+                OptionsScan::Complete(end) => buf.consume(end),
+                OptionsScan::Malformed => {
+                    // Where the request ends is unknown: discard the read,
+                    // as for any request that does not parse.
+                    PROTOCOL_ERRORS.increment();
+                    self.write_buf
+                        .extend_from_slice(b"-ERR Protocol error: invalid SET options\r\n");
+                    let len = buf.len();
+                    buf.consume(len);
+                }
+            }
+        }
+        self.streaming_state = StreamingState::None;
         true
+    }
+
+    /// Write the reply to a RESP request that does not parse.
+    fn write_resp_parse_error(&mut self, e: &resp_proto::ParseError) {
+        PROTOCOL_ERRORS.increment();
+        let msg = e.to_string();
+        if msg.contains("expected array") {
+            self.write_buf
+                .extend_from_slice(b"-ERR Protocol error: expected Redis RESP protocol\r\n");
+        } else {
+            self.write_buf.extend_from_slice(b"-ERR ");
+            self.write_buf.extend_from_slice(msg.as_bytes());
+            self.write_buf.extend_from_slice(b"\r\n");
+        }
+    }
+
+    /// Run a large RESP SET with options, received into `reservation`, as
+    /// [`execute_resp`] runs a small one: the same store, replies and retry,
+    /// and the same suspension on a key that is only on disk.
+    fn run_buffered_set<C: Cache>(
+        &mut self,
+        cache: &C,
+        reservation: SetReservation,
+        options: SetOptions,
+    ) {
+        let SetOptions { ex, px, nx, xx } = options;
+        let checkpoint = self.checkpoint();
+        let retry = execute_resp(
+            &RespCommand::Set {
+                key: reservation.key(),
+                value: reservation.value(),
+                ex,
+                px,
+                nx,
+                xx,
+            },
+            cache,
+            &mut self.write_buf,
+            &mut self.resp_version,
+            self.allow_flush,
+            self.retry_on_eviction,
+        );
+        // As `finish_command` does for a small SET.
+        if self.key_memo.pending_resolve().is_some() {
+            self.suspended = Some(Suspended::Resolve);
+        } else if self.key_memo.unresolved().is_some() {
+            self.write_buf.truncate(checkpoint.write_len);
+            self.suspended = Some(Suspended::BufferedSet {
+                reservation,
+                options,
+            });
+            return;
+        } else {
+            self.key_memo.clear();
+        }
+        if let Some(retry) = retry {
+            self.pending_retry = Some(retry);
+        }
     }
 
     /// Continue receiving value data for a streaming SET.
@@ -1199,6 +1406,7 @@ impl Connection {
             StreamingState::ReceivingVec {
                 reservation,
                 received,
+                options,
             } => {
                 let value_len = reservation.value_len();
                 let remaining = value_len - *received;
@@ -1236,13 +1444,59 @@ impl Connection {
                     self.streaming_state = StreamingState::None;
                     return true;
                 }
-                buf.consume(2);
 
-                let state = std::mem::replace(&mut self.streaming_state, StreamingState::None);
-                if let StreamingState::ReceivingVec { reservation, .. } = state {
-                    self.commit_buffered(cache, reservation, CommitReply::Resp);
+                if *options == 0 {
+                    buf.consume(2);
+                    let state = std::mem::replace(&mut self.streaming_state, StreamingState::None);
+                    if let StreamingState::ReceivingVec { reservation, .. } = state {
+                        self.commit_buffered(cache, reservation, CommitReply::Resp);
+                    }
+                    return true;
                 }
 
+                // The options follow the value's CRLF. Nothing is consumed
+                // until they have all arrived.
+                let count = *options;
+                *received = value_len;
+                let parsed = match scan_bulk_strings(
+                    &trailing[2..],
+                    count,
+                    self.resp_parse_options.max_bulk_string_len,
+                ) {
+                    OptionsScan::Incomplete => return true,
+                    OptionsScan::Complete(end) => {
+                        let parsed = parse_set_options(
+                            count,
+                            &trailing[2..2 + end],
+                            &self.resp_parse_options,
+                        );
+                        buf.consume(2 + end);
+                        parsed
+                    }
+                    OptionsScan::Malformed => {
+                        // Where the request ends is unknown: reply as to a
+                        // small SET with these bytes, and discard the read.
+                        let parsed =
+                            parse_set_options(count, &trailing[2..], &self.resp_parse_options);
+                        let len = buf.len();
+                        buf.consume(len);
+                        parsed.and(Err(resp_proto::ParseError::Protocol(
+                            "invalid SET options".to_string(),
+                        )))
+                    }
+                };
+
+                let state = std::mem::replace(&mut self.streaming_state, StreamingState::None);
+                let StreamingState::ReceivingVec { reservation, .. } = state else {
+                    unreachable!("the state matched above");
+                };
+                match parsed {
+                    Ok(options) => self.run_buffered_set(cache, reservation, options),
+                    Err(e) => {
+                        drop(reservation);
+                        self.write_resp_parse_error(&e);
+                    }
+                }
                 true
             }
             // Memcache streaming states are handled by their own continue methods
@@ -1452,6 +1706,7 @@ impl Connection {
                             // Transition to draining state
                             self.streaming_state = StreamingState::Draining {
                                 remaining: remaining_to_drain,
+                                options: 0,
                             };
                         }
                     }
@@ -1819,6 +2074,7 @@ impl Connection {
                         if value_len > prefix_len {
                             self.streaming_state = StreamingState::Draining {
                                 remaining: value_len - prefix_len,
+                                options: 0,
                             };
                         }
                         continue;
@@ -1914,6 +2170,7 @@ impl Connection {
                                 // Transition to draining state
                                 self.streaming_state = StreamingState::Draining {
                                     remaining: remaining_to_drain,
+                                    options: 0,
                                 };
                             }
                         }
@@ -2281,6 +2538,7 @@ impl Connection {
             StreamingState::ReceivingVec {
                 reservation,
                 received,
+                ..
             } => {
                 let remaining = reservation.value_len() - *received;
                 if remaining == 0 {
@@ -2398,6 +2656,7 @@ impl Connection {
             StreamingState::ReceivingVec {
                 reservation,
                 received,
+                ..
             } => *received < reservation.value_len(),
             StreamingState::MemcacheAsciiSegment {
                 reservation,
@@ -4999,5 +5258,361 @@ mod tests {
             });
             assert!(out.len() >= 24, "{status:?}");
         }
+    }
+
+    // ── RESP SET options after a large value ───────────────────────────
+
+    /// What a SET left behind: its replies, the stored value and the TTL
+    /// left, in seconds.
+    #[derive(PartialEq)]
+    struct SetOutcome {
+        replies: Vec<u8>,
+        stored: Option<Vec<u8>>,
+        ttl: Option<u64>,
+    }
+
+    impl std::fmt::Debug for SetOutcome {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("SetOutcome")
+                .field("replies", &String::from_utf8_lossy(&self.replies))
+                .field(
+                    "stored",
+                    &self
+                        .stored
+                        .as_ref()
+                        .map(|v| (v.len(), String::from_utf8_lossy(&v[..v.len().min(8)]))),
+                )
+                .field("ttl (tens of s)", &self.ttl)
+                .finish()
+        }
+    }
+
+    /// A RESP SET of `k` with `value` and `options`.
+    fn resp_set_with(value: &[u8], options: &[&[u8]]) -> Vec<u8> {
+        let mut req = format!(
+            "*{}\r\n$3\r\nSET\r\n$1\r\nk\r\n${}\r\n",
+            3 + options.len(),
+            value.len()
+        )
+        .into_bytes();
+        req.extend_from_slice(value);
+        req.extend_from_slice(b"\r\n");
+        for option in options {
+            req.extend_from_slice(format!("${}\r\n", option.len()).as_bytes());
+            req.extend_from_slice(option);
+            req.extend_from_slice(b"\r\n");
+        }
+        req
+    }
+
+    const RESP_PING: &[u8] = b"*1\r\n$4\r\nPING\r\n";
+
+    fn value_of(len: usize) -> Vec<u8> {
+        (0..len).map(|i| b'a' + (i % 26) as u8).collect()
+    }
+
+    /// The caches the large SET tests run over: one that gives a segment
+    /// reservation, and one that does not (slab returns `Unsupported`).
+    trait TtlCache: Cache {
+        fn ttl_of(&self, key: &[u8]) -> Option<Duration>;
+    }
+
+    impl TtlCache for segcache::SegCache {
+        fn ttl_of(&self, key: &[u8]) -> Option<Duration> {
+            self.ttl(key)
+        }
+    }
+
+    impl TtlCache for slab_cache::SlabCache {
+        fn ttl_of(&self, key: &[u8]) -> Option<Duration> {
+            self.ttl(key)
+        }
+    }
+
+    /// Feed `parts` to a fresh connection one read each, with `k` holding
+    /// `old` for an hour first when `old` is set, and return the outcome.
+    fn set_outcome<C: TtlCache>(cache: &C, old: Option<&[u8]>, parts: &[&[u8]]) -> SetOutcome {
+        cache.flush();
+        if let Some(old) = old {
+            cache
+                .set(b"k", old, Some(Duration::from_secs(3600)))
+                .unwrap();
+        }
+        let mut conn = Connection::with_options(8 * 1024 * 1024, false);
+        let mut buf = TestRecvBuf::new(b"");
+        let mut replies = Vec::new();
+        for part in parts {
+            buf.append(part);
+            conn.process_from(&mut buf, cache);
+            while conn.has_pending_write() {
+                let pending = conn.pending_write_data().to_vec();
+                conn.advance_write(pending.len());
+                replies.extend_from_slice(&pending);
+            }
+        }
+        assert!(buf.is_empty(), "every byte was consumed");
+        assert!(!conn.should_close());
+        assert!(matches!(conn.streaming_state, StreamingState::None));
+        SetOutcome {
+            replies,
+            stored: cache.with_value(b"k", |v| v.to_vec()),
+            // Rounded to tens of seconds: the two runs are not at one instant,
+            // and a segment cache rounds a TTL to its bucket.
+            ttl: cache.ttl_of(b"k").map(|t| (t.as_secs() + 5) / 10),
+        }
+    }
+
+    /// The option sets the large SET tests send, with whether `k` holds a
+    /// value first.
+    fn set_option_cases() -> Vec<(Vec<&'static [u8]>, bool)> {
+        vec![
+            (vec![], false),
+            (vec![b"EX", b"60"], true),
+            (vec![b"PX", b"60000"], true),
+            (vec![b"ex", b"60", b"NX"], false),
+            (vec![b"NX"], true),
+            (vec![b"NX"], false),
+            (vec![b"XX"], true),
+            (vec![b"XX"], false),
+            (vec![b"XX", b"PX", b"60000"], true),
+            (vec![b"FOO"], true),
+            (vec![b"EX", b"abc"], true),
+            (vec![b"EX"], true),
+        ]
+    }
+
+    /// The outcome of a 1,000-byte SET with `options`, the reference a
+    /// large SET must match, with the value replaced by `value`. The PING is
+    /// sent in its own read: a small SET whose options fail to parse
+    /// discards the rest of its read, PING included.
+    fn small_set_reference<C: TtlCache>(
+        cache: &C,
+        options: &[&[u8]],
+        old: Option<&[u8]>,
+        value: &[u8],
+    ) -> SetOutcome {
+        let small = value_of(1000);
+        let mut outcome = set_outcome(cache, old, &[&resp_set_with(&small, options), RESP_PING]);
+        if outcome.stored.as_deref() == Some(&small[..]) {
+            outcome.stored = Some(value.to_vec());
+        }
+        outcome
+    }
+
+    fn check_large_set_options<C: TtlCache>(cache: &C) {
+        let large = value_of(70_000);
+        let old: &[u8] = b"old";
+        for (options, present) in set_option_cases() {
+            let old = present.then_some(old);
+            let expected = small_set_reference(cache, &options, old, &large);
+            let mut request = resp_set_with(&large, &options);
+            request.extend_from_slice(RESP_PING);
+            let got = set_outcome(cache, old, &[&request]);
+            assert_eq!(got, expected, "options {options:?}, key present {present}");
+
+            // Split at every byte from the end of the value to the end of the
+            // options.
+            let options_end = request.len() - RESP_PING.len();
+            let options_len = resp_set_with(b"", &options).len() - resp_set_with(b"", &[]).len();
+            let value_end = options_end - options_len - 2;
+            for split in value_end - 1..=options_end {
+                let got = set_outcome(cache, old, &[&request[..split], &request[split..]]);
+                assert_eq!(
+                    got, expected,
+                    "options {options:?}, key present {present}, split at {split}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn large_resp_set_honours_its_options_with_a_segment_reservation() {
+        check_large_set_options(&segment_cache());
+    }
+
+    #[test]
+    fn large_resp_set_honours_its_options_without_a_segment_reservation() {
+        check_large_set_options(&slab_cache_1mb());
+    }
+
+    /// A large SET refused, as larger than the configured limit or than a
+    /// segment, discards its options and leaves the next command in step.
+    #[test]
+    fn refused_large_resp_set_discards_its_options() {
+        let cache = segment_cache();
+        for (len, max) in [(2 * 1024 * 1024, 8 * 1024 * 1024), (100_000, 80_000)] {
+            let mut request = resp_set_with(&value_of(len), &[b"EX", b"60", b"NX"]);
+            request.extend_from_slice(RESP_PING);
+            for chunk in [1000, 65_537, request.len() - 3, request.len()] {
+                let mut conn = Connection::with_options(max, false);
+                let mut buf = TestRecvBuf::new(b"");
+                let mut replies = Vec::new();
+                for part in request.chunks(chunk) {
+                    buf.append(part);
+                    conn.process_from(&mut buf, &cache);
+                    while conn.has_pending_write() {
+                        let pending = conn.pending_write_data().to_vec();
+                        conn.advance_write(pending.len());
+                        replies.extend_from_slice(&pending);
+                    }
+                }
+                assert!(buf.is_empty());
+                let replies = String::from_utf8(replies).unwrap();
+                assert!(replies.starts_with("-ERR "), "{replies:?}");
+                assert!(replies.ends_with("\r\n+PONG\r\n"), "{replies:?}");
+                assert_eq!(replies.matches("\r\n").count(), 2, "{replies:?}");
+                assert!(!cache.contains(b"k"));
+            }
+        }
+    }
+
+    /// A large SET without options receives into segment memory.
+    #[test]
+    fn large_resp_set_without_options_takes_the_segment_path() {
+        let cache = segment_cache();
+        let request = resp_set_with(&value_of(70_000), &[]);
+        let mut conn = Connection::default();
+        let mut buf = TestRecvBuf::new(&request[..1000]);
+        conn.process_from(&mut buf, &cache);
+        assert!(matches!(
+            conn.streaming_state,
+            StreamingState::ReceivingSegment { .. }
+        ));
+    }
+
+    /// A SET with options whose store meets a key only on disk waits for it
+    /// with nothing written, then runs again with its options, before the
+    /// next command, whatever the size of its value.
+    #[test]
+    fn resp_set_with_options_waiting_on_a_disk_key_runs_again_with_them() {
+        let cases: [(&[&[u8]], Option<Duration>); 3] = [
+            (&[b"NX"], None),
+            (&[b"EX", b"60"], Some(Duration::from_secs(60))),
+            (&[b"NX", b"PX", b"1500"], Some(Duration::from_millis(1500))),
+        ];
+        for (options, ttl) in cases {
+            for len in [1000, 70_000] {
+                let cache = UnknownOnceCache::default();
+                let mut conn = Connection::default();
+                let mut request = resp_set_with(&value_of(len), options);
+                request.extend_from_slice(RESP_PING);
+                let mut buf = TestRecvBuf::new(&request);
+                process_with_memo(&mut conn, &mut buf, &cache);
+                assert!(
+                    matches!(
+                        conn.suspended,
+                        Some(Suspended::Command(_) | Suspended::BufferedSet { .. })
+                    ),
+                    "{options:?}, {len} bytes: the SET did not suspend"
+                );
+                assert!(conn.pending_write_data().is_empty());
+                assert_eq!(buf.as_slice(), RESP_PING, "only the PING is left");
+
+                conn.key_memo.record(unknown(), Some(b"another".to_vec()));
+                let memo = conn.key_memo.clone();
+                cache_core::with_key_memo(&memo, || conn.resume(&cache));
+                assert!(conn.suspended.is_none());
+                process_with_memo(&mut conn, &mut buf, &cache);
+
+                assert_eq!(
+                    String::from_utf8_lossy(conn.pending_write_data()),
+                    "+OK\r\n+PONG\r\n",
+                    "{options:?}, {len} bytes"
+                );
+                let stored = cache.stored.lock().unwrap();
+                assert_eq!(stored.len(), 1);
+                assert_eq!(stored[0].1, value_of(len));
+                assert_eq!(stored[0].2, ttl, "{options:?}, {len} bytes");
+                assert!(conn.key_memo.is_empty());
+            }
+        }
+    }
+
+    /// A SET with options that a full cache refuses, on a connection that
+    /// retries, waits to retry with its TTL before the next command runs,
+    /// whatever the size of its value.
+    #[test]
+    fn resp_set_with_options_refused_by_a_full_cache_waits_to_retry() {
+        let cache = FailingSetCache {
+            error: CacheError::OutOfMemory,
+        };
+        for len in [1000, 70_000] {
+            let mut conn = Connection::with_retry(1024 * 1024, false);
+            let mut request = resp_set_with(&value_of(len), &[b"EX", b"60"]);
+            request.extend_from_slice(RESP_PING);
+            let mut buf = TestRecvBuf::new(&request);
+            conn.process_from(&mut buf, &cache);
+            let retry = conn.pending_retry.as_ref().expect("a retry is pending");
+            assert_eq!(retry.key, b"k");
+            assert_eq!(retry.value, value_of(len));
+            assert_eq!(retry.ttl, Some(Duration::from_secs(60)), "{len} bytes");
+            assert!(conn.pending_write_data().is_empty());
+            assert_eq!(
+                buf.as_slice(),
+                RESP_PING,
+                "{len} bytes: only the PING is left"
+            );
+        }
+    }
+
+    /// A SET's options are found by their framing: bulk strings, each within
+    /// the size limit.
+    #[test]
+    fn scan_bulk_strings_finds_the_end_of_the_options() {
+        let options = b"$2\r\nEX\r\n$2\r\n60\r\n*1\r\n";
+        assert_eq!(
+            scan_bulk_strings(options, 2, 100),
+            OptionsScan::Complete(16)
+        );
+        for end in 0..16 {
+            assert_eq!(
+                scan_bulk_strings(&options[..end], 2, 100),
+                OptionsScan::Incomplete,
+                "{end}"
+            );
+        }
+        assert_eq!(
+            scan_bulk_strings(b"$0\r\n\r\n", 1, 0),
+            OptionsScan::Complete(6)
+        );
+        for malformed in [
+            &b"*1\r\n"[..],
+            b"$-1\r\n",
+            b"$\r\n",
+            b"$2x\r\n",
+            b"$2\rx",
+            b"$2\r\nEXxx",
+            b"$101\r\n",
+            b"$1111111111111111111111",
+        ] {
+            assert_eq!(
+                scan_bulk_strings(malformed, 1, 100),
+                OptionsScan::Malformed,
+                "{:?}",
+                String::from_utf8_lossy(malformed)
+            );
+        }
+    }
+
+    /// A large SET whose options are not bulk strings gets the error a small
+    /// one gets, and the read is discarded, as for any request that does not
+    /// parse.
+    #[test]
+    fn large_resp_set_with_malformed_options_is_answered_with_an_error() {
+        let cache = segment_cache();
+        let mut request = resp_set_with(&value_of(70_000), &[]);
+        // Claim one option, then send a simple string.
+        request[1] = b'4';
+        request.extend_from_slice(b"+EX\r\n");
+        request.extend_from_slice(RESP_PING);
+        let mut conn = Connection::default();
+        let mut buf = TestRecvBuf::new(&request);
+        conn.process_from(&mut buf, &cache);
+        assert!(buf.is_empty());
+        let replies = String::from_utf8_lossy(conn.pending_write_data()).into_owned();
+        assert!(replies.starts_with("-ERR "), "{replies:?}");
+        assert_eq!(replies.matches("\r\n").count(), 1, "{replies:?}");
+        assert!(!cache.contains(b"k"));
+        assert!(matches!(conn.streaming_state, StreamingState::None));
     }
 }
