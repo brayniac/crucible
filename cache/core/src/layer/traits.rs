@@ -60,13 +60,35 @@ pub trait Layer: Send + Sync {
     /// optional data, key and value) exceeds what one empty segment holds.
     /// `write_item` and `begin_write_item` call this before allocating; a
     /// caller that evicts to make room calls it before evicting, since no
-    /// eviction can make room for such an item.
+    /// eviction can make room for such an item. A layer without two-phase
+    /// writes returns `Unsupported` from `begin_write_item`.
     fn check_item_fits(
         &self,
         key_len: usize,
         value_len: usize,
         optional_len: usize,
     ) -> CacheResult<()>;
+
+    /// Write an item, and return with its location the reference the write
+    /// holds on its segment, if the layer takes one.
+    ///
+    /// A caller that publishes the location in the hashtable holds the
+    /// reference until it has. A pass that relocates a segment's items
+    /// (compaction, merge eviction) backs out of a segment with an append
+    /// pin, so it cannot scan the item before its entry exists and drop it.
+    ///
+    /// The default takes no reference: only layers that relocate items need
+    /// one.
+    fn write_item_pinned(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        optional: &[u8],
+        ttl: Duration,
+    ) -> CacheResult<(ItemLocation, Option<crate::cache_trait::ValueRef>)> {
+        self.write_item(key, value, optional, ttl)
+            .map(|location| (location, None))
+    }
 
     /// Get an item from this layer.
     ///

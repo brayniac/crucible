@@ -34,7 +34,8 @@ pub enum CacheError {
     /// The key is too long (max 255 bytes).
     KeyTooLong,
 
-    /// The value is too long for the backend's largest size class.
+    /// The item is larger than the slab backend's largest size class or the
+    /// heap backend's memory limit.
     ValueTooLong,
 
     /// The item (header, optional data, key and value) is larger than an

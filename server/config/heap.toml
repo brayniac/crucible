@@ -31,19 +31,12 @@ hashtable_power = 24
 # 0 = disable, default: 1000 (1ms).
 # set_retry_timeout_us = 1000
 
-# Note: segment_size and max_value_size are not used by heap backend
-# but won't cause errors if present
+# Largest value a command may carry (default 1MB). Must be less than
+# segment_size (default 8MB), which the heap backend does not otherwise use.
+# max_value_size = "1MB"
 
-# Disk tier - extend cache capacity beyond RAM (optional)
-# When enabled, evicted items are demoted to disk instead of discarded.
-# Uncomment to enable:
-# [cache.disk]
-# enabled = true
-# path = "/var/cache/crucible/disk.dat"
-# size = "100GB"
-# promotion_threshold = 2    # Promote items accessed > N times to RAM
-# sync_mode = "async"        # "sync", "async", or "none"
-# recover_on_startup = true  # Recover disk cache on restart
+# Disk tier: not supported by this backend. `[cache.disk] enabled = true` is
+# refused at startup; use backend = "segment" for disk tiering.
 
 # Protocol listener (only one listener is supported)
 [[listener]]

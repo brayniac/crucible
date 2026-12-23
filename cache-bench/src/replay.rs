@@ -168,7 +168,7 @@ pub struct SetErrorCauses {
     /// too few or too small segments for this heap size.
     pub out_of_memory: u64,
     /// `CacheError::ValueTooLong` or `CacheError::ItemTooLarge`: an item did
-    /// not fit in one segment or slab class.
+    /// not fit in one segment or slab class, or the heap's memory limit.
     pub value_too_long: u64,
     /// Any other `CacheError` variant. `store` only ever issues an upsert,
     /// so this should stay at zero in practice; it exists so a future

@@ -14,7 +14,7 @@ The benchmark tool has been moved to a separate repository: [cachecannon](https:
 
 ### Cache Server
 - **Multiple storage backends**: Segment (default), Slab, Heap
-- **RAM → Disk tiering**: Extend cache capacity beyond RAM (segment and slab backends)
+- **RAM → Disk tiering**: Extend cache capacity beyond RAM (segment backend)
 - **Pluggable eviction policies**: S3-FIFO, FIFO, LRU variants, Random, CTE, Merge
 - **TTL-aware storage**: Segment backend groups items by expiration for efficient proactive expiration
 - **Protocol support**: RESP2/RESP3 (Redis-compatible), Memcache ASCII and binary
@@ -119,7 +119,7 @@ All storage backends share a **lock-free hashtable** with optional tiering:
   Layer 0:      │  Layer 1:   │    Layer 2:
 │ Admission   │ │  Main Cache │ │   Disk      │
   (optional)    │  (RAM)      │   (optional)
-│ S3-FIFO     │ │  seg/slab/  │ │ seg/slab    │
+│ S3-FIFO     │ │  seg/slab/  │ │ segment     │
   only          │  heap       │   only
 └ ─ ─ ─ ─ ─ ─ ┘ └─────────────┘ └ ─ ─ ─ ─ ─ ─ ┘
        │            ▲    │          ▲    │
@@ -138,7 +138,7 @@ All storage backends share a **lock-free hashtable** with optional tiering:
 | Backend | Description | Disk Tiering | Best For |
 |---------|-------------|--------------|----------|
 | `segment` | Fixed-size segments, TTL-aware organization | Yes | General purpose, TTL-heavy workloads |
-| `slab` | Memcached-style slab allocator with size classes | Yes | Memcached migration, in-place updates |
+| `slab` | Memcached-style slab allocator with size classes | No | Memcached migration, in-place updates |
 | `heap` | System allocator, per-item allocation | No | Variable-size items, data structures (hashes, lists, sets) |
 
 ### Eviction Policies
@@ -226,7 +226,7 @@ policy = "s3fifo"
 # Memory allocation
 heap_size = "1GB"
 segment_size = "8MB"      # segment/slab only
-max_value_size = "1MB"    # segment only
+max_value_size = "1MB"    # all backends
 
 # Hashtable sizing: 2^power buckets
 # Size for ~50% load factor of expected item count

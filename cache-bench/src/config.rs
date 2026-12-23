@@ -241,12 +241,74 @@ fn default_max_value_bytes() -> usize {
 }
 
 /// Keyspace configuration.
-#[derive(Deserialize, Default)]
+#[derive(Deserialize)]
 pub struct KeyspaceConfig {
     /// Key length in bytes.
     pub length: usize,
     /// Number of distinct keys.
     pub count: usize,
+    /// How keys are drawn. Defaults to uniform.
+    #[serde(default)]
+    pub distribution: KeyDistribution,
+    /// Zipf exponent (`s` in P(rank k) proportional to 1/k^s). Only read
+    /// when `distribution = "zipf"`. Must be positive and finite.
+    #[serde(default = "default_zipf_exponent")]
+    pub zipf_exponent: f64,
+}
+
+impl Default for KeyspaceConfig {
+    fn default() -> Self {
+        Self {
+            length: 0,
+            count: 0,
+            distribution: KeyDistribution::default(),
+            zipf_exponent: default_zipf_exponent(),
+        }
+    }
+}
+
+fn default_zipf_exponent() -> f64 {
+    0.99
+}
+
+/// Key selection distribution for the synthetic workload.
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum KeyDistribution {
+    /// Every key equally likely.
+    #[default]
+    Uniform,
+    /// Zipf over ranks, with ranks scattered over the key space.
+    Zipf,
+}
+
+impl std::fmt::Display for KeyDistribution {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            KeyDistribution::Uniform => "uniform",
+            KeyDistribution::Zipf => "zipf",
+        })
+    }
+}
+
+/// What a GET hit does with the value bytes.
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum OnHit {
+    /// Ignore the value (lookup only).
+    #[default]
+    None,
+    /// Read every byte of the value (checksum passed to `black_box`).
+    Read,
+}
+
+impl std::fmt::Display for OnHit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            OnHit::None => "none",
+            OnHit::Read => "read",
+        })
+    }
 }
 
 /// Command mix (percentages, must sum to 100).
@@ -262,6 +324,10 @@ pub struct CommandsConfig {
 pub struct ValuesConfig {
     /// Value length in bytes.
     pub length: usize,
+    /// What a GET hit does with the value. The read is not in that GET's
+    /// service or response time, but it delays the worker's next request.
+    #[serde(default)]
+    pub on_hit: OnHit,
 }
 
 /// Cache backend type.
@@ -446,6 +512,7 @@ impl Config {
         // takes its op mix from the trace, so demanding one here would reject
         // every replay config over a field it never reads.
         if config.workload.trace.is_none() {
+            Self::validate_keyspace(&config)?;
             Self::validate_command_mix(&config)?;
         }
         Self::validate_main_cache(&config)?;
@@ -643,6 +710,20 @@ impl Config {
             return Err("s3fifo_promotion_threshold has no cache-rs counterpart; \
                         a cachers arm would ignore it and report it anyway"
                 .into());
+        }
+        Ok(())
+    }
+
+    fn validate_keyspace(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
+        let ks = &config.workload.keyspace;
+        if ks.distribution == KeyDistribution::Zipf
+            && (!ks.zipf_exponent.is_finite() || ks.zipf_exponent <= 0.0)
+        {
+            return Err(format!(
+                "zipf_exponent must be positive and finite (got {})",
+                ks.zipf_exponent
+            )
+            .into());
         }
         Ok(())
     }
@@ -1212,5 +1293,80 @@ warmup_records = 1000
                 "the rejection must name the knob: {err}"
             );
         }
+    }
+
+    const SYNTH_TOML: &str = r#"
+[general]
+duration = "60s"
+warmup = "10s"
+threads = 1
+
+[cache]
+backend = "heap"
+policy = "s3fifo"
+heap_size = "64MB"
+segment_size = "1MB"
+hashtable_power = 16
+
+[workload.keyspace]
+length = 16
+count = 1000
+
+[workload.commands]
+get = 100
+set = 0
+delete = 0
+
+[workload.values]
+length = 64
+"#;
+
+    #[test]
+    fn a_config_without_the_new_settings_keeps_the_old_behaviour() {
+        let c = Config::from_toml(SYNTH_TOML).unwrap();
+        assert_eq!(c.workload.keyspace.distribution, KeyDistribution::Uniform);
+        assert_eq!(c.workload.values.on_hit, OnHit::None);
+    }
+
+    #[test]
+    fn zipf_and_read_parse_and_a_bad_exponent_is_rejected() {
+        let t = SYNTH_TOML
+            .replace(
+                "count = 1000",
+                "count = 1000\ndistribution = \"zipf\"\nzipf_exponent = 1.2",
+            )
+            .replace("length = 64", "length = 64\non_hit = \"read\"");
+        let c = Config::from_toml(&t).unwrap();
+        assert_eq!(c.workload.keyspace.distribution, KeyDistribution::Zipf);
+        assert_eq!(c.workload.keyspace.zipf_exponent, 1.2);
+        assert_eq!(c.workload.values.on_hit, OnHit::Read);
+
+        let bad = t.replace("zipf_exponent = 1.2", "zipf_exponent = 0.0");
+        assert!(Config::from_toml(&bad).is_err());
+    }
+
+    #[test]
+    fn example_toml_parses() {
+        let c = Config::from_toml(include_str!("../config/example.toml")).unwrap();
+        assert_eq!(c.workload.values.on_hit, OnHit::None);
+    }
+
+    #[test]
+    fn onhit_comparison_configs_differ_only_in_on_hit() {
+        let none = include_str!("../config/onhit-none.toml");
+        let read = include_str!("../config/onhit-read.toml");
+        let c = Config::from_toml(read).unwrap();
+        assert_eq!(c.workload.values.on_hit, OnHit::Read);
+        assert_eq!(
+            Config::from_toml(none).unwrap().workload.values.on_hit,
+            OnHit::None
+        );
+        let body = |s: &str| {
+            s.lines()
+                .filter(|l| !l.starts_with('#') && !l.starts_with("on_hit"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert_eq!(body(none), body(read));
     }
 }

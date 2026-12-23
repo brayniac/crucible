@@ -4022,6 +4022,45 @@ mod tests {
         }
     }
 
+    /// The slab cache takes a streamed value into a buffer and refuses it at
+    /// the commit, when no size class holds the item.
+    #[test]
+    fn streamed_set_refused_at_commit_gets_the_errors_text() {
+        let cache = slab_cache::SlabCache::builder()
+            .heap_size(16 * 64 * 1024)
+            .slab_size(64 * 1024)
+            .hashtable_power(10)
+            .build()
+            .unwrap();
+        let value = vec![b'v'; 70_000];
+        let text = |header: &[u8], next: &[u8]| [header, &value, b"\r\n", next].concat();
+
+        for chunk in REFUSED_SET_CHUNKS {
+            let input = text(
+                b"*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n$70000\r\n",
+                b"*1\r\n$4\r\nPING\r\n",
+            );
+            let out = replies_in_chunks(&cache, &input, chunk);
+            assert_eq!(out, b"-ERR value too long\r\n+PONG\r\n", "chunk {chunk}");
+
+            let input = text(b"set foo 0 0 70000\r\n", b"get foo\r\n");
+            let out = replies_in_chunks(&cache, &input, chunk);
+            assert_eq!(
+                out, b"CLIENT_ERROR value too long\r\nEND\r\n",
+                "chunk {chunk}"
+            );
+
+            let input = text(b"set foo 0 0 70000 noreply\r\n", b"get foo\r\n");
+            let out = replies_in_chunks(&cache, &input, chunk);
+            assert_eq!(out, b"END\r\n", "chunk {chunk}");
+
+            let mut input = binary_set(b"foo", &value);
+            input.extend(binary_noop());
+            let out = replies_in_chunks(&cache, &input, chunk);
+            assert_eq!(binary_statuses(&out), [0x0004, 0], "chunk {chunk}");
+        }
+    }
+
     #[test]
     fn every_binary_status_reply_fits_push_binary_reply() {
         use memcache_proto::binary::{BinaryResponse, Opcode, Status};

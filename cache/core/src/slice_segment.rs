@@ -81,7 +81,7 @@ impl Default for CasRetryConfig {
 /// - `metadata`: Packed state + chain pointers (AtomicU64)
 /// - `write_offset`: Next write position (AtomicU32)
 /// - `live_items`, `live_bytes`: Statistics (AtomicU32)
-/// - `ref_count`: Active readers (AtomicU32)
+/// - `ref_count`: References and append pins (AtomicU32)
 ///
 /// # TTL Models
 ///
@@ -102,7 +102,8 @@ pub struct SliceSegment<'a> {
     /// Bytes used by non-deleted items.
     live_bytes: AtomicU32,
 
-    /// Reference count for active readers.
+    /// References held by readers and writers, plus `APPEND_PIN` for each
+    /// append pin. Zero only when nothing is held.
     ref_count: AtomicU32,
 
     /// Segment ID within its pool.
@@ -149,6 +150,28 @@ pub struct SliceSegment<'a> {
     free_queue: *const crossbeam_deque::Injector<u32>,
 
     _lifetime: std::marker::PhantomData<&'a u8>,
+}
+
+/// What an append pin adds to `ref_count` on top of its reference.
+///
+/// A gate that needs the segment unreferenced tests the whole word against
+/// zero. `append_pins_seqcst` divides by this; 2^20 readers of one segment
+/// also read as a pin there, which only makes a relocating pass back out.
+const APPEND_PIN: u32 = 1 << 20;
+
+/// Append pins on one segment at which a two-phase write takes the segment for
+/// full. 4096 pins would overflow `ref_count` and read as none.
+pub(crate) const MAX_APPEND_PINS: u32 = 2048;
+
+/// `ValueRef` release hook of an append pin; the drop then releases its
+/// reference.
+///
+/// # Safety
+///
+/// `ref_count` points to the pinned segment's `ref_count`.
+unsafe fn release_append_pin(ref_count: *const (), _: u64) {
+    // SAFETY: per this function's contract.
+    unsafe { &*(ref_count as *const AtomicU32) }.fetch_sub(APPEND_PIN, Ordering::SeqCst);
 }
 
 // SAFETY: Segment synchronizes access via atomics
@@ -274,17 +297,28 @@ impl<'a> SliceSegment<'a> {
     /// receiving are not handed to another segment's items. Returns `false`,
     /// holding nothing, if the segment is not `Live`.
     pub(crate) fn try_pin_for_append(&self) -> bool {
-        crate::segment::try_acquire_pin(
+        crate::segment::try_acquire_pin_of(
+            1 + APPEND_PIN,
             &self.ref_count,
             &self.metadata,
             |state| state == State::Live,
-            || self.release_ref(),
+            || self.unpin_for_append(),
         )
+    }
+
+    /// The number of append pins (`try_pin_for_append`) held, ordered like
+    /// `ref_count_seqcst`. A pass that relocates items backs out of a segment
+    /// with one; readers do not stop it.
+    pub(crate) fn append_pins_seqcst(&self) -> u32 {
+        self.ref_count.load(Ordering::SeqCst) / APPEND_PIN
     }
 
     /// Release a reference taken by `try_pin_for_append` when no item was
     /// reserved under it.
     pub(crate) fn unpin_for_append(&self) {
+        // The reference goes last: it is what keeps the segment from being
+        // freed, and its release completes a deferred free.
+        self.ref_count.fetch_sub(APPEND_PIN, Ordering::SeqCst);
         self.release_ref();
     }
 
@@ -310,6 +344,11 @@ impl<'a> SliceSegment<'a> {
                 &self.metadata as *const AtomicU64,
                 self.free_queue,
                 self.id,
+            )
+            .with_release_hook(
+                release_append_pin,
+                &self.ref_count as *const AtomicU32 as *const (),
+                0,
             )
         }
     }
@@ -395,6 +434,9 @@ impl<'a> SliceSegment<'a> {
         let padded_size = self.item_stride(item_size) as usize;
 
         let offset = self.reserve_space(padded_size as u32)?;
+
+        #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+        crate::segment::interpose::fire(crate::segment::interpose::APPEND_AFTER_RESERVE);
 
         // Write the item
         unsafe {
@@ -1139,75 +1181,86 @@ impl Segment for SliceSegment<'_> {
         new_next: Option<u32>,
         new_prev: Option<u32>,
     ) -> bool {
-        let current = self.metadata.load(Ordering::Acquire);
-        let current_meta = Metadata::unpack(current);
+        // Retried while the state is still `expected_state`: a concurrent
+        // change to another field (a chain pointer, under the bucket's chain
+        // mutex) is not a refusal, and a caller that ignored it would lose its
+        // transition -- a rollback left in `Relinking`, or a neighbour's
+        // pointer left naming a freed segment.
+        let mut current = self.metadata.load(Ordering::Acquire);
+        loop {
+            let current_meta = Metadata::unpack(current);
 
-        if current_meta.state != expected_state {
-            return false;
-        }
+            if current_meta.state != expected_state {
+                return false;
+            }
 
-        let new_meta = current_meta.with_state(new_state).with_chain_ids(
-            new_next.unwrap_or(current_meta.next),
-            new_prev.unwrap_or(current_meta.prev),
-        );
+            let new_meta = current_meta.with_state(new_state).with_chain_ids(
+                new_next.unwrap_or(current_meta.next),
+                new_prev.unwrap_or(current_meta.prev),
+            );
 
-        // *Recycling out of* `Locked` ends a used incarnation -- not merely
-        // being `Locked`, and not every way of leaving it. The segment has
-        // been drained and cleared, and the layers recycle it as
-        // `Locked -> Reserved` before releasing it `Reserved -> Free`. Bumping
-        // here, inside the same CAS that publishes the new state, is what
-        // makes a stale location stop resolving -- and no thread can observe
-        // the new state paired with the old tag.
-        //
-        // Naming the destinations is load-bearing twice over:
-        //
-        // * a chain-pointer-only rewrite that stays in `Locked` is mid-life,
-        //   and eleven identity CASes in `organization/` take exactly that
-        //   shape;
-        // * `Locked -> AwaitingRelease` is the #133 deferral -- the evictor
-        //   claimed `Locked`, found readers still holding the segment, and is
-        //   handing it back. Nothing has been cleared and the readers' pins
-        //   are still good, so the incarnation has *not* ended; it ends later,
-        //   at `AwaitingRelease -> Free`, where `try_free_condemned` bumps it.
-        //
-        // Keying on the source state alone would advance the tag twice in one
-        // lifetime, halving the space the collision argument rests on. Every
-        // other transition is mid-life and carries the tag forward unchanged.
-        let new_meta = if current_meta.state == State::Locked
-            && matches!(new_state, State::Reserved | State::Free)
-        {
-            new_meta.bump_incarnation()
-        } else {
-            new_meta
-        };
-
-        // The transitions that *end* reader admission are the condemner half
-        // of the Dekker pair with every two-phase acquire: this CAS is the
-        // store, and the `ref_count_seqcst()` load the caller makes next is
-        // the load. Both have to sit in the SC total order, so the CAS is
-        // `SeqCst` for those and `AcqRel` for the rest.
-        //
-        // `Draining -> AwaitingRelease` shuts out every reader;
-        // `Draining -> Locked` shuts out the `holds_valid_data` readers that
-        // `Draining` still admitted and is the point past which the evictor
-        // rewrites segment bytes. `Sealed -> Draining` is the store the
-        // guard-path readers (`is_readable()`, which excludes `Draining`)
-        // pair against, and the layers load `ref_count` right after it.
-        //
-        // Everything else -- chain-pointer rewrites, `Locked -> Reserved`,
-        // `Reserved -> Free`, the `Relinking` shuffles -- is either mid-life
-        // or already exclusive, and stays `AcqRel`. Blanket-SeqCst here would
-        // be noise on the merge paths' eleven identity CASes.
-        let (success, failure) =
-            if crate::state::transition_excludes_readers(expected_state, new_state) {
-                (Ordering::SeqCst, Ordering::SeqCst)
+            // *Recycling out of* `Locked` ends a used incarnation -- not merely
+            // being `Locked`, and not every way of leaving it. The segment has
+            // been drained and cleared, and the layers recycle it as
+            // `Locked -> Reserved` before releasing it `Reserved -> Free`. Bumping
+            // here, inside the same CAS that publishes the new state, is what
+            // makes a stale location stop resolving -- and no thread can observe
+            // the new state paired with the old tag.
+            //
+            // The destinations are named for two reasons:
+            //
+            // * a chain-pointer-only rewrite that stays in `Locked` is mid-life,
+            //   not a recycle;
+            // * `Locked -> AwaitingRelease` is the #133 deferral -- the evictor
+            //   claimed `Locked`, found readers still holding the segment, and is
+            //   handing it back. Nothing has been cleared and the readers' pins
+            //   are still good, so the incarnation has *not* ended; it ends later,
+            //   at `AwaitingRelease -> Free`, where `try_free_condemned` bumps it.
+            //
+            // Keying on the source state alone would advance the tag twice in one
+            // lifetime, halving the space the collision argument rests on. Every
+            // other transition is mid-life and carries the tag forward unchanged.
+            let new_meta = if current_meta.state == State::Locked
+                && matches!(new_state, State::Reserved | State::Free)
+            {
+                new_meta.bump_incarnation()
             } else {
-                (Ordering::AcqRel, Ordering::Acquire)
+                new_meta
             };
 
-        self.metadata
-            .compare_exchange(current, new_meta.pack(), success, failure)
-            .is_ok()
+            // The transitions that *end* reader admission are the condemner half
+            // of the Dekker pair with every two-phase acquire: this CAS is the
+            // store, and the `ref_count_seqcst()` load the caller makes next is
+            // the load. Both have to sit in the SC total order, so the CAS is
+            // `SeqCst` for those and `AcqRel` for the rest.
+            //
+            // `Draining -> AwaitingRelease` shuts out every reader;
+            // `Draining -> Locked` shuts out the `holds_valid_data` readers that
+            // `Draining` still admitted and is the point past which the evictor
+            // rewrites segment bytes. `Sealed -> Draining` is the store the
+            // guard-path readers (`is_readable()`, which excludes `Draining`)
+            // pair against, and the layers load `ref_count` right after it.
+            //
+            // Everything else -- chain-pointer rewrites, `Locked -> Reserved`,
+            // `Reserved -> Free`, the `Relinking` shuffles -- is either mid-life
+            // or already exclusive, and stays `AcqRel`. Blanket-SeqCst here would
+            // be noise on the merge paths.
+            let (success, failure) =
+                if crate::state::transition_excludes_readers(expected_state, new_state) {
+                    (Ordering::SeqCst, Ordering::SeqCst)
+                } else {
+                    (Ordering::AcqRel, Ordering::Acquire)
+                };
+            #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+            crate::segment::interpose::fire(crate::segment::interpose::CAS_AFTER_LOAD);
+            match self
+                .metadata
+                .compare_exchange(current, new_meta.pack(), success, failure)
+            {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
     }
 
     fn next(&self) -> Option<u32> {
@@ -2651,8 +2704,7 @@ mod tests {
         );
 
         // A chain-pointer-only rewrite that stays in Locked is mid-life, not
-        // the end of an incarnation. Eleven identity CASes in organization/
-        // take this shape; if one ever ran against a Locked neighbour, keying
+        // the end of an incarnation. If one ran against a Locked neighbour, keying
         // the bump on the source state alone would advance the tag twice in
         // one lifetime.
         let before = segment.incarnation();
@@ -4577,6 +4629,7 @@ mod loom_tests {
 /// `disk::io_uring_layer::tests::release_read_completes_the_handoff_and_returns_the_buffer_once`.
 #[cfg(all(test, feature = "shuttle", not(feature = "loom")))]
 mod shuttle_tests {
+    use super::APPEND_PIN;
     use crate::state::{INVALID_SEGMENT_ID, Metadata, State};
     use crate::sync::shuttle_iters;
     use shuttle::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
@@ -5032,6 +5085,74 @@ mod shuttle_tests {
                     State::AwaitingRelease,
                     "the segment stranded in AwaitingRelease with ref_count == 0"
                 );
+            },
+            shuttle_iters(50_000),
+        );
+    }
+
+    /// **A compaction that scans a segment sees every pinned append finished
+    /// and indexed.**
+    ///
+    /// The writer pins while the segment is `Live`, reserves, writes, indexes
+    /// its item, then releases the pin and then its reference. Another thread
+    /// seals the segment; the pass claims it `Sealed -> Relinking` and reads
+    /// the pins. If there are none, every reservation it can see is written
+    /// and indexed.
+    ///
+    /// Reading the pins before the claim, or releasing the pin before the
+    /// index store, fails this model. It is a mirror: the production calls
+    /// are pinned by `cache::tests::compaction_races`.
+    #[test]
+    fn shuttle_a_compaction_never_scans_an_unindexed_append() {
+        shuttle::check_random(
+            || {
+                let m = Arc::new(AtomicU64::new(Metadata::new(State::Live).pack()));
+                let rc = Arc::new(AtomicU32::new(0));
+                let reserved = Arc::new(AtomicU32::new(0));
+                let indexed = Arc::new(AtomicU32::new(0));
+
+                let writer = {
+                    let (m, rc) = (Arc::clone(&m), Arc::clone(&rc));
+                    let (reserved, indexed) = (Arc::clone(&reserved), Arc::clone(&indexed));
+                    thread::spawn(move || {
+                        let live = |m: &AtomicU64| {
+                            Metadata::unpack(m.load(Ordering::SeqCst)).state == State::Live
+                        };
+                        if !live(&m) {
+                            return;
+                        }
+                        rc.fetch_add(1 + APPEND_PIN, Ordering::SeqCst);
+                        if live(&m) {
+                            reserved.store(1, Ordering::SeqCst);
+                            indexed.store(1, Ordering::SeqCst);
+                        }
+                        rc.fetch_sub(APPEND_PIN, Ordering::SeqCst);
+                        model_release_ref(&rc, &m);
+                    })
+                };
+                let sealer = {
+                    let m = Arc::clone(&m);
+                    thread::spawn(move || model_cas_state(&m, State::Live, State::Sealed))
+                };
+
+                if model_cas_state(&m, State::Sealed, State::Relinking)
+                    && rc.load(Ordering::SeqCst) / APPEND_PIN == 0
+                {
+                    let write_offset = reserved.load(Ordering::SeqCst);
+                    assert_eq!(
+                        indexed.load(Ordering::SeqCst),
+                        write_offset,
+                        "scanned an append that is not indexed"
+                    );
+                    thread::yield_now();
+                    assert_eq!(
+                        reserved.load(Ordering::SeqCst),
+                        write_offset,
+                        "an append was reserved after the pass counted no pins"
+                    );
+                }
+                writer.join().unwrap();
+                sealer.join().unwrap();
             },
             shuttle_iters(50_000),
         );

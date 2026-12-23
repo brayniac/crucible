@@ -50,8 +50,9 @@ heap_size = "4GB"
 segment_size = "8MB"
 
 # Maximum value size (all backends)
-# The server refuses a value larger than this with an error, before storing
-# any of it. Must be less than segment_size. For the segment backend,
+# The server refuses a command whose value is larger than this with an error,
+# before storing any of it. APPEND and PREPEND can grow a stored value past it.
+# Must be less than segment_size. For the segment backend,
 # max_value_size plus 265 bytes (the largest item header and a 255-byte key;
 # 268 with the `validation` feature) must fit in segment_size rounded down to
 # a multiple of 8; the server refuses to start otherwise.
