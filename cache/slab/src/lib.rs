@@ -1700,6 +1700,48 @@ mod tests {
         assert_eq!(cache.get_item(b"counter"), Some(value.into_bytes()));
     }
 
+    /// Matches only the entry at its location, so an insert with it does
+    /// not see the key's other entries and publishes a duplicate.
+    struct OnlyAt(cache_core::Location);
+
+    impl cache_core::KeyVerifier for OnlyAt {
+        fn verify(&self, _key: &[u8], location: cache_core::Location, _: bool) -> bool {
+            location == self.0
+        }
+    }
+
+    /// An update of a key with two entries leaves one: its settle removes
+    /// the other and retires its item.
+    #[test]
+    fn an_update_removes_a_duplicate_entry_of_its_key() {
+        use cache_core::Hashtable;
+
+        let cache = create_test_cache();
+        let ttl = Duration::from_secs(3600);
+        cache.set_item(b"k", b"1", ttl).unwrap();
+        let slab_loc = cache.write_new_item(b"k", b"5", ttl).unwrap();
+        let (class_id, slab_id, _) = slab_loc.unpack();
+        let location = slab_loc.to_location();
+        let displaced = cache
+            .hashtable
+            .insert(b"k", location, &OnlyAt(location))
+            .unwrap();
+        assert_eq!(displaced.locations().count(), 0);
+        cache.allocator.release_write_ref(class_id, slab_id);
+        let class = cache.allocator.class(class_id).unwrap();
+        assert_eq!(class.item_count(), 2);
+
+        let value = cache.increment(b"k", 1, None, None).unwrap();
+        assert!(value == 2 || value == 6, "{value}");
+        assert_eq!(class.item_count(), 1, "a duplicate entry is left");
+
+        assert!(cache.delete_item(b"k"));
+        assert_eq!(cache.get_item(b"k"), None, "a duplicate entry is left");
+        Cache::flush(&cache);
+        assert_eq!(class.item_count(), 0);
+        assert_eq!(class.bytes_used(), 0);
+    }
+
     fn create_test_cache() -> SlabCache {
         SlabCacheBuilder::new()
             .heap_size(4 * 1024 * 1024) // 4MB
