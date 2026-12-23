@@ -2460,15 +2460,19 @@ mod tests {
     /// entries fall to the new ones' level and are evicted in turn.
     ///
     /// Without that decay the old entries keep their slots, and the new
-    /// keys evict one another: measured at 74 of the 1,024 new keys read in
-    /// the last round, with 1,809 old keys left.
+    /// keys evict one another. The hasher is seeded per cache, so placement
+    /// differs between runs; over 20 runs each, the last round read 43 to
+    /// 72 of the 1,024 new keys without decay and all 1,024 with it. With
+    /// 30 old reads and 50 rounds, 9 of 30 runs without decay read all
+    /// 1,024, because new keys that survived long enough out-read the old
+    /// ones; hence 100 and 20.
     #[test]
     fn a_new_working_set_displaces_an_old_one_in_a_full_hashtable() {
         let cache = small_table_cache(EvictionPolicy::default());
         let value = [0x5Au8; 100];
         let old = 0..SMALL_TABLE_SLOTS;
         write_distinct(&cache, old.clone(), WRITES[0]);
-        for _ in 0..30 {
+        for _ in 0..100 {
             for i in old.clone() {
                 let _ = cache.get(format!("k{i:07}").as_bytes());
             }
@@ -2476,7 +2480,7 @@ mod tests {
 
         let new = 1_000_000..1_000_000 + SMALL_TABLE_SLOTS / 2;
         let mut hits = 0;
-        for _ in 0..50 {
+        for _ in 0..20 {
             hits = 0;
             for i in new.clone() {
                 let key = format!("k{i:07}");
