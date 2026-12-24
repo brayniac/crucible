@@ -115,10 +115,6 @@ use verifier::{HeapCacheVerifier, MultiTypeVerifier};
 /// Number of random slots to sample when selecting an eviction victim.
 const EVICTION_SAMPLES: usize = 5;
 
-/// Fewest slots LFU and random eviction sample. Samples are independent, so in
-/// a cache of a few items they can all land on the one to pass over.
-const MIN_SAMPLES: u32 = 16;
-
 /// Default fragmentation ratio (120 = 1.2x overhead).
 const DEFAULT_FRAGMENTATION_RATIO: u32 = 120;
 
@@ -927,14 +923,13 @@ impl HeapCache {
         let mut samples_tried = 0;
 
         // Sample across all storage types
-        for i in 0..total_occupied.clamp(MIN_SAMPLES, EVICTION_SAMPLES as u32 * 4) {
+        for i in 0..(total_occupied.min(EVICTION_SAMPLES as u32 * 4)) {
             let sample_idx = (start.wrapping_mul(2654435761).wrapping_add(i)) % total_occupied;
 
             // Determine which storage type this sample falls into
             let (key, value_type) = if sample_idx < string_occupied {
                 // Sample from string storage
-                match self.sample_string_slot(start, i) {
-                    Some((k, _)) if keep == Some(k.as_slice()) => continue,
+                match self.sample_string_slot(start, i, keep) {
                     // An expired item is the victim outright.
                     Some((k, true)) => {
                         victim_key = Some(k);
@@ -946,21 +941,21 @@ impl HeapCache {
                 }
             } else if sample_idx < string_occupied + hash_occupied {
                 // Sample from hash storage
-                if let Some((k, _)) = self.sample_hash_slot(start, i) {
+                if let Some((k, _)) = self.sample_hash_slot(start, i, keep) {
                     (k, ValueType::Hash)
                 } else {
                     continue;
                 }
             } else if sample_idx < string_occupied + hash_occupied + list_occupied {
                 // Sample from list storage
-                if let Some((k, _)) = self.sample_list_slot(start, i) {
+                if let Some((k, _)) = self.sample_list_slot(start, i, keep) {
                     (k, ValueType::List)
                 } else {
                     continue;
                 }
             } else {
                 // Sample from set storage
-                if let Some((k, _)) = self.sample_set_slot(start, i) {
+                if let Some((k, _)) = self.sample_set_slot(start, i, keep) {
                     (k, ValueType::Set)
                 } else {
                     continue;
@@ -1018,23 +1013,22 @@ impl HeapCache {
         }
 
         // Try to find an occupied slot across all storage types
-        for i in 0..total_occupied.max(MIN_SAMPLES) {
+        for i in 0..total_occupied {
             let sample_idx = (start.wrapping_mul(2654435761).wrapping_add(i)) % total_occupied;
 
             // Determine which storage type this sample falls into
             let key = if sample_idx < string_occupied {
-                self.sample_string_slot(start, i).map(|(k, _expired)| k)
+                self.sample_string_slot(start, i, keep)
+                    .map(|(k, _expired)| k)
             } else if sample_idx < string_occupied + hash_occupied {
-                self.sample_hash_slot(start, i).map(|(k, _)| k)
+                self.sample_hash_slot(start, i, keep).map(|(k, _)| k)
             } else if sample_idx < string_occupied + hash_occupied + list_occupied {
-                self.sample_list_slot(start, i).map(|(k, _)| k)
+                self.sample_list_slot(start, i, keep).map(|(k, _)| k)
             } else {
-                self.sample_set_slot(start, i).map(|(k, _)| k)
+                self.sample_set_slot(start, i, keep).map(|(k, _)| k)
             };
 
-            if let Some(key) = key
-                && keep != Some(key.as_slice())
-            {
+            if let Some(key) = key {
                 let verifier = self.multi_type_verifier();
 
                 if let Some((location, _)) = self.hashtable.lookup(&key, &verifier)
@@ -1053,9 +1047,15 @@ impl HeapCache {
     /// Sample a random occupied slot from string storage, returning its key
     /// and whether the item has expired.
     ///
+    /// A slot that holds the key `keep` is passed over, as if it were free.
     /// Expired items are sampled too: no read path frees them, so without
     /// this a cache whose items have all expired could not evict.
-    fn sample_string_slot(&self, start: u32, offset: u32) -> Option<(Vec<u8>, bool)> {
+    fn sample_string_slot(
+        &self,
+        start: u32,
+        offset: u32,
+        keep: Option<&[u8]>,
+    ) -> Option<(Vec<u8>, bool)> {
         sample_slot(start, offset, self.storage.high_water(), |idx| {
             if !self.storage.is_slot_occupied(idx) {
                 return None;
@@ -1063,42 +1063,64 @@ impl HeapCache {
             let slot = self.storage.get(idx)?;
             // The slot can be freed or reused since the occupancy check.
             let entry = slot.get(slot.generation(), true)?;
-            let sampled = (entry.key().to_vec(), entry.is_expired());
+            let sampled =
+                (keep != Some(entry.key())).then(|| (entry.key().to_vec(), entry.is_expired()));
             slot.release_read();
-            Some(sampled)
+            sampled
         })
     }
 
-    /// Sample a random occupied slot from hash storage.
-    fn sample_hash_slot(&self, start: u32, offset: u32) -> Option<(Vec<u8>, u16)> {
+    /// Sample a random occupied slot from hash storage, passing over one that
+    /// holds the key `keep`.
+    fn sample_hash_slot(
+        &self,
+        start: u32,
+        offset: u32,
+        keep: Option<&[u8]>,
+    ) -> Option<(Vec<u8>, u16)> {
         sample_slot(start, offset, self.hash_storage.high_water(), |idx| {
             if !self.hash_storage.is_slot_occupied(idx) {
                 return None;
             }
             let generation = self.hash_storage.get(idx)?.generation();
-            Some((self.hash_storage.get_key(idx, generation)?, generation))
+            let key = self.hash_storage.get_key(idx, generation)?;
+            (keep != Some(key.as_slice())).then_some((key, generation))
         })
     }
 
-    /// Sample a random occupied slot from list storage.
-    fn sample_list_slot(&self, start: u32, offset: u32) -> Option<(Vec<u8>, u16)> {
+    /// Sample a random occupied slot from list storage, passing over one that
+    /// holds the key `keep`.
+    fn sample_list_slot(
+        &self,
+        start: u32,
+        offset: u32,
+        keep: Option<&[u8]>,
+    ) -> Option<(Vec<u8>, u16)> {
         sample_slot(start, offset, self.list_storage.high_water(), |idx| {
             if !self.list_storage.is_slot_occupied(idx) {
                 return None;
             }
             let generation = self.list_storage.get(idx)?.generation();
-            Some((self.list_storage.get_key(idx, generation)?, generation))
+            let key = self.list_storage.get_key(idx, generation)?;
+            (keep != Some(key.as_slice())).then_some((key, generation))
         })
     }
 
-    /// Sample a random occupied slot from set storage.
-    fn sample_set_slot(&self, start: u32, offset: u32) -> Option<(Vec<u8>, u16)> {
+    /// Sample a random occupied slot from set storage, passing over one that
+    /// holds the key `keep`.
+    fn sample_set_slot(
+        &self,
+        start: u32,
+        offset: u32,
+        keep: Option<&[u8]>,
+    ) -> Option<(Vec<u8>, u16)> {
         sample_slot(start, offset, self.set_storage.high_water(), |idx| {
             if !self.set_storage.is_slot_occupied(idx) {
                 return None;
             }
             let generation = self.set_storage.get(idx)?.generation();
-            Some((self.set_storage.get_key(idx, generation)?, generation))
+            let key = self.set_storage.get_key(idx, generation)?;
+            (keep != Some(key.as_slice())).then_some((key, generation))
         })
     }
 

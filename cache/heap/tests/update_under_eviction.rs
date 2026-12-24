@@ -129,26 +129,33 @@ fn an_update_does_not_evict_its_own_value() {
 }
 
 /// With LFU and random eviction, an update passes over its own value and
-/// evicts the only other item.
+/// evicts the only other item, also when the cache held many items before and
+/// most of its slots are free.
 #[test]
 fn an_update_beside_one_item_evicts_that_item() {
     for policy in [EvictionPolicy::Lfu, EvictionPolicy::Random] {
-        for round in 0..200 {
+        for former_items in [0, 2_000] {
             let cache = HeapCache::builder()
                 .memory_limit(1024 * 1024)
                 .eviction_policy(policy)
                 .build()
                 .unwrap();
-            // Moves the sampling on, so that rounds differ.
-            for i in 0..round {
-                cache.set(b"other", &vec![b'v'; 600_000 + i], TTL).unwrap();
-                cache.delete(b"other");
+            for i in 0..former_items {
+                cache.set(format!("k{i}").as_bytes(), b"v", TTL).unwrap();
             }
-            cache.set(b"other", &vec![b'v'; 500_000], TTL).unwrap();
-            cache.set(b"n", b"1234", TTL).unwrap();
-            cache.append(b"n", &vec![b'x'; 600_000]).unwrap();
-            assert!(cache.get(b"n").is_some(), "{policy:?}, round {round}");
-            assert!(cache.get(b"other").is_none(), "{policy:?}, round {round}");
+            for i in 0..former_items {
+                cache.delete(format!("k{i}").as_bytes());
+            }
+            // Each round evicts once, which moves the sampling on.
+            for round in 0..200 {
+                let case = format!("{policy:?}, {former_items} former items, round {round}");
+                cache.set(b"other", &vec![b'v'; 500_000], TTL).unwrap();
+                cache.set(b"n", b"1234", TTL).unwrap();
+                cache.append(b"n", &vec![b'x'; 600_000]).unwrap();
+                assert!(cache.get(b"n").is_some(), "{case}");
+                assert!(cache.get(b"other").is_none(), "{case}");
+                cache.delete(b"n");
+            }
         }
     }
 }
