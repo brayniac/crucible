@@ -88,11 +88,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - With the segment backend and any policy but `s3fifo`, SETs could fail with out-of-memory on
-  nearly every request once each segment in use held items of a different TTL range, and kept
-  failing until one of those segments expired, which a segment of items with no TTL never does. A
-  heap of n segments (n of 8 or more) reached this with n - 5 distinct TTL ranges in use: 3 on an
-  8 MiB heap of 1 MiB segments, 27 on 32 MiB. When no TTL range has two segments, eviction now
-  takes the oldest segment, as it takes any other. Affects v0.2.0 to v0.5.1
+  nearly every request once each segment in use held items of a different TTL range. From v0.5.0
+  they recovered only when one of those segments expired, which a segment of items with no TTL
+  never does; before v0.5.0 they did not recover. From v0.2.13, with 1 MiB segments, 3 TTL ranges
+  were enough on an 8 MiB heap and 27 on 32 MiB. A SET that needs a new segment now evicts the
+  oldest of them. A heap with more TTL ranges in use than segments for them still keeps few items.
+  Affects v0.2.0 to v0.5.1
 - With `backend = "slab"` and more than one worker, concurrent SETs could evict a whole slab of live
   items while free slabs remained, or be refused if `policy = "none"`. With 1 MiB slabs and 64-byte
   slots, one eviction lost up to 16,384 items. Affects v0.2.0 to v0.5.1
