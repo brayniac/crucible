@@ -345,6 +345,31 @@ impl TtlLayer {
         segment.state() == State::Live && (expire_at == 0 || now < expire_at)
     }
 
+    /// Whether an item with `ttl` and these lengths fits in the Live tail of
+    /// its bucket, so writing it needs no new segment.
+    ///
+    /// Read without a pin or the chain mutex, so a concurrent writer can fill
+    /// or seal the tail before the item is written; the write then reserves
+    /// a segment as it would have otherwise.
+    pub fn write_segment_has_room(
+        &self,
+        ttl: Duration,
+        key_len: usize,
+        value_len: usize,
+        optional_len: usize,
+    ) -> bool {
+        let size = BasicHeader::SIZE + key_len + value_len + optional_len;
+        let bucket_index = self.buckets.get_bucket_index(ttl);
+        let bucket = self.buckets.get_bucket_by_index(bucket_index);
+        let Some(segment) = bucket.tail().and_then(|id| self.pool.get(id)) else {
+            return false;
+        };
+        segment.bucket_id() == Some(bucket_index as u16)
+            && Self::is_writable(segment, Self::now_secs())
+            && segment.write_offset() as usize + segment.item_stride(size) as usize
+                <= segment.capacity()
+    }
+
     /// Get or allocate the write segment for a TTL.
     ///
     /// An expired tail is not written to: a new segment is appended, which

@@ -246,6 +246,24 @@ impl CacheLayer {
         }
     }
 
+    /// Whether an item with `ttl` and these lengths fits in the Live tail of
+    /// its TTL bucket. Only a TTL layer has buckets; every other layer
+    /// returns `false`. See [`TtlLayer::write_segment_has_room`].
+    pub fn write_segment_has_room(
+        &self,
+        ttl: Duration,
+        key_len: usize,
+        value_len: usize,
+        optional_len: usize,
+    ) -> bool {
+        match self {
+            CacheLayer::Ttl(layer) => {
+                layer.write_segment_has_room(ttl, key_len, value_len, optional_len)
+            }
+            _ => false,
+        }
+    }
+
     /// Try to evict without blocking on ref_count.
     pub fn evict_nonblocking<H: Hashtable>(&self, hashtable: &H) -> EvictResult {
         match self {
@@ -872,14 +890,14 @@ impl<H: Hashtable> TieredCache<H> {
         ItemLocation,
         Option<crate::cache_trait::ValueRef>,
     )> {
-        self.ensure_space_for(key.len(), value.len(), optional.len())?;
+        self.ensure_space_for(key.len(), value.len(), optional.len(), ttl)?;
         let layer = self.layers.first().ok_or(CacheError::OutOfMemory)?;
         let mut retries = 0;
         loop {
             match layer.write_item_pinned(key, value, optional, ttl) {
                 Err(CacheError::OutOfMemory) if retries < WRITE_RETRIES => {
                     retries += 1;
-                    self.ensure_space()?;
+                    self.ensure_space(None)?;
                 }
                 result => return result.map(|(location, pin)| (layer, location, pin)),
             }
@@ -946,7 +964,7 @@ impl<H: Hashtable> TieredCache<H> {
         ttl: Duration,
     ) -> CacheResult<crate::SegmentReservation> {
         // Ensure we have space in Layer 0
-        self.ensure_space_for(key.len(), value_len, 0)?;
+        self.ensure_space_for(key.len(), value_len, 0, ttl)?;
 
         // Reserve space in Layer 0, retrying as `write_layer0_pinned` does.
         let layer = self.layers.first().ok_or(CacheError::OutOfMemory)?;
@@ -955,7 +973,7 @@ impl<H: Hashtable> TieredCache<H> {
             match layer.begin_write_item(key, value_len, &[], ttl) {
                 Err(CacheError::OutOfMemory) if retries < WRITE_RETRIES => {
                     retries += 1;
-                    self.ensure_space()?;
+                    self.ensure_space(None)?;
                 }
                 result => break result?,
             }
@@ -1992,10 +2010,13 @@ impl<H: Hashtable> TieredCache<H> {
         key_len: usize,
         value_len: usize,
         optional_len: usize,
+        ttl: Duration,
     ) -> CacheResult<()> {
         let layer = self.layers.first().ok_or(CacheError::OutOfMemory)?;
         layer.check_item_fits(key_len, value_len, optional_len)?;
-        self.ensure_space()
+        self.ensure_space(Some(&|| {
+            layer.write_segment_has_room(ttl, key_len, value_len, optional_len)
+        }))
     }
 
     /// Ensure Layer 0 has space for a new item.
@@ -2003,7 +2024,12 @@ impl<H: Hashtable> TieredCache<H> {
     /// Uses cascading eviction: before evicting from a layer that demotes to a
     /// downstream layer, ensure the downstream layer has free space first.
     /// This works bottom-up: disk → Layer 1 → Layer 0.
-    fn ensure_space(&self) -> CacheResult<()> {
+    ///
+    /// When ordinary eviction frees too little and `fits` says the item fits
+    /// the segment it will be written to, nothing more is evicted. Otherwise
+    /// a segment that is its TTL bucket's only one is evicted
+    /// ([`Self::evict_sole_segments`]).
+    fn ensure_space(&self, fits: Option<&dyn Fn() -> bool>) -> CacheResult<()> {
         let layer = self.layers.first().ok_or(CacheError::OutOfMemory)?;
 
         // Check if we need to evict
@@ -2060,7 +2086,9 @@ impl<H: Hashtable> TieredCache<H> {
         }
 
         // Try to evict until we have enough space.
-        let made_space = self.evict_until(self.eviction_threshold) || self.evict_sole_segments();
+        let made_space = self.evict_until(self.eviction_threshold)
+            || fits.is_some_and(|fits| fits())
+            || self.evict_sole_segments();
 
         // Timed whether or not it succeeded: a pass that ran the full attempt
         // budget and failed is the longest stall a `set` can absorb, and
