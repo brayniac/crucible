@@ -125,8 +125,7 @@ unsafe fn write_bulk_string(buf: &mut [u8], value: &[u8]) -> usize {
 
 /// How many times RESP APPEND tries APPEND then ADD before it gives up, when
 /// each ADD finds a key that the APPEND before it did not. Each retry means
-/// another client created the key, or a slab holding it was being drained,
-/// in between.
+/// another client created the key in between.
 const APPEND_ATTEMPTS: usize = 64;
 
 /// Execute a Redis RESP command against the cache.
@@ -1916,6 +1915,7 @@ pub fn execute_memcache_binary<C: Cache>(
 mod tests {
     use super::*;
     use std::sync::Barrier;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// RESP APPENDs from 4 threads to one absent key each land once: the
     /// key is created by one of them and the others append to it.
@@ -1924,10 +1924,14 @@ mod tests {
         const ROUNDS: usize = 20_000;
         let start = Barrier::new(THREADS + 1);
         let end = Barrier::new(THREADS + 1);
+        // Counted, and asserted after the threads end: a thread that panicked
+        // would leave the others waiting at the barrier.
+        let refused = AtomicUsize::new(0);
         let key = |round: usize| format!("key-{round}").into_bytes();
+        let mut wrong = 0;
         std::thread::scope(|s| {
             for t in 0..THREADS {
-                let (start, end, key) = (&start, &end, &key);
+                let (start, end, refused, key) = (&start, &end, &refused, &key);
                 s.spawn(move || {
                     let mut buf = BytesMut::new();
                     let mut version = RespVersion::Resp2;
@@ -1941,12 +1945,13 @@ mod tests {
                         };
                         buf.clear();
                         execute_resp(&cmd, cache, &mut buf, &mut version, false, false);
-                        assert_eq!(buf[0], b':', "{:?}", String::from_utf8_lossy(&buf));
+                        if !buf.starts_with(b":") {
+                            refused.fetch_add(1, Ordering::Relaxed);
+                        }
                         end.wait();
                     }
                 });
             }
-            let mut wrong = 0;
             for round in 0..ROUNDS {
                 start.wait();
                 end.wait();
@@ -1960,8 +1965,9 @@ mod tests {
                 }
                 cache.delete(&key(round));
             }
-            assert_eq!(wrong, 0, "{wrong} of {ROUNDS} rounds lost an APPEND");
         });
+        assert_eq!(refused.into_inner(), 0, "APPENDs answered with an error");
+        assert_eq!(wrong, 0, "{wrong} of {ROUNDS} rounds lost an APPEND");
     }
 
     #[test]

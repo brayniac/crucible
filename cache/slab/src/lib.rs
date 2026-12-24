@@ -666,9 +666,9 @@ impl SlabCache {
     /// A lookup can return an entry whose slot another write frees, or
     /// whose slab is being drained, before it is pinned. The lookup then
     /// runs again. An entry that still names the same unpinnable item after
-    /// `PIN_ATTEMPTS` lookups is treated as absent, as `get_item` does; an
-    /// ADD of the key then fails while the entry is indexed, and the
-    /// read-modify-write starts over.
+    /// `PIN_ATTEMPTS` lookups is treated as absent, as `get_item` does. While
+    /// its slab drains, an ADD of the key then succeeds beside the old entry,
+    /// and if the drain is abandoned the old value can be read again.
     fn read_for_update<R>(
         &self,
         key: &[u8],

@@ -61,6 +61,10 @@ mod tests {
 
     /// Threads that lock one key never hold the lock at the same time.
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "Miri rejects parking_lot's futex call when a lock is contended"
+    )]
     fn one_key_is_locked_by_one_thread_at_a_time() {
         let locks = KeyLocks::new();
         let inside = AtomicUsize::new(0);

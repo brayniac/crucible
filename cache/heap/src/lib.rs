@@ -617,8 +617,9 @@ impl HeapCache {
     /// Eviction to the memory limit runs after the swap, not before it:
     /// evicting first could pick the item being updated, and the swap would
     /// then fail as if a DELETE had removed it. Until then, the cache can
-    /// exceed its limit by the size of the new item. A full slot table still
-    /// evicts one item before the swap, which can be this one.
+    /// exceed its limit by the new items of all updates in progress. A full
+    /// slot table still evicts one item before the swap, which can be this
+    /// one.
     fn replace_at(
         &self,
         key: &[u8],
@@ -664,7 +665,7 @@ impl HeapCache {
         self.maybe_record_insert(key);
         // The update is stored; an eviction that cannot get back under the
         // limit does not undo it.
-        let _ = self.ensure_memory_available(0);
+        let _ = self.make_room(0, Some(location));
         Ok(true)
     }
 
@@ -721,6 +722,12 @@ impl HeapCache {
     /// items as were cached at the start; returns `OutOfMemory` if it still
     /// does not fit.
     fn ensure_memory_available(&self, needed: usize) -> CacheResult<()> {
+        self.make_room(needed, None)
+    }
+
+    /// As [`Self::ensure_memory_available`]. Random eviction does not pick
+    /// the item at `keep`, which the caller has just stored.
+    fn make_room(&self, needed: usize, keep: Option<cache_core::Location>) -> CacheResult<()> {
         let needed = self.check_fits_limit(needed)?;
 
         let max_evictions = self.len();
@@ -732,7 +739,7 @@ impl HeapCache {
             }
 
             // Need to evict
-            if !self.evict_one() {
+            if !self.evict_one_except(keep) {
                 // Can't evict, check if we're really over limit
                 // (might have been concurrent evictions)
                 let estimated = self.estimated_memory();
@@ -865,10 +872,16 @@ impl HeapCache {
     /// - LFU: Approximate least-frequently-used via random sampling
     /// - Random: evicts an item at a randomly sampled occupied slot
     fn evict_one(&self) -> bool {
+        self.evict_one_except(None)
+    }
+
+    /// As [`Self::evict_one`]. Random eviction does not pick the item at
+    /// `keep`; the other policies rank it as they do any item.
+    fn evict_one_except(&self, keep: Option<cache_core::Location>) -> bool {
         match &self.eviction_state {
             EvictionState::S3Fifo(policy) => self.evict_s3fifo(policy),
             EvictionState::Lfu => self.evict_lfu(),
-            EvictionState::Random => self.evict_random(),
+            EvictionState::Random => self.evict_random(keep),
         }
     }
 
@@ -981,9 +994,9 @@ impl HeapCache {
 
     /// Evict using random selection.
     ///
-    /// Samples an occupied slot
-    /// across all storage types and evicts it.
-    fn evict_random(&self) -> bool {
+    /// Samples an occupied slot across all storage types and evicts it,
+    /// unless its key's entry names `keep`.
+    fn evict_random(&self, keep: Option<cache_core::Location>) -> bool {
         let start = self.eviction_counter.fetch_add(1, Ordering::Relaxed);
 
         // Get occupancy counts for all storage types
@@ -1016,6 +1029,7 @@ impl HeapCache {
                 let verifier = self.multi_type_verifier();
 
                 if let Some((location, _)) = self.hashtable.lookup(&key, &verifier)
+                    && Some(location) != keep
                     && self.hashtable.remove(&key, location)
                 {
                     let typed_loc = TypedLocation::from_location(location);
