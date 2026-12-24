@@ -1212,8 +1212,8 @@ impl TtlLayer {
     /// Evict the oldest segment that is its bucket's only one, when no
     /// bucket holds two. Items whose fate is `Demote` are unlinked.
     ///
-    /// For `TieredCache::ensure_space`, after a round of ordinary eviction
-    /// freed nothing. Returns whether a segment was evicted.
+    /// For `TieredCache::ensure_space`, after ordinary eviction freed too
+    /// little. Returns whether a segment was evicted.
     pub fn evict_sole_segment<H: Hashtable>(&self, hashtable: &H) -> bool {
         match self.detach_sole_segment() {
             Some(segment_id) => {
