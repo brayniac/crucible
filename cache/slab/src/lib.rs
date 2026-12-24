@@ -1045,9 +1045,8 @@ impl SlabCache {
     ///
     /// # Cancellation
     ///
-    /// If the reservation is dropped without committing (e.g., connection
-    /// closed during receive), call `cancel_slab_set` to return the slot
-    /// to the free list.
+    /// If the value cannot be received (e.g., the connection closed), pass the
+    /// reservation to `cancel_slab_set`. Dropping it does not free its slot.
     pub fn begin_slab_set(
         &self,
         key: &[u8],
@@ -2996,9 +2995,7 @@ mod tests {
     #[test]
     fn concurrent_writes_into_a_full_hashtable_leak_nothing() {
         const SLOTS: u32 = (1 << 8) * 8;
-        // Not the streamed SET: `begin_slab_set` can report `OutOfMemory`
-        // when threads race for a free slab.
-        for (name, write) in [WRITES[0], WRITES[1]] {
+        for (name, write) in WRITES {
             let cache = SlabCacheBuilder::new()
                 .heap_size(16 * 1024 * 1024)
                 .slab_size(1024 * 1024)
@@ -3039,6 +3036,116 @@ mod tests {
                 assert!(cache.delete_item(format!("k{i:07}").as_bytes()));
             }
             assert_eq!(slab_items(&cache), 0, "{name}: slab slots leaked");
+        }
+    }
+}
+
+#[cfg(test)]
+mod concurrent_slab_allocation_tests {
+    use super::*;
+
+    const WRITERS: usize = 8;
+
+    /// Has `WRITERS` threads store `per_writer` keys each with `set`, into a
+    /// cache of `slabs` slabs that has room for all of them, and asserts that
+    /// every key is still there.
+    fn assert_no_item_lost(
+        slabs: usize,
+        slab_size: usize,
+        per_writer: usize,
+        set: impl Fn(&SlabCache, &[u8]) -> CacheResult<()> + Sync,
+    ) {
+        let cache = SlabCacheBuilder::new()
+            .heap_size(slabs * slab_size)
+            .slab_size(slab_size)
+            .hashtable_power(18)
+            .build()
+            .expect("cache");
+        let key = |w: usize, i: usize| format!("w{w}:{i:06}").into_bytes();
+        std::thread::scope(|scope| {
+            for w in 0..WRITERS {
+                let (cache, set) = (&cache, &set);
+                scope.spawn(move || {
+                    for i in 0..per_writer {
+                        set(cache, &key(w, i)).unwrap_or_else(|e| panic!("set {w} {i}: {e:?}"));
+                    }
+                });
+            }
+        });
+        let lost = (0..WRITERS)
+            .flat_map(|w| (0..per_writer).map(move |i| key(w, i)))
+            .filter(|key| !cache.contains_key(key))
+            .count();
+        let used: usize = (0..cache.allocator.num_classes())
+            .filter_map(|class| cache.class_stats(class as u8))
+            .map(|stats| stats.slab_count)
+            .sum();
+        let items = WRITERS * per_writer;
+        assert_eq!(
+            lost, 0,
+            "{lost} of {items} items lost with {used} of {slabs} slabs in use"
+        );
+    }
+
+    /// Fails if a writer treats `Steal::Retry` as an empty pool and evicts.
+    /// The items need about 10 of the 64 slabs.
+    #[test]
+    fn concurrent_writers_lose_no_item_while_free_slabs_remain() {
+        for _ in 0..3 {
+            assert_no_item_lost(64, 1024 * 1024, 20_000, |cache, key| {
+                cache.set_item(key, &[0x5A; 40], Duration::from_secs(3600))
+            });
+        }
+    }
+
+    /// Fails if a writer evicts because others took the only slot of the slab
+    /// it added. The items need 320 of the 1,024 slabs.
+    #[test]
+    fn concurrent_writers_lose_no_item_with_one_slot_per_slab() {
+        let value = vec![0x5A; 60_000];
+        for _ in 0..5 {
+            assert_no_item_lost(1024, 64 * 1024, 40, |cache, key| {
+                cache.set_item(key, &value, Duration::from_secs(3600))
+            });
+        }
+    }
+
+    /// As above, for two-phase writes.
+    #[test]
+    fn concurrent_two_phase_writes_lose_no_item_with_one_slot_per_slab() {
+        let value = vec![0x5A; 60_000];
+        for _ in 0..5 {
+            assert_no_item_lost(1024, 64 * 1024, 40, |cache, key| {
+                let mut reservation =
+                    cache.begin_slab_set(key, value.len(), Duration::from_secs(3600))?;
+                reservation.value_mut().copy_from_slice(&value);
+                cache.commit_slab_set(reservation)
+            });
+        }
+    }
+
+    /// `begin_slab_set` uses the slot of each slab it adds: a cache of 4 slabs
+    /// with one slot each holds 4 items, and a fifth write evicts one.
+    #[test]
+    fn two_phase_writes_use_every_slot_and_evict_when_full() {
+        let cache = SlabCacheBuilder::new()
+            .heap_size(4 * 64 * 1024)
+            .slab_size(64 * 1024)
+            .hashtable_power(8)
+            .build()
+            .expect("cache");
+        let value = vec![0x5A; 60_000];
+        for i in 0..5usize {
+            let key = [b'0' + i as u8];
+            let mut reservation = cache
+                .begin_slab_set(&key, value.len(), Duration::from_secs(3600))
+                .unwrap_or_else(|e| panic!("write {i}: {e:?}"));
+            reservation.value_mut().copy_from_slice(&value);
+            cache.commit_slab_set(reservation).unwrap();
+            let held = (0..=i)
+                .filter(|j| cache.contains_key(&[b'0' + *j as u8]))
+                .count();
+            assert_eq!(held, (i + 1).min(4), "after write {i}");
         }
     }
 }
