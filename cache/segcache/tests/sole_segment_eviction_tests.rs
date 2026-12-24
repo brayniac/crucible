@@ -1,14 +1,15 @@
 //! Writes keep succeeding when every segment in use is the only segment of
-//! its TTL bucket (CRUCIBLE-56).
+//! its TTL bucket.
 //!
 //! Eviction strategies take segments only from buckets holding two or more,
-//! and a SET first needs more than `eviction_threshold` (1) free segments.
-//! An eight-segment heap keeps four of its segments as merge spares, so
-//! three distinct TTL buckets with one segment each left one free segment
-//! and nothing evictable: every later SET failed with `OutOfMemory` until
-//! one of those segments expired, which a bucket with no expiry never does.
+//! and a SET at the free-segment threshold must evict before it writes. An
+//! eight-segment heap keeps four of its segments as merge spares, so three
+//! TTL buckets with one segment each leave one free segment and nothing an
+//! eviction strategy may take.
 
 use segcache::{Cache, EvictionPolicy, MergeConfig, SegCache, SegCacheBuilder};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 const SEGMENT: usize = 1024 * 1024;
@@ -17,7 +18,7 @@ fn cache(segments: usize, policy: EvictionPolicy) -> SegCache {
     SegCacheBuilder::new()
         .heap_size(segments * SEGMENT)
         .segment_size(SEGMENT)
-        .hashtable_power(12)
+        .hashtable_power(16)
         .eviction_policy(policy)
         .build()
         .expect("build")
@@ -40,8 +41,17 @@ fn policies() -> Vec<(&'static str, EvictionPolicy)> {
     ]
 }
 
+fn ttl(bucket: u64) -> Option<Duration> {
+    Some(Duration::from_secs(600 * (1 + bucket)))
+}
+
+fn evictions(cache: &SegCache) -> u64 {
+    let stats = cache.internal_stats().expect("stats");
+    stats.evictions + stats.hashtable_evictions
+}
+
 /// The reported sequence: flush, then SET one key, with TTLs and sizes from
-/// a xorshift stream. Step 5 of it failed on main, and 196 of 200 SETs.
+/// a xorshift stream.
 #[test]
 fn flush_and_set_with_mixed_ttls_never_runs_out_of_memory() {
     for (name, policy) in policies() {
@@ -70,27 +80,19 @@ fn flush_and_set_with_mixed_ttls_never_runs_out_of_memory() {
     }
 }
 
-/// Without flush, small values only: the number of distinct TTL buckets is
-/// what matters. On main an `n`-segment heap (n >= 8) failed from `n - 5`
-/// buckets on; this runs up to 40 on 8, 16 and 32 segments.
+/// Without flush, small values only. An `n`-segment heap (n >= 8) used to
+/// fail from `n - 5` buckets on; this runs up to 40 on 8, 16 and 32
+/// segments.
 #[test]
 fn many_ttl_buckets_with_one_segment_each_do_not_stop_writes() {
     for (name, policy) in policies() {
         for segments in [8usize, 16, 32] {
-            for buckets in [3usize, segments - 5, 40] {
+            for buckets in [3u64, segments as u64 - 5, 40] {
                 let cache = cache(segments, policy.clone());
                 let mut failed = 0;
-                for i in 0..200 {
-                    let ttl = 600 * (1 + (i % buckets) as u64);
+                for i in 0..200u64 {
                     let key = format!("k{i}");
-                    if Cache::set(
-                        &cache,
-                        key.as_bytes(),
-                        &[1u8; 1000],
-                        Some(Duration::from_secs(ttl)),
-                    )
-                    .is_err()
-                    {
+                    if Cache::set(&cache, key.as_bytes(), &[1u8; 1000], ttl(i % buckets)).is_err() {
                         failed += 1;
                     }
                 }
@@ -103,25 +105,112 @@ fn many_ttl_buckets_with_one_segment_each_do_not_stop_writes() {
     }
 }
 
-/// The sole segment evicted is the oldest one, and its items read as
-/// misses afterwards; the newer buckets' items stay readable.
+/// With as many buckets as the SET path may give segments, items that fit
+/// their bucket's segment are all kept.
+#[test]
+fn items_that_fit_their_bucket_segment_are_kept() {
+    for (name, policy) in policies() {
+        if name == "s3fifo" {
+            // Its admission queue is not organised by TTL.
+            continue;
+        }
+        for (segments, buckets) in [(8usize, 3u64), (32, 27)] {
+            let cache = cache(segments, policy.clone());
+            for i in 0..1000u64 {
+                let key = format!("k{i}");
+                Cache::set(&cache, key.as_bytes(), &[1u8; 500], ttl(i % buckets)).expect("set");
+            }
+            let kept = (0..1000)
+                .filter(|i| cache.contains(format!("k{i}").as_bytes()))
+                .count();
+            assert_eq!(kept, 1000, "{name}, {segments} segments, {buckets} buckets");
+            assert_eq!(evictions(&cache), 0, "{name}");
+        }
+    }
+}
+
+/// The sole segment evicted is the oldest one, not the one in the lowest
+/// bucket: the buckets are created in descending TTL order.
 #[test]
 fn the_oldest_sole_segment_is_evicted() {
-    let cache = cache(8, EvictionPolicy::RandomFifo);
-    let ttl = |i: u64| Some(Duration::from_secs(600 * (1 + i)));
-    // Three buckets fill the three segments the SET path may take before it
-    // must evict; the fourth SET evicts the first bucket's segment.
-    for i in 0..4u64 {
-        let key = format!("k{i}");
-        Cache::set(&cache, key.as_bytes(), b"value", ttl(i)).expect("set");
-    }
-    assert!(cache.get(b"k0").is_none(), "k0's segment was the oldest");
-    for i in 1..4u64 {
-        let key = format!("k{i}");
-        assert_eq!(
-            cache.get(key.as_bytes()).as_deref(),
-            Some(&b"value"[..]),
-            "{key}"
+    for (name, policy) in policies() {
+        if name == "s3fifo" {
+            continue;
+        }
+        let cache = cache(8, policy);
+        // Three buckets fill the three segments the SET path may take before
+        // it must evict; the fourth SET evicts the first bucket's segment.
+        for i in 0..4u64 {
+            let key = format!("k{i}");
+            Cache::set(&cache, key.as_bytes(), b"value", ttl(10 - i)).expect("set");
+        }
+        assert!(
+            !cache.contains(b"k0"),
+            "{name}: k0's segment was the oldest"
         );
+        for i in 1..4u64 {
+            let key = format!("k{i}");
+            assert_eq!(
+                cache.get(key.as_bytes()).as_deref(),
+                Some(&b"value"[..]),
+                "{name}: {key}"
+            );
+        }
     }
+}
+
+/// With several writers on a heap where each segment is the only one of
+/// its bucket: a SET answered OK is readable right after it, unless an
+/// eviction was counted in between, and no read returns another value than
+/// the writer's last.
+///
+/// This checks the retry after another writer takes the freed segment. It
+/// does not detect an eviction that sweeps a segment before a SET publishes
+/// into it: that eviction is counted. The interpose tests in `cache-core`
+/// cover that race.
+#[test]
+fn concurrent_sets_are_readable_or_counted_as_evicted() {
+    const THREADS: u64 = 4;
+    const SETS: u64 = 5000;
+    let cache = Arc::new(cache(8, EvictionPolicy::RandomFifo));
+    let failed = Arc::new(AtomicU64::new(0));
+    let handles: Vec<_> = (0..THREADS)
+        .map(|t| {
+            let cache = Arc::clone(&cache);
+            let failed = Arc::clone(&failed);
+            std::thread::spawn(move || {
+                let mut value = vec![7u8; 1000];
+                for i in 0..SETS {
+                    let key = format!("t{t}k{}", i % 500);
+                    value[..8].copy_from_slice(&i.to_le_bytes());
+                    let before = evictions(&cache);
+                    if Cache::set(&*cache, key.as_bytes(), &value, ttl((i + t) % 3)).is_err() {
+                        failed.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    let read = cache.with_value(key.as_bytes(), |v| {
+                        u64::from_le_bytes(v[..8].try_into().unwrap())
+                    });
+                    match read {
+                        Some(x) => assert_eq!(x, i, "{key}: read another value than the last SET"),
+                        None => assert!(
+                            evictions(&cache) > before,
+                            "{key}: SET {i} answered OK, and no eviction was counted before \
+                             its read missed"
+                        ),
+                    }
+                }
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    let failed = failed.load(Ordering::Relaxed);
+    assert!(
+        failed < THREADS * SETS / 20,
+        "{failed} of {} SETs failed",
+        THREADS * SETS
+    );
+    assert!(evictions(&cache) > 0, "the heap was meant to evict");
 }

@@ -3058,6 +3058,87 @@ mod tests {
             .build()
     }
 
+    /// A TTL layer 0 of four segments, demoting items read at least twice
+    /// into a TTL layer 1. A SET that needs a segment while layer 0 has one
+    /// free must evict.
+    fn two_ttl_layer_cache() -> TieredCache<MultiChoiceHashtable> {
+        let layer = |id: u8, segments: usize| {
+            TtlLayerBuilder::new()
+                .layer_id(id)
+                .pool_id(id)
+                .segment_size(64 * 1024)
+                .heap_size(segments * 64 * 1024)
+                .spare_capacity(0)
+                .config(LayerConfig::new().with_demotion_threshold(2))
+                .build()
+                .expect("ttl layer")
+        };
+        TieredCacheBuilder::new(Arc::new(MultiChoiceHashtable::new(10)))
+            .with_ttl_layer(layer(0, 4))
+            .with_ttl_layer(layer(1, 8))
+            .eviction_threshold(1)
+            .build()
+    }
+
+    fn bucket_ttl(i: u64) -> Duration {
+        Duration::from_secs(600 * (1 + i))
+    }
+
+    /// With each segment of layer 0 the only one of its TTL bucket, the
+    /// sole segment `ensure_space` evicts demotes its read items to layer 1.
+    #[test]
+    fn a_sole_segment_evicted_for_a_set_demotes_to_the_next_layer() {
+        let cache = two_ttl_layer_cache();
+        for i in 0..3 {
+            let key = format!("k{i}");
+            cache
+                .set(key.as_bytes(), b"value", b"", bucket_ttl(i))
+                .expect("set");
+        }
+        for _ in 0..3 {
+            assert!(cache.get(b"k0").is_some());
+        }
+        // A fourth bucket needs a segment, and no bucket holds two.
+        cache.set(b"k3", b"value", b"", bucket_ttl(3)).expect("set");
+
+        assert_eq!(cache.stats().demotions.load(Ordering::Relaxed), 1);
+        assert_eq!(cache.get(b"k0").as_deref(), Some(&b"value"[..]));
+        let verifier = cache.create_key_verifier();
+        let (location, _) = cache.hashtable.lookup(b"k0", &verifier).expect("k0");
+        assert_eq!(ItemLocation::from_location(location).pool_id(), 1);
+        for key in ["k1", "k2", "k3"] {
+            assert!(cache.contains(key.as_bytes()), "{key}");
+        }
+    }
+
+    /// While an item fits the tail of its bucket, a SET at the free-segment
+    /// threshold evicts nothing, even when ordinary eviction finds nothing.
+    #[test]
+    fn a_set_that_fits_its_bucket_tail_evicts_no_sole_segment() {
+        let cache = two_ttl_layer_cache();
+        for i in 0..3 {
+            let key = format!("k{i}");
+            cache
+                .set(key.as_bytes(), b"value", b"", bucket_ttl(i))
+                .expect("set");
+        }
+        assert_eq!(cache.layers[0].free_segment_count(), 1);
+        for i in 0..100u64 {
+            let key = format!("more{i}");
+            cache
+                .set(key.as_bytes(), &[b'm'; 100], b"", bucket_ttl(i % 3))
+                .expect("set");
+        }
+        assert_eq!(cache.stats().demotions.load(Ordering::Relaxed), 0);
+        assert_eq!(cache.stats().demotion_failures.load(Ordering::Relaxed), 0);
+        for i in 0..3 {
+            assert!(cache.contains(format!("k{i}").as_bytes()), "k{i}");
+        }
+        for i in 0..100 {
+            assert!(cache.contains(format!("more{i}").as_bytes()), "more{i}");
+        }
+    }
+
     /// After `flush()`, no item written before it is readable, and a full
     /// cache refills through ordinary eviction: the flushed items' segments
     /// are reclaimed by the paths that reclaim any segment, so a value read
