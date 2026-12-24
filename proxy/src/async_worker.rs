@@ -360,18 +360,20 @@ async fn probe_pttl(backends: &Backends, idx: usize, key: &[u8]) -> Outcome {
         Ok(backend) => backend,
         Err(e) => return Outcome::Failed(e.to_string()),
     };
+    let conn = backend.conn();
     let reply = ringline::try_timeout(timeout, async {
         authenticate(&mut backend, backends).await?;
         backend.cmd(&pttl_request(key)).await
     });
     let reply = match reply {
-        Ok(reply) => reply.await,
-        Err(e) => {
-            backend.conn().close();
-            return Outcome::Failed(e.to_string());
-        }
+        Ok(reply) => Ok(reply.await),
+        Err(no_timer) => Err(no_timer),
     };
-    backend.conn().close();
+    conn.close();
+    let reply = match reply {
+        Ok(reply) => reply,
+        Err(no_timer) => return Outcome::Failed(no_timer.to_string()),
+    };
     match reply {
         Ok(Ok(Value::Integer(_))) => Outcome::Answers,
         Ok(Ok(other)) => Outcome::DoesNotAnswer(format!("{other:?}")),
