@@ -1075,6 +1075,10 @@ impl Segment for SliceSegment<'_> {
         self.ref_count.load(Ordering::SeqCst)
     }
 
+    fn append_pins_seqcst(&self) -> u32 {
+        SliceSegment::append_pins_seqcst(self)
+    }
+
     fn state(&self) -> State {
         let packed = self.metadata.load(Ordering::Acquire);
         Metadata::unpack(packed).state

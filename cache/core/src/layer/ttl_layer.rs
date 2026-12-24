@@ -1015,8 +1015,8 @@ impl TtlLayer {
     /// - still carrying a bucket id, so there is a chain to unlink it from;
     /// - in a bucket holding at least two segments. A bucket's only segment
     ///   is usually its Live tail, which the `Sealed` check already
-    ///   excludes; a sole segment is left to expiry, or to
-    ///   [`Self::detach_sole_segment`] once no bucket holds two.
+    ///   excludes; a sole segment that is `Sealed` is left to expiry, or to
+    ///   [`Self::evict_sole_segment`] once no bucket holds two.
     ///
     /// The scan is over the pool rather than the chains, because `Random`,
     /// `Fifo` and `Cte` all rank segments layer-wide and a chain walk would
@@ -1142,29 +1142,19 @@ impl TtlLayer {
         }
     }
 
-    /// Detach the segment the configured strategy chose, or, when no bucket
-    /// holds two segments, the oldest bucket's sole segment.
-    fn pick_and_detach(&self) -> Option<u32> {
-        self.pick_victim()
-            .and_then(|id| self.detach(id))
-            .or_else(|| self.detach_sole_segment())
-    }
-
     /// Detach the oldest segment that is its bucket's only one, if no bucket
     /// holds two or more.
     ///
-    /// Every strategy picks only from buckets holding at least two segments,
-    /// so with each usable segment the sole one of a different TTL bucket
-    /// they find nothing. That takes as few distinct TTLs as the pool has
-    /// free-queue segments, less `eviction_threshold`: three on an
-    /// eight-segment heap, whose default spare capacity holds four more. A
-    /// write then fails with `OutOfMemory` until one of the segments expires
-    /// (CRUCIBLE-56). Evicting one of them instead costs that bucket its
-    /// items, as any eviction does.
+    /// Every strategy picks only from buckets holding at least two segments.
+    /// When each segment in use is the only one of a different TTL bucket,
+    /// they find nothing, and a write that needs a segment fails with
+    /// `OutOfMemory` until one of those segments expires. A segment of items
+    /// with no TTL never does.
     ///
-    /// Only when no bucket has two segments, so a strategy's choice that
-    /// failed for a transient reason (a head being merged) does not empty a
-    /// bucket in its place.
+    /// A segment with an append pin is skipped: its writer has not yet
+    /// published its item, and a sweep before the publish would leave the
+    /// entry naming a freed segment. [`TtlBucket::evict_sole_segment`]
+    /// checks again after sealing.
     fn detach_sole_segment(&self) -> Option<u32> {
         let mut oldest: Option<(u32, usize, u32)> = None;
         for (index, bucket) in self.buckets.iter().enumerate() {
@@ -1179,6 +1169,9 @@ impl TtlLayer {
             let Some(segment) = self.pool.get(head) else {
                 continue;
             };
+            if segment.append_pins_seqcst() > 0 {
+                continue;
+            }
             let seq = segment.create_seq();
             if oldest.is_none_or(|(best, _, _)| crate::slice_segment::is_older(seq, best)) {
                 oldest = Some((seq, index, head));
@@ -1191,9 +1184,40 @@ impl TtlLayer {
             .ok()
     }
 
+    /// Evict the oldest segment that is its bucket's only one, when no
+    /// bucket holds two. Items whose fate is `Demote` are unlinked.
+    ///
+    /// For `TieredCache::ensure_space`, after a round of ordinary eviction
+    /// freed nothing. Returns whether a segment was evicted.
+    pub fn evict_sole_segment<H: Hashtable>(&self, hashtable: &H) -> bool {
+        match self.detach_sole_segment() {
+            Some(segment_id) => {
+                self.process_evicted_segment(segment_id, hashtable);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// As [`Self::evict_sole_segment`], passing items whose fate is `Demote`
+    /// to `demoter`.
+    pub fn evict_sole_segment_with_demoter<H, F>(&self, hashtable: &H, demoter: F) -> bool
+    where
+        H: Hashtable,
+        F: FnMut(&[u8], &[u8], &[u8], Duration, Location),
+    {
+        match self.detach_sole_segment() {
+            Some(segment_id) => {
+                self.process_evicted_segment_with_demoter(segment_id, hashtable, demoter);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Evict whichever segment the configured strategy chose.
     fn evict_selected<H: Hashtable>(&self, hashtable: &H) -> bool {
-        match self.pick_and_detach() {
+        match self.pick_victim().and_then(|id| self.detach(id)) {
             Some(segment_id) => {
                 self.process_evicted_segment(segment_id, hashtable);
                 true
@@ -1210,7 +1234,7 @@ impl TtlLayer {
         H: Hashtable,
         F: FnMut(&[u8], &[u8], &[u8], Duration, Location),
     {
-        match self.pick_and_detach() {
+        match self.pick_victim().and_then(|id| self.detach(id)) {
             Some(segment_id) => {
                 self.process_evicted_segment_with_demoter(segment_id, hashtable, demoter);
                 true
@@ -1269,11 +1293,9 @@ impl TtlLayer {
         F: FnMut(&[u8], &[u8], &[u8], Duration, Location),
     {
         // Select a bucket for eviction (weighted by segment count)
-        // With no bucket of two segments there is nothing to merge; the
-        // whole-segment fallback takes a sole segment instead.
         let (bucket_idx, bucket) = match self.buckets.select_bucket_for_eviction() {
             Some(b) => b,
-            None => return self.evict_selected_or_demote(hashtable, demoter),
+            None => return false,
         };
 
         // Get N candidates from the head of the bucket
@@ -2083,7 +2105,7 @@ impl TtlLayer {
 
         // Whole-segment eviction. The strategy chooses the victim exactly as
         // it does for `evict` (#156).
-        match self.pick_and_detach() {
+        match self.pick_victim().and_then(|id| self.detach(id)) {
             Some(segment_id) => {
                 if self.process_evicted_segment(segment_id, hashtable) {
                     EvictResult::Freed
@@ -2117,7 +2139,7 @@ impl TtlLayer {
             };
         }
 
-        match self.pick_and_detach() {
+        match self.pick_victim().and_then(|id| self.detach(id)) {
             Some(segment_id) => {
                 if self.process_evicted_segment_with_demoter(segment_id, hashtable, demoter) {
                     EvictResult::Freed
