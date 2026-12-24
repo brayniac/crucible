@@ -2092,14 +2092,15 @@ impl<H: Hashtable> TieredCache<H> {
             return false;
         };
         for _ in 0..self.max_eviction_attempts {
-            if !self.evict_from_layer_by(0, true) {
-                break;
-            }
+            // A concurrent writer can give a bucket a second segment, which
+            // makes the sole-segment scan decline and ordinary eviction
+            // possible again; so each round tries both.
+            let _ = self.evict_from_layer_by(0, true) || self.evict_from_layer(0);
             if layer.free_segment_count() > self.eviction_threshold {
                 return true;
             }
         }
-        layer.free_segment_count() > self.eviction_threshold
+        false
     }
 
     /// Run the eviction cascade until layer 0 has more than `target` free
@@ -6118,6 +6119,48 @@ mod tests {
             assert!(cache.evict_from_layer_by(0, true));
             assert_eq!(cache.get(b"key"), None);
             assert_eq!(cache.stats().evictions.load(Ordering::Relaxed), 1);
+        }
+
+        /// Fails: ordinary eviction takes a `Sealed` head without counting
+        /// its append pins, so a SET whose segment another writer sealed is
+        /// lost after it answers OK. Checking the pins in `TtlLayer::detach`
+        /// would make a head held by a streamed receive unevictable, which
+        /// with one TTL bucket stops every write until the receive ends.
+        #[test]
+        #[ignore = "ordinary eviction ignores append pins; a lost SET, not fixed here"]
+        fn a_set_is_readable_when_its_segment_is_sealed_and_evicted_before_its_publish() {
+            let cache = single_ttl_layer_cache();
+            cache.set(b"pad", &[b'p'; 4096], b"", TTL).expect("pad");
+            let first = segment_of(&cache, b"pad").expect("pad's segment");
+            let evicted = Rc::new(Cell::new(None));
+            let result = Rc::clone(&evicted);
+            let cache_ptr: *const TieredCache<MultiChoiceHashtable> = &cache;
+            let hook = interpose::install(Box::new(move |phase| {
+                if phase != interpose::SET_BEFORE_PUBLISH || result.get().is_some() {
+                    return;
+                }
+                // SAFETY: `cache` outlives `hook`, which uninstalls this.
+                let cache = unsafe { &*cache_ptr };
+                // Too large for what is left of the segment: the bucket gets
+                // a second segment and the first is sealed.
+                cache
+                    .set(b"big", &[b'b'; SEGMENT - 1024], b"", TTL)
+                    .expect("big");
+                result.set(Some(cache.evict_from(0)));
+            }));
+            cache.set(b"key", b"v1", b"", TTL).expect("set");
+            drop(hook);
+            assert_ne!(segment_of(&cache, b"big"), Some(first));
+            assert_eq!(
+                evicted.get(),
+                Some(false),
+                "the sealed head holds the SET's append pin"
+            );
+            assert_eq!(cache.get(b"key").as_deref(), Some(&b"v1"[..]));
+
+            // With the pin released, the head is evictable.
+            assert!(cache.evict_from(0));
+            assert_eq!(cache.get(b"key"), None);
         }
 
         #[test]
