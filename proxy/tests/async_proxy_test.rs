@@ -278,7 +278,7 @@ fn async_proxy_set_get() {
 }
 
 #[test]
-fn async_proxy_cache_hit() {
+fn async_proxy_get_twice_without_pttl() {
     let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let (backend_addr, backend_shutdown, backend_handles) = start_backend();
 
@@ -303,11 +303,13 @@ fn async_proxy_cache_hit() {
         "expected response from backend for first GET"
     );
 
-    // Second GET — should be served from cache (same response).
+    // Second GET — the same response. The echo backend does not answer
+    // PTTL, so the proxy keeps nothing in its local cache and both GETs reach
+    // the backend; `tests/set_options.rs` covers cache hits.
     let response2 = send_resp_command(&mut stream, get_cmd);
     assert_eq!(
         response1, response2,
-        "second GET should return same response (from cache)"
+        "second GET should return same response"
     );
 
     drop(stream);

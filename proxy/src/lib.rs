@@ -7,6 +7,7 @@ pub mod async_worker;
 pub mod cache;
 pub mod config;
 pub mod metrics;
+mod pttl;
 
 pub mod logging;
 pub mod signal;
