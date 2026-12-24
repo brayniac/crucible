@@ -9,7 +9,7 @@
 
 use crate::cache::SharedCache;
 use crate::config::Config;
-use crate::pttl::{self, Outcome, Plan, PttlSupport};
+use crate::pttl::{self, Outcome, PttlSupport};
 
 use bytes::{Bytes, BytesMut};
 use resp_proto::{Command, ParseError, Value};
@@ -58,36 +58,27 @@ pub struct AsyncProxyHandler {
     worker_id: usize,
     shutdown: Arc<AtomicBool>,
     cache: Arc<SharedCache>,
-    pttl: Arc<PttlSupport>,
-    backends: Vec<SocketAddr>,
+    backends: Arc<Backends>,
     ring: ketama::Ring,
+}
+
+/// The backend nodes and how to connect to them.
+struct Backends {
+    nodes: Vec<SocketAddr>,
     password: Option<String>,
     username: Option<String>,
     tls_server_name: Option<String>,
     connect_timeout_ms: u64,
+    /// Whether each node answers `PTTL`.
+    pttl: Arc<PttlSupport>,
 }
 
 impl AsyncEventHandler for AsyncProxyHandler {
     fn on_accept(&self, client: ConnCtx) -> impl Future<Output = ()> + 'static {
         let cache = Arc::clone(&self.cache);
-        let pttl = Arc::clone(&self.pttl);
-        let backends = self.backends.clone();
+        let backends = Arc::clone(&self.backends);
         let ring = self.ring.clone();
-        let password = self.password.clone();
-        let username = self.username.clone();
-        let tls_server_name = self.tls_server_name.clone();
-        let connect_timeout_ms = self.connect_timeout_ms;
-        Box::pin(handle_client(
-            client,
-            ring,
-            backends,
-            cache,
-            pttl,
-            password,
-            username,
-            tls_server_name,
-            connect_timeout_ms,
-        ))
+        Box::pin(handle_client(client, ring, backends, cache))
     }
 
     fn on_tick(&mut self, ctx: &mut DriverCtx<'_>) {
@@ -123,13 +114,15 @@ impl AsyncEventHandler for AsyncProxyHandler {
             worker_id: cfg.worker_id,
             shutdown: cfg.shutdown,
             cache: cfg.cache,
-            pttl: cfg.pttl,
-            backends,
+            backends: Arc::new(Backends {
+                nodes: backends,
+                password: cfg.config.backend.password.clone(),
+                username: cfg.config.backend.username.clone(),
+                tls_server_name: cfg.config.backend.tls_server_name.clone(),
+                connect_timeout_ms: cfg.config.backend.connect_timeout_ms,
+                pttl: cfg.pttl,
+            }),
             ring,
-            password: cfg.config.backend.password.clone(),
-            username: cfg.config.backend.username.clone(),
-            tls_server_name: cfg.config.backend.tls_server_name.clone(),
-            connect_timeout_ms: cfg.config.backend.connect_timeout_ms,
         }
     }
 }
@@ -138,17 +131,11 @@ impl AsyncEventHandler for AsyncProxyHandler {
 
 /// Handle a single client connection: route commands to backends via
 /// ketama consistent hashing, establishing backend connections lazily.
-#[allow(clippy::too_many_arguments)]
 async fn handle_client(
     client: ConnCtx,
     ring: ketama::Ring,
-    backends: Vec<SocketAddr>,
+    backends: Arc<Backends>,
     cache: Arc<SharedCache>,
-    pttl: Arc<PttlSupport>,
-    password: Option<String>,
-    username: Option<String>,
-    tls_server_name: Option<String>,
-    connect_timeout_ms: u64,
 ) {
     let mut conns: HashMap<usize, Client> = HashMap::new();
     let mut buf = BytesMut::with_capacity(4096);
@@ -182,19 +169,8 @@ async fn handle_client(
             match Command::parse(&buf) {
                 Ok((cmd, consumed)) => {
                     // Route the command to the appropriate backend.
-                    let endpoint_idx = route_command(&cmd, &ring, backends.len());
-                    let backend = match get_or_connect(
-                        &client,
-                        &mut conns,
-                        &backends,
-                        endpoint_idx,
-                        password.as_deref(),
-                        username.as_deref(),
-                        tls_server_name.as_deref(),
-                        connect_timeout_ms,
-                    )
-                    .await
-                    {
+                    let endpoint_idx = route_command(&cmd, &ring, backends.nodes.len());
+                    let backend = match get_or_connect(&mut conns, &backends, endpoint_idx).await {
                         Some(conn) => conn,
                         None => {
                             let _ = client.send(b"-ERR backend unavailable\r\n");
@@ -206,7 +182,7 @@ async fn handle_client(
                     };
 
                     let node = Node {
-                        pttl: &pttl,
+                        backends: &backends,
                         idx: endpoint_idx,
                     };
                     match process_command(&cmd, &client, backend, node, &cache).await {
@@ -219,13 +195,8 @@ async fn handle_client(
                             }
                             let _ = client.send(b"-ERR backend disconnected\r\n");
                         }
-                        CommandResult::RespondedBackendUnusable => {
-                            if let Some(conn) = conns.remove(&endpoint_idx) {
-                                conn.conn().close();
-                            }
-                        }
                         CommandResult::RetryGet => {
-                            // The pipelined PTTL closed the connection; send
+                            // The connection closed during the pipeline; send
                             // the GET alone over a new one.
                             if let Some(conn) = conns.remove(&endpoint_idx) {
                                 conn.conn().close();
@@ -233,17 +204,8 @@ async fn handle_client(
                             let Command::Get { key } = cmd else {
                                 unreachable!("only a GET is retried")
                             };
-                            let Some(backend) = get_or_connect(
-                                &client,
-                                &mut conns,
-                                &backends,
-                                endpoint_idx,
-                                password.as_deref(),
-                                username.as_deref(),
-                                tls_server_name.as_deref(),
-                                connect_timeout_ms,
-                            )
-                            .await
+                            let Some(backend) =
+                                get_or_connect(&mut conns, &backends, endpoint_idx).await
                             else {
                                 let _ = client.send(b"-ERR backend disconnected\r\n");
                                 let _ = buf.split_to(consumed);
@@ -340,70 +302,85 @@ fn route_command(cmd: &Command<'_>, ring: &ketama::Ring, num_backends: usize) ->
 }
 
 /// Get an existing backend connection or establish a new one lazily.
-#[allow(clippy::too_many_arguments)]
 async fn get_or_connect<'a>(
-    client: &ConnCtx,
     conns: &'a mut HashMap<usize, Client>,
-    backends: &[SocketAddr],
+    backends: &Backends,
     idx: usize,
-    password: Option<&str>,
-    username: Option<&str>,
-    tls_server_name: Option<&str>,
-    connect_timeout_ms: u64,
 ) -> Option<&'a mut Client> {
     if let std::collections::hash_map::Entry::Vacant(e) = conns.entry(idx) {
-        let addr = backends[idx];
-
-        // Submit the connect request (with optional TLS and timeout).
-        let connect_fut = match (tls_server_name, connect_timeout_ms > 0) {
-            (Some(sni), true) => client.connect_tls_with_timeout(addr, sni, connect_timeout_ms),
-            (Some(sni), false) => client.connect_tls(addr, sni),
-            (None, true) => client.connect_with_timeout(addr, connect_timeout_ms),
-            (None, false) => client.connect(addr),
-        };
-
-        let connect_fut = match connect_fut {
-            Ok(fut) => fut,
-            Err(e) => {
-                warn!(error = %e, backend_addr = %addr, "Backend connect submission failed");
-                return None;
-            }
-        };
-
-        let ctx: ConnCtx = match connect_fut.await {
-            Ok(ctx) => {
-                debug!(
-                    client_index = client.index(),
-                    backend_index = ctx.index(),
-                    backend_addr = %addr,
-                    "Backend connected"
-                );
-                ctx
-            }
+        let addr = backends.nodes[idx];
+        let mut backend = match connect(backends, idx, backends.connect_timeout_ms).await {
+            Ok(backend) => backend,
             Err(e) => {
                 warn!(error = %e, backend_addr = %addr, "Backend connect failed");
                 return None;
             }
         };
-
-        let mut redis_client = Client::new(ctx);
-
-        // Authenticate if credentials are configured.
-        if let Some(pw) = password {
-            let auth_result = match username {
-                Some(user) => redis_client.auth_username(user, pw).await,
-                None => redis_client.auth(pw).await,
-            };
-            if let Err(e) = auth_result {
-                warn!(error = %e, backend_addr = %addr, "Backend auth failed");
-                redis_client.conn().close();
-                return None;
-            }
+        if let Err(e) = authenticate(&mut backend, backends).await {
+            warn!(error = %e, backend_addr = %addr, "Backend auth failed");
+            backend.conn().close();
+            return None;
         }
-
-        e.insert(redis_client);
+        e.insert(backend);
     }
     conns.get_mut(&idx)
+}
+
+/// Connect to node `idx`, with TLS if configured. A `timeout_ms` of 0 sets no
+/// timeout.
+async fn connect(backends: &Backends, idx: usize, timeout_ms: u64) -> std::io::Result<Client> {
+    let addr = backends.nodes[idx];
+    let connecting = match (backends.tls_server_name.as_deref(), timeout_ms > 0) {
+        (Some(sni), true) => ringline::connect_tls_with_timeout(addr, sni, timeout_ms),
+        (Some(sni), false) => ringline::connect_tls(addr, sni),
+        (None, true) => ringline::connect_with_timeout(addr, timeout_ms),
+        (None, false) => ringline::connect(addr),
+    }?;
+    let conn = connecting.await?;
+    debug!(backend_index = conn.index(), backend_addr = %addr, "Backend connected");
+    Ok(Client::new(conn))
+}
+
+/// Authenticate a new backend connection if credentials are configured.
+async fn authenticate(
+    backend: &mut Client,
+    backends: &Backends,
+) -> Result<(), ringline_redis::Error> {
+    match (backends.username.as_deref(), backends.password.as_deref()) {
+        (Some(user), Some(password)) => backend.auth_username(user, password).await,
+        (None, Some(password)) => backend.auth(password).await,
+        (_, None) => Ok(()),
+    }
+}
+
+/// Send `PTTL key` to node `idx` over a new connection, and close it.
+async fn probe_pttl(backends: &Backends, idx: usize, key: &[u8]) -> Outcome {
+    let timeout = pttl::PROBE_TIMEOUT;
+    let mut backend = match connect(backends, idx, timeout.as_millis() as u64).await {
+        Ok(backend) => backend,
+        Err(e) => return Outcome::Failed(e.to_string()),
+    };
+    let reply = ringline::try_timeout(timeout, async {
+        authenticate(&mut backend, backends).await?;
+        backend.cmd(&pttl_request(key)).await
+    });
+    let reply = match reply {
+        Ok(reply) => reply.await,
+        Err(e) => {
+            backend.conn().close();
+            return Outcome::Failed(e.to_string());
+        }
+    };
+    backend.conn().close();
+    match reply {
+        Ok(Ok(Value::Integer(_))) => Outcome::Answers,
+        Ok(Ok(other)) => Outcome::DoesNotAnswer(format!("{other:?}")),
+        Ok(Err(ringline_redis::Error::Redis(msg))) if pttl::is_unknown_command(&msg) => {
+            Outcome::DoesNotAnswer(msg)
+        }
+        Ok(Err(e)) => Outcome::Failed(e.to_string()),
+        Err(_elapsed) => Outcome::Failed("timed out".into()),
+    }
 }
 
 /// Result of processing a single command.
@@ -414,21 +391,58 @@ enum CommandResult {
     ForwardedAndResponded,
     /// Backend connection was lost.
     BackendDisconnected,
-    /// The client was answered, and the backend connection must not be used
-    /// again: a probe timed out with its reply outstanding, or the backend
-    /// closed it.
-    RespondedBackendUnusable,
     /// The connection closed during a GET pipelined with `PTTL`; the client
     /// has not been answered, and the GET is to be sent alone over a new
     /// connection.
     RetryGet,
 }
 
-/// A backend node, for recording whether it answers `PTTL`.
+/// The backend node a command is sent to.
 #[derive(Clone, Copy)]
 struct Node<'a> {
-    pttl: &'a PttlSupport,
+    backends: &'a Arc<Backends>,
     idx: usize,
+}
+
+impl Node<'_> {
+    fn answers_pttl(&self) -> bool {
+        self.backends.pttl.answers(self.idx)
+    }
+
+    fn record(&self, outcome: Outcome) {
+        self.backends.pttl.record(self.idx, outcome);
+    }
+
+    /// Probe the node with `PTTL key` in a task of its own, unless a probe is
+    /// running or not yet due.
+    fn probe_if_due(&self, key: &[u8]) {
+        if !self.backends.pttl.claim_probe(self.idx) {
+            return;
+        }
+        let backends = Arc::clone(self.backends);
+        let idx = self.idx;
+        let key = key.to_vec();
+        let task = ringline::spawn(async move {
+            let outcome = probe_pttl(&backends, idx, &key).await;
+            backends.pttl.record(idx, outcome);
+        });
+        if let Err(e) = task {
+            self.record(Outcome::Failed(e.to_string()));
+        }
+    }
+}
+
+/// Deletes a key from the local cache when dropped: at the end of a write, or
+/// when the task is dropped because its client disconnected.
+struct DeleteOnDrop<'a> {
+    cache: &'a SharedCache,
+    key: &'a [u8],
+}
+
+impl Drop for DeleteOnDrop<'_> {
+    fn drop(&mut self) {
+        self.cache.delete(self.key);
+    }
 }
 
 /// Process a single parsed command.
@@ -457,11 +471,14 @@ async fn process_command(
             if !cache.is_enabled() {
                 return send_get_result(client, backend.get(*key).await);
             }
-            match node.pttl.plan(node.idx) {
-                Plan::Plain => send_get_result(client, backend.get(*key).await),
-                Plan::Probe => get_and_probe(client, backend, node, cache, key).await,
-                Plan::Pipeline => get_with_pttl(client, backend, node, cache, key).await,
+            if node.answers_pttl() {
+                return get_with_pttl(client, backend, node, cache, key).await;
             }
+            let result = backend.get(*key).await;
+            if matches!(result, Ok(Some(_))) {
+                node.probe_if_due(key);
+            }
+            send_get_result(client, result)
         }
 
         // ── SET: forward to backend, invalidate cache ───────────────
@@ -476,14 +493,15 @@ async fn process_command(
             let ex = ex.map(|secs| secs.to_string());
             let px = px.map(|ms| ms.to_string());
             let req = set_request(key, value, ex.as_deref(), px.as_deref(), *nx, *xx);
-            let result = backend.cmd(&req).await;
-            // The local cache only ever holds values read from the backend, so
-            // a SET, stored or not, removes the key and never writes it. This
-            // runs after the reply: a GET on another connection may have read
-            // the old value and cached it while the SET was in flight. Until
-            // then, a GET may answer the old value, as it may for any write
-            // that has not completed.
+            // The local cache only holds values read from the backend, so a
+            // SET, stored or not, removes the key and never writes it. It is
+            // removed before the send, because the backend may apply the SET
+            // and never reply, and again afterwards, because a GET on another
+            // connection may have cached the old value meanwhile.
             cache.delete(key);
+            let delete_again = DeleteOnDrop { cache, key };
+            let result = backend.cmd(&req).await;
+            drop(delete_again);
             send_result(client, result)
         }
 
@@ -882,74 +900,6 @@ fn send_get_result(
     }
 }
 
-/// GET from a node not known to answer `PTTL`: the GET alone, answered at
-/// once, then, if it found a value, `PTTL` for the key alone with a bounded
-/// wait. Nothing is pipelined after the `PTTL`, because crucible-server
-/// discards what follows an unknown command in the same read.
-async fn get_and_probe(
-    client: &ConnCtx,
-    backend: &mut Client,
-    node: Node<'_>,
-    cache: &SharedCache,
-    key: &[u8],
-) -> CommandResult {
-    let sent = Instant::now();
-    let value = match backend.get(key).await {
-        Ok(Some(value)) => value,
-        result => {
-            // Nothing to keep, so nothing learned; the next GET probes.
-            node.pttl.record_unused(node.idx);
-            return send_get_result(client, result);
-        }
-    };
-    send_bulk_string(client, &value);
-
-    let req = pttl_request(key);
-    let reply = match ringline::try_timeout(pttl::PROBE_TIMEOUT, backend.cmd(&req)) {
-        Ok(probe) => probe.await,
-        Err(_) => {
-            // No timer for the wait; the probe is not sent.
-            node.pttl.record_unused(node.idx);
-            return CommandResult::ForwardedAndResponded;
-        }
-    };
-    match reply {
-        Ok(Ok(Value::Integer(ms))) => {
-            node.pttl.record(node.idx, Outcome::Answers);
-            if let Some(ttl) = local_ttl(ms, sent.elapsed(), cache.default_ttl()) {
-                cache.set_with_ttl(key, &value, ttl);
-            }
-            CommandResult::ForwardedAndResponded
-        }
-        Ok(Ok(other)) => {
-            node.pttl
-                .record(node.idx, Outcome::DoesNotAnswer(format!("{other:?}")));
-            CommandResult::ForwardedAndResponded
-        }
-        Ok(Err(ringline_redis::Error::Redis(msg))) if pttl::is_unknown_command(&msg) => {
-            node.pttl.record(node.idx, Outcome::DoesNotAnswer(msg));
-            CommandResult::ForwardedAndResponded
-        }
-        Ok(Err(e @ ringline_redis::Error::Redis(_))) => {
-            debug!(error = %e, "PTTL probe refused");
-            node.pttl.record(node.idx, Outcome::Failed);
-            CommandResult::ForwardedAndResponded
-        }
-        Ok(Err(e)) => {
-            debug!(error = %e, "PTTL probe failed");
-            node.pttl.record(node.idx, Outcome::Failed);
-            CommandResult::RespondedBackendUnusable
-        }
-        Err(_elapsed) => {
-            // The reply may still come and would be read as the reply to the
-            // next command.
-            debug!("PTTL probe timed out");
-            node.pttl.record(node.idx, Outcome::Failed);
-            CommandResult::RespondedBackendUnusable
-        }
-    }
-}
-
 /// GET from a node that answers `PTTL`: GET and `PTTL` pipelined. The PTTL is
 /// read right after the GET on the same connection, so unless another write
 /// lands between the two it is the expiry of the value the GET returned.
@@ -980,8 +930,7 @@ async fn get_with_pttl(
             CommandResult::ForwardedAndResponded
         }
         Ok([Value::BulkString(value), other]) => {
-            node.pttl
-                .record(node.idx, Outcome::DoesNotAnswer(format!("{other:?}")));
+            node.record(Outcome::DoesNotAnswer(format!("{other:?}")));
             send_bulk_string(client, value);
             CommandResult::ForwardedAndResponded
         }
@@ -993,12 +942,12 @@ async fn get_with_pttl(
             let msg = msg.clone();
             let get = backend.get(key).await;
             if get.is_ok() && pttl::is_unknown_command(&msg) {
-                node.pttl.record(node.idx, Outcome::DoesNotAnswer(msg));
+                node.record(Outcome::DoesNotAnswer(msg));
             }
             send_get_result(client, get)
         }
         Err(ringline_redis::Error::ConnectionClosed) => {
-            node.pttl.record(node.idx, Outcome::Failed);
+            node.record(Outcome::Failed("connection closed".into()));
             CommandResult::RetryGet
         }
         Err(_) => send_result(client, result.map(|_| Value::Null)),

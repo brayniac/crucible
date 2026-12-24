@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -212,12 +212,31 @@ fn released(gate: u32) -> bool {
     b.release_all || b.released.contains(&gate)
 }
 
+/// Connections to the fake backend that are open.
+static OPEN_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
+
+struct OpenConnection;
+
+impl OpenConnection {
+    fn new() -> Self {
+        OPEN_CONNECTIONS.fetch_add(1, Ordering::SeqCst);
+        OpenConnection
+    }
+}
+
+impl Drop for OpenConnection {
+    fn drop(&mut self) {
+        OPEN_CONNECTIONS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 struct FakeRedis;
 
 impl AsyncEventHandler for FakeRedis {
     #[allow(clippy::manual_async_fn)]
     fn on_accept(&self, conn: ConnCtx) -> impl Future<Output = ()> + 'static {
         async move {
+            let _open = OpenConnection::new();
             loop {
                 let mut replies = Vec::new();
                 let n = conn
@@ -320,6 +339,7 @@ impl Setup {
             b.released.clear();
             b.release_all = false;
         }
+        OPEN_CONNECTIONS.store(0, Ordering::SeqCst);
 
         let backend_addr = format!("127.0.0.1:{}", free_port());
         let config = ringline::ConfigBuilder::new()
@@ -478,6 +498,34 @@ fn commands_named(name: &[u8]) -> Vec<Vec<Vec<u8>>> {
         .collect()
 }
 
+/// Wait until `done` returns true.
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "waited for {what}"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// GET `key` until the local cache answers it.
+fn get_until_kept(setup: &mut Setup, key: &str, reply: &str) {
+    wait_until("the local cache to keep the key", || {
+        let gets = commands_named(b"GET").len();
+        assert_eq!(setup.get(key), reply);
+        commands_named(b"GET").len() == gets
+    });
+}
+
+/// Make the node known to answer PTTL, and clear the log.
+fn learn_pttl(setup: &mut Setup) {
+    assert_eq!(setup.send(&[b"SET", b"warm", b"x"]), "+OK\r\n");
+    get_until_kept(setup, "warm", "$1\r\nx\r\n");
+    backend().log.clear();
+}
+
 // ── Tests ───────────────────────────────────────────────────────────
 
 /// Each combination of NX, XX, EX and PX reaches the backend as the client
@@ -553,6 +601,7 @@ fn local_cache_does_not_answer_past_the_expiry() {
         &[b"EX", b"1"],
     ] {
         let mut setup = Setup::new(true, true);
+        learn_pttl(&mut setup);
         let mut args: Vec<&[u8]> = vec![b"SET", b"key", b"value"];
         args.extend(options);
         assert_eq!(setup.send(&args), "+OK\r\n", "{options:?}");
@@ -568,6 +617,7 @@ fn local_cache_does_not_answer_past_the_expiry() {
 #[test]
 fn local_cache_does_not_answer_a_set_that_was_not_stored() {
     let mut setup = Setup::new(true, true);
+    learn_pttl(&mut setup);
     assert_eq!(setup.send(&[b"SET", b"key", b"old"]), "+OK\r\n");
     assert_eq!(setup.get("key"), "$3\r\nold\r\n");
 
@@ -587,10 +637,11 @@ fn local_cache_does_not_answer_a_set_that_was_not_stored() {
 }
 
 /// A key with no expiry is answered from the local cache after the first
-/// read.
+/// read from a node known to answer PTTL.
 #[test]
 fn local_cache_answers_a_key_without_expiry() {
     let mut setup = Setup::new(true, true);
+    learn_pttl(&mut setup);
     assert_eq!(setup.send(&[b"SET", b"key", b"value"]), "+OK\r\n");
     assert_eq!(setup.get("key"), "$5\r\nvalue\r\n");
     assert_eq!(setup.get("key"), "$5\r\nvalue\r\n");
@@ -604,8 +655,10 @@ fn local_cache_skips_a_backend_without_pttl() {
     let mut setup = Setup::new(true, false);
     assert_eq!(setup.send(&[b"SET", b"key", b"value"]), "+OK\r\n");
     assert_eq!(setup.get("key"), "$5\r\nvalue\r\n");
+    wait_for_pttl();
     assert_eq!(setup.get("key"), "$5\r\nvalue\r\n");
-    assert_eq!(commands_named(b"GET").len(), 2);
+    assert_eq!(setup.get("key"), "$5\r\nvalue\r\n");
+    assert_eq!(commands_named(b"GET").len(), 3);
 }
 
 // ── PTTL probe ──────────────────────────────────────────────────────
@@ -619,11 +672,12 @@ fn release(gate: u32) {
 }
 
 fn wait_for_arrival(gate: u32) {
-    let start = Instant::now();
-    while !backend().arrived.contains(&gate) {
-        assert!(start.elapsed() < Duration::from_secs(5), "gate {gate}");
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    wait_until("a held command", || backend().arrived.contains(&gate));
+}
+
+/// Wait until the backend has received a PTTL.
+fn wait_for_pttl() {
+    wait_until("a PTTL", || !commands_named(b"PTTL").is_empty());
 }
 
 /// With the cache off, no PTTL is sent.
@@ -637,31 +691,22 @@ fn no_pttl_with_the_cache_off() {
     assert_eq!(commands_named(b"GET").len(), 2);
 }
 
-/// A backend that never answers PTTL does not hold up PING or SET, and a
-/// GET waits for the probe at most once, for its bounded time.
+/// A backend that never answers PTTL does not hold up any command.
 #[test]
 fn a_backend_that_never_answers_pttl_does_not_stall_commands() {
     let mut setup = Setup::with_pttl(true, Pttl::Silent);
     assert_eq!(setup.send(&[b"PING"]), "+PONG\r\n");
     assert_eq!(setup.send(&[b"SET", b"key", b"value"]), "+OK\r\n");
-    // The GET is answered before its probe is sent.
     assert_eq!(setup.get("key"), "$5\r\nvalue\r\n");
-    // The next command waits for the probe to time out, then is sent over
-    // a new connection.
-    let start = Instant::now();
-    assert_eq!(setup.get("key"), "$5\r\nvalue\r\n");
-    assert!(
-        start.elapsed() < Duration::from_secs(2),
-        "{:?}",
-        start.elapsed()
-    );
-    // The node is not probed again for a while, so later GETs do not wait.
+    wait_for_pttl();
+    // The probe is outstanding for a second. GETs do not wait for it, and
+    // none starts another.
     let start = Instant::now();
     for _ in 0..5 {
         assert_eq!(setup.get("key"), "$5\r\nvalue\r\n");
     }
     assert!(
-        start.elapsed() < Duration::from_millis(200),
+        start.elapsed() < Duration::from_millis(800),
         "{:?}",
         start.elapsed()
     );
@@ -679,6 +724,7 @@ fn a_backend_that_closes_on_pttl_stays_usable() {
     assert_eq!(setup.send(&[b"SET", b"key", b"value"]), "+OK\r\n");
     for _ in 0..3 {
         assert_eq!(setup.get("key"), "$5\r\nvalue\r\n");
+        wait_for_pttl();
     }
     assert_eq!(setup.send(&[b"SET", b"key", b"other"]), "+OK\r\n");
     assert_eq!(setup.get("key"), "$5\r\nother\r\n");
@@ -694,6 +740,7 @@ fn a_backend_without_pttl_is_probed_once_for_many_clients() {
     for _ in 0..20 {
         let mut client = setup.connect();
         assert_eq!(send(&mut client, &[b"GET", b"key"]), "$5\r\nvalue\r\n");
+        wait_for_pttl();
     }
     assert_eq!(commands_named(b"PTTL").len(), 1);
     assert_eq!(commands_named(b"GET").len(), 20);
@@ -706,9 +753,7 @@ fn a_backend_without_pttl_is_probed_once_for_many_clients() {
 fn the_probe_uses_the_key_of_the_get() {
     let mut setup = Setup::with_pttl(true, Pttl::OnlyPrefix("app:"));
     assert_eq!(setup.send(&[b"SET", b"app:key", b"value"]), "+OK\r\n");
-    assert_eq!(setup.get("app:key"), "$5\r\nvalue\r\n");
-    assert_eq!(setup.get("app:key"), "$5\r\nvalue\r\n");
-    assert_eq!(commands_named(b"GET").len(), 1);
+    get_until_kept(&mut setup, "app:key", "$5\r\nvalue\r\n");
     assert_eq!(commands_named(b"PTTL")[0][1], b"app:key");
 }
 
@@ -719,20 +764,7 @@ fn loading_does_not_turn_the_cache_off() {
     assert_eq!(setup.send(&[b"SET", b"key", b"value"]), "+OK\r\n");
     backend().loading = 1;
     assert!(setup.get("key").starts_with("-ERR redis error: LOADING"));
-    assert_eq!(setup.get("key"), "$5\r\nvalue\r\n");
-    assert_eq!(setup.get("key"), "$5\r\nvalue\r\n");
-    assert_eq!(commands_named(b"GET").len(), 2);
-}
-
-/// Make the node known to answer PTTL.
-fn learn_pttl(setup: &mut Setup) {
-    assert_eq!(setup.send(&[b"SET", b"warm", b"x"]), "+OK\r\n");
-    assert_eq!(setup.get("warm"), "$1\r\nx\r\n");
-    // The probe is sent after the GET is answered; a second GET is a local
-    // hit once its reply has been read.
-    assert_eq!(setup.get("warm"), "$1\r\nx\r\n");
-    assert_eq!(commands_named(b"PTTL").len(), 1);
-    assert_eq!(commands_named(b"GET").len(), 1, "warm is kept");
+    get_until_kept(&mut setup, "key", "$5\r\nvalue\r\n");
 }
 
 /// A refused PTTL in the GET and PTTL pipeline answers the GET's value, and
@@ -770,7 +802,7 @@ fn a_node_that_stops_answering_pttl_is_passed_through() {
         assert_eq!(setup.get("key"), "$5\r\nvalue\r\n");
     }
     // The pipelined PTTL that was refused, then none.
-    assert_eq!(commands_named(b"PTTL").len(), 2);
+    assert_eq!(commands_named(b"PTTL").len(), 1);
 }
 
 /// A node that answered PTTL and is replaced by one that closes on it still
@@ -860,4 +892,53 @@ fn a_large_set_reaches_the_backend() {
         }
         backend().store.clear();
     }
+}
+
+// ── Clients that disconnect ─────────────────────────────────────────
+
+/// A SET the backend applied removes the key from the local cache when its
+/// client closes the connection before the reply.
+#[test]
+fn a_set_whose_client_disconnects_removes_the_key() {
+    let mut setup = Setup::new(true, true);
+    learn_pttl(&mut setup);
+    assert_eq!(setup.send(&[b"SET", b"key", b"old"]), "+OK\r\n");
+    get_until_kept(&mut setup, "key", "$3\r\nold\r\n");
+
+    let mut writer = setup.connect();
+    hold_next(b"SET", 1);
+    write_command(&mut writer, &[b"SET", b"key", b"new"]);
+    // The backend has stored "new"; its reply is held.
+    wait_for_arrival(1);
+    drop(writer);
+    std::thread::sleep(Duration::from_millis(300));
+    release(1);
+
+    assert_eq!(setup.get("key"), "$3\r\nnew\r\n");
+}
+
+/// Clients that send one GET and close before the probe is answered still
+/// make the node known, and leave no backend connection open.
+#[test]
+fn clients_that_send_one_get_fill_the_local_cache() {
+    let mut setup = Setup::new(true, true);
+    assert_eq!(setup.send(&[b"SET", b"key", b"value"]), "+OK\r\n");
+    hold_next(b"PTTL", 1);
+    let mut client = setup.connect();
+    assert_eq!(send(&mut client, &[b"GET", b"key"]), "$5\r\nvalue\r\n");
+    wait_for_arrival(1);
+    drop(client);
+    std::thread::sleep(Duration::from_millis(50));
+    release(1);
+
+    wait_until("a client's GET to be answered locally", || {
+        let gets = commands_named(b"GET").len();
+        let mut client = setup.connect();
+        assert_eq!(send(&mut client, &[b"GET", b"key"]), "$5\r\nvalue\r\n");
+        commands_named(b"GET").len() == gets
+    });
+    // The connection of `setup.stream`, which sent the SET, stays open.
+    wait_until("the other backend connections to close", || {
+        OPEN_CONNECTIONS.load(Ordering::SeqCst) <= 1
+    });
 }

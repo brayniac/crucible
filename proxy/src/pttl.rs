@@ -6,29 +6,31 @@
 //! it, such as crucible-server, has its values passed through uncached.
 //!
 //! Each node starts unknown. While it is unknown, a GET that misses the local
-//! cache and finds a value is followed by `PTTL` for the same key, alone on
-//! the connection and with a bounded wait; the GET is answered before the
-//! probe is sent. One connection of the process probes a node at a time.
+//! cache is sent alone and its value is not kept. If it found a value, a
+//! separate task sends `PTTL` for the same key over a connection of its own,
+//! so neither the client nor its backend connection waits for the probe. One
+//! task of the process probes a node at a time.
 //!
 //! - An integer reply makes the node "answers". From then on a GET that
 //!   misses the local cache is pipelined with `PTTL`.
 //! - An unknown-command error or a reply that is not an integer makes the node
 //!   "does not answer", logged once with the reply's text. It is probed again
 //!   after [`RECHECK_NO`], so a node replaced by one that answers is found.
-//! - Any other error, a timeout or a closed connection leaves the node
-//!   unknown, and it is probed again after [`RETRY_FAILED`].
+//! - Any other error, a timeout or a closed connection does not change what is
+//!   known of the node, and it is probed again after [`RETRY_FAILED`]. The
+//!   first such failure of an unknown node is logged.
 //! - A node that answers and then rejects `PTTL` in the pipeline, as a node
 //!   replaced by crucible-server does, becomes "does not answer" at once. A
 //!   connection closed during the pipeline makes it unknown, to be probed by
 //!   the next GET.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tracing::warn;
 
-/// Longest wait for the reply to a probe.
-pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_millis(250);
+/// Longest wait for a probe's connection, and again for its reply.
+pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long a node whose probe failed is not probed.
 pub(crate) const RETRY_FAILED: Duration = Duration::from_secs(10);
 /// How long a node that does not answer `PTTL` is not probed.
@@ -38,17 +40,6 @@ const UNKNOWN: u8 = 0;
 const ANSWERS: u8 = 1;
 const DOES_NOT_ANSWER: u8 = 2;
 
-/// How a GET that misses the local cache reaches a node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Plan {
-    /// GET alone; the value is not kept.
-    Plain,
-    /// GET, then `PTTL` for the key as a probe if it found a value.
-    Probe,
-    /// GET and `PTTL` pipelined.
-    Pipeline,
-}
-
 /// The result of a `PTTL` sent to a node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Outcome {
@@ -57,8 +48,8 @@ pub(crate) enum Outcome {
     /// An unknown-command error or a reply that is not an integer, with its
     /// text.
     DoesNotAnswer(String),
-    /// Another error, a timeout or a closed connection.
-    Failed,
+    /// Another error, a timeout or a closed connection, with the reason.
+    Failed(String),
 }
 
 struct Node {
@@ -66,6 +57,8 @@ struct Node {
     state: AtomicU8,
     /// Milliseconds since `epoch` before which the node is not probed.
     next_probe_ms: AtomicU64,
+    /// Whether a failed probe has been logged since the node last answered.
+    failure_logged: AtomicBool,
 }
 
 pub(crate) struct PttlSupport {
@@ -83,6 +76,7 @@ impl PttlSupport {
                     addr,
                     state: AtomicU8::new(UNKNOWN),
                     next_probe_ms: AtomicU64::new(0),
+                    failure_logged: AtomicBool::new(false),
                 })
                 .collect(),
         }
@@ -92,35 +86,25 @@ impl PttlSupport {
         self.epoch.elapsed().as_millis() as u64
     }
 
-    /// How the next GET to node `idx` that misses the local cache is sent.
-    /// `Probe` is returned to one caller at a time: it holds the node's probe
-    /// until it calls [`record`](Self::record).
-    pub(crate) fn plan(&self, idx: usize) -> Plan {
-        let node = &self.nodes[idx];
-        if node.state.load(Ordering::Acquire) == ANSWERS {
-            return Plan::Pipeline;
-        }
-        let now = self.now_ms();
-        let next = node.next_probe_ms.load(Ordering::Acquire);
-        if now < next {
-            return Plan::Plain;
-        }
-        // Hold the probe for longer than it can take, so that no other
-        // connection probes while this one does.
-        let hold = now + 2 * PROBE_TIMEOUT.as_millis() as u64;
-        match node
-            .next_probe_ms
-            .compare_exchange(next, hold, Ordering::AcqRel, Ordering::Acquire)
-        {
-            Ok(_) => Plan::Probe,
-            Err(_) => Plan::Plain,
-        }
+    /// Whether node `idx` is known to answer `PTTL`.
+    pub(crate) fn answers(&self, idx: usize) -> bool {
+        self.nodes[idx].state.load(Ordering::Acquire) == ANSWERS
     }
 
-    /// Give back a probe that `plan` returned and that was not sent, because
-    /// the GET found no value or failed.
-    pub(crate) fn record_unused(&self, idx: usize) {
-        self.nodes[idx].next_probe_ms.store(0, Ordering::Release);
+    /// Whether the caller is to probe node `idx` now. One caller at a time is
+    /// told so, and it must [`record`](Self::record) the outcome.
+    pub(crate) fn claim_probe(&self, idx: usize) -> bool {
+        let node = &self.nodes[idx];
+        let now = self.now_ms();
+        let next = node.next_probe_ms.load(Ordering::Acquire);
+        if self.answers(idx) || now < next {
+            return false;
+        }
+        // Longer than a probe takes, so that no other caller probes meanwhile.
+        let hold = now + 3 * PROBE_TIMEOUT.as_millis() as u64;
+        node.next_probe_ms
+            .compare_exchange(next, hold, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
     }
 
     /// Record the result of a `PTTL` sent to node `idx`, by a probe or in a
@@ -130,6 +114,7 @@ impl PttlSupport {
         let now = self.now_ms();
         match outcome {
             Outcome::Answers => {
+                node.failure_logged.store(false, Ordering::Release);
                 node.state.store(ANSWERS, Ordering::Release);
                 node.next_probe_ms.store(0, Ordering::Release);
             }
@@ -144,18 +129,27 @@ impl PttlSupport {
                     );
                 }
             }
-            Outcome::Failed => {
-                // A node that answered is asked again by the next GET; one
-                // that was not known is left alone for a while.
-                let retry = if node.state.load(Ordering::Acquire) == ANSWERS {
-                    0
-                } else {
-                    now + RETRY_FAILED.as_millis() as u64
-                };
-                if node.state.load(Ordering::Acquire) != DOES_NOT_ANSWER {
-                    node.state.store(UNKNOWN, Ordering::Release);
+            Outcome::Failed(reason) => {
+                // A node that answered is asked again by the next GET.
+                if node
+                    .state
+                    .compare_exchange(ANSWERS, UNKNOWN, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    node.next_probe_ms.store(0, Ordering::Release);
+                    return;
                 }
-                node.next_probe_ms.store(retry, Ordering::Release);
+                node.next_probe_ms
+                    .store(now + RETRY_FAILED.as_millis() as u64, Ordering::Release);
+                if node.state.load(Ordering::Acquire) == UNKNOWN
+                    && !node.failure_logged.swap(true, Ordering::AcqRel)
+                {
+                    warn!(
+                        backend_addr = %node.addr,
+                        reason = %reason,
+                        "PTTL probe failed; the backend's values will not be kept in the local cache until a probe succeeds"
+                    );
+                }
             }
         }
     }
@@ -181,69 +175,74 @@ mod tests {
         ])
     }
 
-    #[test]
-    fn one_caller_probes_an_unknown_node() {
-        let s = support();
-        assert_eq!(s.plan(0), Plan::Probe);
-        assert_eq!(s.plan(0), Plan::Plain);
-        // Nodes are independent.
-        assert_eq!(s.plan(1), Plan::Probe);
+    fn failed() -> Outcome {
+        Outcome::Failed("timed out".into())
+    }
+
+    fn unknown_command() -> Outcome {
+        Outcome::DoesNotAnswer("ERR unknown command".into())
     }
 
     #[test]
-    fn a_node_that_answers_is_pipelined() {
+    fn one_caller_probes_an_unknown_node() {
         let s = support();
-        assert_eq!(s.plan(0), Plan::Probe);
+        assert!(!s.answers(0));
+        assert!(s.claim_probe(0));
+        assert!(!s.claim_probe(0));
+        // Nodes are independent.
+        assert!(s.claim_probe(1));
+    }
+
+    #[test]
+    fn a_node_that_answers_is_not_probed() {
+        let s = support();
+        assert!(s.claim_probe(0));
         s.record(0, Outcome::Answers);
-        assert_eq!(s.plan(0), Plan::Pipeline);
-        assert_eq!(s.plan(0), Plan::Pipeline);
+        assert!(s.answers(0));
+        assert!(!s.claim_probe(0));
     }
 
     #[test]
     fn a_node_that_does_not_answer_is_not_probed_until_the_recheck() {
         let s = support();
-        assert_eq!(s.plan(0), Plan::Probe);
-        s.record(0, Outcome::DoesNotAnswer("ERR unknown command".into()));
-        assert_eq!(s.plan(0), Plan::Plain);
+        assert!(s.claim_probe(0));
+        s.record(0, unknown_command());
+        assert!(!s.answers(0));
+        assert!(!s.claim_probe(0));
         // Past the recheck, it is probed again.
         s.nodes[0].next_probe_ms.store(0, Ordering::Release);
-        assert_eq!(s.plan(0), Plan::Probe);
+        assert!(s.claim_probe(0));
         s.record(0, Outcome::Answers);
-        assert_eq!(s.plan(0), Plan::Pipeline);
-    }
-
-    #[test]
-    fn an_unused_probe_is_given_back() {
-        let s = support();
-        assert_eq!(s.plan(0), Plan::Probe);
-        s.record_unused(0);
-        assert_eq!(s.plan(0), Plan::Probe);
+        assert!(s.answers(0));
     }
 
     #[test]
     fn a_failed_probe_waits_before_the_next() {
         let s = support();
-        assert_eq!(s.plan(0), Plan::Probe);
-        s.record(0, Outcome::Failed);
-        assert_eq!(s.plan(0), Plan::Plain);
+        assert!(s.claim_probe(0));
+        s.record(0, failed());
+        assert!(!s.claim_probe(0));
         let next = s.nodes[0].next_probe_ms.load(Ordering::Acquire);
         assert!(next >= RETRY_FAILED.as_millis() as u64, "{next}");
+        assert!(s.nodes[0].failure_logged.load(Ordering::Acquire));
     }
 
     #[test]
     fn a_node_that_answered_is_probed_again_after_a_failure() {
         let s = support();
         s.record(0, Outcome::Answers);
-        s.record(0, Outcome::Failed);
-        assert_eq!(s.plan(0), Plan::Probe);
+        s.record(0, failed());
+        assert!(!s.answers(0));
+        assert!(s.claim_probe(0));
     }
 
     #[test]
-    fn a_node_that_stops_answering_is_not_pipelined() {
+    fn a_node_that_stops_answering_is_not_probed_at_once() {
         let s = support();
         s.record(0, Outcome::Answers);
-        s.record(0, Outcome::DoesNotAnswer("ERR unknown command".into()));
-        assert_eq!(s.plan(0), Plan::Plain);
+        s.record(0, unknown_command());
+        assert!(!s.answers(0));
+        assert!(!s.claim_probe(0));
     }
 
     #[test]
