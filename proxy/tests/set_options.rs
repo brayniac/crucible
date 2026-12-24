@@ -867,7 +867,8 @@ fn the_wait_for_pttl_is_taken_off_the_local_ttl() {
     assert_eq!(setup.get("key"), "$5\r\nvalue\r\n");
     releaser.join().unwrap();
     let gets = commands_named(b"GET").len();
-    assert_eq!(setup.get("key"), "$5\r\nvalue\r\n");
+    // The key may have expired at the backend by now.
+    setup.get("key");
     assert_eq!(commands_named(b"GET").len(), gets + 1, "not kept");
 }
 
@@ -940,5 +941,35 @@ fn clients_that_send_one_get_fill_the_local_cache() {
     // The connection of `setup.stream`, which sent the SET, stays open.
     wait_until("the other backend connections to close", || {
         OPEN_CONNECTIONS.load(Ordering::SeqCst) <= 1
+    });
+}
+
+/// A GET that read the old value before a SET, and cached it while the SET was
+/// in flight, does not leave it there when the SET's client disconnects before
+/// the reply.
+#[test]
+fn a_set_whose_client_disconnects_removes_a_value_cached_meanwhile() {
+    let mut setup = Setup::new(true, true);
+    learn_pttl(&mut setup);
+    assert_eq!(setup.send(&[b"SET", b"key", b"old"]), "+OK\r\n");
+
+    hold_next(b"GET", 1);
+    write_command(&mut setup.stream, &[b"GET", b"key"]);
+    wait_for_arrival(1);
+
+    let mut writer = setup.connect();
+    hold_next(b"SET", 2);
+    write_command(&mut writer, &[b"SET", b"key", b"new"]);
+    wait_for_arrival(2);
+
+    // The GET keeps "old" after the SET deleted the key.
+    release(1);
+    assert_eq!(read_reply(&mut setup.stream), "$3\r\nold\r\n");
+    drop(writer);
+    std::thread::sleep(Duration::from_millis(300));
+    release(2);
+
+    wait_until("the old value to be removed", || {
+        setup.get("key") == "$3\r\nnew\r\n"
     });
 }

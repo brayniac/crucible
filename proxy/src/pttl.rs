@@ -29,7 +29,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tracing::warn;
 
-/// Longest wait for a probe's connection, and again for its reply.
+/// Longest wait for a probe's connection, and again for authentication and the
+/// reply together.
 pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long a node whose probe failed is not probed.
 pub(crate) const RETRY_FAILED: Duration = Duration::from_secs(10);
@@ -107,8 +108,19 @@ impl PttlSupport {
             .is_ok()
     }
 
-    /// Record the result of a `PTTL` sent to node `idx`, by a probe or in a
-    /// pipeline.
+    /// Record that the connection to node `idx` closed during a pipeline. A
+    /// node that answered becomes unknown, and the next GET probes it.
+    pub(crate) fn pipeline_closed(&self, idx: usize) {
+        let _ = self.nodes[idx].state.compare_exchange(
+            ANSWERS,
+            UNKNOWN,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    /// Record the result of a `PTTL` sent to node `idx`: by a probe, or in a
+    /// pipeline that completed.
     pub(crate) fn record(&self, idx: usize, outcome: Outcome) {
         let node = &self.nodes[idx];
         let now = self.now_ms();
@@ -130,15 +142,6 @@ impl PttlSupport {
                 }
             }
             Outcome::Failed(reason) => {
-                // A node that answered is asked again by the next GET.
-                if node
-                    .state
-                    .compare_exchange(ANSWERS, UNKNOWN, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                {
-                    node.next_probe_ms.store(0, Ordering::Release);
-                    return;
-                }
                 node.next_probe_ms
                     .store(now + RETRY_FAILED.as_millis() as u64, Ordering::Release);
                 if node.state.load(Ordering::Acquire) == UNKNOWN
@@ -228,10 +231,12 @@ mod tests {
     }
 
     #[test]
-    fn a_node_that_answered_is_probed_again_after_a_failure() {
+    fn a_node_that_closes_during_a_pipeline_is_probed_by_the_next_get() {
         let s = support();
         s.record(0, Outcome::Answers);
-        s.record(0, failed());
+        // Two clients had a pipeline in flight.
+        s.pipeline_closed(0);
+        s.pipeline_closed(0);
         assert!(!s.answers(0));
         assert!(s.claim_probe(0));
     }

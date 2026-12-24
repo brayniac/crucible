@@ -949,7 +949,7 @@ async fn get_with_pttl(
             send_get_result(client, get)
         }
         Err(ringline_redis::Error::ConnectionClosed) => {
-            node.record(Outcome::Failed("connection closed".into()));
+            node.backends.pttl.pipeline_closed(node.idx);
             CommandResult::RetryGet
         }
         Err(_) => send_result(client, result.map(|_| Value::Null)),
