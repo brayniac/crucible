@@ -91,7 +91,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `holds_other_key`
 - With the heap backend, INCR, DECR, APPEND, PREPEND and CAS store the new value before they evict
   to make room for it, so memory use can exceed `memory_limit` by the new values of all such
-  commands in progress until the eviction has run. Before, the eviction ran first
+  commands in progress until the eviction has run. With `policy = "s3fifo"`, that eviction can
+  remove the value just stored if the other items are read more often. Before, the eviction ran
+  first
 
 ### Fixed
 - With the slab and heap backends, INCR, DECR, INCRBY, DECRBY, APPEND and PREPEND of one key from
@@ -99,12 +101,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   put back a value computed before a SET that ran at the same moment, undoing the SET. With the heap
   backend, several memcache CAS commands holding the same token could all store. Affects v0.2.0 to
   v0.5.1
-- With the heap backend, HINCRBY of one field from several connections at once could lose
-  increments. HSET, HMSET, HSETNX, HINCRBY, LPUSH, RPUSH and SADD on a key that did not exist could
-  each create the key, and all but one lose what they wrote. Of several HSETNX of one field, one
-  that returned 0 could still replace the value. Affects v0.2.7 to v0.5.1
-- With the heap backend, a hash, list or set command that ran while its key was deleted could
-  read or change another key that had just been created. Affects v0.2.7 to v0.5.1
+- `heap-cache` library: `hincrby` of one field from several threads at once could lose increments.
+  `hset`, `hmset`, `hsetnx`, `hincrby`, `lpush`, `rpush` and `sadd` on a key that did not exist
+  could each create the key, and all but one lose what they wrote. Of several `hsetnx` of one
+  field, one that returned `false` could still replace the value. Affects v0.2.7 to v0.5.1
+- `heap-cache` library: a hash, list or set operation that ran while its key was deleted or evicted
+  could read or change another key that had just been created. Affects v0.2.7 to v0.5.1
 - With the slab and heap backends, RESP APPEND to a key that did not exist, from several
   connections at once, could keep only some of the appended values. Affects v0.2.0 to v0.5.1
 - With `backend = "slab"` and more than one worker, concurrent SETs could evict a whole slab of live

@@ -98,28 +98,57 @@ fn an_update_in_a_full_cache_stays_within_the_limit() {
     }
 }
 
-/// With random eviction, an update that has to evict does not evict the
-/// value it stored.
+/// With LFU and random eviction, an update that has to evict does not evict
+/// the value it stored, though every other item is read more often.
 #[test]
 fn an_update_does_not_evict_its_own_value() {
-    let cache = HeapCache::builder()
-        .memory_limit(1024 * 1024)
-        .eviction_policy(EvictionPolicy::Random)
-        .build()
-        .unwrap();
     let appended = vec![b'x'; 300_000];
-    for round in 0..200 {
-        for i in 0..1_000 {
-            cache
-                .set(format!("k{i}").as_bytes(), &[b'v'; 1_000], TTL)
-                .unwrap();
+    for policy in [EvictionPolicy::Lfu, EvictionPolicy::Random] {
+        let cache = HeapCache::builder()
+            .memory_limit(1024 * 1024)
+            .eviction_policy(policy)
+            .build()
+            .unwrap();
+        for round in 0..50 {
+            for i in 0..1_000 {
+                let key = format!("k{i}");
+                cache.set(key.as_bytes(), &[b'v'; 1_000], TTL).unwrap();
+            }
+            for i in (0..1_000).cycle().take(3_000) {
+                let _ = cache.get(format!("k{i}").as_bytes());
+            }
+            cache.set(b"n", b"1234", TTL).unwrap();
+            assert_eq!(cache.append(b"n", &appended), Ok(300_004), "{policy:?}");
+            assert!(
+                cache.get(b"n").is_some(),
+                "{policy:?}, round {round}: the value is gone"
+            );
+            cache.delete(b"n");
         }
-        cache.set(b"n", b"1234", TTL).unwrap();
-        assert_eq!(cache.append(b"n", &appended), Ok(300_004), "round {round}");
-        assert!(
-            cache.get(b"n").is_some(),
-            "round {round}: the value is gone"
-        );
-        cache.delete(b"n");
+    }
+}
+
+/// With LFU and random eviction, an update passes over its own value and
+/// evicts the only other item.
+#[test]
+fn an_update_beside_one_item_evicts_that_item() {
+    for policy in [EvictionPolicy::Lfu, EvictionPolicy::Random] {
+        for round in 0..200 {
+            let cache = HeapCache::builder()
+                .memory_limit(1024 * 1024)
+                .eviction_policy(policy)
+                .build()
+                .unwrap();
+            // Moves the sampling on, so that rounds differ.
+            for i in 0..round {
+                cache.set(b"other", &vec![b'v'; 600_000 + i], TTL).unwrap();
+                cache.delete(b"other");
+            }
+            cache.set(b"other", &vec![b'v'; 500_000], TTL).unwrap();
+            cache.set(b"n", b"1234", TTL).unwrap();
+            cache.append(b"n", &vec![b'x'; 600_000]).unwrap();
+            assert!(cache.get(b"n").is_some(), "{policy:?}, round {round}");
+            assert!(cache.get(b"other").is_none(), "{policy:?}, round {round}");
+        }
     }
 }

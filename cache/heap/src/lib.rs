@@ -115,6 +115,10 @@ use verifier::{HeapCacheVerifier, MultiTypeVerifier};
 /// Number of random slots to sample when selecting an eviction victim.
 const EVICTION_SAMPLES: usize = 5;
 
+/// Fewest slots LFU and random eviction sample. Samples are independent, so in
+/// a cache of a few items they can all land on the one to pass over.
+const MIN_SAMPLES: u32 = 16;
+
 /// Default fragmentation ratio (120 = 1.2x overhead).
 const DEFAULT_FRAGMENTATION_RATIO: u32 = 120;
 
@@ -665,7 +669,7 @@ impl HeapCache {
         self.maybe_record_insert(key);
         // The update is stored; an eviction that cannot get back under the
         // limit does not undo it.
-        let _ = self.make_room(0, Some(location));
+        let _ = self.make_room(0, Some(key));
         Ok(true)
     }
 
@@ -725,9 +729,9 @@ impl HeapCache {
         self.make_room(needed, None)
     }
 
-    /// As [`Self::ensure_memory_available`]. Random eviction does not pick
-    /// the item at `keep`, which the caller has just stored.
-    fn make_room(&self, needed: usize, keep: Option<cache_core::Location>) -> CacheResult<()> {
+    /// As [`Self::ensure_memory_available`], without evicting `keep`, a key
+    /// the caller has just stored, if the policy is LFU or random.
+    fn make_room(&self, needed: usize, keep: Option<&[u8]>) -> CacheResult<()> {
         let needed = self.check_fits_limit(needed)?;
 
         let max_evictions = self.len();
@@ -875,12 +879,13 @@ impl HeapCache {
         self.evict_one_except(None)
     }
 
-    /// As [`Self::evict_one`]. Random eviction does not pick the item at
-    /// `keep`; the other policies rank it as they do any item.
-    fn evict_one_except(&self, keep: Option<cache_core::Location>) -> bool {
+    /// As [`Self::evict_one`]. LFU and random eviction do not pick the key
+    /// `keep`. S3-FIFO takes the next item of its queues, which can be `keep`
+    /// if every item ahead of it is promoted.
+    fn evict_one_except(&self, keep: Option<&[u8]>) -> bool {
         match &self.eviction_state {
             EvictionState::S3Fifo(policy) => self.evict_s3fifo(policy),
-            EvictionState::Lfu => self.evict_lfu(),
+            EvictionState::Lfu => self.evict_lfu(keep),
             EvictionState::Random => self.evict_random(keep),
         }
     }
@@ -900,8 +905,9 @@ impl HeapCache {
     /// Evict using approximate LFU via random sampling.
     ///
     /// Samples EVICTION_SAMPLES random occupied slots across all storage types
-    /// and evicts the one with the lowest frequency.
-    fn evict_lfu(&self) -> bool {
+    /// and evicts the one with the lowest frequency. The key `keep` is passed
+    /// over.
+    fn evict_lfu(&self, keep: Option<&[u8]>) -> bool {
         let start = self.eviction_counter.fetch_add(1, Ordering::Relaxed);
 
         // Get occupancy counts for all storage types
@@ -921,13 +927,14 @@ impl HeapCache {
         let mut samples_tried = 0;
 
         // Sample across all storage types
-        for i in 0..(total_occupied.min(EVICTION_SAMPLES as u32 * 4)) {
+        for i in 0..total_occupied.clamp(MIN_SAMPLES, EVICTION_SAMPLES as u32 * 4) {
             let sample_idx = (start.wrapping_mul(2654435761).wrapping_add(i)) % total_occupied;
 
             // Determine which storage type this sample falls into
             let (key, value_type) = if sample_idx < string_occupied {
                 // Sample from string storage
                 match self.sample_string_slot(start, i) {
+                    Some((k, _)) if keep == Some(k.as_slice()) => continue,
                     // An expired item is the victim outright.
                     Some((k, true)) => {
                         victim_key = Some(k);
@@ -995,8 +1002,8 @@ impl HeapCache {
     /// Evict using random selection.
     ///
     /// Samples an occupied slot across all storage types and evicts it,
-    /// unless its key's entry names `keep`.
-    fn evict_random(&self, keep: Option<cache_core::Location>) -> bool {
+    /// passing over the key `keep`.
+    fn evict_random(&self, keep: Option<&[u8]>) -> bool {
         let start = self.eviction_counter.fetch_add(1, Ordering::Relaxed);
 
         // Get occupancy counts for all storage types
@@ -1011,7 +1018,7 @@ impl HeapCache {
         }
 
         // Try to find an occupied slot across all storage types
-        for i in 0..total_occupied {
+        for i in 0..total_occupied.max(MIN_SAMPLES) {
             let sample_idx = (start.wrapping_mul(2654435761).wrapping_add(i)) % total_occupied;
 
             // Determine which storage type this sample falls into
@@ -1025,11 +1032,12 @@ impl HeapCache {
                 self.sample_set_slot(start, i).map(|(k, _)| k)
             };
 
-            if let Some(key) = key {
+            if let Some(key) = key
+                && keep != Some(key.as_slice())
+            {
                 let verifier = self.multi_type_verifier();
 
                 if let Some((location, _)) = self.hashtable.lookup(&key, &verifier)
-                    && Some(location) != keep
                     && self.hashtable.remove(&key, location)
                 {
                     let typed_loc = TypedLocation::from_location(location);
