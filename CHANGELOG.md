@@ -93,6 +93,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   heap of n segments (n of 8 or more) reached this with n - 5 distinct TTL ranges in use: 3 on an
   8 MiB heap of 1 MiB segments, 27 on 32 MiB. When no TTL range has two segments, eviction now
   takes the oldest segment, as it takes any other. Affects v0.2.0 to v0.5.1
+- With `backend = "slab"` and more than one worker, concurrent SETs could evict a whole slab of live
+  items while free slabs remained, or be refused if `policy = "none"`. With 1 MiB slabs and 64-byte
+  slots, one eviction lost up to 16,384 items. Affects v0.2.0 to v0.5.1
+- `slab-cache` library: each `SlabCache::begin_slab_set` that added a slab to a class left one slot
+  unused, and that slab could not be evicted. With one slot per slab, almost every call
+  returned `OutOfMemory`. Affects v0.2.0 to v0.5.1
 - A RESP SET with a value of 64 KiB or more ignored its `EX`, `PX`, `NX` and `XX` options: it stored
   the value with the default TTL, replaced a key that `NX` should have kept, answered the options
   as a separate command with `-ERR Protocol error: expected Redis RESP protocol`, and discarded any
