@@ -317,6 +317,18 @@ impl SlabItemHeader {
         Some(Duration::from_secs((expire - now) as u64))
     }
 
+    /// When the item expires, judged as [`Self::is_expired`] judges it, with
+    /// the deadline in unix seconds.
+    pub fn expiry(&self) -> cache_core::KeyExpiry {
+        let expire = self.load_expire_and_flags() & EXPIRE_MASK;
+        match cache_core::KeyExpiry::from_deadline(expire, now_secs()) {
+            cache_core::KeyExpiry::At(at) => cache_core::KeyExpiry::At(
+                (at as u64 + EXPIRE_BASE_EPOCH).min(u32::MAX as u64) as u32,
+            ),
+            other => other,
+        }
+    }
+
     /// Get the expiration timestamp (28-bit).
     #[inline]
     pub fn expire_at(&self) -> u32 {

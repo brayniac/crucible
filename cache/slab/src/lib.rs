@@ -754,6 +754,36 @@ impl SlabCache {
         pin.header().remaining_ttl()
     }
 
+    /// When `key` stops being served because it expires; see
+    /// [`Cache::expiry`]. Finds an item in RAM or in the disk tier.
+    pub fn expiry(&self, key: &[u8]) -> cache_core::KeyExpiry {
+        let verifier = self.tiered_verifier();
+        for _ in 0..PIN_ATTEMPTS {
+            let Some((location, _freq)) = self.hashtable.lookup(key, &verifier) else {
+                break;
+            };
+            let pool_id = SlabLocation::pool_id_from_location(location);
+            if pool_id == self.ram_pool_id {
+                let Some(pin) = self
+                    .allocator
+                    .pin_item(SlabLocation::from_location(location), key)
+                else {
+                    continue;
+                };
+                return pin.header().expiry();
+            }
+            if pool_id == self.disk_pool_id {
+                return self
+                    .disk_layer
+                    .as_ref()
+                    .and_then(|l| l.item_expiry(cache_core::ItemLocation::from_location(location)))
+                    .unwrap_or(cache_core::KeyExpiry::Absent);
+            }
+            break;
+        }
+        cache_core::KeyExpiry::Absent
+    }
+
     /// Look up `key` and pin its item in RAM, looking it up again if the
     /// slot is reused before it can be pinned.
     fn pin_ram_item(&self, key: &[u8]) -> Option<(SlabLocation, allocator::ItemPin<'_>)> {
@@ -926,6 +956,10 @@ impl Cache for SlabCache {
 
     fn contains(&self, key: &[u8]) -> bool {
         self.contains_key(key)
+    }
+
+    fn expiry(&self, key: &[u8]) -> cache_core::KeyExpiry {
+        SlabCache::expiry(self, key)
     }
 
     /// Unlinks every hashtable entry and retires each unlinked item as

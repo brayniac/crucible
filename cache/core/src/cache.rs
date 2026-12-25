@@ -202,6 +202,11 @@ impl CacheLayer {
         dispatch!(self, item_ttl(location))
     }
 
+    /// When an item expires.
+    pub fn item_expiry(&self, location: ItemLocation) -> Option<crate::KeyExpiry> {
+        dispatch!(self, item_expiry(location))
+    }
+
     /// Try to evict a segment from this layer.
     pub fn evict<H: Hashtable>(&self, hashtable: &H) -> bool {
         dispatch!(self, evict(hashtable))
@@ -1538,6 +1543,29 @@ impl<H: Hashtable> TieredCache<H> {
         let layer = self.layers.get(layer_idx)?;
 
         layer.item_ttl(item_loc)
+    }
+
+    /// When `key` stops being served because it expires; see
+    /// [`crate::Cache::expiry`].
+    ///
+    /// An item's deadline is its segment's, or the item's own in a per-item
+    /// TTL segment. A key whose entry is only on
+    /// disk is unresolved as for any other read: the key memo records the
+    /// location and this answers `Absent`, to be asked again once the key
+    /// is read.
+    pub fn expiry(&self, key: &[u8]) -> crate::KeyExpiry {
+        if crate::key_memo::unresolved_location().is_some() {
+            return crate::KeyExpiry::Absent;
+        }
+        let verifier = self.create_key_verifier();
+        let Some((location, _freq)) = self.hashtable.lookup(key, &verifier) else {
+            return crate::KeyExpiry::Absent;
+        };
+        let item_loc = ItemLocation::from_location(location);
+        self.layer_for_pool(item_loc.pool_id())
+            .and_then(|idx| self.layers.get(idx))
+            .and_then(|layer| layer.item_expiry(item_loc))
+            .unwrap_or(crate::KeyExpiry::Absent)
     }
 
     /// Get the frequency counter for an item.

@@ -205,6 +205,13 @@ impl HeapEntry {
         now >= expire_at
     }
 
+    /// When the entry expires, judged as [`Self::is_expired`] judges it, with
+    /// the deadline in unix seconds.
+    #[inline]
+    pub fn expiry(&self) -> cache_core::KeyExpiry {
+        cache_core::KeyExpiry::from_deadline(self.expire_at, current_time_secs())
+    }
+
     /// Get the remaining TTL.
     #[allow(dead_code)]
     #[inline]

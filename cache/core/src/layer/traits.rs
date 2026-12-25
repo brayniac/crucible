@@ -123,6 +123,10 @@ pub trait Layer: Send + Sync {
     /// * `None` - Item not found or expired
     fn item_ttl(&self, location: ItemLocation) -> Option<Duration>;
 
+    /// When the item at `location` expires, judged as the layer's reads
+    /// judge it. `None` if the segment is not in this layer.
+    fn item_expiry(&self, location: ItemLocation) -> Option<crate::KeyExpiry>;
+
     /// Try to evict a segment to free space.
     ///
     /// Attempts to evict one segment using the layer's eviction strategy.

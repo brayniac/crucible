@@ -1257,6 +1257,25 @@ impl Cache for HeapCache {
         }
     }
 
+    /// Answers for string items only. A hash, list or set key reads as
+    /// absent, as it does for `get`.
+    fn expiry(&self, key: &[u8]) -> cache_core::KeyExpiry {
+        let verifier = HeapCacheVerifier::new(&self.storage);
+        let Some((location, _freq)) = self.hashtable.lookup(key, &verifier) else {
+            return cache_core::KeyExpiry::Absent;
+        };
+        let slot_loc = SlotLocation::from_location(location);
+        let Some(slot) = self.storage.get(slot_loc.slot_index()) else {
+            return cache_core::KeyExpiry::Absent;
+        };
+        let Some(entry) = slot.get(slot_loc.generation(), false) else {
+            return cache_core::KeyExpiry::Absent;
+        };
+        let expiry = entry.expiry();
+        slot.release_read();
+        expiry
+    }
+
     fn set(&self, key: &[u8], value: &[u8], ttl: Option<Duration>) -> Result<(), CacheError> {
         let ttl = ttl.unwrap_or(self.default_ttl);
         self.set_item(key, value, ttl)
