@@ -1725,6 +1725,7 @@ mod tests {
             "policy = \"s3fifo\"\nhashtable_numa_node = 0\nlayer0_numa_node = 1\nlayer1_numa_node = 2\n",
             "backend = \"slab\"\nnuma_node = 1\nhashtable_numa_node = 0\n",
             "backend = \"heap\"\nnuma_node = 0\n",
+            "backend = \"heap\"\ndata_structures = true\n",
         ] {
             let mut config = minimal_config();
             config.cache = toml::from_str(cache_toml).unwrap();
@@ -1757,6 +1758,14 @@ mod tests {
             (
                 "backend = \"heap\"\nlayer0_numa_node = 0\n",
                 "cache.layer0_numa_node",
+            ),
+            (
+                "data_structures = true\n",
+                "backend Segment does not use cache.data_structures",
+            ),
+            (
+                "backend = \"slab\"\ndata_structures = true\n",
+                "backend Slab does not use cache.data_structures",
             ),
             (
                 "backend = \"heap\"\nlayer1_numa_node = 0\n",

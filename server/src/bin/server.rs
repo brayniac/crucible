@@ -289,7 +289,7 @@ fn create_slab(
 fn create_heap(
     config: &Config,
     policy: EvictionPolicy,
-) -> Result<impl cache_core::Cache, Box<dyn std::error::Error>> {
+) -> Result<heap_cache::HeapCache, Box<dyn std::error::Error>> {
     use heap_cache::{EvictionPolicy as HeapEvictionPolicy, HeapCache};
 
     let heap_policy = match policy {
@@ -322,6 +322,21 @@ mod tests {
         let config: Config = toml::from_str(&toml).expect("valid config");
         config.validate().expect("config validates");
         config
+    }
+
+    #[test]
+    fn heap_builder_enables_data_structures_when_configured() {
+        for (cache_toml, enabled) in [
+            ("backend = \"heap\"\nhashtable_power = 10\n", false),
+            (
+                "backend = \"heap\"\nhashtable_power = 10\ndata_structures = true\n",
+                true,
+            ),
+        ] {
+            let config = parse_config(cache_toml);
+            let cache = create_heap(&config, config.cache.effective_policy()).unwrap();
+            assert_eq!(cache.data_structures_enabled(), enabled, "{cache_toml}");
+        }
     }
 
     #[test]
