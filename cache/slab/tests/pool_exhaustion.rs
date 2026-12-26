@@ -52,7 +52,7 @@ fn fill_from_writers() -> SlabCache {
 /// evicting, must not evict a slab of its own.
 #[test]
 fn writers_that_fill_the_pool_together_evict_nothing_while_items_fit() {
-    assert!(ITEMS <= SLABS * SLOTS_PER_SLAB);
+    const { assert!(ITEMS <= SLABS * SLOTS_PER_SLAB) };
     for run in 0..5 {
         let cache = fill_from_writers();
         let lost = (0..ITEMS)
