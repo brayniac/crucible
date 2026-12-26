@@ -30,7 +30,7 @@ pub struct PendingSetRetry {
 const RESP_ERR_CACHE: &[u8] = b"-ERR cache error\r\n";
 const RESP_ERR_WRONGTYPE: &[u8] =
     b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
-const RESP_ERR_NOT_INTEGER: &[u8] = b"-ERR value is not an integer or out of range\r\n";
+pub(crate) const RESP_ERR_NOT_INTEGER: &[u8] = b"-ERR value is not an integer or out of range\r\n";
 const RESP_ERR_OVERFLOW: &[u8] = b"-ERR increment or decrement would overflow\r\n";
 
 // Memcache error responses

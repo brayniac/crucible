@@ -664,13 +664,11 @@ fn redis_argument_error(e: &resp_proto::ParseError) -> Option<Vec<u8>> {
                         || *msg == format!("invalid UTF-8 in {arg}")
                 }) =>
         {
-            Some(RESP_ERR_NOT_INTEGER_REPLY.to_vec())
+            Some(crate::execute::RESP_ERR_NOT_INTEGER.to_vec())
         }
         _ => None,
     }
 }
-
-const RESP_ERR_NOT_INTEGER_REPLY: &[u8] = b"-ERR value is not an integer or out of range\r\n";
 
 fn write_resp_commit_error(write_buf: &mut BytesMut, e: &CacheError) {
     if e.is_client_error() {
@@ -3019,6 +3017,8 @@ impl Default for Connection {
     }
 }
 
+#[cfg(test)]
+mod data_structure_tests;
 #[cfg(test)]
 mod ttl_tests;
 
