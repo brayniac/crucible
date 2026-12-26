@@ -449,7 +449,8 @@ impl SetStorage {
 
     /// Add members to a set.
     ///
-    /// Returns (members_added, bytes_added), or None if slot invalid.
+    /// Returns (members_added, bytes_added), or None if the slot is invalid
+    /// or the set has expired.
     pub fn sadd(&self, idx: u32, expected_gen: u16, members: &[&[u8]]) -> Option<(usize, usize)> {
         let slot = self.get(idx)?;
         if slot.generation() != expected_gen {
@@ -463,6 +464,10 @@ impl SetStorage {
             return None;
         }
         let data = guard.as_mut()?;
+        // An expired set is absent: return `None` so the caller replaces it.
+        if data.expire_at != 0 && is_expired(data.expire_at) {
+            return None;
+        }
 
         let mut added = 0;
         let mut bytes_added = 0;
@@ -684,6 +689,23 @@ impl SetStorage {
         }
 
         data.members.random_member()
+    }
+
+    /// Whether the set at a slot has expired, or `None` if the slot no
+    /// longer holds generation `expected_gen`.
+    pub fn expired(&self, idx: u32, expected_gen: u16) -> Option<bool> {
+        let slot = self.get(idx)?;
+        if slot.generation() != expected_gen {
+            return None;
+        }
+        let guard = slot.data.read();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return None;
+        }
+        let data = guard.as_ref()?;
+        Some(data.expire_at != 0 && is_expired(data.expire_at))
     }
 
     /// Verify that the key at a slot matches the expected key.

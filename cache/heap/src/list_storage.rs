@@ -309,7 +309,8 @@ impl ListStorage {
 
     /// Push elements to the left (head) of a list.
     ///
-    /// Returns (new_length, bytes_added), or None if slot invalid.
+    /// Returns (new_length, bytes_added), or None if the slot is invalid or
+    /// the list has expired.
     pub fn lpush(&self, idx: u32, expected_gen: u16, values: &[&[u8]]) -> Option<(usize, usize)> {
         let slot = self.get(idx)?;
         if slot.generation() != expected_gen {
@@ -323,6 +324,10 @@ impl ListStorage {
             return None;
         }
         let data = guard.as_mut()?;
+        // An expired list is absent: return `None` so the caller replaces it.
+        if data.expire_at != 0 && is_expired(data.expire_at) {
+            return None;
+        }
 
         let mut bytes_added = 0;
         // Push in reverse order so they appear in order at the head
@@ -336,7 +341,8 @@ impl ListStorage {
 
     /// Push elements to the right (tail) of a list.
     ///
-    /// Returns (new_length, bytes_added), or None if slot invalid.
+    /// Returns (new_length, bytes_added), or None if the slot is invalid or
+    /// the list has expired.
     pub fn rpush(&self, idx: u32, expected_gen: u16, values: &[&[u8]]) -> Option<(usize, usize)> {
         let slot = self.get(idx)?;
         if slot.generation() != expected_gen {
@@ -350,6 +356,10 @@ impl ListStorage {
             return None;
         }
         let data = guard.as_mut()?;
+        // An expired list is absent: return `None` so the caller replaces it.
+        if data.expire_at != 0 && is_expired(data.expire_at) {
+            return None;
+        }
 
         let mut bytes_added = 0;
         for value in values {
@@ -676,6 +686,23 @@ impl ListStorage {
         data.items.drain(..start_idx);
 
         Some(())
+    }
+
+    /// Whether the list at a slot has expired, or `None` if the slot no
+    /// longer holds generation `expected_gen`.
+    pub fn expired(&self, idx: u32, expected_gen: u16) -> Option<bool> {
+        let slot = self.get(idx)?;
+        if slot.generation() != expected_gen {
+            return None;
+        }
+        let guard = slot.data.lock();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return None;
+        }
+        let data = guard.as_ref()?;
+        Some(data.expire_at != 0 && is_expired(data.expire_at))
     }
 
     /// Verify that the key at a slot matches the expected key.

@@ -443,7 +443,8 @@ impl HashStorage {
 
     /// Set a field in a hash.
     ///
-    /// Returns (fields_created, bytes_delta), or None if slot invalid.
+    /// Returns (fields_created, bytes_delta), or None if the slot is invalid
+    /// or the hash has expired.
     /// bytes_delta is positive when bytes are added, negative when replaced with smaller.
     pub fn hset(
         &self,
@@ -464,6 +465,10 @@ impl HashStorage {
             return None;
         }
         let data = guard.as_mut()?;
+        // An expired hash is absent: return `None` so the caller replaces it.
+        if data.expire_at != 0 && is_expired(data.expire_at) {
+            return None;
+        }
 
         // Calculate size of new field+value
         let new_size = field.len() + value.len() + 16; // field + value + Box overhead
@@ -483,10 +488,10 @@ impl HashStorage {
 
     /// Set a field only if the hash has no such field, as one update under
     /// the slot's write lock, so of concurrent calls for one field exactly
-    /// one sets it. A field of a hash that has expired counts as absent.
+    /// one sets it.
     ///
     /// Returns whether the field was set and the change in bytes, or `None`
-    /// if the slot is invalid.
+    /// if the slot is invalid or the hash has expired.
     pub fn hsetnx(
         &self,
         idx: u32,
@@ -506,9 +511,12 @@ impl HashStorage {
             return None;
         }
         let data = guard.as_mut()?;
+        // An expired hash is absent: return `None` so the caller replaces it.
+        if data.expire_at != 0 && is_expired(data.expire_at) {
+            return None;
+        }
 
-        let expired = data.expire_at != 0 && is_expired(data.expire_at);
-        if !expired && data.fields.contains(field) {
+        if data.fields.contains(field) {
             return Some((false, 0));
         }
         // Sizes as `hset` counts them.
@@ -523,10 +531,10 @@ impl HashStorage {
 
     /// Add `delta` to a field holding a decimal integer, as one update
     /// under the slot's write lock, so concurrent increments of the field
-    /// all count. A missing field, or a hash that has expired, counts as 0.
+    /// all count. A missing field counts as 0.
     ///
     /// Returns the new value and the change in bytes, or `None` if the slot
-    /// is invalid.
+    /// is invalid or the hash has expired.
     pub fn hincrby(
         &self,
         idx: u32,
@@ -548,12 +556,12 @@ impl HashStorage {
             return None;
         }
         let data = guard.as_mut()?;
+        // An expired hash is absent: return `None` so the caller replaces it.
+        if data.expire_at != 0 && is_expired(data.expire_at) {
+            return None;
+        }
 
-        let old = data
-            .fields
-            .get(field)
-            .filter(|_| data.expire_at == 0 || !is_expired(data.expire_at));
-        let current = match old {
+        let current = match data.fields.get(field) {
             Some(value) => match std::str::from_utf8(value)
                 .ok()
                 .and_then(|s| s.trim().parse::<i64>().ok())
@@ -751,6 +759,23 @@ impl HashStorage {
         }
 
         Some(data.fields.values())
+    }
+
+    /// Whether the hash at a slot has expired, or `None` if the slot no
+    /// longer holds generation `expected_gen`.
+    pub fn expired(&self, idx: u32, expected_gen: u16) -> Option<bool> {
+        let slot = self.get(idx)?;
+        if slot.generation() != expected_gen {
+            return None;
+        }
+        let guard = slot.data.read();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return None;
+        }
+        let data = guard.as_ref()?;
+        Some(data.expire_at != 0 && is_expired(data.expire_at))
     }
 
     /// Verify that the key at a slot matches the expected key.
