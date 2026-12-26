@@ -294,3 +294,29 @@ fn concurrent_sadds_on_an_expired_set_all_land() {
         },
     );
 }
+
+/// A TTL under one second gives a structure that has expired when it is
+/// created, as it gives a string. A write that creates one returns, rather
+/// than replacing it again and again, and what it stored cannot be read.
+#[test]
+fn a_write_with_a_ttl_under_a_second_returns() {
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let cache = cache();
+        let ttl = Some(Duration::from_millis(500));
+        cache.hset(b"h", b"f", b"v", ttl).unwrap();
+        let fields: [(&[u8], &[u8]); 1] = [(b"g", b"v")];
+        cache.hmset(b"h2", &fields, ttl).unwrap();
+        cache.hsetnx(b"h3", b"f", b"v", ttl).unwrap();
+        cache.lpush(b"l", &[b"v"], ttl).unwrap();
+        cache.rpush(b"l2", &[b"v"], ttl).unwrap();
+        cache.sadd(b"s", &[b"v"], ttl).unwrap();
+        assert_eq!(cache.hget(b"h", b"f").unwrap(), None);
+        assert_eq!(cache.llen(b"l").unwrap(), 0);
+        assert_eq!(cache.scard(b"s").unwrap(), 0);
+        done.send(()).unwrap();
+    });
+    finished
+        .recv_timeout(Duration::from_secs(30))
+        .expect("a write with a TTL under a second did not return");
+}

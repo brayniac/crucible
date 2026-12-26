@@ -446,12 +446,16 @@ impl HashStorage {
     /// Returns (fields_created, bytes_delta), or None if the slot is invalid
     /// or the hash has expired.
     /// bytes_delta is positive when bytes are added, negative when replaced with smaller.
+    ///
+    /// With `write_expired`, an expired hash is written to as a live one:
+    /// the caller has just created it with a TTL under a second.
     pub fn hset(
         &self,
         idx: u32,
         expected_gen: u16,
         field: &[u8],
         value: &[u8],
+        write_expired: bool,
     ) -> Option<(usize, isize)> {
         let slot = self.get(idx)?;
         if slot.generation() != expected_gen {
@@ -466,7 +470,7 @@ impl HashStorage {
         }
         let data = guard.as_mut()?;
         // An expired hash is absent: return `None` so the caller replaces it.
-        if data.expire_at != 0 && is_expired(data.expire_at) {
+        if !write_expired && data.expire_at != 0 && is_expired(data.expire_at) {
             return None;
         }
 
@@ -492,12 +496,16 @@ impl HashStorage {
     ///
     /// Returns whether the field was set and the change in bytes, or `None`
     /// if the slot is invalid or the hash has expired.
+    ///
+    /// With `write_expired`, an expired hash is written to as a live one:
+    /// the caller has just created it with a TTL under a second.
     pub fn hsetnx(
         &self,
         idx: u32,
         expected_gen: u16,
         field: &[u8],
         value: &[u8],
+        write_expired: bool,
     ) -> Option<(bool, isize)> {
         let slot = self.get(idx)?;
         if slot.generation() != expected_gen {
@@ -512,7 +520,7 @@ impl HashStorage {
         }
         let data = guard.as_mut()?;
         // An expired hash is absent: return `None` so the caller replaces it.
-        if data.expire_at != 0 && is_expired(data.expire_at) {
+        if !write_expired && data.expire_at != 0 && is_expired(data.expire_at) {
             return None;
         }
 
@@ -535,12 +543,16 @@ impl HashStorage {
     ///
     /// Returns the new value and the change in bytes, or `None` if the slot
     /// is invalid or the hash has expired.
+    ///
+    /// With `write_expired`, an expired hash is written to as a live one:
+    /// the caller has just created it with a TTL under a second.
     pub fn hincrby(
         &self,
         idx: u32,
         expected_gen: u16,
         field: &[u8],
         delta: i64,
+        write_expired: bool,
     ) -> Option<Result<(i64, isize), cache_core::CacheError>> {
         use cache_core::CacheError;
 
@@ -557,7 +569,7 @@ impl HashStorage {
         }
         let data = guard.as_mut()?;
         // An expired hash is absent: return `None` so the caller replaces it.
-        if data.expire_at != 0 && is_expired(data.expire_at) {
+        if !write_expired && data.expire_at != 0 && is_expired(data.expire_at) {
             return None;
         }
 
@@ -938,11 +950,26 @@ mod tests {
 
         // Set fields - returns (fields_created, bytes_delta)
         assert_eq!(
-            storage.hset(idx, generation, b"name", b"Alice").unwrap().0,
+            storage
+                .hset(idx, generation, b"name", b"Alice", false)
+                .unwrap()
+                .0,
             1
         );
-        assert_eq!(storage.hset(idx, generation, b"age", b"30").unwrap().0, 1);
-        assert_eq!(storage.hset(idx, generation, b"name", b"Bob").unwrap().0, 0); // Update
+        assert_eq!(
+            storage
+                .hset(idx, generation, b"age", b"30", false)
+                .unwrap()
+                .0,
+            1
+        );
+        assert_eq!(
+            storage
+                .hset(idx, generation, b"name", b"Bob", false)
+                .unwrap()
+                .0,
+            0
+        ); // Update
 
         // Get fields
         assert_eq!(storage.hget(idx, generation, b"name").unwrap(), b"Bob");
@@ -983,8 +1010,8 @@ mod tests {
         let (idx, _) = storage.allocate().unwrap();
         let generation = storage.init_slot(idx, b"mykey", None, 1).unwrap();
 
-        storage.hset(idx, generation, b"a", b"1").unwrap();
-        storage.hset(idx, generation, b"b", b"2").unwrap();
+        storage.hset(idx, generation, b"a", b"1", false).unwrap();
+        storage.hset(idx, generation, b"b", b"2", false).unwrap();
 
         let all = storage.hgetall(idx, generation).unwrap();
         assert_eq!(all.len(), 2);

@@ -1286,7 +1286,10 @@ impl HeapCache {
     ///
     /// The returned slot can expire, or be deleted, before the caller writes
     /// to it. The storage writes return `None` then, and the caller calls
-    /// this again.
+    /// this again. The third value is whether this call created the slot:
+    /// the caller passes it to the storage write as `write_expired`, so a
+    /// slot created with a TTL under a second, which has expired when it is
+    /// created, is written once rather than replaced again and again.
     fn get_or_create_typed(
         &self,
         key: &[u8],
@@ -1708,12 +1711,12 @@ impl HashCache for HeapCache {
         }
         let ttl = ttl.unwrap_or(self.default_ttl);
         loop {
-            let (idx, generation, _created) =
-                self.get_or_create_typed(key, ValueType::Hash, ttl)?;
+            let (idx, generation, created) = self.get_or_create_typed(key, ValueType::Hash, ttl)?;
             // `None`: the hash expired, or was deleted or replaced, since the
             // lookup.
-            let Some((created, bytes_delta)) =
-                self.hash_storage.hset(idx, generation, field, value)
+            let Some((created, bytes_delta)) = self
+                .hash_storage
+                .hset(idx, generation, field, value, created)
             else {
                 continue;
             };
@@ -1733,16 +1736,16 @@ impl HashCache for HeapCache {
         }
         let ttl = ttl.unwrap_or(self.default_ttl);
         'attempt: loop {
-            let (idx, generation, _created) =
-                self.get_or_create_typed(key, ValueType::Hash, ttl)?;
+            let (idx, generation, created) = self.get_or_create_typed(key, ValueType::Hash, ttl)?;
 
             let mut new_count = 0;
             for (field, value) in fields {
                 // `None`: the hash expired, or was deleted or replaced, since
                 // the lookup. Write every field again to the hash that
                 // replaces it.
-                let Some((created, bytes_delta)) =
-                    self.hash_storage.hset(idx, generation, field, value)
+                let Some((created, bytes_delta)) = self
+                    .hash_storage
+                    .hset(idx, generation, field, value, created)
                 else {
                     continue 'attempt;
                 };
@@ -1878,12 +1881,13 @@ impl HashCache for HeapCache {
         }
         let ttl = ttl.unwrap_or(self.default_ttl);
         loop {
-            let (idx, generation, _created) =
-                self.get_or_create_typed(key, ValueType::Hash, ttl)?;
+            let (idx, generation, created) = self.get_or_create_typed(key, ValueType::Hash, ttl)?;
             // The check and the set of the field happen under one lock.
             // `None`: the hash expired, or was deleted or replaced, since the
             // lookup.
-            let Some((set, bytes_delta)) = self.hash_storage.hsetnx(idx, generation, field, value)
+            let Some((set, bytes_delta)) = self
+                .hash_storage
+                .hsetnx(idx, generation, field, value, created)
             else {
                 continue;
             };
@@ -1898,12 +1902,14 @@ impl HashCache for HeapCache {
         }
         let ttl = self.default_ttl;
         loop {
-            let (idx, generation, _created) =
-                self.get_or_create_typed(key, ValueType::Hash, ttl)?;
+            let (idx, generation, created) = self.get_or_create_typed(key, ValueType::Hash, ttl)?;
             // The read and the write of the field happen under one lock.
             // `None`: the hash expired, or was deleted or replaced, since the
             // lookup.
-            let Some(result) = self.hash_storage.hincrby(idx, generation, field, delta) else {
+            let Some(result) = self
+                .hash_storage
+                .hincrby(idx, generation, field, delta, created)
+            else {
                 continue;
             };
             let (new_value, bytes_delta) = result?;
@@ -1920,11 +1926,12 @@ impl ListCache for HeapCache {
         }
         let ttl = ttl.unwrap_or(self.default_ttl);
         loop {
-            let (idx, generation, _created) =
-                self.get_or_create_typed(key, ValueType::List, ttl)?;
+            let (idx, generation, created) = self.get_or_create_typed(key, ValueType::List, ttl)?;
             // `None`: the list expired, or was deleted or replaced, since the
             // lookup.
-            let Some((len, bytes_added)) = self.list_storage.lpush(idx, generation, values) else {
+            let Some((len, bytes_added)) =
+                self.list_storage.lpush(idx, generation, values, created)
+            else {
                 continue;
             };
             self.bytes_used.fetch_add(bytes_added, Ordering::Relaxed);
@@ -1938,11 +1945,12 @@ impl ListCache for HeapCache {
         }
         let ttl = ttl.unwrap_or(self.default_ttl);
         loop {
-            let (idx, generation, _created) =
-                self.get_or_create_typed(key, ValueType::List, ttl)?;
+            let (idx, generation, created) = self.get_or_create_typed(key, ValueType::List, ttl)?;
             // `None`: the list expired, or was deleted or replaced, since the
             // lookup.
-            let Some((len, bytes_added)) = self.list_storage.rpush(idx, generation, values) else {
+            let Some((len, bytes_added)) =
+                self.list_storage.rpush(idx, generation, values, created)
+            else {
                 continue;
             };
             self.bytes_used.fetch_add(bytes_added, Ordering::Relaxed);
@@ -2107,13 +2115,15 @@ impl ListCache for HeapCache {
             return Err(CacheError::Unsupported);
         }
         match self.lookup_typed(key, ValueType::List)? {
-            Some((idx, generation)) => match self.list_storage.lpush(idx, generation, values) {
-                Some((len, bytes_added)) => {
-                    self.bytes_used.fetch_add(bytes_added, Ordering::Relaxed);
-                    Ok(len)
+            Some((idx, generation)) => {
+                match self.list_storage.lpush(idx, generation, values, false) {
+                    Some((len, bytes_added)) => {
+                        self.bytes_used.fetch_add(bytes_added, Ordering::Relaxed);
+                        Ok(len)
+                    }
+                    None => Ok(0),
                 }
-                None => Ok(0),
-            },
+            }
             None => Ok(0),
         }
     }
@@ -2123,13 +2133,15 @@ impl ListCache for HeapCache {
             return Err(CacheError::Unsupported);
         }
         match self.lookup_typed(key, ValueType::List)? {
-            Some((idx, generation)) => match self.list_storage.rpush(idx, generation, values) {
-                Some((len, bytes_added)) => {
-                    self.bytes_used.fetch_add(bytes_added, Ordering::Relaxed);
-                    Ok(len)
+            Some((idx, generation)) => {
+                match self.list_storage.rpush(idx, generation, values, false) {
+                    Some((len, bytes_added)) => {
+                        self.bytes_used.fetch_add(bytes_added, Ordering::Relaxed);
+                        Ok(len)
+                    }
+                    None => Ok(0),
                 }
-                None => Ok(0),
-            },
+            }
             None => Ok(0),
         }
     }
@@ -2142,10 +2154,12 @@ impl SetCache for HeapCache {
         }
         let ttl = ttl.unwrap_or(self.default_ttl);
         loop {
-            let (idx, generation, _created) = self.get_or_create_typed(key, ValueType::Set, ttl)?;
+            let (idx, generation, created) = self.get_or_create_typed(key, ValueType::Set, ttl)?;
             // `None`: the set expired, or was deleted or replaced, since the
             // lookup.
-            let Some((added, bytes_added)) = self.set_storage.sadd(idx, generation, members) else {
+            let Some((added, bytes_added)) =
+                self.set_storage.sadd(idx, generation, members, created)
+            else {
                 continue;
             };
             self.bytes_used.fetch_add(bytes_added, Ordering::Relaxed);

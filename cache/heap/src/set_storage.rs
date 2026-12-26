@@ -451,7 +451,16 @@ impl SetStorage {
     ///
     /// Returns (members_added, bytes_added), or None if the slot is invalid
     /// or the set has expired.
-    pub fn sadd(&self, idx: u32, expected_gen: u16, members: &[&[u8]]) -> Option<(usize, usize)> {
+    ///
+    /// With `write_expired`, an expired set is written to as a live one:
+    /// the caller has just created it with a TTL under a second.
+    pub fn sadd(
+        &self,
+        idx: u32,
+        expected_gen: u16,
+        members: &[&[u8]],
+        write_expired: bool,
+    ) -> Option<(usize, usize)> {
         let slot = self.get(idx)?;
         if slot.generation() != expected_gen {
             return None;
@@ -465,7 +474,7 @@ impl SetStorage {
         }
         let data = guard.as_mut()?;
         // An expired set is absent: return `None` so the caller replaces it.
-        if data.expire_at != 0 && is_expired(data.expire_at) {
+        if !write_expired && data.expire_at != 0 && is_expired(data.expire_at) {
             return None;
         }
 
@@ -874,12 +883,18 @@ mod tests {
         // Add members - returns (added_count, bytes_added)
         assert_eq!(
             storage
-                .sadd(idx, generation, &[b"a", b"b", b"c"])
+                .sadd(idx, generation, &[b"a", b"b", b"c"], false)
                 .unwrap()
                 .0,
             3
         );
-        assert_eq!(storage.sadd(idx, generation, &[b"a", b"d"]).unwrap().0, 1); // a already exists
+        assert_eq!(
+            storage
+                .sadd(idx, generation, &[b"a", b"d"], false)
+                .unwrap()
+                .0,
+            1
+        ); // a already exists
 
         // Check cardinality
         assert_eq!(storage.scard(idx, generation).unwrap(), 4);
@@ -904,7 +919,9 @@ mod tests {
         let (idx, _) = storage.allocate().unwrap();
         let generation = storage.init_slot(idx, b"myset", None, 1).unwrap();
 
-        storage.sadd(idx, generation, &[b"x", b"y", b"z"]).unwrap();
+        storage
+            .sadd(idx, generation, &[b"x", b"y", b"z"], false)
+            .unwrap();
 
         let members = storage.smembers(idx, generation).unwrap();
         assert_eq!(members.len(), 3);
@@ -917,7 +934,7 @@ mod tests {
         let (idx, _) = storage.allocate().unwrap();
         let generation = storage.init_slot(idx, b"myset", None, 1).unwrap();
 
-        storage.sadd(idx, generation, &[b"a", b"b"]).unwrap();
+        storage.sadd(idx, generation, &[b"a", b"b"], false).unwrap();
 
         let results = storage
             .smismember(idx, generation, &[b"a", b"b", b"c"])
@@ -931,7 +948,9 @@ mod tests {
         let (idx, _) = storage.allocate().unwrap();
         let generation = storage.init_slot(idx, b"myset", None, 1).unwrap();
 
-        storage.sadd(idx, generation, &[b"a", b"b", b"c"]).unwrap();
+        storage
+            .sadd(idx, generation, &[b"a", b"b", b"c"], false)
+            .unwrap();
 
         // Pop one - returns (member, bytes_freed)
         let (popped, _bytes) = storage.spop(idx, generation).unwrap();
