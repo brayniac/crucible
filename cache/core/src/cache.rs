@@ -6550,10 +6550,13 @@ mod tests {
         /// The SET of `parked` is stopped between `reserve_space` and the
         /// header write. Meanwhile a large SET seals its segment and a DELETE
         /// of the segment's other item compacts it with its sealed
-        /// predecessor. The compaction scans to `write_offset`, which covers
-        /// the reservation; the zeroed header there parses as an item with an
-        /// empty key, which fails `append_item`'s assertion and aborts a
-        /// release build.
+        /// predecessor. Scanning to `write_offset`, which covers the
+        /// reservation, the compaction would parse the zeroed header there as
+        /// an item with an empty key, which fails `append_item`'s assertion
+        /// and aborts a release build. It backs out on the SET's append pin
+        /// instead; it must, because this hook runs on the SET's own thread,
+        /// where waiting for the append (`settled_write_offset`) would never
+        /// return.
         #[test]
         fn delete_does_not_compact_a_segment_with_a_reservation_unwritten() {
             let cache = compact_under_a_set(interpose::APPEND_AFTER_RESERVE);
