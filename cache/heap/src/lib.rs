@@ -2447,6 +2447,30 @@ impl HeapCacheBuilder {
 mod tests {
     use super::*;
 
+    /// `Cache::expiry` answers for string keys only: a hash, list or set key
+    /// reads as absent, as it does for `get`.
+    #[test]
+    fn expiry_of_hash_list_and_set_keys_is_absent() {
+        let cache = HeapCache::builder()
+            .memory_limit(1024 * 1024)
+            .data_structures(true)
+            .build()
+            .unwrap();
+        let ttl = Some(Duration::from_secs(100));
+        cache.hset(b"h", b"f", b"v", ttl).unwrap();
+        cache.lpush(b"l", &[b"v"], ttl).unwrap();
+        cache.sadd(b"s", &[b"v"], ttl).unwrap();
+        for key in [&b"h"[..], b"l", b"s"] {
+            assert!(cache.get(key).is_none());
+            assert_eq!(Cache::expiry(&cache, key), cache_core::KeyExpiry::Absent);
+        }
+        Cache::set(&cache, b"k", b"v", ttl).unwrap();
+        assert!(matches!(
+            Cache::expiry(&cache, b"k"),
+            cache_core::KeyExpiry::At(_)
+        ));
+    }
+
     /// Concurrent SETs, DELETEs and GETs under S3-FIFO eviction leave the
     /// slot storage consistent: no thread hangs, and once every key is
     /// deleted no slot and no byte is left accounted.
