@@ -328,25 +328,25 @@ impl SlabAllocator {
     /// eviction removes every item's entry, or repoints it at a disk copy,
     /// before the slab can be reused. A drain the caller holds a slab
     /// reference against is one that is abandoned.
+    ///
+    /// `None` means the slab was seen `Locked` or `Unallocated`, or the slab
+    /// was held and the slot was free or being written. It never means the
+    /// slab was `Live` again after an abandoned drain.
     pub fn pin_slot_after_drain(&self, location: SlabLocation) -> Option<ItemPin<'_>> {
-        let (class_id, slab_id, _) = location.unpack();
+        let (class_id, slab_id, slot_index) = location.unpack();
         let class = self.classes.get(class_id as usize)?;
-        let mut spins = 0u32;
-        loop {
-            if let Some(pin) = self.pin_slot(location) {
-                return Some(pin);
-            }
-            if !class.is_slab_draining(slab_id) {
-                return None;
-            }
-            spins = spins.wrapping_add(1);
-            if spins < 64 {
-                crate::sync::spin_loop();
-            } else {
-                // The evicting thread can be descheduled mid-drain.
-                crate::sync::yield_now();
-            }
+        if !class.acquire_slab_after_drain(slab_id) {
+            return None;
         }
+        if !class.pin_slot(slab_id, slot_index) {
+            class.release_slab(slab_id);
+            return None;
+        }
+        Some(ItemPin {
+            class,
+            slab_id,
+            slot_index,
+        })
     }
 
     /// Prefetch the header of the slot at `location`, if its slab has
