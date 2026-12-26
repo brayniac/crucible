@@ -1469,6 +1469,25 @@ impl Cache for HeapCache {
         }
     }
 
+    /// Answers for string items only. A hash, list or set key reads as
+    /// absent, as it does for `get`.
+    fn expiry(&self, key: &[u8]) -> cache_core::KeyExpiry {
+        let verifier = HeapCacheVerifier::new(&self.storage);
+        let Some((location, _freq)) = self.hashtable.lookup(key, &verifier) else {
+            return cache_core::KeyExpiry::Absent;
+        };
+        let slot_loc = SlotLocation::from_location(location);
+        let Some(slot) = self.storage.get(slot_loc.slot_index()) else {
+            return cache_core::KeyExpiry::Absent;
+        };
+        let Some(entry) = slot.get(slot_loc.generation(), false) else {
+            return cache_core::KeyExpiry::Absent;
+        };
+        let expiry = entry.expiry();
+        slot.release_read();
+        expiry
+    }
+
     fn set(&self, key: &[u8], value: &[u8], ttl: Option<Duration>) -> Result<(), CacheError> {
         let ttl = ttl.unwrap_or(self.default_ttl);
         self.set_item(key, value, ttl)
@@ -2427,6 +2446,30 @@ impl HeapCacheBuilder {
 #[cfg(all(test, not(feature = "loom")))]
 mod tests {
     use super::*;
+
+    /// `Cache::expiry` answers for string keys only: a hash, list or set key
+    /// reads as absent, as it does for `get`.
+    #[test]
+    fn expiry_of_hash_list_and_set_keys_is_absent() {
+        let cache = HeapCache::builder()
+            .memory_limit(1024 * 1024)
+            .data_structures(true)
+            .build()
+            .unwrap();
+        let ttl = Some(Duration::from_secs(100));
+        cache.hset(b"h", b"f", b"v", ttl).unwrap();
+        cache.lpush(b"l", &[b"v"], ttl).unwrap();
+        cache.sadd(b"s", &[b"v"], ttl).unwrap();
+        for key in [&b"h"[..], b"l", b"s"] {
+            assert!(cache.get(key).is_none());
+            assert_eq!(Cache::expiry(&cache, key), cache_core::KeyExpiry::Absent);
+        }
+        Cache::set(&cache, b"k", b"v", ttl).unwrap();
+        assert!(matches!(
+            Cache::expiry(&cache, b"k"),
+            cache_core::KeyExpiry::At(_)
+        ));
+    }
 
     /// Concurrent SETs, DELETEs and GETs under S3-FIFO eviction leave the
     /// slot storage consistent: no thread hangs, and once every key is

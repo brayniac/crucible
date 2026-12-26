@@ -749,6 +749,15 @@ pub trait Segment: SegmentKeyVerify + Send + Sync {
     /// `None` if the item is expired or offset is invalid, otherwise remaining TTL.
     fn item_ttl(&self, offset: u32, now: u32) -> Option<Duration>;
 
+    /// When the item at `offset` expires, at `now` (coarse unix seconds),
+    /// judged as a read judges it: by the item's own deadline in a per-item
+    /// TTL segment, else by the segment's, where 0 means none. `None` if the
+    /// offset is invalid.
+    fn item_expiry(&self, offset: u32, now: u32) -> Option<crate::KeyExpiry> {
+        let _ = offset;
+        Some(crate::KeyExpiry::from_deadline(self.expire_at(), now))
+    }
+
     /// Get the TTL bucket ID this segment belongs to, or `None` if not in a bucket.
     fn bucket_id(&self) -> Option<u16>;
 

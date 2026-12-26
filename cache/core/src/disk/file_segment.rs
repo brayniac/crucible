@@ -278,6 +278,11 @@ impl Segment for FileSegment<'_> {
     }
 
     #[inline]
+    fn item_expiry(&self, offset: u32, now: u32) -> Option<crate::KeyExpiry> {
+        self.inner.item_expiry(offset, now)
+    }
+
+    #[inline]
     fn bucket_id(&self) -> Option<u16> {
         self.inner.bucket_id()
     }

@@ -1061,6 +1061,10 @@ impl Cache for SegCache {
         self.inner.contains(key)
     }
 
+    fn expiry(&self, key: &[u8]) -> cache_core::KeyExpiry {
+        self.inner.expiry(key)
+    }
+
     fn flush(&self) {
         self.inner.flush();
     }
@@ -1221,6 +1225,35 @@ mod tests {
         assert_eq!(readable(&cache, "a", n), 0, "no key of the first run");
         write_run(&cache, "b", n);
         assert_eq!(readable(&cache, "b", n), n, "second run");
+    }
+
+    /// A key only on the mmap disk tier has the deadline of its disk
+    /// segment: every key written is readable, three quarters of them from
+    /// disk, and each has a deadline within its TTL, or none once deleted.
+    #[test]
+    fn expiry_of_keys_on_the_disk_tier() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = disk_cache(&dir.path().join("disk.dat"), 1024 * 1024, 32 * 1024 * 1024);
+        let n = 4000; // 16 MB of values into 4 MB of RAM
+        let before = cache_core::clock::now_unix_secs();
+        write_run(&cache, "a", n);
+        assert_eq!(readable(&cache, "a", n), n);
+        for i in 0..n {
+            let key = format!("a:{i}");
+            match Cache::expiry(&cache, key.as_bytes()) {
+                cache_core::KeyExpiry::At(at) => {
+                    assert!(at > cache_core::clock::now_unix_secs(), "{key}");
+                    assert!(at <= before + 3600, "{key} expires after its TTL");
+                }
+                other => panic!("{key}: {other:?}"),
+            }
+        }
+        assert!(cache.delete(b"a:0"));
+        assert_eq!(Cache::expiry(&cache, b"a:0"), cache_core::KeyExpiry::Absent);
+        assert_eq!(
+            Cache::expiry(&cache, b"never"),
+            cache_core::KeyExpiry::Absent
+        );
     }
 
     /// A file made with another segment size is recreated, not refused.

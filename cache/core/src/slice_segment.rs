@@ -1311,6 +1311,32 @@ impl Segment for SliceSegment<'_> {
         }
     }
 
+    fn item_expiry(&self, offset: u32, now: u32) -> Option<crate::KeyExpiry> {
+        if !self.is_per_item_ttl() {
+            // As `get_item_guard_basic`: a deadline of 0 is none.
+            return Some(crate::KeyExpiry::from_deadline(
+                self.expire_at.load(Ordering::Acquire),
+                now,
+            ));
+        }
+        if offset as usize + TtlHeader::SIZE > self.capacity as usize {
+            return None;
+        }
+        let data_ptr = unsafe { self.data.as_ptr().add(offset as usize) };
+
+        #[cfg(feature = "validation")]
+        let header = unsafe { TtlHeader::try_from_ptr(data_ptr) }?;
+        #[cfg(not(feature = "validation"))]
+        let header = unsafe { TtlHeader::from_ptr_unchecked(data_ptr) };
+
+        // As `verify_key_unexpired`: every per-item deadline is one.
+        Some(if header.is_expired(now) {
+            crate::KeyExpiry::Absent
+        } else {
+            crate::KeyExpiry::At(header.expire_at())
+        })
+    }
+
     fn bucket_id(&self) -> Option<u16> {
         let id = self.bucket_id.load(Ordering::Acquire);
         if id == Self::INVALID_BUCKET_ID {

@@ -60,6 +60,8 @@ INCR key
 DECR key
 INCRBY key increment
 DECRBY key decrement
+TTL key
+PTTL key
 PING
 ```
 

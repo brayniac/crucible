@@ -338,6 +338,122 @@ fn resp_array_len(data: &[u8]) -> usize {
         .fold(0, |n, &b| n * 10 + usize::from(b - b'0'))
 }
 
+/// A `TTL` or `PTTL` request at the start of a read; see
+/// [`Connection::run_ttl_command`].
+#[derive(Debug, PartialEq, Eq)]
+enum TtlScan<'a> {
+    /// More bytes are needed.
+    Incomplete,
+    /// The request ends this many bytes into the data. `key` is `None` when
+    /// the request does not have exactly one argument.
+    Complete {
+        key: Option<&'a [u8]>,
+        consumed: usize,
+    },
+    /// The bytes are not an array of bulk strings.
+    Malformed,
+}
+
+/// The command name a `TTL` or `PTTL` reply is for, or `None` for any other
+/// name: `Some(true)` for `PTTL`, whose reply is in milliseconds.
+fn ttl_command(name: &str) -> Option<bool> {
+    if name.eq_ignore_ascii_case("pttl") {
+        Some(true)
+    } else if name.eq_ignore_ascii_case("ttl") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Read the RESP request at the start of `data`, an array of bulk strings,
+/// as `TTL key` or `PTTL key`, each bulk string no longer than `max_len`.
+/// `Command::parse` has already read its array header and command name.
+fn scan_ttl_request(data: &[u8], max_len: usize) -> TtlScan<'_> {
+    // `*`, at most 7 digits (`Command::parse` refuses more than 2^20
+    // elements), `\r\n`.
+    let Some(cr) = data.iter().take(10).position(|&b| b == b'\r') else {
+        return TtlScan::Incomplete;
+    };
+    let Some(count) = std::str::from_utf8(&data[1..cr])
+        .ok()
+        .and_then(|d| d.parse::<usize>().ok())
+    else {
+        return TtlScan::Malformed;
+    };
+    let header = cr + 2;
+    let Some(elements) = data.get(header..) else {
+        return TtlScan::Incomplete;
+    };
+    let end = match scan_bulk_strings(elements, count, max_len) {
+        OptionsScan::Incomplete => return TtlScan::Incomplete,
+        OptionsScan::Malformed => return TtlScan::Malformed,
+        OptionsScan::Complete(end) => end,
+    };
+    let key = (count == 2).then(|| {
+        // Both bulk strings are well formed: skip the name, then read the
+        // key's length line.
+        let OptionsScan::Complete(name_end) = scan_bulk_strings(elements, 1, max_len) else {
+            unreachable!("the first of two scanned bulk strings scans");
+        };
+        let line = &elements[name_end + 1..];
+        let cr = line.iter().position(|&b| b == b'\r').unwrap();
+        let len: usize = std::str::from_utf8(&line[..cr]).unwrap().parse().unwrap();
+        &line[cr + 2..cr + 2 + len]
+    });
+    TtlScan::Complete {
+        key,
+        consumed: header + end,
+    }
+}
+
+/// Write the reply to `TTL` (`millis` false) or `PTTL` (`millis` true) for a
+/// key whose expiry is `expiry`, at `now_us` microseconds since the Unix
+/// epoch: -2 if the key is absent, -1 if it has no expiry, else the time left.
+///
+/// The time left is rounded down, so it never runs past the moment the
+/// backend stops serving the key for its expiry. The backend's expiry checks
+/// read a clock of whole seconds, the coarse realtime clock, which never
+/// reads ahead of the realtime clock `now_us` is read from: the key is
+/// served until that clock reaches the deadline, which is no sooner than
+/// the realtime clock reaches it. A key whose deadline the realtime clock
+/// has passed, while the coarse clock has not yet reached it, answers 0.
+fn write_ttl_reply(
+    write_buf: &mut BytesMut,
+    expiry: cache_core::KeyExpiry,
+    millis: bool,
+    now_us: u64,
+) {
+    let left: i64 = match expiry {
+        cache_core::KeyExpiry::Absent => -2,
+        cache_core::KeyExpiry::Never => -1,
+        cache_core::KeyExpiry::At(at) => {
+            let us = (u64::from(at) * 1_000_000).saturating_sub(now_us);
+            (if millis { us / 1000 } else { us / 1_000_000 }) as i64
+        }
+    };
+    write_buf.extend_from_slice(b":");
+    write_buf.extend_from_slice(itoa::Buffer::new().format(left).as_bytes());
+    write_buf.extend_from_slice(b"\r\n");
+}
+
+/// Microseconds since the Unix epoch on the realtime clock.
+fn unix_now_us() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_micros() as u64)
+}
+
+/// What [`Connection::run_ttl_command`] did.
+enum TtlRun {
+    /// It ran, and [`Connection::finish_command`] finished it so.
+    Ran(Finished),
+    /// The request has not all arrived; nothing was consumed.
+    Incomplete,
+    /// The request is not an array of bulk strings; nothing was consumed.
+    Malformed,
+}
+
 /// What [`Connection::finish_command`] did with a command.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Finished {
@@ -1238,6 +1354,18 @@ impl Connection {
                 }
                 Ok(ParseProgress::Incomplete) => break,
                 Err(e) => {
+                    // `TTL` and `PTTL` are not in `resp_proto::Command`, which
+                    // refuses them once it has read their name, so they are
+                    // run here. GET and SET never reach this arm.
+                    if let resp_proto::ParseError::UnknownCommand(name) = &e
+                        && let Some(millis) = ttl_command(name)
+                    {
+                        match self.run_ttl_command(buf, cache, millis) {
+                            TtlRun::Ran(Finished::Done) => continue,
+                            TtlRun::Ran(_) | TtlRun::Incomplete => break,
+                            TtlRun::Malformed => {}
+                        }
+                    }
                     self.write_resp_parse_error(&e);
                     // Reset streaming state on error
                     self.streaming_state = StreamingState::None;
@@ -1248,6 +1376,48 @@ impl Connection {
                 }
             }
         }
+    }
+
+    /// Run the `TTL` (`millis` false) or `PTTL` (`millis` true) request at the
+    /// start of `buf`, once all of it has arrived. A key only on disk
+    /// suspends it, as for any other read, and it runs again once the key is
+    /// read.
+    fn run_ttl_command<C: Cache>(
+        &mut self,
+        buf: &mut dyn RecvBuf,
+        cache: &C,
+        millis: bool,
+    ) -> TtlRun {
+        let checkpoint = self.checkpoint();
+        let consumed =
+            match scan_ttl_request(buf.as_slice(), self.resp_parse_options.max_bulk_string_len) {
+                TtlScan::Incomplete => return TtlRun::Incomplete,
+                TtlScan::Malformed => return TtlRun::Malformed,
+                TtlScan::Complete {
+                    key: Some(key),
+                    consumed,
+                } => {
+                    write_ttl_reply(
+                        &mut self.write_buf,
+                        cache.expiry(key),
+                        millis,
+                        unix_now_us(),
+                    );
+                    consumed
+                }
+                TtlScan::Complete {
+                    key: None,
+                    consumed,
+                } => {
+                    self.write_buf.extend_from_slice(if millis {
+                        b"-ERR wrong number of arguments for 'pttl' command\r\n".as_slice()
+                    } else {
+                        b"-ERR wrong number of arguments for 'ttl' command\r\n".as_slice()
+                    });
+                    consumed
+                }
+            };
+        TtlRun::Ran(self.finish_command(buf, consumed, checkpoint))
     }
 
     /// Discard the bytes of a refused streaming SET's value that are in `buf`.
@@ -2805,6 +2975,9 @@ impl Default for Connection {
         Self::new(1024 * 1024)
     }
 }
+
+#[cfg(test)]
+mod ttl_tests;
 
 #[cfg(test)]
 mod tests {

@@ -456,6 +456,24 @@ pub trait Cache: Send + Sync + 'static {
     /// Check if a key exists in the cache.
     fn contains(&self, key: &[u8]) -> bool;
 
+    /// When `key` stops being served because it expires.
+    ///
+    /// [`KeyExpiry::At`] holds the deadline every expiry check of the
+    /// backend compares its clock against, so the key is served until that
+    /// clock reaches it and no longer. Eviction, deletion, an overwrite, or
+    /// a move to a segment that expires sooner (a merge, a demotion) can end
+    /// it earlier; the deadline says nothing of those.
+    ///
+    /// The default implementation knows no deadline: it reports a stored key
+    /// as expiring now, which is never later than the truth.
+    fn expiry(&self, key: &[u8]) -> KeyExpiry {
+        if self.contains(key) {
+            KeyExpiry::At(crate::clock::now_unix_secs())
+        } else {
+            KeyExpiry::Absent
+        }
+    }
+
     /// Remove every item: once this returns, no key written before the call
     /// is readable. Safe under concurrent operations; a write concurrent
     /// with the flush may survive it.
@@ -795,6 +813,32 @@ pub trait Cache: Send + Sync + 'static {
         match self.get_value_ref(key) {
             Some(vr) => LookupResult::Hit(vr),
             None => LookupResult::Miss,
+        }
+    }
+}
+
+/// When a key stops being served because it expires; see [`Cache::expiry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyExpiry {
+    /// The key is not stored, or has expired.
+    Absent,
+    /// The key is stored with no expiry.
+    Never,
+    /// The key is served while the cache's clock, whole unix seconds (see
+    /// [`crate::clock`]), reads less than this.
+    At(u32),
+}
+
+impl KeyExpiry {
+    /// The expiry of an item whose deadline is `expire_at` unix seconds, 0
+    /// meaning none, as seen at `now`.
+    pub fn from_deadline(expire_at: u32, now: u32) -> Self {
+        if expire_at == 0 {
+            KeyExpiry::Never
+        } else if now >= expire_at {
+            KeyExpiry::Absent
+        } else {
+            KeyExpiry::At(expire_at)
         }
     }
 }

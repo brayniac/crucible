@@ -1156,6 +1156,19 @@ impl Layer for IoUringDiskLayer {
         segment.segment_ttl(now)
     }
 
+    fn item_expiry(&self, location: ItemLocation) -> Option<crate::KeyExpiry> {
+        if location.pool_id() != self.pool.pool_id() {
+            return None;
+        }
+
+        let segment = self.pool.get(location.segment_id(self.pool.layout()))?;
+        // Reads treat a segment deadline of 0 as none.
+        Some(crate::KeyExpiry::from_deadline(
+            segment.expire_at(),
+            Self::now_secs(),
+        ))
+    }
+
     fn evict<H: Hashtable>(&self, hashtable: &H) -> bool {
         if self.try_expire_segments(hashtable) > 0 {
             return true;

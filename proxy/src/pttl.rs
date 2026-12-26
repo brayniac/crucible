@@ -3,7 +3,8 @@
 //!
 //! The local cache keeps a value only for as long as the backend says the key
 //! has left, which the proxy learns from `PTTL`. A node that does not answer
-//! it, such as crucible-server, has its values passed through uncached.
+//! it, such as crucible-server up to 0.5.1, has its values passed through
+//! uncached.
 //!
 //! Each node starts unknown. While it is unknown, a GET that misses the local
 //! cache is sent alone and its value is not kept. If it found a value, a
@@ -20,7 +21,7 @@
 //!   known of the node, and it is probed again after [`RETRY_FAILED`]. The
 //!   first such failure of an unknown node is logged.
 //! - A node that answers and then rejects `PTTL` in the pipeline, as a node
-//!   replaced by crucible-server does, becomes "does not answer" at once. A
+//!   replaced by crucible-server up to 0.5.1 does, becomes "does not answer" at once. A
 //!   connection closed during the pipeline makes it unknown, to be probed by
 //!   the next GET.
 

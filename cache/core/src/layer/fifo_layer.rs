@@ -512,6 +512,16 @@ impl Layer for FifoLayer {
         segment.item_ttl(offset, now)
     }
 
+    fn item_expiry(&self, location: ItemLocation) -> Option<crate::KeyExpiry> {
+        if location.pool_id() != self.pool.pool_id() {
+            return None;
+        }
+
+        let (_, segment_id, _, offset) = location.unpack(self.pool.layout());
+        let segment = self.pool.get(segment_id)?;
+        segment.item_expiry(offset, Self::now_secs())
+    }
+
     fn evict<H: Hashtable>(&self, hashtable: &H) -> bool {
         // Try to pop head segment from chain
         match self.chain.pop(&self.pool) {
