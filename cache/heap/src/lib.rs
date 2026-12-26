@@ -81,6 +81,8 @@ mod s3fifo_policy;
 mod set_storage;
 mod slot;
 mod storage;
+#[cfg(all(test, not(feature = "loom")))]
+mod string_command_tests;
 mod sync;
 mod verifier;
 

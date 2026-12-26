@@ -3027,6 +3027,8 @@ impl Default for Connection {
 #[cfg(test)]
 mod data_structure_tests;
 #[cfg(test)]
+mod string_on_collection_tests;
+#[cfg(test)]
 mod ttl_tests;
 
 #[cfg(test)]
