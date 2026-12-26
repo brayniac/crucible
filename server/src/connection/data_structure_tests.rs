@@ -826,3 +826,58 @@ fn argument_errors_reply_as_redis() {
         ],
     );
 }
+
+/// A negative SRANDMEMBER count of `i64::MIN` answers Redis's error, and one
+/// asking for more than 2^20 members is refused rather than built in memory.
+/// Without these checks the heap library negated `i64::MIN`, which
+/// overflows, and allocated room for the whole reply at once.
+#[test]
+fn srandmember_refuses_counts_it_cannot_answer() {
+    let cache = heap();
+    let mut conn = Connection::default();
+    check(
+        &mut conn,
+        &cache,
+        &[
+            ("SADD s a", ":1\r\n"),
+            (
+                "SRANDMEMBER s -9223372036854775808",
+                "-ERR value is out of range, value must between -9223372036854775807 and \
+                 9223372036854775807\r\n",
+            ),
+            (
+                "SRANDMEMBER s -1048577",
+                "-ERR value is out of range, value must between -1048576 and \
+                 9223372036854775807\r\n",
+            ),
+            (
+                "SRANDMEMBER s -9223372036854775807",
+                "-ERR value is out of range, value must between -1048576 and \
+                 9223372036854775807\r\n",
+            ),
+            ("SRANDMEMBER s 9223372036854775807", "*1\r\n$1\r\na\r\n"),
+            ("SRANDMEMBER s -2", "*2\r\n$1\r\na\r\n$1\r\na\r\n"),
+        ],
+    );
+}
+
+/// DEL of a key that holds both a collection and a string, which a SET of
+/// a collection's key leaves (CRUCIBLE-44), removes both.
+#[test]
+fn del_removes_a_string_and_a_collection_under_one_key() {
+    let cache = heap();
+    let mut conn = Connection::default();
+    check(
+        &mut conn,
+        &cache,
+        &[
+            ("HSET k f v", ":1\r\n"),
+            ("SET k x", "+OK\r\n"),
+            ("DEL k", ":1\r\n"),
+            ("TYPE k", "+none\r\n"),
+            ("HLEN k", ":0\r\n"),
+            ("DEL k", ":0\r\n"),
+        ],
+    );
+    assert_eq!(cache.hash_count(), 0);
+}

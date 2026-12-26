@@ -45,7 +45,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or set expires after the default TTL of one hour, and there is no command to change it. Not yet
   as Redis: `GET`, `SET`, `APPEND`, `INCR` and the other string commands do not see a hash, list or
   set under the same key, so `GET` misses rather than answering WRONGTYPE, and `SET` or `APPEND`
-  stores a string beside it. Without the option the heap backend answers `-ERR hash commands
+  stores a string beside it; `DEL` removes both. An `SRANDMEMBER` count below -1048576 is refused
+  with `-ERR value is out of range`, since the server builds a reply in memory before it sends
+  it; Redis builds one of any size. Without the option the heap backend answers `-ERR hash commands
   require data_structures = true in [cache]`, and so on; the segment and slab backends answer as
   before
 - `heap-cache` library: `HeapCache::collection_type` and `HeapCache::delete_collection`, the type
@@ -59,9 +61,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   requires exactly 1 argument`. An argument that must be an integer and is not (the increment of
   `INCRBY`, `DECRBY` and `HINCRBY`, the start and stop of `LRANGE` and `LTRIM`, the index of
   `LINDEX` and `LSET`, the TTL of SET's `EX` and `PX`) answers `-ERR value is not an integer or
-  out of range`, and a count of `LPOP`, `RPOP`, `SPOP` or `SRANDMEMBER` that is not a positive
-  integer answers `-ERR value is out of range, must be positive`; before, `-ERR protocol error:
-  invalid increment value` and the like
+  out of range`, and a count of `LPOP`, `RPOP` or `SPOP` that is not a positive integer answers
+  `-ERR value is out of range, must be positive`; before, `-ERR protocol error: invalid increment
+  value` and the like. Where this server still differs from Redis: a negative TTL for `EX` or `PX`
+  answers the integer error (Redis: `-ERR invalid expire time in 'set' command`), an `SRANDMEMBER`
+  count that is not an integer answers the must-be-positive error, and `DEL` of more than one key
+  and `PING` with a message, which Redis runs, are refused as a wrong number of arguments
 - `heap-cache` library: `lpush` and `lpushx` push each value onto the head in turn, as Redis's
   `LPUSH` does, so pushing `[a, b, c]` onto an empty list gives `[c, b, a]`. Before, it gave
   `[a, b, c]`

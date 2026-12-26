@@ -2350,8 +2350,10 @@ impl SetCache for HeapCache {
                         .duration_since(SystemTime::UNIX_EPOCH)
                         .map(|d| d.as_nanos() as u64)
                         .unwrap_or(0);
-                    let count = (-count) as usize;
-                    let mut result = Vec::with_capacity(count);
+                    let count = usize::try_from(count.unsigned_abs()).unwrap_or(usize::MAX);
+                    // Grown as it fills: a count can ask for more elements
+                    // than fit in memory.
+                    let mut result = Vec::with_capacity(count.min(1 << 16));
                     for i in 0..count {
                         let idx = ((seed.wrapping_mul(2654435761).wrapping_add(i as u64))
                             % members.len() as u64) as usize;

@@ -306,9 +306,12 @@ pub fn execute_resp<C: Cache>(
         RespCommand::Del { key } => {
             DELETES.increment();
             // A hash, list or set is not a string item, so `delete` does
-            // not find it.
-            let deleted =
-                cache.delete(key) || as_heap(cache).is_some_and(|h| h.delete_collection(key));
+            // not find it. Both are tried: a SET of a key holding a
+            // collection stores a string beside it (CRUCIBLE-44).
+            let string = cache.delete(key);
+            let collection = as_heap(cache)
+                .is_some_and(|h| h.data_structures_enabled() && h.delete_collection(key));
+            let deleted = string || collection;
             write_buf.extend_from_slice(if deleted { b":1\r\n" } else { b":0\r\n" });
         }
         RespCommand::MGet { keys } => {
@@ -621,6 +624,12 @@ fn write_null_array(write_buf: &mut BytesMut, version: &RespVersion) {
 fn list_exists<C: ListCache>(cache: &C, key: &[u8], count: usize) -> bool {
     count == 0 && cache.llen(key).is_ok_and(|len| len > 0)
 }
+
+/// The most members a negative `SRANDMEMBER` count may ask for. Redis
+/// builds a reply of any size, and with a count near -2^62 never finishes;
+/// this server builds each reply in memory before it sends it, so a larger
+/// count is refused rather than exhausting the worker's memory.
+const SRANDMEMBER_MAX_REPEATS: u64 = 1 << 20;
 
 /// Execute data structure commands (hash, list, set) for the heap backend.
 ///
@@ -1305,6 +1314,23 @@ pub fn execute_resp_data_structures<C: Cache + HashCache + ListCache + SetCache>
                     }
                 },
             }
+        }
+        RespCommand::SRandMember { count: Some(n), .. } if *n == i64::MIN => {
+            // As Redis answers: the count's magnitude must fit in an i64.
+            write_buf.extend_from_slice(
+                b"-ERR value is out of range, value must between -9223372036854775807 and 9223372036854775807\r\n",
+            );
+        }
+        RespCommand::SRandMember { count: Some(n), .. }
+            if *n < 0 && n.unsigned_abs() > SRANDMEMBER_MAX_REPEATS =>
+        {
+            write_buf.extend_from_slice(b"-ERR value is out of range, value must between -");
+            write_buf.extend_from_slice(
+                itoa::Buffer::new()
+                    .format(SRANDMEMBER_MAX_REPEATS)
+                    .as_bytes(),
+            );
+            write_buf.extend_from_slice(b" and 9223372036854775807\r\n");
         }
         RespCommand::SRandMember { key, count } => {
             GETS.increment();
