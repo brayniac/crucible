@@ -2142,8 +2142,7 @@ impl SetCache for HeapCache {
         }
         let ttl = ttl.unwrap_or(self.default_ttl);
         loop {
-            let (idx, generation, _created) =
-                self.get_or_create_typed(key, ValueType::Set, ttl)?;
+            let (idx, generation, _created) = self.get_or_create_typed(key, ValueType::Set, ttl)?;
             // `None`: the set expired, or was deleted or replaced, since the
             // lookup.
             let Some((added, bytes_added)) = self.set_storage.sadd(idx, generation, members) else {

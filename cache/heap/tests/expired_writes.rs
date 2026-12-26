@@ -38,7 +38,10 @@ fn hset_on_an_expired_hash_stores_a_readable_field() {
     hash_with_old_fields(&cache, b"h");
     expire();
     assert_eq!(cache.hset(b"h", b"f", b"new", None).unwrap(), 1);
-    assert_eq!(cache.hget(b"h", b"f").unwrap().as_deref(), Some(&b"new"[..]));
+    assert_eq!(
+        cache.hget(b"h", b"f").unwrap().as_deref(),
+        Some(&b"new"[..])
+    );
     assert_eq!(cache.hget(b"h", b"old").unwrap(), None);
     assert_eq!(cache.hlen(b"h").unwrap(), 1);
 }
@@ -50,7 +53,10 @@ fn hmset_on_an_expired_hash_stores_readable_fields() {
     expire();
     let fields: [(&[u8], &[u8]); 2] = [(b"f", b"new"), (b"g", b"2")];
     assert_eq!(cache.hmset(b"h", &fields, None).unwrap(), 2);
-    assert_eq!(cache.hget(b"h", b"f").unwrap().as_deref(), Some(&b"new"[..]));
+    assert_eq!(
+        cache.hget(b"h", b"f").unwrap().as_deref(),
+        Some(&b"new"[..])
+    );
     assert_eq!(cache.hget(b"h", b"g").unwrap().as_deref(), Some(&b"2"[..]));
     assert_eq!(cache.hlen(b"h").unwrap(), 2);
 }
@@ -63,7 +69,10 @@ fn hsetnx_on_an_expired_hash_stores_a_readable_field() {
     // `f` existed in the expired hash; `g` did not.
     assert!(cache.hsetnx(b"h", b"f", b"new", None).unwrap());
     assert!(cache.hsetnx(b"h", b"g", b"2", None).unwrap());
-    assert_eq!(cache.hget(b"h", b"f").unwrap().as_deref(), Some(&b"new"[..]));
+    assert_eq!(
+        cache.hget(b"h", b"f").unwrap().as_deref(),
+        Some(&b"new"[..])
+    );
     assert_eq!(cache.hget(b"h", b"g").unwrap().as_deref(), Some(&b"2"[..]));
     assert_eq!(cache.hget(b"h", b"old").unwrap(), None);
     assert_eq!(cache.hlen(b"h").unwrap(), 2);
@@ -76,7 +85,10 @@ fn hincrby_on_an_expired_hash_stores_a_readable_field() {
     expire();
     // `old` held 1 in the expired hash, which no longer counts.
     assert_eq!(cache.hincrby(b"h", b"old", 5).unwrap(), 5);
-    assert_eq!(cache.hget(b"h", b"old").unwrap().as_deref(), Some(&b"5"[..]));
+    assert_eq!(
+        cache.hget(b"h", b"old").unwrap().as_deref(),
+        Some(&b"5"[..])
+    );
     assert_eq!(cache.hget(b"h", b"f").unwrap(), None);
     assert_eq!(cache.hlen(b"h").unwrap(), 1);
 }
