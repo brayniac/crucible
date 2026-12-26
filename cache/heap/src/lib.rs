@@ -597,14 +597,12 @@ impl HeapCache {
             if slot_loc.value_type() != ValueType::String {
                 match self.collection_expired(slot_loc) {
                     Some(false) => return Err(CacheError::WrongType),
-                    Some(true) => {
-                        if self.hashtable.remove(key, location) {
-                            self.deallocate_typed_slot(slot_loc);
-                            return Ok(None);
-                        }
+                    Some(true) if self.hashtable.remove(key, location) => {
+                        self.deallocate_typed_slot(slot_loc);
+                        return Ok(None);
                     }
-                    // Freed since the lookup.
-                    None => {}
+                    // Removed by another write, or freed since the lookup.
+                    _ => {}
                 }
                 continue;
             }
@@ -878,11 +876,8 @@ impl HeapCache {
         let typed_loc = TypedLocation::from_location(location);
         let live = match typed_loc.value_type() {
             ValueType::String => self.is_live(typed_loc),
-            _ => match self.collection_expired(typed_loc) {
-                Some(expired) => !expired,
-                // Freed since the lookup.
-                None => return None,
-            },
+            // `None`: freed since the lookup.
+            _ => !self.collection_expired(typed_loc)?,
         };
         if live {
             return Some(location);
