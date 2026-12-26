@@ -27,6 +27,14 @@ heap_size = "1GB"
 # evicted once that many newer inserts follow it.
 hashtable_power = 24
 
+# Run the RESP hash, list and set commands (HSET, LPUSH, SADD and the rest).
+# Off by default: their storage is allocated at startup, about 68 bytes per
+# hashtable slot (2^power * 8 slots) on top of the 16 bytes per slot that
+# string items take. With hashtable_power = 24 that is about 9 GB more;
+# lower hashtable_power to enable them on a smaller host. When off, these
+# commands answer an error.
+# data_structures = false
+
 # SET eviction retry timeout in microseconds (async server only).
 # 0 = disable, default: 1000 (1ms).
 # set_retry_timeout_us = 1000

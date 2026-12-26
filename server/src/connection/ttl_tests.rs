@@ -5,7 +5,7 @@ use cache_core::KeyExpiry;
 use std::time::Instant;
 
 /// A receive buffer that bytes are appended to, as the kernel's would be.
-struct VecBuf(Vec<u8>);
+pub(super) struct VecBuf(pub(super) Vec<u8>);
 
 impl RecvBuf for VecBuf {
     fn as_slice(&self) -> &[u8] {
@@ -28,7 +28,7 @@ impl RecvBuf for VecBuf {
 }
 
 /// Feed `parts` to `conn`, one read each, and return every reply written.
-fn run_parts<C: Cache>(conn: &mut Connection, cache: &C, parts: &[&[u8]]) -> String {
+pub(super) fn run_parts<C: Cache>(conn: &mut Connection, cache: &C, parts: &[&[u8]]) -> String {
     let mut buf = VecBuf(Vec::new());
     let mut replies = Vec::new();
     for part in parts {
@@ -54,7 +54,7 @@ fn run<C: Cache>(cache: &C, request: &[u8]) -> String {
 }
 
 /// A RESP request of `args`.
-fn req(args: &[&[u8]]) -> Vec<u8> {
+pub(super) fn req(args: &[&[u8]]) -> Vec<u8> {
     let mut out = format!("*{}\r\n", args.len()).into_bytes();
     for arg in args {
         out.extend_from_slice(format!("${}\r\n", arg.len()).as_bytes());
@@ -73,7 +73,7 @@ fn int(reply: &str) -> i64 {
         .unwrap_or_else(|| panic!("not an integer reply: {reply:?}"))
 }
 
-fn segment() -> segcache::SegCache {
+pub(super) fn segment() -> segcache::SegCache {
     segcache::SegCache::builder()
         .heap_size(8 * 1024 * 1024)
         .segment_size(1024 * 1024)
@@ -95,7 +95,7 @@ fn segment_s3fifo() -> segcache::SegCache {
         .unwrap()
 }
 
-fn slab() -> slab_cache::SlabCache {
+pub(super) fn slab() -> slab_cache::SlabCache {
     slab_cache::SlabCache::builder()
         .heap_size(8 * 1024 * 1024)
         .slab_size(1024 * 1024)

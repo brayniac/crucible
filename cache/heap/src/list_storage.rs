@@ -353,8 +353,9 @@ impl ListStorage {
         }
 
         let mut bytes_added = 0;
-        // Push in reverse order so they appear in order at the head
-        for value in values.iter().rev() {
+        // Each value is pushed onto the head in turn, as Redis does: the
+        // last one ends up first.
+        for value in values {
             bytes_added += value.len() + 8; // value + Box overhead
             data.items.push_front((*value).into());
         }
