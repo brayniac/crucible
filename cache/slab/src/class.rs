@@ -1008,7 +1008,7 @@ impl SlabClass {
         &self,
         slab_id: u32,
         sequence: Option<u64>,
-        mut on_evict: F,
+        on_evict: F,
     ) -> Option<*mut u8>
     where
         F: FnMut(EvictedItem<'_>),
@@ -1037,6 +1037,23 @@ impl SlabClass {
                 return None;
             }
         }
+
+        // SAFETY: forwarded from this function's contract; the drain
+        // started above.
+        unsafe { self.finish_drain(slab_id, on_evict) }
+    }
+
+    /// Phases 2 to 6 of [`Self::evict_slab`], on a slab this caller moved to
+    /// `Draining`. Returns `None` if the drain is aborted.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Self::evict_slab`].
+    pub(crate) unsafe fn finish_drain<F>(&self, slab_id: u32, mut on_evict: F) -> Option<*mut u8>
+    where
+        F: FnMut(EvictedItem<'_>),
+    {
+        let state_atom = &self.slab_states[slab_id as usize];
 
         // Phase 2: Wait up to `DRAIN_WAIT` for references taken before the
         // drain began to be released. If one is still held, the drain is

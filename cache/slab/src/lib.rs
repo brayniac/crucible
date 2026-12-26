@@ -2853,6 +2853,114 @@ mod tests {
         assert_eq!(class.item_count(), 0);
     }
 
+    /// A write of a key whose only entry is in a slab being drained.
+    #[derive(Clone, Copy, Debug)]
+    enum DrainWrite {
+        Set,
+        Add,
+        Incr,
+        Delete,
+    }
+
+    impl DrainWrite {
+        const ALL: [DrainWrite; 4] = [Self::Set, Self::Add, Self::Incr, Self::Delete];
+
+        /// Run the write on `counter`, describing its result.
+        fn run(self, cache: &SlabCache) -> String {
+            let ttl = Some(Duration::from_secs(3600));
+            match self {
+                Self::Set => format!("{:?}", cache.set(b"counter", b"600", ttl)),
+                Self::Add => format!("{:?}", cache.add(b"counter", b"600", ttl)),
+                Self::Incr => format!("{:?}", cache.increment(b"counter", 1, Some(0), ttl)),
+                Self::Delete => format!("{:?}", cache.delete(b"counter")),
+            }
+        }
+    }
+
+    /// Set `counter` to 500, start draining its slab, run `write` on
+    /// another thread, and after 50 ms end the drain: abandon it, as a
+    /// drain is when a reader still holds an item in the slab, or complete
+    /// it. Returns the write's result, and the value a GET then reads.
+    ///
+    /// Checks that `counter` then has one entry (after a DELETE, a GET finds
+    /// nothing), and that the write waited for the drain to end.
+    fn write_during_drain(write: DrainWrite, abandon: bool) -> (String, Option<Vec<u8>>) {
+        use crate::class::packed_state;
+
+        let cache = two_slab_cache();
+        cache
+            .set(b"counter", b"500", Some(Duration::from_secs(3600)))
+            .unwrap();
+        let verifier = cache.allocator.verifier();
+        let (location, _) = cache.hashtable.lookup(b"counter", &verifier).unwrap();
+        let (class_id, slab_id, _) = SlabLocation::from_location(location).unpack();
+        let state = cache.allocator.class(class_id).unwrap().state_word(slab_id);
+
+        assert!(packed_state::try_start_drain(state));
+        let (result, waited) = std::thread::scope(|s| {
+            let writer = s.spawn(|| write.run(&cache));
+            std::thread::sleep(Duration::from_millis(50));
+            let waited = !writer.is_finished();
+            if abandon {
+                assert!(packed_state::abort_drain(state));
+            } else {
+                assert!(
+                    cache
+                        .allocator
+                        .finish_eviction(class_id, slab_id, &*cache.hashtable)
+                );
+            }
+            (writer.join().unwrap(), waited)
+        });
+        let value = cache.get(b"counter").map(|v| v.value().to_vec());
+
+        let context = format!("{write:?} (drain abandoned: {abandon}) returned {result}");
+        cache.delete(b"counter");
+        assert_eq!(
+            cache.get(b"counter").map(|v| v.value().to_vec()),
+            None,
+            "{context}, and left a second entry"
+        );
+        assert!(waited, "{context} while the slab was draining");
+        (result, value)
+    }
+
+    /// A write that finds its key only in a draining slab waits for the
+    /// drain to end. If the drain is abandoned, the old item is the key's,
+    /// and the write acts on it: no second entry is left for the old value
+    /// to come back from.
+    #[test]
+    fn a_write_during_an_abandoned_drain_leaves_one_entry() {
+        for write in DrainWrite::ALL {
+            let (result, value) = write_during_drain(write, true);
+            let (expected_result, expected_value): (&str, Option<&[u8]>) = match write {
+                DrainWrite::Set => ("Ok(())", Some(b"600")),
+                DrainWrite::Add => ("Err(KeyExists)", Some(b"500")),
+                DrainWrite::Incr => ("Ok(501)", Some(b"501")),
+                DrainWrite::Delete => ("true", None),
+            };
+            assert_eq!(result, expected_result, "{write:?}");
+            assert_eq!(value.as_deref(), expected_value, "{write:?}");
+        }
+    }
+
+    /// If the drain completes, the old item is gone, and the write finds
+    /// the key absent.
+    #[test]
+    fn a_write_during_a_completed_drain_finds_the_key_absent() {
+        for write in DrainWrite::ALL {
+            let (result, value) = write_during_drain(write, false);
+            let (expected_result, expected_value): (&str, Option<&[u8]>) = match write {
+                DrainWrite::Set => ("Ok(())", Some(b"600")),
+                DrainWrite::Add => ("Ok(())", Some(b"600")),
+                DrainWrite::Incr => ("Ok(1)", Some(b"1")),
+                DrainWrite::Delete => ("false", None),
+            };
+            assert_eq!(result, expected_result, "{write:?}");
+            assert_eq!(value.as_deref(), expected_value, "{write:?}");
+        }
+    }
+
     #[test]
     fn builder_numa_wiring_defaults_hashtable_to_numa_node_and_respects_override() {
         let unset = SlabCacheBuilder::new();
