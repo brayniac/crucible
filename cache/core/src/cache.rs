@@ -3080,8 +3080,12 @@ mod tests {
             .build()
     }
 
+    // Day-scale so no key expires while the test runs: CI runs these tests
+    // under Miri with `-Zmiri-disable-isolation`, where the real clock keeps
+    // ticking while one test takes minutes. The values only need to land in
+    // distinct TTL buckets.
     fn bucket_ttl(i: u64) -> Duration {
-        Duration::from_secs(600 * (1 + i))
+        Duration::from_secs(86_400 * (1 + i))
     }
 
     /// With each segment of layer 0 the only one of its TTL bucket, the
