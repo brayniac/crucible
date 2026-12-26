@@ -172,6 +172,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   first
 
 ### Fixed
+- With the segment backend and several workers, a SET, ADD, REPLACE or CAS answered OK could be
+  missing from the next read, as if never stored, when the cache evicted at the same moment.
+  Such a key was not counted as evicted, and its entry stayed in the hashtable naming freed memory.
+  A value large enough to be received straight into the cache was not affected.
+  Affects v0.2.0 to v0.5.1
 - The RESP `HELLO` reply gave the length of the server name `crucible-server` as 16 bytes, one
   more than it is, so a client that reads the reply as RESP misread every field after it. In
   every release up to v0.5.1
