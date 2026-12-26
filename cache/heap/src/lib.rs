@@ -1350,9 +1350,8 @@ impl HeapCache {
 
     /// The type of the hash, list or set that `key` holds. `None` if the key
     /// is absent, holds a string, or holds a collection that has expired or
-    /// been removed since the lookup.
-    ///
-    /// A string under the same key is not seen: see [`Self::key_type`].
+    /// been removed since the lookup. For a key of any type, see
+    /// [`Self::live_type`].
     pub fn collection_type(&self, key: &[u8]) -> Option<ValueType> {
         let verifier = self.multi_type_verifier();
         let (location, _freq) = self.hashtable.lookup(key, &verifier)?;
