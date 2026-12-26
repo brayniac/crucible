@@ -439,9 +439,6 @@ impl SlabCache {
             return Err(CacheError::ValueTooLong);
         }
 
-        // Held until the ADD has settled; see `KeyLocks`.
-        let _add = self.add_locks.lock(key);
-
         // Check if key already exists
         let verifier = self.write_verifier();
         if self.hashtable.contains(key, &verifier) {
@@ -474,12 +471,17 @@ impl SlabCache {
 
     /// Index the written item at `slab_loc` unless `key` is present,
     /// evicting another key's entry if the candidate buckets are full, and
-    /// release its write ref. Retires the item if it is not indexed. The
-    /// caller holds `add_locks` for `key`.
+    /// release its write ref. Retires the item if it is not indexed.
     fn index_if_absent(&self, key: &[u8], slab_loc: SlabLocation) -> CacheResult<()> {
         let (class_id, slab_id, slot_index) = slab_loc.unpack();
         let location = slab_loc.to_location();
         let verifier = self.write_verifier();
+
+        // Held until the ADD has settled; see `KeyLocks`. Taken only here,
+        // so that an ADD of a present key, and the allocation and eviction
+        // before this call, run without it: the insert checks for the key
+        // again.
+        let _add = self.add_locks.lock(key);
 
         let (result, displaced) =
             self.hashtable
@@ -788,7 +790,6 @@ impl SlabCache {
             // the key had been deleted. Store the new item as an ADD: if
             // another write created the key since the eviction, it ran after
             // this update, and keeps its value.
-            let _add = self.add_locks.lock(key);
             return match self.index_if_absent(key, slab_loc) {
                 Ok(()) | Err(CacheError::KeyExists) => Ok(true),
                 Err(e) => Err(e),
