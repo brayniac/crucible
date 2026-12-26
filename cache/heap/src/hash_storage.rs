@@ -1027,4 +1027,63 @@ mod tests {
         let all = storage.hgetall(idx, generation).unwrap();
         assert_eq!(all.len(), 2);
     }
+
+    /// A command that read a hash's generation before the hash was deleted
+    /// and its slot given to the next hash sets no field in that next hash.
+    ///
+    /// One slot, so every hash reuses it. Writers set a field with the
+    /// generation of the hash before the current one; the owner checks the
+    /// current hash for the field before it publishes the hash's generation.
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "Miri rejects parking_lot's futex call when a lock is contended"
+    )]
+    fn a_stale_generation_does_not_change_the_next_hash() {
+        use std::sync::atomic::{AtomicBool, AtomicU32};
+
+        const ROUNDS: u32 = 20_000;
+        const NO_HASH: u32 = u32::MAX;
+
+        let storage = HashStorage::new(1);
+        // The generation writers use: of the current hash once published,
+        // until then of the one before it.
+        let published = AtomicU32::new(NO_HASH);
+        let done = AtomicBool::new(false);
+        let stale_writes = AtomicU32::new(0);
+
+        std::thread::scope(|s| {
+            for _ in 0..3 {
+                s.spawn(|| {
+                    while !done.load(Ordering::Acquire) {
+                        let generation = published.load(Ordering::Acquire);
+                        if generation == NO_HASH {
+                            std::hint::spin_loop();
+                            continue;
+                        }
+                        let _ = storage.hset(0, generation as u16, b"stale", b"v", false);
+                    }
+                });
+            }
+
+            for _ in 0..ROUNDS {
+                let (idx, _) = storage.allocate().expect("the one slot is free");
+                let generation = storage.init_slot(idx, b"k", None, 1).unwrap();
+                // Until it is published, no writer holds this hash's
+                // generation, so a field in it came from a stale one.
+                for _ in 0..16 {
+                    if storage.hget(idx, generation, b"stale").is_some() {
+                        stale_writes.fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
+                    std::hint::spin_loop();
+                }
+                published.store(u32::from(generation), Ordering::Release);
+                storage.deallocate(idx);
+            }
+            done.store(true, Ordering::Release);
+        });
+
+        assert_eq!(stale_writes.into_inner(), 0);
+    }
 }
