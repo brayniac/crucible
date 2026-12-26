@@ -81,31 +81,8 @@ impl KeyVerifier for SlabVerifier<'_> {
             return;
         }
 
-        let slab_loc = SlabLocation::from_location(location);
-        let (class_id, slab_id, slot_index) = slab_loc.unpack();
-
-        // Check if slab is live before accessing its memory
-        if let Some(class) = self.allocator.class(class_id)
-            && class.is_slab_live(slab_id)
-        {
-            // SAFETY: slab is live, so the pointer is valid
-            unsafe {
-                let ptr = class.slot_ptr(slab_id, slot_index);
-                // Prefetch the header and likely the key
-                #[cfg(target_arch = "x86_64")]
-                {
-                    std::arch::x86_64::_mm_prefetch(
-                        ptr as *const i8,
-                        std::arch::x86_64::_MM_HINT_T0,
-                    );
-                }
-                // Note: ARM prefetch requires nightly, so we skip it for now
-                #[cfg(not(target_arch = "x86_64"))]
-                {
-                    let _ = ptr; // suppress unused warning
-                }
-            }
-        }
+        self.allocator
+            .prefetch_slot(SlabLocation::from_location(location));
     }
 }
 
@@ -272,28 +249,8 @@ impl KeyVerifier for SlabTieredVerifier<'_> {
         let pool_id = SlabLocation::pool_id_from_location(location);
 
         if pool_id == self.ram_pool_id {
-            let slab_loc = SlabLocation::from_location(location);
-            let (class_id, slab_id, slot_index) = slab_loc.unpack();
-
-            // Check if slab is live before accessing its memory
-            if let Some(class) = self.allocator.class(class_id)
-                && class.is_slab_live(slab_id)
-            {
-                unsafe {
-                    let ptr = class.slot_ptr(slab_id, slot_index);
-                    #[cfg(target_arch = "x86_64")]
-                    {
-                        std::arch::x86_64::_mm_prefetch(
-                            ptr as *const i8,
-                            std::arch::x86_64::_MM_HINT_T0,
-                        );
-                    }
-                    #[cfg(not(target_arch = "x86_64"))]
-                    {
-                        let _ = ptr;
-                    }
-                }
-            }
+            self.allocator
+                .prefetch_slot(SlabLocation::from_location(location));
         }
         // No prefetch for disk - I/O latency dominates anyway
     }

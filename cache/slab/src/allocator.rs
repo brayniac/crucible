@@ -349,6 +349,30 @@ impl SlabAllocator {
         }
     }
 
+    /// Prefetch the header of the slot at `location`, if its slab has
+    /// memory. Reads nothing, so a slab evicted meanwhile is harmless.
+    ///
+    /// A check that the slab is live followed by a load of its pointer
+    /// could find the pointer cleared by an eviction in between.
+    #[inline]
+    pub fn prefetch_slot(&self, location: SlabLocation) {
+        let (class_id, slab_id, slot_index) = location.unpack();
+        let Some(ptr) = self
+            .class(class_id)
+            .and_then(|class| class.slot_addr_for_prefetch(slab_id, slot_index))
+        else {
+            return;
+        };
+        // SAFETY: a prefetch is a hint that cannot fault, whatever the address.
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            std::arch::x86_64::_mm_prefetch(ptr as *const i8, std::arch::x86_64::_MM_HINT_T0);
+        }
+        // ARM prefetch requires nightly.
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = ptr;
+    }
+
     /// Whether the slot at `location` holds a published item of a key other
     /// than `key`. `false` if the slot cannot be read; see
     /// [`Self::pin_slot`].

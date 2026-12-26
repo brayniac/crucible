@@ -950,6 +950,21 @@ impl SlabClass {
         }
     }
 
+    /// The address of a slot, for a prefetch only: `None` if the slab has no
+    /// memory in this class. The slab can be evicted, and its memory given
+    /// to another class, at any moment, so the address must not be read.
+    #[inline]
+    pub fn slot_addr_for_prefetch(&self, slab_id: u32, slot_index: u32) -> Option<*const u8> {
+        let slab_ptr = self
+            .slab_ptrs
+            .get(slab_id as usize)?
+            .load(Ordering::Acquire);
+        if slab_ptr.is_null() || slot_index as usize >= self.slots_per_slab {
+            return None;
+        }
+        Some(slab_ptr.wrapping_add(slot_index as usize * self.slot_size) as *const u8)
+    }
+
     /// Get the item header at a specific location.
     ///
     /// This is lock-free on the hot path.
