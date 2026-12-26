@@ -883,9 +883,9 @@ impl<H: Hashtable> TieredCache<H> {
     }
 
     /// After a write published `key` at `location`, with the segment's
-    /// append pin still held: whether an evictor took the segment before the
-    /// publish. If so the entry is unlinked here and the item deleted, and
-    /// the caller must write the item again.
+    /// append pin (if its layer gives one) still held: whether an evictor
+    /// took the segment before the publish. If so the entry is unlinked here
+    /// and the item deleted, and the caller must write the item again.
     ///
     /// Ordinary eviction takes a `Sealed` segment whatever its append pins
     /// (a streamed receive can hold one for as long as its value takes to
@@ -893,9 +893,11 @@ impl<H: Hashtable> TieredCache<H> {
     /// after the evictor's sweep passed its item. The evictor publishes its
     /// state change, fences, then reads the hashtable; this side publishes
     /// the entry, fences, then reads the state. So either the sweep saw the
-    /// entry, or this load sees the state change. The pin keeps the segment
-    /// from being freed and reused, so a state of `Live` or `Sealed` is this
-    /// segment's own. As in [`Self::commit_segment_set`].
+    /// entry, or this load sees the state change, or a later one: a layer
+    /// that gives no pin (`FifoLayer`) can free and reuse the segment
+    /// meanwhile, which the incarnation shows. State and incarnation share
+    /// one word, so the incarnation, loaded second, is at least as new as
+    /// the state. As in [`Self::commit_segment_set`].
     fn unpublish_if_condemned(
         &self,
         layer: &CacheLayer,
@@ -903,19 +905,26 @@ impl<H: Hashtable> TieredCache<H> {
         location: ItemLocation,
     ) -> bool {
         fence(Ordering::SeqCst);
-        if matches!(
-            layer.segment_state(location),
-            Some(State::Live | State::Sealed)
-        ) || !self.hashtable.remove(key, location.to_location())
+        let (_, segment_id, incarnation, _) = location.unpack(layer.layout());
+        let Some(segment) = layer.get_segment(segment_id) else {
+            return false;
+        };
+        let state = segment.state();
+        let current = segment.incarnation() == incarnation;
+        if (current && matches!(state, State::Live | State::Sealed))
+            || !self.hashtable.remove(key, location.to_location())
         {
             return false;
         }
-        // `mark_deleted` uncounts the item where a pass that backs out
-        // returns the segment to service; it refuses a segment that is
-        // draining, being cleared or condemned, where `cancel_write_item`
-        // still sets the deleted flag.
-        layer.mark_deleted(location);
-        layer.cancel_write_item(location);
+        if current {
+            // `mark_deleted` uncounts the item where a pass that backs out
+            // returns the segment to service; it refuses a segment that is
+            // draining, being cleared or condemned, where
+            // `cancel_write_item` still sets the deleted flag. A reused
+            // segment holds the item no longer.
+            layer.mark_deleted(location);
+            layer.cancel_write_item(location);
+        }
         true
     }
 
