@@ -1367,13 +1367,7 @@ impl HeapCache {
                 // A write that unlinked the published entry frees the slot
                 // itself; otherwise roll back.
                 if !displaced.own_taken() {
-                    self.bytes_used.fetch_sub(base_size, Ordering::Relaxed);
-                    match value_type {
-                        ValueType::Hash => self.hash_storage.deallocate(idx),
-                        ValueType::List => self.list_storage.deallocate(idx),
-                        ValueType::Set => self.set_storage.deallocate(idx),
-                        ValueType::String => unreachable!(),
-                    }
+                    self.deallocate_typed_slot(typed_loc);
                 }
                 drop(add);
                 match e {
@@ -1403,32 +1397,16 @@ impl HeapCache {
                 self.deallocate_and_track(slot_loc);
             }
             ValueType::Hash => {
-                // Track bytes before deallocation
-                if let Some(size) = self
-                    .hash_storage
-                    .size_bytes(typed_loc.slot_index(), typed_loc.generation())
-                {
-                    self.bytes_used.fetch_sub(size, Ordering::Relaxed);
-                }
-                self.hash_storage.deallocate(typed_loc.slot_index());
+                let freed = self.hash_storage.deallocate(typed_loc.slot_index());
+                self.bytes_used.fetch_sub(freed, Ordering::Relaxed);
             }
             ValueType::List => {
-                if let Some(size) = self
-                    .list_storage
-                    .size_bytes(typed_loc.slot_index(), typed_loc.generation())
-                {
-                    self.bytes_used.fetch_sub(size, Ordering::Relaxed);
-                }
-                self.list_storage.deallocate(typed_loc.slot_index());
+                let freed = self.list_storage.deallocate(typed_loc.slot_index());
+                self.bytes_used.fetch_sub(freed, Ordering::Relaxed);
             }
             ValueType::Set => {
-                if let Some(size) = self
-                    .set_storage
-                    .size_bytes(typed_loc.slot_index(), typed_loc.generation())
-                {
-                    self.bytes_used.fetch_sub(size, Ordering::Relaxed);
-                }
-                self.set_storage.deallocate(typed_loc.slot_index());
+                let freed = self.set_storage.deallocate(typed_loc.slot_index());
+                self.bytes_used.fetch_sub(freed, Ordering::Relaxed);
             }
         }
     }

@@ -167,6 +167,55 @@ fn replacing_an_expired_structure_frees_its_bytes() {
     assert_eq!(cache.bytes_used(), start);
 }
 
+/// As above, for a hash and a set large enough to change representation
+/// (more than 8 fields, more than 16 members), whose sizes are counted per
+/// field and member like small ones.
+#[test]
+fn replacing_a_large_expired_structure_frees_its_bytes() {
+    let cache = cache();
+    let start = cache.bytes_used();
+
+    let names: Vec<Vec<u8>> = (0..40).map(|i| format!("m{i}").into_bytes()).collect();
+    let names: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
+    for name in &names {
+        cache.hset(b"h", name, b"value", SHORT).unwrap();
+    }
+    cache.sadd(b"s", &names, SHORT).unwrap();
+    expire();
+
+    cache.hset(b"h", b"new", b"v", LONG).unwrap();
+    cache.sadd(b"s", &[b"new"], LONG).unwrap();
+    assert_eq!(cache.hlen(b"h").unwrap(), 1);
+    assert_eq!(cache.scard(b"s").unwrap(), 1);
+
+    cache.hdel(b"h", &[b"new"]).unwrap();
+    cache.srem(b"s", &[b"new"]).unwrap();
+    assert_eq!(cache.hash_count(), 0);
+    assert_eq!(cache.set_count(), 0);
+    assert_eq!(cache.bytes_used(), start);
+}
+
+/// Removing fields and members one by one from a large hash and set, down
+/// to empty, takes back exactly what adding them counted.
+#[test]
+fn emptying_a_large_structure_frees_its_bytes() {
+    let cache = cache();
+    let start = cache.bytes_used();
+    let names: Vec<Vec<u8>> = (0..40).map(|i| format!("m{i}").into_bytes()).collect();
+    let names: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
+    for name in &names {
+        cache.hset(b"h", name, b"value", LONG).unwrap();
+    }
+    cache.sadd(b"s", &names, LONG).unwrap();
+    for name in &names {
+        cache.hdel(b"h", &[name]).unwrap();
+        cache.srem(b"s", &[name]).unwrap();
+    }
+    assert_eq!(cache.hash_count(), 0);
+    assert_eq!(cache.set_count(), 0);
+    assert_eq!(cache.bytes_used(), start);
+}
+
 const THREADS: usize = 4;
 const KEYS: usize = 2000;
 

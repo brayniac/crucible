@@ -24,6 +24,11 @@ const SMALL_HASH_THRESHOLD: usize = 8;
 /// Sentinel value indicating an empty free list.
 const EMPTY_FREE_LIST: u32 = u32::MAX;
 
+/// Bytes `bytes_used` counts per field on top of the field and value:
+/// every write, removal and free of a field uses this one figure, so freeing
+/// a hash subtracts exactly what its writes added.
+const FIELD_OVERHEAD: usize = 16;
+
 /// Storage for hash field-value pairs.
 ///
 /// Uses RwLock per slot for read-heavy workloads while allowing atomic field updates.
@@ -61,6 +66,18 @@ struct HashSlotData {
     /// CAS token for optimistic locking (reserved for future use).
     #[allow(dead_code)]
     cas_token: u64,
+}
+
+impl HashSlotData {
+    /// The bytes `bytes_used` counts for this hash.
+    fn size(&self) -> usize {
+        let fields: usize = self
+            .fields
+            .iter()
+            .map(|(f, v)| f.len() + v.len() + FIELD_OVERHEAD)
+            .sum();
+        self.key.len() + 16 + fields // key + expire_at + cas_token
+    }
 }
 
 /// Type alias for hash field storage (field -> value).
@@ -136,12 +153,14 @@ impl HashFields {
             HashFields::Small(vec) => {
                 if let Some(pos) = vec.iter().position(|(f, _)| f.as_ref() == field) {
                     let (f, v) = vec.swap_remove(pos);
-                    Some(f.len() + v.len() + 16) // field + value + Box overhead
+                    Some(f.len() + v.len() + FIELD_OVERHEAD)
                 } else {
                     None
                 }
             }
-            HashFields::Large(map) => map.remove(field).map(|v| field.len() + v.len() + 32), // field + value + HashMap overhead
+            HashFields::Large(map) => map
+                .remove(field)
+                .map(|v| field.len() + v.len() + FIELD_OVERHEAD),
         }
     }
 
@@ -329,18 +348,23 @@ impl HashStorage {
         self.high_water.store(0, Ordering::Release);
     }
 
-    pub fn deallocate(&self, idx: u32) {
+    ///
+    /// Returns the bytes the hash was counted as holding, as `bytes_used`
+    /// counts them: the sum of what the writes to it added less what the
+    /// removals took. It is read under the lock that clears the data, so a
+    /// write that lands before the clear is counted, and one after it fails.
+    pub fn deallocate(&self, idx: u32) -> usize {
         if idx as usize >= self.slots.len() {
-            return;
+            return 0;
         }
 
         let slot = &self.slots[idx as usize];
 
         // Clear the data
-        {
+        let freed = {
             let mut guard = slot.data.write();
-            *guard = None;
-        }
+            guard.take().map_or(0, |data| data.size())
+        };
 
         // Increment generation for ABA protection
         slot.increment_generation();
@@ -365,6 +389,7 @@ impl HashStorage {
                 Err(_) => spin_loop(),
             }
         }
+        freed
     }
 
     /// Get a slot by index.
@@ -475,11 +500,11 @@ impl HashStorage {
         }
 
         // Calculate size of new field+value
-        let new_size = field.len() + value.len() + 16; // field + value + Box overhead
+        let new_size = field.len() + value.len() + FIELD_OVERHEAD;
 
         // Check if field exists and get old size
         let (created, bytes_delta) = if let Some(old_value) = data.fields.get(field) {
-            let old_size = field.len() + old_value.len() + 16;
+            let old_size = field.len() + old_value.len() + FIELD_OVERHEAD;
             data.fields.set(field, value);
             (0, new_size as isize - old_size as isize)
         } else {
@@ -528,9 +553,11 @@ impl HashStorage {
             return Some((false, 0));
         }
         // Sizes as `hset` counts them.
-        let new_size = field.len() + value.len() + 16;
+        let new_size = field.len() + value.len() + FIELD_OVERHEAD;
         let bytes_delta = match data.fields.get(field) {
-            Some(old_value) => new_size as isize - (field.len() + old_value.len() + 16) as isize,
+            Some(old_value) => {
+                new_size as isize - (field.len() + old_value.len() + FIELD_OVERHEAD) as isize
+            }
             None => new_size as isize,
         };
         data.fields.set(field, value);
@@ -589,9 +616,11 @@ impl HashStorage {
         let value = new_value.to_string();
 
         // Sizes as `hset` counts them.
-        let new_size = field.len() + value.len() + 16;
+        let new_size = field.len() + value.len() + FIELD_OVERHEAD;
         let bytes_delta = match data.fields.get(field) {
-            Some(old_value) => new_size as isize - (field.len() + old_value.len() + 16) as isize,
+            Some(old_value) => {
+                new_size as isize - (field.len() + old_value.len() + FIELD_OVERHEAD) as isize
+            }
             None => new_size as isize,
         };
         data.fields.set(field, value.as_bytes());
@@ -826,41 +855,6 @@ impl HashStorage {
         }
         let data = guard.as_ref()?;
         Some(data.fields.is_empty())
-    }
-
-    /// Get estimated size of a hash in bytes.
-    pub fn size_bytes(&self, idx: u32, expected_gen: u16) -> Option<usize> {
-        let slot = self.get(idx)?;
-        if slot.generation() != expected_gen {
-            return None;
-        }
-
-        let guard = slot.data.read();
-        // Checked again under the lock: the slot may have been freed and
-        // reused for another key since the check above.
-        if slot.generation() != expected_gen {
-            return None;
-        }
-        let data = guard.as_ref()?;
-
-        // Base size: key + metadata
-        let mut size = data.key.len() + 16; // key + expire_at + cas_token
-
-        // Fields size
-        match &data.fields {
-            HashFields::Small(vec) => {
-                for (f, v) in vec.iter() {
-                    size += f.len() + v.len() + 16; // field + value + Box overhead
-                }
-            }
-            HashFields::Large(map) => {
-                for (f, v) in map.iter() {
-                    size += f.len() + v.len() + 32; // field + value + HashMap entry overhead
-                }
-            }
-        }
-
-        Some(size)
     }
 }
 

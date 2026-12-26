@@ -24,6 +24,11 @@ const SMALL_SET_THRESHOLD: usize = 16;
 /// Sentinel value indicating an empty free list.
 const EMPTY_FREE_LIST: u32 = u32::MAX;
 
+/// Bytes `bytes_used` counts per member on top of the member itself:
+/// every add, removal and free of a member uses this one figure, so freeing
+/// a set subtracts exactly what its adds counted.
+const MEMBER_OVERHEAD: usize = 8;
+
 /// Storage for set data structures.
 ///
 /// Uses RwLock per slot for read-heavy workloads while allowing atomic member updates.
@@ -63,6 +68,18 @@ struct SetSlotData {
     cas_token: u64,
 }
 
+impl SetSlotData {
+    /// The bytes `bytes_used` counts for this set.
+    fn size(&self) -> usize {
+        let members: usize = self
+            .members
+            .members_iter()
+            .map(|m| m.len() + MEMBER_OVERHEAD)
+            .sum();
+        self.key.len() + 16 + members // key + expire_at + cas_token
+    }
+}
+
 /// Type alias for set member storage.
 type SetMemberVec = SmallVec<[Box<[u8]>; SMALL_SET_THRESHOLD]>;
 
@@ -89,7 +106,7 @@ impl SetMembers {
                 match vec.binary_search_by(|m| m.as_ref().cmp(member)) {
                     Ok(_) => 0, // Already exists
                     Err(pos) => {
-                        let size = member.len() + 8; // member + Box overhead
+                        let size = member.len() + MEMBER_OVERHEAD;
                         if vec.len() < SMALL_SET_THRESHOLD {
                             vec.insert(pos, member.into());
                             size
@@ -105,7 +122,7 @@ impl SetMembers {
             }
             SetMembers::Large(set) => {
                 if set.insert(member.into()) {
-                    member.len() + 16 // member + HashSet overhead
+                    member.len() + MEMBER_OVERHEAD
                 } else {
                     0
                 }
@@ -116,18 +133,16 @@ impl SetMembers {
     /// Remove a member. Returns the bytes freed if removed, 0 otherwise.
     fn remove(&mut self, member: &[u8]) -> usize {
         match self {
-            SetMembers::Small(vec) => {
-                match vec.binary_search_by(|m| m.as_ref().cmp(member)) {
-                    Ok(pos) => {
-                        let m = vec.remove(pos);
-                        m.len() + 8 // member + Box overhead
-                    }
-                    Err(_) => 0,
+            SetMembers::Small(vec) => match vec.binary_search_by(|m| m.as_ref().cmp(member)) {
+                Ok(pos) => {
+                    let m = vec.remove(pos);
+                    m.len() + MEMBER_OVERHEAD
                 }
-            }
+                Err(_) => 0,
+            },
             SetMembers::Large(set) => {
                 if set.remove(member) {
-                    member.len() + 16 // member + HashSet overhead
+                    member.len() + MEMBER_OVERHEAD
                 } else {
                     0
                 }
@@ -156,6 +171,14 @@ impl SetMembers {
         self.len() == 0
     }
 
+    /// Iterate over the members.
+    fn members_iter(&self) -> Box<dyn Iterator<Item = &[u8]> + '_> {
+        match self {
+            SetMembers::Small(vec) => Box::new(vec.iter().map(|m| m.as_ref())),
+            SetMembers::Large(set) => Box::new(set.iter().map(|m| m.as_ref())),
+        }
+    }
+
     /// Get all members.
     fn members(&self) -> Vec<Vec<u8>> {
         match self {
@@ -175,14 +198,14 @@ impl SetMembers {
                     // Use a simple "random" selection - just take the last one
                     // (for true randomness, would need to integrate with rand)
                     let m = vec.pop().unwrap();
-                    let bytes_freed = m.len() + 8;
+                    let bytes_freed = m.len() + MEMBER_OVERHEAD;
                     Some((m.to_vec(), bytes_freed))
                 }
             }
             SetMembers::Large(set) => {
                 // HashSet doesn't have pop, so take first element
                 let member = set.iter().next()?.to_vec();
-                let bytes_freed = member.len() + 16;
+                let bytes_freed = member.len() + MEMBER_OVERHEAD;
                 set.remove(&member as &[u8]);
                 Some((member, bytes_freed))
             }
@@ -335,18 +358,23 @@ impl SetStorage {
         self.high_water.store(0, Ordering::Release);
     }
 
-    pub fn deallocate(&self, idx: u32) {
+    ///
+    /// Returns the bytes the set was counted as holding, as `bytes_used`
+    /// counts them: the sum of what the writes to it added less what the
+    /// removals took. It is read under the lock that clears the data, so a
+    /// write that lands before the clear is counted, and one after it fails.
+    pub fn deallocate(&self, idx: u32) -> usize {
         if idx as usize >= self.slots.len() {
-            return;
+            return 0;
         }
 
         let slot = &self.slots[idx as usize];
 
         // Clear the data
-        {
+        let freed = {
             let mut guard = slot.data.write();
-            *guard = None;
-        }
+            guard.take().map_or(0, |data| data.size())
+        };
 
         // Increment generation for ABA protection
         slot.increment_generation();
@@ -371,6 +399,7 @@ impl SetStorage {
                 Err(_) => spin_loop(),
             }
         }
+        freed
     }
 
     /// Get a slot by index.
@@ -753,41 +782,6 @@ impl SetStorage {
         }
         let data = guard.as_ref()?;
         Some(data.members.is_empty())
-    }
-
-    /// Get estimated size of a set in bytes.
-    pub fn size_bytes(&self, idx: u32, expected_gen: u16) -> Option<usize> {
-        let slot = self.get(idx)?;
-        if slot.generation() != expected_gen {
-            return None;
-        }
-
-        let guard = slot.data.read();
-        // Checked again under the lock: the slot may have been freed and
-        // reused for another key since the check above.
-        if slot.generation() != expected_gen {
-            return None;
-        }
-        let data = guard.as_ref()?;
-
-        // Base size: key + metadata
-        let mut size = data.key.len() + 16; // key + expire_at + cas_token
-
-        // Members size
-        match &data.members {
-            SetMembers::Small(vec) => {
-                for m in vec.iter() {
-                    size += m.len() + 8; // member + Box overhead
-                }
-            }
-            SetMembers::Large(set) => {
-                for m in set.iter() {
-                    size += m.len() + 24; // member + HashSet entry overhead
-                }
-            }
-        }
-
-        Some(size)
     }
 }
 
