@@ -1229,8 +1229,15 @@ impl Connection {
                                 break;
                             }
                             LookupResult::Miss => {
-                                MISSES.increment();
                                 self.key_memo.clear();
+                                if crate::execute::heap_holds_collection(cache, key) {
+                                    // Redis answers GET of a hash, list or set so.
+                                    self.write_buf
+                                        .extend_from_slice(crate::execute::RESP_ERR_WRONGTYPE);
+                                    buf.consume(consumed);
+                                    continue;
+                                }
+                                MISSES.increment();
                                 if self.resp_version == RespVersion::Resp3 {
                                     self.write_buf.extend_from_slice(b"_\r\n");
                                 } else {

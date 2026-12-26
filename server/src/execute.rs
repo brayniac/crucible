@@ -28,7 +28,7 @@ pub struct PendingSetRetry {
 
 // RESP error responses
 const RESP_ERR_CACHE: &[u8] = b"-ERR cache error\r\n";
-const RESP_ERR_WRONGTYPE: &[u8] =
+pub(crate) const RESP_ERR_WRONGTYPE: &[u8] =
     b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
 pub(crate) const RESP_ERR_NOT_INTEGER: &[u8] = b"-ERR value is not an integer or out of range\r\n";
 const RESP_ERR_OVERFLOW: &[u8] = b"-ERR increment or decrement would overflow\r\n";
@@ -182,13 +182,23 @@ fn run_data_structure_command<C: Cache>(
     }
 }
 
-/// The `TYPE` reply's name for the hash, list or set `key` holds, or `none`.
-fn heap_collection_type(cache: &HeapCache, key: &[u8]) -> &'static [u8] {
-    match cache.collection_type(key) {
+/// Whether `key` holds a hash, list or set that has not expired, on the heap
+/// backend with data structures enabled: a GET that misses checks this, to
+/// answer WRONGTYPE as Redis does. Always false on the other backends.
+#[inline]
+pub(crate) fn heap_holds_collection<C: Cache>(cache: &C, key: &[u8]) -> bool {
+    as_heap(cache)
+        .is_some_and(|heap| heap.data_structures_enabled() && heap.collection_type(key).is_some())
+}
+
+/// The `TYPE` reply's name for the value `key` holds, or `none`.
+fn heap_type_name(cache: &HeapCache, key: &[u8]) -> &'static [u8] {
+    match cache.live_type(key) {
+        Some(ValueType::String) => b"string",
         Some(ValueType::Hash) => b"hash",
         Some(ValueType::List) => b"list",
         Some(ValueType::Set) => b"set",
-        Some(ValueType::String) | None => b"none",
+        None => b"none",
     }
 }
 
@@ -221,6 +231,8 @@ pub fn execute_resp<C: Cache>(
 
             if hit.is_some() {
                 HITS.increment();
+            } else if heap_holds_collection(cache, key) {
+                write_buf.extend_from_slice(RESP_ERR_WRONGTYPE);
             } else {
                 MISSES.increment();
                 if *version == RespVersion::Resp3 {
@@ -305,13 +317,8 @@ pub fn execute_resp<C: Cache>(
         }
         RespCommand::Del { key } => {
             DELETES.increment();
-            // A hash, list or set is not a string item, so `delete` does
-            // not find it. Both are tried: a SET of a key holding a
-            // collection stores a string beside it (CRUCIBLE-44).
-            let string = cache.delete(key);
-            let collection = as_heap(cache)
-                .is_some_and(|h| h.data_structures_enabled() && h.delete_collection(key));
-            let deleted = string || collection;
+            // On the heap backend, `delete` removes a hash, list or set too.
+            let deleted = cache.delete(key);
             write_buf.extend_from_slice(if deleted { b":1\r\n" } else { b":0\r\n" });
         }
         RespCommand::MGet { keys } => {
@@ -541,12 +548,10 @@ pub fn execute_resp<C: Cache>(
         }
 
         RespCommand::Type { key } => {
-            let type_name: &[u8] = if cache.contains(key) {
-                b"string"
-            } else if let Some(heap) = as_heap(cache) {
-                heap_collection_type(heap, key)
-            } else {
-                b"none"
+            let type_name: &[u8] = match as_heap(cache) {
+                Some(heap) => heap_type_name(heap, key),
+                None if cache.contains(key) => b"string",
+                None => b"none",
             };
             write_buf.extend_from_slice(b"+");
             write_buf.extend_from_slice(type_name);

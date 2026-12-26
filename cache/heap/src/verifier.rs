@@ -5,6 +5,8 @@
 //! This module provides multiple verifiers:
 //! - `HeapCacheVerifier`: RAM-only verification using slot storage (strings only)
 //! - `MultiTypeVerifier`: Verification across all value types (strings, hashes, lists, sets)
+//! - `StringCommandVerifier`: one of the two, for string commands, by whether data
+//!   structures are enabled
 
 use cache_core::{KeyVerifier, Location};
 
@@ -124,6 +126,28 @@ impl KeyVerifier for MultiTypeVerifier<'_> {
                 self.set_storage
                     .verify_key(typed_loc.slot_index(), typed_loc.generation(), key)
             }
+        }
+    }
+}
+
+/// The verifier for a string command's lookups: [`HeapCacheVerifier`] when
+/// data structures are disabled, so no key can hold a hash, list or set, and
+/// [`MultiTypeVerifier`] when they are enabled, so a string command finds a
+/// hash, list or set under its key rather than missing it, and a SET replaces
+/// it rather than indexing a second entry for the key.
+pub enum StringCommandVerifier<'a> {
+    /// Data structures disabled: string storage only.
+    Strings(HeapCacheVerifier<'a>),
+    /// Data structures enabled: every value type.
+    AllTypes(MultiTypeVerifier<'a>),
+}
+
+impl KeyVerifier for StringCommandVerifier<'_> {
+    #[inline]
+    fn verify(&self, key: &[u8], location: Location, allow_deleted: bool) -> bool {
+        match self {
+            Self::Strings(v) => v.verify(key, location, allow_deleted),
+            Self::AllTypes(v) => v.verify(key, location, allow_deleted),
         }
     }
 }
