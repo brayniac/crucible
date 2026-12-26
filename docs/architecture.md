@@ -98,6 +98,7 @@ Supported commands:
 - GET, SET, MGET, DEL
 - INCR, DECR, INCRBY, DECRBY
 - SET with EX/PX/NX/XX
+- TTL, PTTL
 - PING, HELLO, CONFIG
 
 ### Memcache ASCII

@@ -163,6 +163,7 @@ See [docs/design.md](docs/design.md) for design rationale.
 Supported commands:
 - **Basic**: `GET`, `SET`, `MGET`, `DEL`, `APPEND`, `TYPE`
 - **SET options**: `EX` (seconds), `PX` (milliseconds), `NX`, `XX`
+- **Expiry**: `TTL`, `PTTL`: -2 when the key is absent, -1 when it has no expiry, else the time left, rounded down. A SET without `EX` or `PX` gets a TTL of one hour. With the segment backend the time left is when the key's segment expires, up to 1/16 sooner than the TTL asked for, and never later
 - **Counters**: `INCR`, `DECR`, `INCRBY`, `DECRBY`
 - **Hashes** (heap backend): `HSET`, `HGET`, `HMGET`, `HGETALL`, `HDEL`, `HEXISTS`, `HLEN`, `HKEYS`, `HVALS`, `HSETNX`, `HINCRBY`
 - **Lists** (heap backend): `LPUSH`, `RPUSH`, `LPOP`, `RPOP`, `LRANGE`, `LLEN`, `LINDEX`, `LSET`, `LTRIM`, `LPUSHX`, `RPUSHX`

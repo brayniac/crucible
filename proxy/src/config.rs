@@ -194,8 +194,8 @@ impl BackendConfig {
 #[derive(Debug, Clone, Deserialize)]
 pub struct CacheConfig {
     /// Enable local caching of GET responses. Values from a backend that does
-    /// not answer `PTTL`, such as crucible-server, are not kept even when this
-    /// is on.
+    /// not answer `PTTL`, such as crucible-server up to 0.5.1, are not kept even
+    /// when this is on.
     #[serde(default = "CacheConfig::default_enabled")]
     pub enabled: bool,
 

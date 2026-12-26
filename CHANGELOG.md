@@ -18,6 +18,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `MAX_VALUE_LEN`
 - `cache-core` library: `KeyLocks`, striped mutexes keyed by a key's hash. The slab and heap
   backends take one around each ADD
+- RESP `PTTL key` and `TTL key` on `crucible-server`, answered as Redis does: -2 when the key is
+  absent, -1 when it has no expiry, else the time left in milliseconds or whole seconds, rounded
+  down. A SET without `EX` or `PX` stores the key with the default TTL of one hour, so it answers
+  the time left of that hour, not -1; on the slab and heap backends a key stored with `EX 0` has no
+  expiry and answers -1. The segment backend expires whole segments, and files a key under its TTL
+  bucket, up to 1/16 sooner than asked for: the reply is when the key stops being served, never
+  later. A key on the disk tier answers as one in RAM. The server refuses the hash, list and set
+  commands, so it holds only string keys. With this, `crucible-proxy`'s local cache keeps
+  values from `crucible-server`
+- `cache-core` library: `Cache::expiry` and `KeyExpiry`, when a key stops being served because it
+  expires, implemented by the segment, slab and heap backends
 
 ### Changed
 - **The server refuses to start with `backend = "slab"` when `max_value_size` is more than the
@@ -30,7 +41,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   feature) must fit in `segment_size` rounded down to a multiple of 8. Before, it only had to be less
   than `segment_size`. The default and shipped configs pass
 - **The proxy's local cache no longer keeps values from a backend that does not answer `PTTL`,
-  which includes `crucible-server`.** Every GET through the proxy to such a backend now reaches it,
+  such as `crucible-server` up to 0.5.1.** Every GET through the proxy to such a backend now reaches it,
   and the proxy logs `Backend does not answer PTTL`; before, its values were kept for
   `cache.ttl_ms`. With Redis or Valkey, a GET that misses the local cache also sends `PTTL`, which
   the backend user must be allowed to run, and the value is kept no longer than the key has left or

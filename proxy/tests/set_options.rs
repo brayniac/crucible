@@ -791,7 +791,7 @@ fn a_refused_pttl_in_the_pipeline_answers_the_get() {
 }
 
 /// A node that answered PTTL and is replaced by one that does not, such as
-/// crucible-server, still answers GETs, and its values are no longer kept.
+/// crucible-server up to 0.5.1, still answers GETs, and its values are no longer kept.
 #[test]
 fn a_node_that_stops_answering_pttl_is_passed_through() {
     let mut setup = Setup::new(true, true);

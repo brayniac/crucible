@@ -87,7 +87,7 @@ read_timeout_ms = 500
 
 [cache]
 # Enable local caching of GET responses. Values from a backend that does not
-# answer PTTL, such as crucible-server, are not kept.
+# answer PTTL, such as crucible-server up to 0.5.1, are not kept.
 enabled = true
 
 # Maximum number of cached items
