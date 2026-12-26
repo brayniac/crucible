@@ -860,12 +860,17 @@ impl<H: Hashtable> TieredCache<H> {
         let inserted = self
             .hashtable
             .insert(key, location.to_location(), &verifier);
-        drop(pin);
         match inserted {
             Ok(displaced) => {
+                let condemned = self.unpublish_if_condemned(layer, key, location);
+                drop(pin);
                 self.retire_displaced(key, &displaced);
+                if condemned {
+                    return self.set(key, value, optional, ttl);
+                }
             }
             Err(e) => {
+                drop(pin);
                 // Not indexed: `KeyUnresolved`, or another `Hashtable`
                 // implementation's `HashTableFull`. `MultiChoiceHashtable`
                 // evicts rather than refusing.
@@ -875,6 +880,43 @@ impl<H: Hashtable> TieredCache<H> {
         }
 
         Ok(())
+    }
+
+    /// After a write published `key` at `location`, with the segment's
+    /// append pin still held: whether an evictor took the segment before the
+    /// publish. If so the entry is unlinked here and the item deleted, and
+    /// the caller must write the item again.
+    ///
+    /// Ordinary eviction takes a `Sealed` segment whatever its append pins
+    /// (a streamed receive can hold one for as long as its value takes to
+    /// arrive), so a writer whose segment another writer sealed can publish
+    /// after the evictor's sweep passed its item. The evictor publishes its
+    /// state change, fences, then reads the hashtable; this side publishes
+    /// the entry, fences, then reads the state. So either the sweep saw the
+    /// entry, or this load sees the state change. The pin keeps the segment
+    /// from being freed and reused, so a state of `Live` or `Sealed` is this
+    /// segment's own. As in [`Self::commit_segment_set`].
+    fn unpublish_if_condemned(
+        &self,
+        layer: &CacheLayer,
+        key: &[u8],
+        location: ItemLocation,
+    ) -> bool {
+        fence(Ordering::SeqCst);
+        if matches!(
+            layer.segment_state(location),
+            Some(State::Live | State::Sealed)
+        ) || !self.hashtable.remove(key, location.to_location())
+        {
+            return false;
+        }
+        // `mark_deleted` uncounts the item where a pass that backs out
+        // returns the segment to service; it refuses a segment that is
+        // draining, being cleared or condemned, where `cancel_write_item`
+        // still sets the deleted flag.
+        layer.mark_deleted(location);
+        layer.cancel_write_item(location);
+        true
     }
 
     /// Make space in layer 0 and write the item there, pinned as
@@ -1145,6 +1187,9 @@ impl<H: Hashtable> TieredCache<H> {
         let (result, displaced) =
             self.hashtable
                 .insert_if_absent_pinned(key, location.to_location(), &verifier, |_| Some(()));
+        // The ADD stored the key; if its segment was taken before the
+        // publish, it is written again as a SET, which keeps that outcome.
+        let condemned = result.is_ok() && self.unpublish_if_condemned(layer, key, location);
         drop(pin);
         for old_location in displaced.locations() {
             self.supersede_at(old_location);
@@ -1157,6 +1202,9 @@ impl<H: Hashtable> TieredCache<H> {
         match result {
             Ok(()) => {
                 crate::key_memo::clear_unresolved_after_publish();
+                if condemned {
+                    return self.set(key, value, optional, ttl);
+                }
                 Ok(())
             }
             Err(e) => {
@@ -1209,13 +1257,20 @@ impl<H: Hashtable> TieredCache<H> {
         let updated = self
             .hashtable
             .update_if_present(key, location.to_location(), &verifier);
-        drop(pin);
         match updated {
             Ok(displaced) => {
+                // The key was replaced; if the segment was taken before the
+                // publish, it is written again as a SET.
+                let condemned = self.unpublish_if_condemned(layer, key, location);
+                drop(pin);
                 self.retire_displaced(key, &displaced);
+                if condemned {
+                    return self.set(key, value, optional, ttl);
+                }
                 Ok(())
             }
             Err(e) => {
+                drop(pin);
                 layer.mark_deleted(location);
                 Err(e)
             }
@@ -1551,9 +1606,15 @@ impl<H: Hashtable> TieredCache<H> {
             let displaced = self
                 .hashtable
                 .settle(key, new_location.to_location(), &verifier);
+            let condemned = self.unpublish_if_condemned(write_layer, key, new_location);
             drop(pin);
             self.supersede_at(current_location);
             self.retire_displaced(key, &displaced);
+            if condemned {
+                // The CAS won; its segment was taken before the publish, so
+                // the value is written again as a SET.
+                self.set(key, value, optional, ttl)?;
+            }
             return Ok(true);
         }
         drop(pin);
@@ -6267,13 +6328,12 @@ mod tests {
             assert_eq!(cache.stats().evictions.load(Ordering::Relaxed), 1);
         }
 
-        /// Fails: ordinary eviction takes a `Sealed` head without counting
-        /// its append pins, so a SET whose segment another writer sealed is
-        /// lost after it answers OK. Checking the pins in `TtlLayer::detach`
-        /// would make a head held by a streamed receive unevictable, which
-        /// with one TTL bucket stops every write until the receive ends.
+        /// Ordinary eviction takes a `Sealed` head without counting its
+        /// append pins: checking them in `TtlLayer::detach` would make a head
+        /// held by a streamed receive unevictable, which with one TTL bucket
+        /// stops every write until the receive ends. The SET whose segment
+        /// was taken finds so after its publish and writes again.
         #[test]
-        #[ignore = "ordinary eviction ignores append pins; a lost SET, not fixed here"]
         fn a_set_is_readable_when_its_segment_is_sealed_and_evicted_before_its_publish() {
             let cache = single_ttl_layer_cache();
             cache.set(b"pad", &[b'p'; 4096], b"", TTL).expect("pad");
@@ -6299,14 +6359,12 @@ mod tests {
             assert_ne!(segment_of(&cache, b"big"), Some(first));
             assert_eq!(
                 evicted.get(),
-                Some(false),
-                "the sealed head holds the SET's append pin"
+                Some(true),
+                "ordinary eviction takes the sealed head despite the append pin"
             );
+            assert_eq!(cache.get(b"pad"), None, "the head was evicted");
             assert_eq!(cache.get(b"key").as_deref(), Some(&b"v1"[..]));
-
-            // With the pin released, the head is evictable.
-            assert!(cache.evict_from(0));
-            assert_eq!(cache.get(b"key"), None);
+            assert_ne!(segment_of(&cache, b"key"), Some(first));
         }
 
         #[test]
