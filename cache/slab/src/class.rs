@@ -487,6 +487,9 @@ pub struct SlabClass {
     slab_generations: Box<[AtomicU32]>,
     /// Number of allocated slabs (atomic for lock-free reads).
     slab_count: AtomicU32,
+    /// Writers between taking a slab from the free pool for this class and
+    /// queueing its slots; see `SlabAllocator::allocate_slab_for_class`.
+    slabs_being_added: AtomicU32,
     /// Number of items in this class.
     item_count: AtomicU64,
     /// Total bytes used by items in this class.
@@ -552,6 +555,7 @@ impl SlabClass {
             free_slab_ids: parking_lot::Mutex::new(Vec::new()),
             slab_generations,
             slab_count: AtomicU32::new(0),
+            slabs_being_added: AtomicU32::new(0),
             item_count: AtomicU64::new(0),
             bytes_used: AtomicU64::new(0),
         }
@@ -630,6 +634,27 @@ impl SlabClass {
             })
             .map(|(id, slab)| (id as u32, slab.last_accessed(), slab.sequence))
             .collect()
+    }
+
+    /// Count a writer that may take a slab from the free pool for this
+    /// class, until the matching [`Self::end_slab_add`].
+    #[inline]
+    pub fn begin_slab_add(&self) {
+        self.slabs_being_added.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// End a [`Self::begin_slab_add`], after the slab's slots are queued or
+    /// no slab was taken.
+    #[inline]
+    pub fn end_slab_add(&self) {
+        self.slabs_being_added.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// Whether a writer is between [`Self::begin_slab_add`] and
+    /// [`Self::end_slab_add`].
+    #[inline]
+    pub fn slab_add_in_progress(&self) -> bool {
+        self.slabs_being_added.load(Ordering::SeqCst) != 0
     }
 
     /// Get the number of items in this class.
