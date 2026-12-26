@@ -106,8 +106,15 @@ pub struct SliceSegment<'a> {
     /// append pin. Zero only when nothing is held.
     ref_count: AtomicU32,
 
-    /// Segment ID within its pool.
-    id: u32,
+    /// Segment ID within its pool in the low 24 bits (chain pointers are 24
+    /// bits, so no pool names a larger one), and in the high byte the pool
+    /// flags: `[5 align_shift][1 is_per_item_ttl][2 pool_id]`.
+    ///
+    /// Packed so that `in_flight` fits the header's one cache line.
+    /// `align_shift` is the `log2` of the owning pool's offset alignment
+    /// factor: appends stride by `1 << align_shift`, because a `Location`
+    /// stores `offset / align_bytes` and cannot name a finer offset.
+    id_flags: u32,
 
     /// Total data capacity (in bytes).
     capacity: u32,
@@ -122,14 +129,12 @@ pub struct SliceSegment<'a> {
     /// TTL bucket ID (0xFFFF = not in bucket).
     bucket_id: AtomicU16,
 
-    /// Packed: [2 bits pool_id][1 bit is_per_item_ttl][5 bits reserved]
-    pool_flags: u8,
-
-    /// `log2` of the owning pool's offset alignment factor.
-    ///
-    /// Appends stride by `1 << align_shift`, because a `Location` stores
-    /// `offset / align_bytes` and cannot name a finer offset.
-    align_shift: u8,
+    /// Appends between `enter` and `leave` of the append gate: reserved,
+    /// and not yet done writing their header and key. A scan waits for it to
+    /// read zero; see [`crate::append_gate`]. Never reset: a write that holds
+    /// no pin can still be in progress when the segment is recycled, and its
+    /// `leave` balances its own `enter`.
+    in_flight: AtomicU16,
 
     /// Number of times this segment was a merge destination.
     merge_count: AtomicU16,
@@ -182,6 +187,9 @@ impl<'a> SliceSegment<'a> {
     const INVALID_BUCKET_ID: u16 = 0xFFFF;
     const POOL_ID_MASK: u8 = 0x03;
     const PER_ITEM_TTL_BIT: u8 = 0x04;
+    const ALIGN_SHIFT_SHIFT: u8 = 3;
+    const ID_MASK: u32 = 0x00FF_FFFF;
+    const FLAGS_SHIFT: u32 = 24;
 
     /// Create a new segment from a data pointer.
     ///
@@ -217,12 +225,15 @@ impl<'a> SliceSegment<'a> {
             "align_bytes {align_bytes} must be a power of two and at least 8"
         );
 
+        debug_assert!(id <= Self::ID_MASK, "segment id {id} exceeds 24 bits");
+
         let pool_flags = (pool_id & Self::POOL_ID_MASK)
             | if is_per_item_ttl {
                 Self::PER_ITEM_TTL_BIT
             } else {
                 0
-            };
+            }
+            | ((align_bytes.trailing_zeros() as u8) << Self::ALIGN_SHIFT_SHIFT);
 
         // A brand-new segment: this is the one site that legitimately starts
         // the incarnation counter at zero.
@@ -234,13 +245,12 @@ impl<'a> SliceSegment<'a> {
             live_items: AtomicU32::new(0),
             live_bytes: AtomicU32::new(0),
             ref_count: AtomicU32::new(0),
-            id,
+            id_flags: (id & Self::ID_MASK) | ((pool_flags as u32) << Self::FLAGS_SHIFT),
             capacity: len as u32,
             data: unsafe { NonNull::new_unchecked(data) },
             expire_at: AtomicU32::new(0),
             bucket_id: AtomicU16::new(Self::INVALID_BUCKET_ID),
-            pool_flags,
-            align_shift: align_bytes.trailing_zeros() as u8,
+            in_flight: AtomicU16::new(0),
             merge_count: AtomicU16::new(0),
             generation: AtomicU16::new(0),
             // Stamped for real by `try_reserve`; a segment that has never
@@ -276,7 +286,12 @@ impl<'a> SliceSegment<'a> {
     /// Check if this segment uses per-item TTL.
     #[inline]
     pub fn is_per_item_ttl(&self) -> bool {
-        self.pool_flags & Self::PER_ITEM_TTL_BIT != 0
+        self.pool_flags() & Self::PER_ITEM_TTL_BIT != 0
+    }
+
+    #[inline]
+    fn pool_flags(&self) -> u8 {
+        (self.id_flags >> Self::FLAGS_SHIFT) as u8
     }
 
     /// Get the raw data pointer.
@@ -343,7 +358,7 @@ impl<'a> SliceSegment<'a> {
                 len,
                 &self.metadata as *const AtomicU64,
                 self.free_queue,
-                self.id,
+                self.id(),
             )
             .with_release_hook(
                 release_append_pin,
@@ -433,7 +448,13 @@ impl<'a> SliceSegment<'a> {
         // quantity, and a `Location` cannot name a finer offset.
         let padded_size = self.item_stride(item_size) as usize;
 
-        let offset = self.reserve_space(padded_size as u32)?;
+        // Held from before the reservation until the item is written, so a
+        // scan never reads these bytes mid-copy (CRUCIBLE-80).
+        crate::append_gate::enter(&self.in_flight);
+        let Some(offset) = self.reserve_space(padded_size as u32) else {
+            crate::append_gate::leave(&self.in_flight);
+            return None;
+        };
 
         #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
         crate::segment::interpose::fire(crate::segment::interpose::APPEND_AFTER_RESERVE);
@@ -463,6 +484,7 @@ impl<'a> SliceSegment<'a> {
         }
 
         fence(Ordering::Release);
+        crate::append_gate::leave(&self.in_flight);
 
         // Update statistics
         self.live_items.fetch_add(1, Ordering::Relaxed);
@@ -554,7 +576,7 @@ impl<'a> SliceSegment<'a> {
             stored_optional,
             &self.metadata,
             self.free_queue,
-            self.id,
+            self.id(),
         ))
     }
 
@@ -639,7 +661,7 @@ impl<'a> SliceSegment<'a> {
             stored_optional,
             &self.metadata,
             self.free_queue,
-            self.id,
+            self.id(),
         ))
     }
 
@@ -752,7 +774,7 @@ impl<'a> SliceSegment<'a> {
             value_len,
             metadata_ptr,
             free_queue_ptr,
-            self.id,
+            self.id(),
         ))
     }
 
@@ -824,7 +846,7 @@ impl<'a> SliceSegment<'a> {
             value_len,
             metadata_ptr,
             free_queue_ptr,
-            self.id,
+            self.id(),
         ))
     }
 
@@ -1032,11 +1054,11 @@ impl SegmentKeyVerify for SliceSegment<'_> {
 // Implement Segment trait
 impl Segment for SliceSegment<'_> {
     fn id(&self) -> u32 {
-        self.id
+        self.id_flags & Self::ID_MASK
     }
 
     fn pool_id(&self) -> u8 {
-        self.pool_flags & Self::POOL_ID_MASK
+        self.pool_flags() & Self::POOL_ID_MASK
     }
 
     fn generation(&self) -> u16 {
@@ -1048,7 +1070,7 @@ impl Segment for SliceSegment<'_> {
     }
 
     fn align_bytes(&self) -> u32 {
-        1 << self.align_shift
+        1 << (self.pool_flags() >> Self::ALIGN_SHIFT_SHIFT)
     }
 
     fn capacity(&self) -> usize {
@@ -1057,6 +1079,10 @@ impl Segment for SliceSegment<'_> {
 
     fn write_offset(&self) -> u32 {
         self.write_offset.load(Ordering::Acquire)
+    }
+
+    fn settled_write_offset(&self) -> u32 {
+        crate::append_gate::settled_write_offset(&self.write_offset, &self.in_flight)
     }
 
     fn live_items(&self) -> u32 {
@@ -1135,7 +1161,8 @@ impl Segment for SliceSegment<'_> {
                 _ => {
                     panic!(
                         "Attempt to release segment {} in invalid state {:?}",
-                        self.id, current_meta.state
+                        self.id(),
+                        current_meta.state
                     );
                 }
             }
@@ -1457,7 +1484,15 @@ impl Segment for SliceSegment<'_> {
         }
         let padded_size = self.item_stride(item_size) as usize;
 
-        let offset = self.reserve_space(padded_size as u32)?;
+        // Held until the header and key are written, not across the value's
+        // receive: the item is deleted until `finalize_append`, so a scan
+        // never reads the value, and a stalled receive does not hold up a
+        // scan (CRUCIBLE-80).
+        crate::append_gate::enter(&self.in_flight);
+        let Some(offset) = self.reserve_space(padded_size as u32) else {
+            crate::append_gate::leave(&self.in_flight);
+            return None;
+        };
 
         // Write header + optional + key (but NOT value)
         unsafe {
@@ -1476,6 +1511,7 @@ impl Segment for SliceSegment<'_> {
             // Write key
             std::ptr::copy_nonoverlapping(key.as_ptr(), ptr, key.len());
             ptr = ptr.add(key.len());
+            crate::append_gate::leave(&self.in_flight);
 
             // Return (offset, item_size, value_ptr)
             Some((offset, padded_size as u32, ptr))
@@ -1511,7 +1547,15 @@ impl Segment for SliceSegment<'_> {
         }
         let padded_size = self.item_stride(item_size) as usize;
 
-        let offset = self.reserve_space(padded_size as u32)?;
+        // Held until the header and key are written, not across the value's
+        // receive: the item is deleted until `finalize_append`, so a scan
+        // never reads the value, and a stalled receive does not hold up a
+        // scan (CRUCIBLE-80).
+        crate::append_gate::enter(&self.in_flight);
+        let Some(offset) = self.reserve_space(padded_size as u32) else {
+            crate::append_gate::leave(&self.in_flight);
+            return None;
+        };
 
         // Write header + optional + key (but NOT value)
         unsafe {
@@ -1530,6 +1574,7 @@ impl Segment for SliceSegment<'_> {
             // Write key
             std::ptr::copy_nonoverlapping(key.as_ptr(), ptr, key.len());
             ptr = ptr.add(key.len());
+            crate::append_gate::leave(&self.in_flight);
 
             // Return (offset, item_size, value_ptr)
             Some((offset, padded_size as u32, ptr))
@@ -1752,7 +1797,7 @@ impl SliceSegment<'_> {
                 &self.ref_count,
                 &self.metadata,
                 self.free_queue,
-                self.id,
+                self.id(),
                 || self.merge_count.store(0, Ordering::Relaxed),
             )
         }
@@ -1859,7 +1904,7 @@ impl SegmentGuard for SliceSegment<'_> {
             stored_optional,
             &self.metadata,
             self.free_queue,
-            self.id,
+            self.id(),
         ))
     }
 }

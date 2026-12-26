@@ -217,7 +217,7 @@ impl DiskLayer {
         };
 
         let mut offset = 0u32;
-        let write_offset = segment.write_offset();
+        let write_offset = segment.settled_write_offset();
 
         while offset < write_offset {
             if let Some(data) = segment.header_ptr(offset, BasicHeader::SIZE) {
@@ -292,7 +292,7 @@ impl DiskLayer {
 
         // Process each item in the segment
         let mut offset = 0u32;
-        let write_offset = segment.write_offset();
+        let write_offset = segment.settled_write_offset();
 
         while offset < write_offset {
             if let Some(data) = segment.header_ptr(offset, BasicHeader::SIZE) {

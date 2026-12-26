@@ -460,7 +460,7 @@ impl TtlLayer {
         let remaining_secs = segment.expire_at().saturating_sub(Self::now_secs());
         let segment_ttl = Duration::from_secs(remaining_secs as u64);
         let mut offset = 0u32;
-        let write_offset = segment.write_offset();
+        let write_offset = segment.settled_write_offset();
 
         while offset < write_offset {
             let Some(data) = segment.header_ptr(offset, BasicHeader::SIZE) else {
@@ -736,7 +736,7 @@ impl TtlLayer {
         let copy_items = |src: &SliceSegment<'static>, src_id: u32| {
             let header_size = BasicHeader::SIZE;
             let mut offset = 0u32;
-            let write_offset = src.write_offset();
+            let write_offset = src.settled_write_offset();
 
             while offset < write_offset {
                 if let Some(data) = src.header_ptr(offset, header_size) {
@@ -1467,7 +1467,7 @@ impl TtlLayer {
             };
 
             let mut offset = 0u32;
-            let write_offset = segment.write_offset();
+            let write_offset = segment.settled_write_offset();
 
             while offset < write_offset {
                 let span = match BasicItemSpan::parse(segment, offset) {
