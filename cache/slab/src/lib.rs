@@ -272,6 +272,13 @@ impl SlabCache {
         }
     }
 
+    /// The verifier for writes: [`Self::tiered_verifier`] waiting out the
+    /// drain of an entry's slab; see
+    /// [`SlabTieredVerifier::waiting_out_drains`].
+    fn write_verifier(&self) -> SlabTieredVerifier<'_> {
+        self.tiered_verifier().waiting_out_drains()
+    }
+
     /// Read an item from the disk tier.
     ///
     /// Returns the value if found and not expired.
@@ -436,7 +443,7 @@ impl SlabCache {
         let _add = self.add_locks.lock(key);
 
         // Check if key already exists
-        let verifier = self.tiered_verifier();
+        let verifier = self.write_verifier();
         if self.hashtable.contains(key, &verifier) {
             return Err(CacheError::KeyExists);
         }
@@ -472,7 +479,7 @@ impl SlabCache {
     fn index_if_absent(&self, key: &[u8], slab_loc: SlabLocation) -> CacheResult<()> {
         let (class_id, slab_id, slot_index) = slab_loc.unpack();
         let location = slab_loc.to_location();
-        let verifier = self.tiered_verifier();
+        let verifier = self.write_verifier();
 
         let (result, displaced) =
             self.hashtable
@@ -515,7 +522,7 @@ impl SlabCache {
         }
 
         // Check if key exists
-        let verifier = self.tiered_verifier();
+        let verifier = self.write_verifier();
         if !self.hashtable.contains(key, &verifier) {
             return Err(CacheError::KeyNotFound);
         }
@@ -543,7 +550,7 @@ impl SlabCache {
 
         // Update in hashtable using update_if_present
         let location = SlabLocation::new(class_id, slab_id, slot_index).to_location();
-        let verifier = self.tiered_verifier();
+        let verifier = self.write_verifier();
 
         match self.hashtable.update_if_present_pinned(
             key,
@@ -625,7 +632,7 @@ impl SlabCache {
 
         // Insert into hashtable
         let location = SlabLocation::new(class_id, slab_id, slot_index).to_location();
-        let verifier = self.tiered_verifier();
+        let verifier = self.write_verifier();
 
         match self.hashtable.insert_pinned(
             key,
@@ -663,18 +670,19 @@ impl SlabCache {
     /// new item is allocated would stop an eviction that allocation starts
     /// from draining the old item's slab.
     ///
-    /// A lookup can return an entry whose slot another write frees, or
-    /// whose slab is being drained, before it is pinned. The lookup then
-    /// runs again. An entry that still names the same unpinnable item after
-    /// `PIN_ATTEMPTS` lookups is treated as absent, as `get_item` does. While
-    /// its slab drains, an ADD of the key then succeeds beside the old entry,
-    /// and if the drain is abandoned the old value can be read again.
+    /// The lookup waits out a drain of the entry's slab (see
+    /// [`Self::write_verifier`]), but a drain can begin, or another write
+    /// free the slot, between the lookup and the pin. The lookup then runs
+    /// again. An entry that still names the same unpinnable item after
+    /// `PIN_ATTEMPTS` lookups is treated as absent, as `get_item` does; the
+    /// ADD that follows waits out the drain too, and refuses if the key
+    /// is still there.
     fn read_for_update<R>(
         &self,
         key: &[u8],
         f: impl FnOnce(&[u8]) -> R,
     ) -> Option<(cache_core::Location, R, ReadItem)> {
-        let verifier = self.tiered_verifier();
+        let verifier = self.write_verifier();
         let mut f = Some(f);
         let mut last = None;
         let mut attempts = 0;
@@ -810,7 +818,7 @@ impl SlabCache {
         // The entry was replaced in place; settle removes any duplicate a
         // concurrent write of the key published meanwhile. The write ref is
         // held until then, because settling can publish the entry again.
-        let verifier = self.tiered_verifier();
+        let verifier = self.write_verifier();
         let displaced = self.hashtable.settle_pinned(
             key,
             location,
@@ -968,7 +976,7 @@ impl SlabCache {
 
     /// Delete an item from the cache.
     pub fn delete_item(&self, key: &[u8]) -> bool {
-        let verifier = self.tiered_verifier();
+        let verifier = self.write_verifier();
 
         // Lookup to get location
         let (location, _freq) = match self.hashtable.lookup(key, &verifier) {
@@ -1121,7 +1129,7 @@ impl SlabCache {
 
         // Insert into hashtable
         let loc = location.to_location();
-        let verifier = self.tiered_verifier();
+        let verifier = self.write_verifier();
 
         let key = reservation.key();
         match self.hashtable.insert_pinned(

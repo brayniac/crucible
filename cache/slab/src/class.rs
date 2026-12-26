@@ -567,6 +567,17 @@ impl SlabClass {
         state == SlabState::Live
     }
 
+    /// Whether the slab is `Draining`: an eviction has begun and has not yet
+    /// locked the slab or been abandoned.
+    #[inline]
+    pub fn is_slab_draining(&self, slab_id: u32) -> bool {
+        if (slab_id as usize) >= MAX_SLABS_PER_CLASS {
+            return false;
+        }
+        let state_packed = self.slab_states[slab_id as usize].load(Ordering::Acquire);
+        packed_state::unpack(state_packed).0 == SlabState::Draining
+    }
+
     /// Touch a slab to update its last_accessed timestamp.
     ///
     /// Call this when accessing an item in the slab.

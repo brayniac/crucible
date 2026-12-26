@@ -24,3 +24,16 @@ pub fn spin_loop() {
 pub fn spin_loop() {
     loom::thread::yield_now();
 }
+
+/// Yield the thread to the scheduler, or to other threads in loom.
+#[cfg(not(feature = "loom"))]
+#[inline]
+pub fn yield_now() {
+    std::thread::yield_now();
+}
+
+#[cfg(feature = "loom")]
+#[inline]
+pub fn yield_now() {
+    loom::thread::yield_now();
+}

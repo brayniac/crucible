@@ -319,6 +319,35 @@ impl SlabAllocator {
         })
     }
 
+    /// [`Self::pin_slot`], waiting out a drain of the slot's slab rather
+    /// than answering `None` while the slab is `Draining`.
+    ///
+    /// A drain ends within `SlabClass`'s drain wait: it is abandoned and the
+    /// slab returns to `Live`, so the slot is pinned, or the slab is locked,
+    /// and every item in it has been unindexed by the time it can be reused.
+    /// A drain the caller holds a slab reference against is one that is
+    /// abandoned.
+    pub fn pin_slot_after_drain(&self, location: SlabLocation) -> Option<ItemPin<'_>> {
+        let (class_id, slab_id, _) = location.unpack();
+        let class = self.classes.get(class_id as usize)?;
+        let mut spins = 0u32;
+        loop {
+            if let Some(pin) = self.pin_slot(location) {
+                return Some(pin);
+            }
+            if !class.is_slab_draining(slab_id) {
+                return None;
+            }
+            spins = spins.wrapping_add(1);
+            if spins < 64 {
+                crate::sync::spin_loop();
+            } else {
+                // The evicting thread can be descheduled mid-drain.
+                crate::sync::yield_now();
+            }
+        }
+    }
+
     /// Whether the slot at `location` holds a published item of a key other
     /// than `key`. `false` if the slot cannot be read; see
     /// [`Self::pin_slot`].
