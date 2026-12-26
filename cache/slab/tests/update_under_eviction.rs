@@ -75,35 +75,40 @@ fn a_prepend_that_evicts_its_own_slab_stores() {
 }
 
 /// Threads that SET other keys and INCR their own counter in a small cache,
-/// so that slabs holding counters are evicted while the counters are being
-/// updated: no SET or INCR fails for want of memory.
-///
-/// Not checked: that each INCR returns the previous value plus one, or 1
-/// after an eviction. About one run in ten returns an older value of the
-/// counter, on the release as well (CRUCIBLE-53).
-#[test]
-fn increments_in_an_evicting_cache_never_run_out_of_memory() {
+/// so that slabs holding counters are evicted, or their eviction abandoned,
+/// while the counters are being updated: each INCR returns the previous
+/// value plus one, or 1 after the counter was evicted. With `no_oom`, no
+/// SET or INCR fails for want of memory either.
+fn increments_in_an_evicting_cache_count(slabs: usize, no_oom: bool) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     const THREADS: usize = 8;
     const OPS: usize = 200_000;
-    let cache = cache(8);
+    let cache = cache(slabs);
     let set_errors = AtomicUsize::new(0);
     let incr_errors = AtomicUsize::new(0);
+    let wrong = AtomicUsize::new(0);
     std::thread::scope(|s| {
         for t in 0..THREADS {
-            let (cache, set_errors, incr_errors) = (&cache, &set_errors, &incr_errors);
+            let (cache, set_errors, incr_errors, wrong) =
+                (&cache, &set_errors, &incr_errors, &wrong);
             s.spawn(move || {
                 let counter = format!("counter-{t}");
+                let mut last = 0;
                 for i in 0..OPS {
                     let key = format!("k-{t}-{i}");
                     if cache.set(key.as_bytes(), b"1", TTL).is_err() {
                         set_errors.fetch_add(1, Ordering::Relaxed);
                     }
-                    if cache
-                        .increment(counter.as_bytes(), 1, Some(0), TTL)
-                        .is_err()
-                    {
-                        incr_errors.fetch_add(1, Ordering::Relaxed);
+                    match cache.increment(counter.as_bytes(), 1, Some(0), TTL) {
+                        Ok(value) => {
+                            if value != last + 1 && value != 1 {
+                                wrong.fetch_add(1, Ordering::Relaxed);
+                            }
+                            last = value;
+                        }
+                        Err(_) => {
+                            incr_errors.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 }
             });
@@ -111,9 +116,32 @@ fn increments_in_an_evicting_cache_never_run_out_of_memory() {
     });
     let set_errors = set_errors.into_inner();
     let incr_errors = incr_errors.into_inner();
+    let wrong = wrong.into_inner();
+    let failed = if no_oom {
+        (set_errors, incr_errors)
+    } else {
+        (0, 0)
+    };
     assert_eq!(
-        (set_errors, incr_errors),
-        (0, 0),
-        "{set_errors} SETs and {incr_errors} INCRs failed"
+        (failed, wrong),
+        ((0, 0), 0),
+        "{set_errors} SETs and {incr_errors} INCRs failed; {wrong} INCRs returned neither the \
+         previous value plus one nor 1"
     );
+}
+
+#[test]
+fn increments_in_an_evicting_cache_count_with_eight_slabs() {
+    increments_in_an_evicting_cache_count(8, true);
+}
+
+/// With fewer slabs, more evictions are abandoned. Before CRUCIBLE-53, an
+/// INCR here returned an older value of its counter dozens of times a run.
+///
+/// Not checked: that no SET or INCR fails. Eight writers can hold a write
+/// reference on each of the four slabs, so evictions are often abandoned,
+/// and hundreds of stores a run return `OutOfMemory`, before this fix too.
+#[test]
+fn increments_in_an_evicting_cache_count_with_four_slabs() {
+    increments_in_an_evicting_cache_count(4, false);
 }

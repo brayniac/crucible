@@ -113,18 +113,52 @@ pub(crate) mod packed_state {
     /// Returns true if successful, false if slab is not readable.
     #[inline]
     pub fn try_acquire(atom: &AtomicU32) -> bool {
+        try_acquire_observed(atom).is_ok()
+    }
+
+    /// [`try_acquire`], returning on failure the state that failed it: the
+    /// one the load before the abandoned attempt saw, not a later reading.
+    #[inline]
+    pub fn try_acquire_observed(atom: &AtomicU32) -> Result<(), SlabState> {
+        let mut current = atom.load(Ordering::Acquire);
         loop {
-            let current = atom.load(Ordering::Acquire);
             let (state, ref_count) = unpack(current);
 
             if state != SlabState::Live {
-                return false;
+                return Err(state);
             }
 
             let new = pack(state, ref_count + 1);
             match atom.compare_exchange_weak(current, new, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return true,
-                Err(_) => continue,
+                Ok(_) => return Ok(()),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// Acquire a reference, waiting while the slab is `Draining`. Returns
+    /// `false` only once an attempt has seen the slab `Locked` or
+    /// `Unallocated`, which a drain reaches only by completing.
+    ///
+    /// The decision to keep waiting is taken from the same load that failed
+    /// the attempt. A second load to ask "still draining?" could see the
+    /// `Live` an `abort_drain` restored in between and answer `false` for a
+    /// slab that is readable again.
+    #[inline]
+    pub fn acquire_after_drain(atom: &AtomicU32) -> bool {
+        let mut spins = 0u32;
+        loop {
+            match try_acquire_observed(atom) {
+                Ok(()) => return true,
+                Err(SlabState::Draining) => {}
+                Err(_) => return false,
+            }
+            spins = spins.wrapping_add(1);
+            if spins < 64 {
+                crate::sync::spin_loop();
+            } else {
+                // The evicting thread can be descheduled mid-drain.
+                crate::sync::yield_now();
             }
         }
     }
@@ -891,6 +925,16 @@ impl SlabClass {
         packed_state::try_acquire(&self.slab_states[slab_id as usize])
     }
 
+    /// [`Self::acquire_slab`], waiting while the slab is `Draining` rather
+    /// than answering `false`. See [`packed_state::acquire_after_drain`].
+    #[inline]
+    pub fn acquire_slab_after_drain(&self, slab_id: u32) -> bool {
+        if (slab_id as usize) >= MAX_SLABS_PER_CLASS {
+            return false;
+        }
+        packed_state::acquire_after_drain(&self.slab_states[slab_id as usize])
+    }
+
     /// Release a reference to a slab after reading.
     ///
     /// Must be called after a successful `acquire_slab()`.
@@ -937,6 +981,21 @@ impl SlabClass {
             debug_assert!(!slab_ptr.is_null(), "slab {} not initialized", slab_id);
             slab_ptr.add(slot_index as usize * self.slot_size)
         }
+    }
+
+    /// The address of a slot, for a prefetch only: `None` if the slab has no
+    /// memory in this class. The slab can be evicted, and its memory given
+    /// to another class, at any moment, so the address must not be read.
+    #[inline]
+    pub fn slot_addr_for_prefetch(&self, slab_id: u32, slot_index: u32) -> Option<*const u8> {
+        let slab_ptr = self
+            .slab_ptrs
+            .get(slab_id as usize)?
+            .load(Ordering::Acquire);
+        if slab_ptr.is_null() || slot_index as usize >= self.slots_per_slab {
+            return None;
+        }
+        Some(slab_ptr.wrapping_add(slot_index as usize * self.slot_size) as *const u8)
     }
 
     /// Get the item header at a specific location.
@@ -1008,7 +1067,7 @@ impl SlabClass {
         &self,
         slab_id: u32,
         sequence: Option<u64>,
-        mut on_evict: F,
+        on_evict: F,
     ) -> Option<*mut u8>
     where
         F: FnMut(EvictedItem<'_>),
@@ -1038,6 +1097,23 @@ impl SlabClass {
             }
         }
 
+        // SAFETY: forwarded from this function's contract; the drain
+        // started above.
+        unsafe { self.finish_drain(slab_id, on_evict) }
+    }
+
+    /// Phases 2 to 6 of [`Self::evict_slab`], on a slab this caller moved to
+    /// `Draining`. Returns `None` if the drain is aborted.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Self::evict_slab`].
+    pub(crate) unsafe fn finish_drain<F>(&self, slab_id: u32, mut on_evict: F) -> Option<*mut u8>
+    where
+        F: FnMut(EvictedItem<'_>),
+    {
+        let state_atom = &self.slab_states[slab_id as usize];
+
         // Phase 2: Wait up to `DRAIN_WAIT` for references taken before the
         // drain began to be released. If one is still held, the drain is
         // aborted and the slab returns to Live. Free-slot entries `allocate`
@@ -1057,7 +1133,10 @@ impl SlabClass {
         // Phase 3: Transition Draining → Locked
         // This ensures no readers can sneak in during item processing.
         if !packed_state::try_lock(state_atom) {
-            // Should not happen if state machine is correct, but be safe
+            // Should not happen if state machine is correct, but be safe.
+            // A slab left `Draining` would hold every write of its keys in
+            // `SlabAllocator::pin_slot_after_drain`.
+            packed_state::abort_drain(state_atom);
             return None;
         }
 
@@ -1794,6 +1873,80 @@ mod loom_tests {
 
             let (final_state, _) = packed_state::unpack(state.load(Ordering::Acquire));
             assert_eq!(final_state, SlabState::Draining);
+        });
+    }
+
+    /// A write waiting out a drain that is abandoned acquires the slab.
+    ///
+    /// The evictor's `abort_drain` can land between the writer's failed
+    /// attempt and anything it does next. A writer that re-read the state
+    /// there to ask "still draining?" would see `Live` and answer that the
+    /// slab is gone while its items are readable again.
+    #[test]
+    fn test_acquire_after_drain_vs_abort() {
+        loom::model(|| {
+            let state = Arc::new(AtomicU32::new(packed_state::pack(SlabState::Draining, 0)));
+
+            let s1 = state.clone();
+            let writer = thread::spawn(move || packed_state::acquire_after_drain(&s1));
+            assert!(packed_state::abort_drain(&state));
+
+            assert!(
+                writer.join().unwrap(),
+                "writer gave up on a slab that is Live again"
+            );
+            let (final_state, ref_count) = packed_state::unpack(state.load(Ordering::Acquire));
+            assert_eq!(final_state, SlabState::Live);
+            assert_eq!(ref_count, 1);
+        });
+    }
+
+    /// A write waiting out a drain that completes gives up, and only once
+    /// the slab is locked.
+    #[test]
+    fn test_acquire_after_drain_vs_completed_drain() {
+        loom::model(|| {
+            let state = Arc::new(AtomicU32::new(packed_state::pack(SlabState::Draining, 0)));
+
+            let s1 = state.clone();
+            let writer = thread::spawn(move || packed_state::acquire_after_drain(&s1));
+            // No reader holds the slab and a waiting writer adds no ref, so
+            // the lock succeeds.
+            assert!(packed_state::try_lock(&state));
+            packed_state::set_unallocated(&state);
+
+            assert!(!writer.join().unwrap(), "writer acquired an evicted slab");
+        });
+    }
+
+    /// A write waiting out a drain that a reader's ref decides, as in
+    /// `SlabClass::finish_drain`: the evictor locks the slab if the reader
+    /// has released it, else abandons the drain. The writer acquires the
+    /// slab exactly when the drain is abandoned.
+    #[test]
+    fn test_acquire_after_drain_vs_drain_decided_by_reader() {
+        loom::model(|| {
+            let state = Arc::new(AtomicU32::new(packed_state::pack(SlabState::Draining, 1)));
+
+            let s1 = state.clone();
+            let s2 = state.clone();
+            let writer = thread::spawn(move || packed_state::acquire_after_drain(&s1));
+            let reader = thread::spawn(move || packed_state::release(&s2));
+
+            let locked = packed_state::try_lock(&state);
+            if !locked {
+                assert!(packed_state::abort_drain(&state));
+            }
+
+            let acquired = writer.join().unwrap();
+            reader.join().unwrap();
+            assert_eq!(acquired, !locked);
+            let (final_state, ref_count) = packed_state::unpack(state.load(Ordering::Acquire));
+            if locked {
+                assert_eq!((final_state, ref_count), (SlabState::Locked, 0));
+            } else {
+                assert_eq!((final_state, ref_count), (SlabState::Live, 1));
+            }
         });
     }
 }

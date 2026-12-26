@@ -319,6 +319,60 @@ impl SlabAllocator {
         })
     }
 
+    /// [`Self::pin_slot`], waiting out a drain of the slot's slab rather
+    /// than answering `None` while the slab is `Draining`.
+    ///
+    /// A drain ends about `SlabClass`'s drain wait after it begins, by the
+    /// evicting thread's clock: it is abandoned and the slab returns to
+    /// `Live`, so the slot is pinned, or the slab is locked, and the
+    /// eviction removes every item's entry, or repoints it at a disk copy,
+    /// before the slab can be reused. A drain the caller holds a slab
+    /// reference against is one that is abandoned.
+    ///
+    /// `None` means the slab was seen `Locked` or `Unallocated`, or the slab
+    /// was held and the slot was free or being written. It never means the
+    /// slab was `Live` again after an abandoned drain.
+    pub fn pin_slot_after_drain(&self, location: SlabLocation) -> Option<ItemPin<'_>> {
+        let (class_id, slab_id, slot_index) = location.unpack();
+        let class = self.classes.get(class_id as usize)?;
+        if !class.acquire_slab_after_drain(slab_id) {
+            return None;
+        }
+        if !class.pin_slot(slab_id, slot_index) {
+            class.release_slab(slab_id);
+            return None;
+        }
+        Some(ItemPin {
+            class,
+            slab_id,
+            slot_index,
+        })
+    }
+
+    /// Prefetch the header of the slot at `location`, if its slab has
+    /// memory. Reads nothing, so a slab evicted meanwhile is harmless.
+    ///
+    /// A check that the slab is live followed by a load of its pointer
+    /// could find the pointer cleared by an eviction in between.
+    #[inline]
+    pub fn prefetch_slot(&self, location: SlabLocation) {
+        let (class_id, slab_id, slot_index) = location.unpack();
+        let Some(ptr) = self
+            .class(class_id)
+            .and_then(|class| class.slot_addr_for_prefetch(slab_id, slot_index))
+        else {
+            return;
+        };
+        // SAFETY: a prefetch is a hint that cannot fault, whatever the address.
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            std::arch::x86_64::_mm_prefetch(ptr as *const i8, std::arch::x86_64::_MM_HINT_T0);
+        }
+        // ARM prefetch requires nightly.
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = ptr;
+    }
+
     /// Whether the slot at `location` holds a published item of a key other
     /// than `key`. `false` if the slot cannot be read; see
     /// [`Self::pin_slot`].
@@ -533,46 +587,7 @@ impl SlabAllocator {
         // Evict all items from the slab
         let slab_ptr = unsafe {
             class.evict_slab(slab_id, sequence, |item| {
-                let location =
-                    SlabLocation::new(item.class_id, item.slab_id, item.slot_index).to_location();
-
-                // Offer it to the disk tier first. A successful demote has
-                // already repointed the hashtable entry at the disk copy via
-                // `cas_location`, so removing it here would delete the item we
-                // just saved.
-                if demote(&item) {
-                    return;
-                }
-
-                let key = item.key;
-                if !hashtable.remove(key, location) {
-                    // `remove` retries the slot for as long as it keeps
-                    // publishing `location` (cache-core's
-                    // `try_unlink_in_bucket`), so a `false` means the entry
-                    // stopped naming this slot: a racing SET republished the
-                    // key elsewhere, or it was already unlinked. Delete-marking
-                    // the item we are about to free is right in both cases, so
-                    // there is nothing to do here.
-                    //
-                    // This code depends on that retry, which lives in
-                    // cache-core. `SlabClass::evict_slab` delete-marks unconditionally
-                    // immediately after this callback returns, so if `remove`
-                    // could fail while the slot still published `location` — as
-                    // it could before the retry was added — the table would be
-                    // left publishing a tombstone. That is exactly the
-                    // counterexample to the claim `verify_slot` rests on: every
-                    // writer moves or clears the slot before delete-marking what
-                    // it superseded.
-                    //
-                    // Checked rather than assumed, so that if the retry is ever
-                    // removed this fails loudly here instead of silently
-                    // leaking a dangling entry.
-                    debug_assert!(
-                        hashtable.get_item_frequency(key, location).is_none(),
-                        "evict_slab is about to delete-mark an item the \
-                         hashtable still publishes"
-                    );
-                }
+                Self::unindex_evicted(hashtable, &mut demote, item)
             })
         };
 
@@ -588,6 +603,78 @@ impl SlabAllocator {
         } else {
             false
         }
+    }
+
+    /// Remove an item a drain takes from the hashtable, unless `demote`
+    /// keeps it in the disk tier.
+    fn unindex_evicted<H, D>(hashtable: &H, demote: &mut D, item: crate::class::EvictedItem<'_>)
+    where
+        H: Hashtable,
+        D: FnMut(&crate::class::EvictedItem<'_>) -> bool,
+    {
+        let location =
+            SlabLocation::new(item.class_id, item.slab_id, item.slot_index).to_location();
+
+        // Offer it to the disk tier first. A successful demote has
+        // already repointed the hashtable entry at the disk copy via
+        // `cas_location`, so removing it here would delete the item we
+        // just saved.
+        if demote(&item) {
+            return;
+        }
+
+        let key = item.key;
+        if !hashtable.remove(key, location) {
+            // `remove` retries the slot for as long as it keeps
+            // publishing `location` (cache-core's
+            // `try_unlink_in_bucket`), so a `false` means the entry
+            // stopped naming this slot: a racing SET republished the
+            // key elsewhere, or it was already unlinked. Delete-marking
+            // the item we are about to free is right in both cases, so
+            // there is nothing to do here.
+            //
+            // This code depends on that retry, which lives in
+            // cache-core. `SlabClass::evict_slab` delete-marks unconditionally
+            // immediately after this callback returns, so if `remove`
+            // could fail while the slot still published `location` — as
+            // it could before the retry was added — the table would be
+            // left publishing a tombstone. That is exactly the
+            // counterexample to the claim `verify_slot` rests on: every
+            // writer moves or clears the slot before delete-marking what
+            // it superseded.
+            //
+            // Checked rather than assumed, so that if the retry is ever
+            // removed this fails loudly here instead of silently
+            // leaking a dangling entry.
+            debug_assert!(
+                hashtable.get_item_frequency(key, location).is_none(),
+                "evict_slab is about to delete-mark an item the \
+                 hashtable still publishes"
+            );
+        }
+    }
+
+    /// Finish the eviction of a slab a test moved to `Draining` itself,
+    /// as [`Self::evict_slab_with_demoter`] does with no disk tier.
+    #[cfg(test)]
+    pub(crate) fn finish_eviction<H: Hashtable>(
+        &self,
+        class_id: u8,
+        slab_id: u32,
+        hashtable: &H,
+    ) -> bool {
+        let class = &self.classes[class_id as usize];
+        // SAFETY: the pointer is only returned to the free pool.
+        let slab_ptr = unsafe {
+            class.finish_drain(slab_id, |item| {
+                Self::unindex_evicted(
+                    hashtable,
+                    &mut |_: &crate::class::EvictedItem<'_>| false,
+                    item,
+                )
+            })
+        };
+        slab_ptr.map(|ptr| self.free_slabs.push(ptr)).is_some()
     }
 
     /// Try slab-level eviction using the configured strategy.

@@ -150,6 +150,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - With `backend = "slab"` and more than one worker, concurrent SETs could evict a whole slab of live
   items while free slabs remained, or be refused if `policy = "none"`. With 1 MiB slabs and 64-byte
   slots, one eviction lost up to 16,384 items. Affects v0.2.0 to v0.5.1
+- With `backend = "slab"`, a write to a key whose slab was being evicted could leave the key with
+  two items, and an old value then came back. While a slab is evicted its items cannot be read, so
+  a SET, ADD or INCR took the key as absent and stored a second item, and a DELETE found nothing
+  to delete. An eviction gives up on a slab when a reader or writer holds an item in it for longer
+  than the eviction waits (20 µs since v0.5.0), and the old item was then readable again: after an
+  INCR returned 1, a GET could answer the value before it, and an INCR could return a value that
+  was neither the last one plus one nor 1. A write now waits until the eviction locks the slab or
+  gives up on it, and then acts on the old item or finds the key absent. A GET does not wait: it
+  answers that the key is absent while its slab is evicted. Affects v0.2.5 to v0.5.1
 - `slab-cache` library: each `SlabCache::begin_slab_set` that added a slab to a class left one slot
   unused, and that slab could not be evicted. With one slot per slab, almost every call
   returned `OutOfMemory`. Affects v0.2.0 to v0.5.1
