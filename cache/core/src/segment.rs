@@ -568,7 +568,21 @@ pub trait Segment: SegmentKeyVerify + Send + Sync {
     fn capacity(&self) -> usize;
 
     /// Get the current write offset (next write position).
+    ///
+    /// Reservations move it before their bytes are written, so it is not a
+    /// bound for reading items: an append can still be copying a header
+    /// below it. A scan that reads items uses [`Self::settled_write_offset`].
     fn write_offset(&self) -> u32;
+
+    /// The offset a scan may read items up to: [`Self::write_offset`], once
+    /// no append that reserved below it is still writing its header or key.
+    ///
+    /// Waits for those appends, which wait on nothing; a streamed append
+    /// (`begin_append`) stops counting once its header and key are written,
+    /// before its value is received. See `append_gate` for the protocol.
+    /// Must not be called by a thread with an append in progress on this
+    /// segment, which would wait on itself.
+    fn settled_write_offset(&self) -> u32;
 
     /// Get free space remaining in the segment.
     fn free_space(&self) -> usize {

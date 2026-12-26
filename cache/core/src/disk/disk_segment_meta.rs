@@ -73,6 +73,11 @@ pub struct DiskSegmentMeta {
     /// Generation counter - incremented on reuse to prevent ABA.
     generation: AtomicU16,
 
+    /// Appends reserved and not yet done writing their header and key; see
+    /// [`crate::append_gate`]. Never reset: each `leave` balances its own
+    /// `enter`.
+    in_flight: AtomicU16,
+
     /// Byte offset of this segment's data on the disk device/file.
     disk_offset: u64,
 
@@ -217,6 +222,7 @@ impl DiskSegmentMeta {
             bucket_id: AtomicU16::new(Self::INVALID_BUCKET_ID),
             merge_count: AtomicU16::new(0),
             generation: AtomicU16::new(0),
+            in_flight: AtomicU16::new(0),
             disk_offset,
             free_queue,
             write_buffer: UnsafeCell::new(None),
@@ -645,6 +651,10 @@ impl Segment for DiskSegmentMeta {
         self.write_offset.load(Ordering::Acquire)
     }
 
+    fn settled_write_offset(&self) -> u32 {
+        crate::append_gate::settled_write_offset(&self.write_offset, &self.in_flight)
+    }
+
     #[inline]
     fn live_items(&self) -> u32 {
         self.live_items.load(Ordering::Relaxed)
@@ -892,8 +902,13 @@ impl Segment for DiskSegmentMeta {
         // quantity, and a `Location` cannot name a finer offset.
         let padded_size = self.item_stride(item_size) as usize;
 
-        // Reserve space atomically
-        let offset = self.reserve_space(padded_size as u32)?;
+        // Reserve space atomically. The gate is held until the item is
+        // written, so a scan never reads it mid-copy (CRUCIBLE-80).
+        crate::append_gate::enter(&self.in_flight);
+        let Some(offset) = self.reserve_space(padded_size as u32) else {
+            crate::append_gate::leave(&self.in_flight);
+            return None;
+        };
 
         // Write the item to the write buffer
         unsafe {
@@ -921,6 +936,7 @@ impl Segment for DiskSegmentMeta {
         }
 
         fence(Ordering::Release);
+        crate::append_gate::leave(&self.in_flight);
 
         self.live_items.fetch_add(1, Ordering::Relaxed);
         self.live_bytes
@@ -969,7 +985,13 @@ impl Segment for DiskSegmentMeta {
         }
         let padded_size = self.item_stride(item_size) as usize;
 
-        let offset = self.reserve_space(padded_size as u32)?;
+        // Held until the header and key are written, not across the value's
+        // receive; see `SliceSegment::begin_append`.
+        crate::append_gate::enter(&self.in_flight);
+        let Some(offset) = self.reserve_space(padded_size as u32) else {
+            crate::append_gate::leave(&self.in_flight);
+            return None;
+        };
 
         unsafe {
             let mut ptr = data_ptr.add(offset as usize);
@@ -991,6 +1013,7 @@ impl Segment for DiskSegmentMeta {
             // Write key
             std::ptr::copy_nonoverlapping(key.as_ptr(), ptr, key.len());
             ptr = ptr.add(key.len());
+            crate::append_gate::leave(&self.in_flight);
 
             // Return pointer to value area
             Some((offset, padded_size as u32, ptr))

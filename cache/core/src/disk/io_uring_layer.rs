@@ -662,7 +662,7 @@ impl IoUringDiskLayer {
         };
         {
             let buf_ptr = pin.into_raw() as *const u8;
-            let write_offset = segment.write_offset();
+            let write_offset = segment.settled_write_offset();
             let block_size = self.pool.block_size() as u64;
 
             // Align the write length up to block boundary
@@ -790,7 +790,7 @@ impl IoUringDiskLayer {
         };
 
         let mut offset = 0u32;
-        let write_offset = segment.write_offset();
+        let write_offset = segment.settled_write_offset();
 
         while offset < write_offset {
             if let Some(data) = segment.header_ptr(offset, BasicHeader::SIZE) {
@@ -895,7 +895,7 @@ impl IoUringDiskLayer {
         // Process each item
         if let Some(_pin) = segment.pin_write_buffer() {
             let mut offset = 0u32;
-            let write_offset = segment.write_offset();
+            let write_offset = segment.settled_write_offset();
 
             while offset < write_offset {
                 if let Some(data) = segment.header_ptr(offset, BasicHeader::SIZE) {
