@@ -24,6 +24,11 @@ const SMALL_HASH_THRESHOLD: usize = 8;
 /// Sentinel value indicating an empty free list.
 const EMPTY_FREE_LIST: u32 = u32::MAX;
 
+/// Bytes `bytes_used` counts per field on top of the field and value:
+/// every write, removal and free of a field uses this one figure, so freeing
+/// a hash subtracts exactly what its writes added.
+const FIELD_OVERHEAD: usize = 16;
+
 /// Storage for hash field-value pairs.
 ///
 /// Uses RwLock per slot for read-heavy workloads while allowing atomic field updates.
@@ -61,6 +66,18 @@ struct HashSlotData {
     /// CAS token for optimistic locking (reserved for future use).
     #[allow(dead_code)]
     cas_token: u64,
+}
+
+impl HashSlotData {
+    /// The bytes `bytes_used` counts for this hash.
+    fn size(&self) -> usize {
+        let fields: usize = self
+            .fields
+            .iter()
+            .map(|(f, v)| f.len() + v.len() + FIELD_OVERHEAD)
+            .sum();
+        self.key.len() + 16 + fields // key + expire_at + cas_token
+    }
 }
 
 /// Type alias for hash field storage (field -> value).
@@ -136,12 +153,14 @@ impl HashFields {
             HashFields::Small(vec) => {
                 if let Some(pos) = vec.iter().position(|(f, _)| f.as_ref() == field) {
                     let (f, v) = vec.swap_remove(pos);
-                    Some(f.len() + v.len() + 16) // field + value + Box overhead
+                    Some(f.len() + v.len() + FIELD_OVERHEAD)
                 } else {
                     None
                 }
             }
-            HashFields::Large(map) => map.remove(field).map(|v| field.len() + v.len() + 32), // field + value + HashMap overhead
+            HashFields::Large(map) => map
+                .remove(field)
+                .map(|v| field.len() + v.len() + FIELD_OVERHEAD),
         }
     }
 
@@ -329,18 +348,23 @@ impl HashStorage {
         self.high_water.store(0, Ordering::Release);
     }
 
-    pub fn deallocate(&self, idx: u32) {
+    ///
+    /// Returns the bytes the hash was counted as holding, as `bytes_used`
+    /// counts them: the sum of what the writes to it added less what the
+    /// removals took. It is read under the lock that clears the data, so a
+    /// write that lands before the clear is counted, and one after it fails.
+    pub fn deallocate(&self, idx: u32) -> usize {
         if idx as usize >= self.slots.len() {
-            return;
+            return 0;
         }
 
         let slot = &self.slots[idx as usize];
 
         // Clear the data
-        {
+        let freed = {
             let mut guard = slot.data.write();
-            *guard = None;
-        }
+            guard.take().map_or(0, |data| data.size())
+        };
 
         // Increment generation for ABA protection
         slot.increment_generation();
@@ -365,6 +389,7 @@ impl HashStorage {
                 Err(_) => spin_loop(),
             }
         }
+        freed
     }
 
     /// Get a slot by index.
@@ -443,14 +468,19 @@ impl HashStorage {
 
     /// Set a field in a hash.
     ///
-    /// Returns (fields_created, bytes_delta), or None if slot invalid.
+    /// Returns (fields_created, bytes_delta), or None if the slot is invalid
+    /// or the hash has expired.
     /// bytes_delta is positive when bytes are added, negative when replaced with smaller.
+    ///
+    /// With `write_expired`, an expired hash is written to as a live one:
+    /// the caller has just created it with a TTL under a second.
     pub fn hset(
         &self,
         idx: u32,
         expected_gen: u16,
         field: &[u8],
         value: &[u8],
+        write_expired: bool,
     ) -> Option<(usize, isize)> {
         let slot = self.get(idx)?;
         if slot.generation() != expected_gen {
@@ -464,13 +494,17 @@ impl HashStorage {
             return None;
         }
         let data = guard.as_mut()?;
+        // An expired hash is absent: return `None` so the caller replaces it.
+        if !write_expired && data.expire_at != 0 && is_expired(data.expire_at) {
+            return None;
+        }
 
         // Calculate size of new field+value
-        let new_size = field.len() + value.len() + 16; // field + value + Box overhead
+        let new_size = field.len() + value.len() + FIELD_OVERHEAD;
 
         // Check if field exists and get old size
         let (created, bytes_delta) = if let Some(old_value) = data.fields.get(field) {
-            let old_size = field.len() + old_value.len() + 16;
+            let old_size = field.len() + old_value.len() + FIELD_OVERHEAD;
             data.fields.set(field, value);
             (0, new_size as isize - old_size as isize)
         } else {
@@ -483,16 +517,20 @@ impl HashStorage {
 
     /// Set a field only if the hash has no such field, as one update under
     /// the slot's write lock, so of concurrent calls for one field exactly
-    /// one sets it. A field of a hash that has expired counts as absent.
+    /// one sets it.
     ///
     /// Returns whether the field was set and the change in bytes, or `None`
-    /// if the slot is invalid.
+    /// if the slot is invalid or the hash has expired.
+    ///
+    /// With `write_expired`, an expired hash is written to as a live one:
+    /// the caller has just created it with a TTL under a second.
     pub fn hsetnx(
         &self,
         idx: u32,
         expected_gen: u16,
         field: &[u8],
         value: &[u8],
+        write_expired: bool,
     ) -> Option<(bool, isize)> {
         let slot = self.get(idx)?;
         if slot.generation() != expected_gen {
@@ -506,15 +544,20 @@ impl HashStorage {
             return None;
         }
         let data = guard.as_mut()?;
+        // An expired hash is absent: return `None` so the caller replaces it.
+        if !write_expired && data.expire_at != 0 && is_expired(data.expire_at) {
+            return None;
+        }
 
-        let expired = data.expire_at != 0 && is_expired(data.expire_at);
-        if !expired && data.fields.contains(field) {
+        if data.fields.contains(field) {
             return Some((false, 0));
         }
         // Sizes as `hset` counts them.
-        let new_size = field.len() + value.len() + 16;
+        let new_size = field.len() + value.len() + FIELD_OVERHEAD;
         let bytes_delta = match data.fields.get(field) {
-            Some(old_value) => new_size as isize - (field.len() + old_value.len() + 16) as isize,
+            Some(old_value) => {
+                new_size as isize - (field.len() + old_value.len() + FIELD_OVERHEAD) as isize
+            }
             None => new_size as isize,
         };
         data.fields.set(field, value);
@@ -523,16 +566,20 @@ impl HashStorage {
 
     /// Add `delta` to a field holding a decimal integer, as one update
     /// under the slot's write lock, so concurrent increments of the field
-    /// all count. A missing field, or a hash that has expired, counts as 0.
+    /// all count. A missing field counts as 0.
     ///
     /// Returns the new value and the change in bytes, or `None` if the slot
-    /// is invalid.
+    /// is invalid or the hash has expired.
+    ///
+    /// With `write_expired`, an expired hash is written to as a live one:
+    /// the caller has just created it with a TTL under a second.
     pub fn hincrby(
         &self,
         idx: u32,
         expected_gen: u16,
         field: &[u8],
         delta: i64,
+        write_expired: bool,
     ) -> Option<Result<(i64, isize), cache_core::CacheError>> {
         use cache_core::CacheError;
 
@@ -548,12 +595,12 @@ impl HashStorage {
             return None;
         }
         let data = guard.as_mut()?;
+        // An expired hash is absent: return `None` so the caller replaces it.
+        if !write_expired && data.expire_at != 0 && is_expired(data.expire_at) {
+            return None;
+        }
 
-        let old = data
-            .fields
-            .get(field)
-            .filter(|_| data.expire_at == 0 || !is_expired(data.expire_at));
-        let current = match old {
+        let current = match data.fields.get(field) {
             Some(value) => match std::str::from_utf8(value)
                 .ok()
                 .and_then(|s| s.trim().parse::<i64>().ok())
@@ -569,9 +616,11 @@ impl HashStorage {
         let value = new_value.to_string();
 
         // Sizes as `hset` counts them.
-        let new_size = field.len() + value.len() + 16;
+        let new_size = field.len() + value.len() + FIELD_OVERHEAD;
         let bytes_delta = match data.fields.get(field) {
-            Some(old_value) => new_size as isize - (field.len() + old_value.len() + 16) as isize,
+            Some(old_value) => {
+                new_size as isize - (field.len() + old_value.len() + FIELD_OVERHEAD) as isize
+            }
             None => new_size as isize,
         };
         data.fields.set(field, value.as_bytes());
@@ -753,6 +802,23 @@ impl HashStorage {
         Some(data.fields.values())
     }
 
+    /// Whether the hash at a slot has expired, or `None` if the slot no
+    /// longer holds generation `expected_gen`.
+    pub fn expired(&self, idx: u32, expected_gen: u16) -> Option<bool> {
+        let slot = self.get(idx)?;
+        if slot.generation() != expected_gen {
+            return None;
+        }
+        let guard = slot.data.read();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return None;
+        }
+        let data = guard.as_ref()?;
+        Some(data.expire_at != 0 && is_expired(data.expire_at))
+    }
+
     /// Verify that the key at a slot matches the expected key.
     pub fn verify_key(&self, idx: u32, expected_gen: u16, key: &[u8]) -> bool {
         let Some(slot) = self.get(idx) else {
@@ -789,41 +855,6 @@ impl HashStorage {
         }
         let data = guard.as_ref()?;
         Some(data.fields.is_empty())
-    }
-
-    /// Get estimated size of a hash in bytes.
-    pub fn size_bytes(&self, idx: u32, expected_gen: u16) -> Option<usize> {
-        let slot = self.get(idx)?;
-        if slot.generation() != expected_gen {
-            return None;
-        }
-
-        let guard = slot.data.read();
-        // Checked again under the lock: the slot may have been freed and
-        // reused for another key since the check above.
-        if slot.generation() != expected_gen {
-            return None;
-        }
-        let data = guard.as_ref()?;
-
-        // Base size: key + metadata
-        let mut size = data.key.len() + 16; // key + expire_at + cas_token
-
-        // Fields size
-        match &data.fields {
-            HashFields::Small(vec) => {
-                for (f, v) in vec.iter() {
-                    size += f.len() + v.len() + 16; // field + value + Box overhead
-                }
-            }
-            HashFields::Large(map) => {
-                for (f, v) in map.iter() {
-                    size += f.len() + v.len() + 32; // field + value + HashMap entry overhead
-                }
-            }
-        }
-
-        Some(size)
     }
 }
 
@@ -913,11 +944,26 @@ mod tests {
 
         // Set fields - returns (fields_created, bytes_delta)
         assert_eq!(
-            storage.hset(idx, generation, b"name", b"Alice").unwrap().0,
+            storage
+                .hset(idx, generation, b"name", b"Alice", false)
+                .unwrap()
+                .0,
             1
         );
-        assert_eq!(storage.hset(idx, generation, b"age", b"30").unwrap().0, 1);
-        assert_eq!(storage.hset(idx, generation, b"name", b"Bob").unwrap().0, 0); // Update
+        assert_eq!(
+            storage
+                .hset(idx, generation, b"age", b"30", false)
+                .unwrap()
+                .0,
+            1
+        );
+        assert_eq!(
+            storage
+                .hset(idx, generation, b"name", b"Bob", false)
+                .unwrap()
+                .0,
+            0
+        ); // Update
 
         // Get fields
         assert_eq!(storage.hget(idx, generation, b"name").unwrap(), b"Bob");
@@ -958,8 +1004,8 @@ mod tests {
         let (idx, _) = storage.allocate().unwrap();
         let generation = storage.init_slot(idx, b"mykey", None, 1).unwrap();
 
-        storage.hset(idx, generation, b"a", b"1").unwrap();
-        storage.hset(idx, generation, b"b", b"2").unwrap();
+        storage.hset(idx, generation, b"a", b"1", false).unwrap();
+        storage.hset(idx, generation, b"b", b"2", false).unwrap();
 
         let all = storage.hgetall(idx, generation).unwrap();
         assert_eq!(all.len(), 2);

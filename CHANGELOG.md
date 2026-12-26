@@ -132,6 +132,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `hset`, `hmset`, `hsetnx`, `hincrby`, `lpush`, `rpush` and `sadd` on a key that did not exist
   could each create the key, and all but one lose what they wrote. Of several `hsetnx` of one
   field, one that returned `false` could still replace the value. Affects v0.2.7 to v0.5.1
+- `heap-cache` library: `hset`, `hmset`, `hsetnx`, `hincrby`, `lpush`, `rpush` and `sadd` on a key
+  whose hash, list or set had expired wrote into the expired one, so what they stored could not be
+  read back, and the old fields, elements or members kept their memory until the key was evicted.
+  They now replace it with a new one, holding only what they wrote, with the TTL of the call.
+  `lpushx` and `rpushx` on an expired list now store nothing and return 0. Affects v0.2.7 to v0.5.1
+- `heap-cache` library: `bytes_used` could wrap below zero, and `estimated_memory_used` then
+  overflow (a panic in a debug build). A hash of more than 8 fields, or a set of more than 16
+  members, had its fields or members taken back at a larger size than they were counted at when
+  they were removed, or when it was deleted or evicted. A write to a hash, list or set while it
+  was being deleted or evicted could also stay counted after it was freed. Affects v0.2.7 to
+  v0.5.1
 - `heap-cache` library: a hash, list or set operation that ran while its key was deleted or evicted
   could read or change another key that had just been created. Affects v0.2.7 to v0.5.1
 - With the slab and heap backends, RESP APPEND to a key that did not exist, from several

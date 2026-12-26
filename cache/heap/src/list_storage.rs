@@ -58,6 +58,14 @@ struct ListSlotData {
     cas_token: u64,
 }
 
+impl ListSlotData {
+    /// The bytes `bytes_used` counts for this list.
+    fn size(&self) -> usize {
+        let items: usize = self.items.iter().map(|item| item.len() + 8).sum(); // item + Box overhead
+        self.key.len() + 16 + items // key + expire_at + cas_token
+    }
+}
+
 impl ListSlot {
     /// Create a new empty slot.
     fn new() -> Self {
@@ -195,18 +203,23 @@ impl ListStorage {
         self.high_water.store(0, Ordering::Release);
     }
 
-    pub fn deallocate(&self, idx: u32) {
+    ///
+    /// Returns the bytes the list was counted as holding, as `bytes_used`
+    /// counts them: the sum of what the writes to it added less what the
+    /// removals took. It is read under the lock that clears the data, so a
+    /// write that lands before the clear is counted, and one after it fails.
+    pub fn deallocate(&self, idx: u32) -> usize {
         if idx as usize >= self.slots.len() {
-            return;
+            return 0;
         }
 
         let slot = &self.slots[idx as usize];
 
         // Clear the data
-        {
+        let freed = {
             let mut guard = slot.data.lock();
-            *guard = None;
-        }
+            guard.take().map_or(0, |data| data.size())
+        };
 
         // Increment generation for ABA protection
         slot.increment_generation();
@@ -231,6 +244,7 @@ impl ListStorage {
                 Err(_) => spin_loop(),
             }
         }
+        freed
     }
 
     /// Get a slot by index.
@@ -309,8 +323,18 @@ impl ListStorage {
 
     /// Push elements to the left (head) of a list.
     ///
-    /// Returns (new_length, bytes_added), or None if slot invalid.
-    pub fn lpush(&self, idx: u32, expected_gen: u16, values: &[&[u8]]) -> Option<(usize, usize)> {
+    /// Returns (new_length, bytes_added), or None if the slot is invalid or
+    /// the list has expired.
+    ///
+    /// With `write_expired`, an expired list is written to as a live one:
+    /// the caller has just created it with a TTL under a second.
+    pub fn lpush(
+        &self,
+        idx: u32,
+        expected_gen: u16,
+        values: &[&[u8]],
+        write_expired: bool,
+    ) -> Option<(usize, usize)> {
         let slot = self.get(idx)?;
         if slot.generation() != expected_gen {
             return None;
@@ -323,6 +347,10 @@ impl ListStorage {
             return None;
         }
         let data = guard.as_mut()?;
+        // An expired list is absent: return `None` so the caller replaces it.
+        if !write_expired && data.expire_at != 0 && is_expired(data.expire_at) {
+            return None;
+        }
 
         let mut bytes_added = 0;
         // Push in reverse order so they appear in order at the head
@@ -336,8 +364,18 @@ impl ListStorage {
 
     /// Push elements to the right (tail) of a list.
     ///
-    /// Returns (new_length, bytes_added), or None if slot invalid.
-    pub fn rpush(&self, idx: u32, expected_gen: u16, values: &[&[u8]]) -> Option<(usize, usize)> {
+    /// Returns (new_length, bytes_added), or None if the slot is invalid or
+    /// the list has expired.
+    ///
+    /// With `write_expired`, an expired list is written to as a live one:
+    /// the caller has just created it with a TTL under a second.
+    pub fn rpush(
+        &self,
+        idx: u32,
+        expected_gen: u16,
+        values: &[&[u8]],
+        write_expired: bool,
+    ) -> Option<(usize, usize)> {
         let slot = self.get(idx)?;
         if slot.generation() != expected_gen {
             return None;
@@ -350,6 +388,10 @@ impl ListStorage {
             return None;
         }
         let data = guard.as_mut()?;
+        // An expired list is absent: return `None` so the caller replaces it.
+        if !write_expired && data.expire_at != 0 && is_expired(data.expire_at) {
+            return None;
+        }
 
         let mut bytes_added = 0;
         for value in values {
@@ -678,6 +720,23 @@ impl ListStorage {
         Some(())
     }
 
+    /// Whether the list at a slot has expired, or `None` if the slot no
+    /// longer holds generation `expected_gen`.
+    pub fn expired(&self, idx: u32, expected_gen: u16) -> Option<bool> {
+        let slot = self.get(idx)?;
+        if slot.generation() != expected_gen {
+            return None;
+        }
+        let guard = slot.data.lock();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return None;
+        }
+        let data = guard.as_ref()?;
+        Some(data.expire_at != 0 && is_expired(data.expire_at))
+    }
+
     /// Verify that the key at a slot matches the expected key.
     pub fn verify_key(&self, idx: u32, expected_gen: u16, key: &[u8]) -> bool {
         let Some(slot) = self.get(idx) else {
@@ -714,32 +773,6 @@ impl ListStorage {
         }
         let data = guard.as_ref()?;
         Some(data.items.is_empty())
-    }
-
-    /// Get estimated size of a list in bytes.
-    pub fn size_bytes(&self, idx: u32, expected_gen: u16) -> Option<usize> {
-        let slot = self.get(idx)?;
-        if slot.generation() != expected_gen {
-            return None;
-        }
-
-        let guard = slot.data.lock();
-        // Checked again under the lock: the slot may have been freed and
-        // reused for another key since the check above.
-        if slot.generation() != expected_gen {
-            return None;
-        }
-        let data = guard.as_ref()?;
-
-        // Base size: key + metadata
-        let mut size = data.key.len() + 16; // key + expire_at + cas_token
-
-        // Items size
-        for item in &data.items {
-            size += item.len() + 8; // item + Box overhead
-        }
-
-        Some(size)
     }
 }
 
@@ -811,12 +844,12 @@ mod tests {
         // Push elements - returns (new_length, bytes_added)
         assert_eq!(
             storage
-                .rpush(idx, generation, &[b"a", b"b", b"c"])
+                .rpush(idx, generation, &[b"a", b"b", b"c"], false)
                 .unwrap()
                 .0,
             3
         );
-        assert_eq!(storage.lpush(idx, generation, &[b"z"]).unwrap().0, 4);
+        assert_eq!(storage.lpush(idx, generation, &[b"z"], false).unwrap().0, 4);
 
         // Check length
         assert_eq!(storage.llen(idx, generation).unwrap(), 4);
@@ -843,7 +876,7 @@ mod tests {
         let generation = storage.init_slot(idx, b"mylist", None, 1).unwrap();
 
         storage
-            .rpush(idx, generation, &[b"a", b"b", b"c", b"d", b"e"])
+            .rpush(idx, generation, &[b"a", b"b", b"c", b"d", b"e"], false)
             .unwrap();
 
         // Full range
@@ -866,7 +899,7 @@ mod tests {
         let generation = storage.init_slot(idx, b"mylist", None, 1).unwrap();
 
         storage
-            .rpush(idx, generation, &[b"a", b"b", b"c", b"d", b"e"])
+            .rpush(idx, generation, &[b"a", b"b", b"c", b"d", b"e"], false)
             .unwrap();
 
         // Set element
