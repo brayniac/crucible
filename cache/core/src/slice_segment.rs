@@ -3533,6 +3533,7 @@ mod tests {
     /// The writer is parked between `reserve_space` and its copy, where
     /// `write_offset` already covers the item and its header is still zero.
     #[test]
+    #[cfg(not(feature = "shuttle"))]
     fn the_scan_bound_waits_for_an_append_between_reserve_and_copy() {
         use crate::segment::interpose;
         use std::sync::mpsc;
