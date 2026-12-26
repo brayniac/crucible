@@ -3,7 +3,7 @@
 //! The allocator coordinates between slab classes, allocating new slabs
 //! from the heap when needed and managing eviction when memory is exhausted.
 
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::time::Duration;
 
 use crate::sync::{AtomicU32, Ordering};
@@ -94,8 +94,11 @@ pub struct SlabAllocator {
     slab_size: usize,
     /// Total memory limit.
     memory_limit: usize,
-    /// Current memory used (number of slabs allocated * slab_size).
+    /// Bytes of the slabs that belong to a class: `slab_size` times the
+    /// slabs taken from the free pool and not yet evicted back to it.
     memory_used: AtomicUsize,
+    /// Slabs evicted since the allocator was created.
+    slabs_evicted: AtomicU64,
     /// Free slab pages (pointers to unallocated slab memory).
     /// Lock-free: multiple threads can steal slabs concurrently.
     free_slabs: Injector<*mut u8>,
@@ -175,6 +178,7 @@ impl SlabAllocator {
             slab_size: config.slab_size,
             memory_limit: config.heap_size,
             memory_used: AtomicUsize::new(0),
+            slabs_evicted: AtomicU64::new(0),
             free_slabs,
             eviction_strategy: config.eviction_strategy,
         })
@@ -224,7 +228,17 @@ impl SlabAllocator {
     }
 
     /// Add free slabs to a class until a slot in it can be allocated. Returns
-    /// `None` only when the pool has no free slab; the caller then evicts.
+    /// `None` only when the pool has no free slab and no other writer is
+    /// adding one to this class; the caller then evicts.
+    ///
+    /// A writer that finds the pool empty while another writer has taken a
+    /// slab for this class, and not yet queued its slots, waits for those
+    /// slots rather than evicting: one slab has room for many writers, and
+    /// the pool runs dry while the last slab is still being added. Without
+    /// the wait, every writer that ran out at that moment evicted a slab of
+    /// its own (CRUCIBLE-58). The count is advisory: if a writer misses an
+    /// addition, it evicts a slab it did not need, as before, and nothing is
+    /// lost beyond the evicted items.
     ///
     /// Threads adding slabs to different classes do not block each other.
     /// `add_slab` serializes additions to one class.
@@ -232,14 +246,29 @@ impl SlabAllocator {
         let class = self.classes.get(class_id as usize)?;
 
         loop {
-            let slab_ptr = match self.free_slabs.steal() {
-                crossbeam_deque::Steal::Success(ptr) => ptr,
-                // Another thread took a slab at the same moment.
-                crossbeam_deque::Steal::Retry => continue,
-                crossbeam_deque::Steal::Empty => return None,
+            class.begin_slab_add();
+            let slab_ptr = loop {
+                match self.free_slabs.steal() {
+                    crossbeam_deque::Steal::Success(ptr) => break Some(ptr),
+                    // Another thread took a slab at the same moment.
+                    crossbeam_deque::Steal::Retry => continue,
+                    crossbeam_deque::Steal::Empty => break None,
+                }
             };
 
-            // Update memory usage
+            let Some(slab_ptr) = slab_ptr else {
+                class.end_slab_add();
+                while class.slab_add_in_progress() {
+                    if let Some(slot) = class.allocate() {
+                        return Some(slot);
+                    }
+                    crate::sync::yield_now();
+                }
+                // Slots queued by an addition that ended after this
+                // writer's last look.
+                return class.allocate();
+            };
+
             self.memory_used
                 .fetch_add(self.slab_size, Ordering::Relaxed);
 
@@ -247,6 +276,7 @@ impl SlabAllocator {
             unsafe {
                 class.add_slab(slab_ptr, self.slab_size);
             }
+            class.end_slab_add();
 
             // Other writers can take every slot of the new slab first.
             if let Some(slot) = class.allocate() {
@@ -444,7 +474,10 @@ impl SlabAllocator {
         // 3. Our allocation may fail due to stale free_slots entries from evicted slabs
         if self.eviction_strategy.has_slab_eviction() {
             for _ in 0..Self::MAX_EVICTION_ATTEMPTS {
-                // Try eviction (may fail if another thread is evicting)
+                // Try eviction. Writers that run out together each evict
+                // a slab, so up to one slab per writer is evicted before it
+                // is needed; serializing evictions would cap SET
+                // throughput at one thread's eviction rate.
                 let _ = self.try_slab_eviction_with_demoter(hashtable, &mut demote);
 
                 // Always try allocation - another thread's eviction may have succeeded
@@ -592,13 +625,8 @@ impl SlabAllocator {
         };
 
         if let Some(ptr) = slab_ptr {
-            // Return the slab to the global free pool
-            self.free_slabs.push(ptr);
-
-            // Update memory accounting (slab is now free but memory is still allocated)
-            // Note: We don't decrement memory_used because the slab is still in our heap,
-            // just available for reuse by any class
-
+            self.slabs_evicted.fetch_add(1, Ordering::Relaxed);
+            self.return_evicted_slab(ptr);
             true
         } else {
             false
@@ -674,7 +702,16 @@ impl SlabAllocator {
                 )
             })
         };
-        slab_ptr.map(|ptr| self.free_slabs.push(ptr)).is_some()
+        slab_ptr.map(|ptr| self.return_evicted_slab(ptr)).is_some()
+    }
+
+    /// Return a slab an eviction took out of its class to the free pool.
+    fn return_evicted_slab(&self, ptr: *mut u8) {
+        // Subtracted before the push: a writer that takes the slab adds it
+        // back, and `memory_used` must not count it twice meanwhile.
+        self.memory_used
+            .fetch_sub(self.slab_size, Ordering::Relaxed);
+        self.free_slabs.push(ptr);
     }
 
     /// Try slab-level eviction using the configured strategy.
@@ -912,9 +949,16 @@ impl SlabAllocator {
         }
     }
 
-    /// Get the total memory used.
+    /// Bytes of heap in slabs that belong to a class, at most
+    /// [`Self::memory_limit`]. A slab evicted back to the free pool is not
+    /// counted.
     pub fn memory_used(&self) -> usize {
         self.memory_used.load(Ordering::Relaxed)
+    }
+
+    /// The number of slabs evicted since the allocator was created.
+    pub fn slabs_evicted(&self) -> u64 {
+        self.slabs_evicted.load(Ordering::Relaxed)
     }
 
     /// Get the memory limit.

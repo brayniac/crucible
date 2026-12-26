@@ -31,6 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   values from `crucible-server`
 - `cache-core` library: `Cache::expiry` and `KeyExpiry`, when a key stops being served because it
   expires, implemented by the segment, slab and heap backends
+- `slab-cache` library: `SlabCache::slabs_evicted`, the number of slabs evicted to make room since
+  the cache was built
 
 ### Changed
 - **The server refuses to start with `backend = "slab"` when `max_value_size` is more than the
@@ -150,6 +152,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - With `backend = "slab"` and more than one worker, concurrent SETs could evict a whole slab of live
   items while free slabs remained, or be refused if `policy = "none"`. With 1 MiB slabs and 64-byte
   slots, one eviction lost up to 16,384 items. Affects v0.2.0 to v0.5.1
+- With `backend = "slab"` and more than one worker, the cache could evict live items while it still
+  had room for every item written. When the last free slab was being added to a slab class, every
+  SET of that class that ran out of slots at the same moment evicted a slab of its own, although
+  the new slab had room for all of them. With 1 MiB slabs, 64-byte slots and 8 writers storing
+  160,000 items in 163,840 slots, 1 to 6 slabs (16,384 to 98,304 items) were evicted in 27 to 30 of
+  30 runs; now none are. A SET now waits for a slab another SET is adding to its class. Once the
+  cache is full, SETs that run out of slots together still each evict a slab, so up to one slab
+  per worker is evicted before it is needed. Affects v0.2.0 to v0.5.1
+- `slab-cache` library: `SlabCache::memory_used` grew by a slab each time an evicted slab was
+  reused and never came down, so it could report many times `memory_limit`: a 1 MiB cache
+  reported 41,943,040 bytes after 5,000 SETs of 7,000 bytes. It now counts the slabs that belong
+  to a slab class, and is at most `memory_limit`. Affects v0.2.0 to v0.5.1
 - With `backend = "slab"`, a write to a key whose slab was being evicted could leave the key with
   two items, and an old value then came back. While a slab is evicted its items cannot be read, so
   a SET, ADD or INCR took the key as absent and stored a second item, and a DELETE found nothing

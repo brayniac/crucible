@@ -1169,9 +1169,18 @@ impl SlabCache {
         self.allocator.cancel_write_item(reservation.location());
     }
 
-    /// Get the total memory used.
+    /// Bytes of heap in slabs that hold, or can hold, items of a slab
+    /// class: `slab_size` times the slabs in use. At most
+    /// [`Self::memory_limit`]; a slab evicted back to the free pool is not
+    /// counted, and `reset` sets it to 0.
     pub fn memory_used(&self) -> usize {
         self.allocator.memory_used()
+    }
+
+    /// The number of slabs evicted to make room since the cache was built.
+    /// `reset` does not clear it.
+    pub fn slabs_evicted(&self) -> u64 {
+        self.allocator.slabs_evicted()
     }
 
     /// Get the memory limit.
