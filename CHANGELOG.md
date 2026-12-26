@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `slab-cache` library: `SlabCacheConfig::max_value_len`, the longest value a cache of that
   configuration stores with a key of a given length, and the constants `MAX_KEY_LEN` and
   `MAX_VALUE_LEN`
+- `cache-core` library: `KeyLocks`, striped mutexes keyed by a key's hash. The slab and heap
+  backends take one around each ADD
 
 ### Changed
 - **The server refuses to start with `backend = "slab"` when `max_value_size` is more than the
@@ -88,12 +90,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Displaced<()>` and `update_if_present_pinned` returns `Displaced<G>` and takes `pin_evicted`: a
   REPLACE also unlinks a duplicate entry of its key, and after a race can publish its entry again,
   evicting another key's to make room. The caller retires every entry returned. The new required
-  method `settle` finishes a write made with `cas_location`, as CAS does: it removes duplicate
-  entries of the key and returns them for the caller to retire. An implementor of `KeyVerifier`
+  method `settle_pinned` finishes a write made with `cas_location`, as CAS does: it removes
+  duplicate entries of the key and returns them, each with the guard its `pin` or `pin_evicted`
+  closure returned before it was unlinked, for the caller to retire. `settle` is the same without
+  guards, and is provided. An implementor of `KeyVerifier`
   whose locations do not change when their storage is reused should override the new method
   `holds_other_key`
+- With the heap backend, INCR, DECR, APPEND, PREPEND and CAS store the new value before they evict
+  to make room for it, so memory use can exceed `memory_limit` by the new values of all such
+  commands in progress until the eviction has run. With `policy = "s3fifo"`, that eviction can
+  remove the value just stored if the other items are read more often. Before, the eviction ran
+  first
 
 ### Fixed
+- With the slab and heap backends, INCR, DECR, INCRBY, DECRBY, APPEND and PREPEND of one key from
+  several connections at once could lose updates: of two INCRs, one could be lost, and an INCR could
+  put back a value computed before a SET that ran at the same moment, undoing the SET. With the heap
+  backend, several memcache CAS commands holding the same token could all store. Affects v0.2.0 to
+  v0.5.1
+- `heap-cache` library: `hincrby` of one field from several threads at once could lose increments.
+  `hset`, `hmset`, `hsetnx`, `hincrby`, `lpush`, `rpush` and `sadd` on a key that did not exist
+  could each create the key, and all but one lose what they wrote. Of several `hsetnx` of one
+  field, one that returned `false` could still replace the value. Affects v0.2.7 to v0.5.1
+- `heap-cache` library: a hash, list or set operation that ran while its key was deleted or evicted
+  could read or change another key that had just been created. Affects v0.2.7 to v0.5.1
+- With the slab and heap backends, RESP APPEND to a key that did not exist, from several
+  connections at once, could keep only some of the appended values. Affects v0.2.0 to v0.5.1
 - With `backend = "slab"` and more than one worker, concurrent SETs could evict a whole slab of live
   items while free slabs remained, or be refused if `policy = "none"`. With 1 MiB slabs and 64-byte
   slots, one eviction lost up to 16,384 items. Affects v0.2.0 to v0.5.1
