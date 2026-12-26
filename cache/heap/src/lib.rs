@@ -1296,84 +1296,94 @@ impl HeapCache {
         value_type: ValueType,
         ttl: Duration,
     ) -> CacheResult<(u32, u16, bool)> {
-        // Check if key already exists
-        let verifier = self.multi_type_verifier();
-        if let Some((location, _freq)) = self.hashtable.lookup(key, &verifier) {
-            let typed_loc = TypedLocation::from_location(location);
-            if !self.typed_expired(typed_loc) {
-                if typed_loc.value_type() != value_type {
-                    return Err(CacheError::WrongType);
+        // Loops while the key's item is replaced or created concurrently.
+        loop {
+            // Check if key already exists
+            let verifier = self.multi_type_verifier();
+            if let Some((location, _freq)) = self.hashtable.lookup(key, &verifier) {
+                let typed_loc = TypedLocation::from_location(location);
+                if !self.typed_expired(typed_loc) {
+                    if typed_loc.value_type() != value_type {
+                        return Err(CacheError::WrongType);
+                    }
+                    return Ok((typed_loc.slot_index(), typed_loc.generation(), false));
                 }
-                return Ok((typed_loc.slot_index(), typed_loc.generation(), false));
-            }
-            // Expired. The remove matches the entry's exact location, so of
-            // writers that find the same expired item one unlinks and frees
-            // it, and an item that has replaced it is left alone. Every
-            // writer then creates, or joins the one created first.
-            if self.hashtable.remove(key, location) {
-                self.deallocate_typed_slot(typed_loc);
-            }
-            return self.get_or_create_typed(key, value_type, ttl);
-        }
-
-        // Held until the create has settled; see `KeyLocks`.
-        let add = self.add_locks.lock(key);
-
-        // Allocate a new slot based on type
-        let (idx, generation) = match value_type {
-            ValueType::Hash => self
-                .hash_storage
-                .allocate()
-                .ok_or(CacheError::OutOfMemory)?,
-            ValueType::List => self
-                .list_storage
-                .allocate()
-                .ok_or(CacheError::OutOfMemory)?,
-            ValueType::Set => self.set_storage.allocate().ok_or(CacheError::OutOfMemory)?,
-            ValueType::String => {
-                // String uses regular storage, handle separately
-                return Err(CacheError::WrongType);
-            }
-        };
-
-        // Initialize the slot
-        let cas_token = self.cas_counter.fetch_add(1, Ordering::Relaxed);
-        match value_type {
-            ValueType::Hash => self.hash_storage.init_slot(idx, key, Some(ttl), cas_token),
-            ValueType::List => self.list_storage.init_slot(idx, key, Some(ttl), cas_token),
-            ValueType::Set => self.set_storage.init_slot(idx, key, Some(ttl), cas_token),
-            ValueType::String => unreachable!(),
-        };
-
-        // Track base size for new key (key + metadata overhead)
-        // Base size: key length + 16 bytes for metadata (expire_at, cas_token)
-        let base_size = key.len() + 16;
-        self.bytes_used.fetch_add(base_size, Ordering::Relaxed);
-
-        // Index it unless the key is present. An ADD, so two concurrent
-        // creates of one key cannot both return a hash of their own.
-        let typed_loc = TypedLocation::with_type(value_type, idx, generation);
-        let verifier = self.multi_type_verifier();
-        let (result, displaced) =
-            self.hashtable
-                .insert_if_absent_pinned(key, typed_loc.to_location(), &verifier, |_| Some(()));
-        // Free each entry the ADD unlinked to make room in a full hashtable.
-        for old_loc in displaced.locations() {
-            self.deallocate_typed_slot(TypedLocation::from_location(old_loc));
-        }
-        match result {
-            Ok(()) => Ok((idx, generation, true)),
-            Err(e) => {
-                // A write that unlinked the published entry frees the slot
-                // itself; otherwise roll back.
-                if !displaced.own_taken() {
+                // Expired. The remove matches the entry's exact location, so of
+                // writers that find the same expired item one unlinks and frees
+                // it, and an item that has replaced it is left alone. Every
+                // writer then creates, or joins the one created first. (With
+                // a TTL under a second, that one has expired when created, so
+                // the next writer replaces it in turn: concurrent writers of
+                // such a key need not land in one structure, which no reader
+                // sees anyway.)
+                if self.hashtable.remove(key, location) {
                     self.deallocate_typed_slot(typed_loc);
                 }
-                drop(add);
-                match e {
-                    // Created concurrently; use that one.
-                    CacheError::KeyExists => self.get_or_create_typed(key, value_type, ttl),
-                    e => Err(e),
+                continue;
+            }
+
+            // Held until the create has settled; see `KeyLocks`.
+            let add = self.add_locks.lock(key);
+
+            // Allocate a new slot based on type
+            let (idx, generation) = match value_type {
+                ValueType::Hash => self
+                    .hash_storage
+                    .allocate()
+                    .ok_or(CacheError::OutOfMemory)?,
+                ValueType::List => self
+                    .list_storage
+                    .allocate()
+                    .ok_or(CacheError::OutOfMemory)?,
+                ValueType::Set => self.set_storage.allocate().ok_or(CacheError::OutOfMemory)?,
+                ValueType::String => {
+                    // String uses regular storage, handle separately
+                    return Err(CacheError::WrongType);
+                }
+            };
+
+            // Initialize the slot
+            let cas_token = self.cas_counter.fetch_add(1, Ordering::Relaxed);
+            match value_type {
+                ValueType::Hash => self.hash_storage.init_slot(idx, key, Some(ttl), cas_token),
+                ValueType::List => self.list_storage.init_slot(idx, key, Some(ttl), cas_token),
+                ValueType::Set => self.set_storage.init_slot(idx, key, Some(ttl), cas_token),
+                ValueType::String => unreachable!(),
+            };
+
+            // Track base size for new key (key + metadata overhead)
+            // Base size: key length + 16 bytes for metadata (expire_at, cas_token)
+            let base_size = key.len() + 16;
+            self.bytes_used.fetch_add(base_size, Ordering::Relaxed);
+
+            // Index it unless the key is present. An ADD, so two concurrent
+            // creates of one key cannot both return a hash of their own.
+            let typed_loc = TypedLocation::with_type(value_type, idx, generation);
+            let verifier = self.multi_type_verifier();
+            let (result, displaced) = self.hashtable.insert_if_absent_pinned(
+                key,
+                typed_loc.to_location(),
+                &verifier,
+                |_| Some(()),
+            );
+            // Free each entry the ADD unlinked to make room in a full hashtable.
+            for old_loc in displaced.locations() {
+                self.deallocate_typed_slot(TypedLocation::from_location(old_loc));
+            }
+            match result {
+                Ok(()) => return Ok((idx, generation, true)),
+                Err(e) => {
+                    // A write that unlinked the published entry frees the slot
+                    // itself; otherwise roll back.
+                    if !displaced.own_taken() {
+                        self.deallocate_typed_slot(typed_loc);
+                    }
+                    drop(add);
+                    match e {
+                        // Created concurrently; use that one.
+                        CacheError::KeyExists => continue,
+                        e => return Err(e),
+                    }
                 }
             }
         }
