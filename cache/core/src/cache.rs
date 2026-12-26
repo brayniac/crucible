@@ -6367,6 +6367,80 @@ mod tests {
             assert_ne!(segment_of(&cache, b"key"), Some(first));
         }
 
+        /// Several writers on one TTL bucket that keeps evicting: no SET
+        /// answered OK leaves an entry naming a segment that was evicted.
+        /// Each key is written once, so an entry that resolves to nothing
+        /// at the end is one whose segment was swept before its publish.
+        #[test]
+        fn concurrent_sets_leave_no_entry_in_an_evicted_segment() {
+            const THREADS: usize = 8;
+            // Few segments per bucket, so a segment just sealed is soon its
+            // bucket's head and the one eviction takes.
+            const BUCKETS: usize = 6;
+            let sets: usize = if cfg!(miri) { 200 } else { 20_000 };
+            let ttl = TtlLayerBuilder::new()
+                .layer_id(0)
+                .pool_id(0)
+                .segment_size(SEGMENT)
+                .heap_size(16 * SEGMENT)
+                .spare_capacity(2)
+                .config(LayerConfig::new().with_ghosts(true))
+                .build()
+                .expect("ttl layer");
+            let cache = Arc::new(
+                TieredCacheBuilder::new(Arc::new(MultiChoiceHashtable::new(18)))
+                    .with_ttl_layer(ttl)
+                    .build(),
+            );
+            let handles: Vec<_> = (0..THREADS)
+                .map(|t| {
+                    let cache = Arc::clone(&cache);
+                    std::thread::spawn(move || {
+                        let value = [b'v'; 1000];
+                        for i in 0..sets {
+                            let key = format!("t{t}k{i}");
+                            let ttl = TTL * (1 + (i % BUCKETS) as u32);
+                            cache.set(key.as_bytes(), &value, b"", ttl).expect("set");
+                        }
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle.join().unwrap();
+            }
+            // The cache's verifier reads the key at the entry's location,
+            // which a lost entry no longer holds; this one takes the tag's
+            // word for it, so a lost entry is found.
+            struct AnyKey;
+            impl KeyVerifier for AnyKey {
+                fn verify(&self, _: &[u8], _: Location, _: bool) -> bool {
+                    true
+                }
+            }
+            let layer = &cache.layers[0];
+            let mut lost = 0;
+            for t in 0..THREADS {
+                for i in 0..sets {
+                    let key = format!("t{t}k{i}");
+                    let Some((location, _)) = cache.hashtable.lookup(key.as_bytes(), &AnyKey)
+                    else {
+                        continue;
+                    };
+                    let location = ItemLocation::from_location(location);
+                    let (_, segment_id, incarnation, _) = location.unpack(layer.layout());
+                    let held = layer.get_segment(segment_id).is_some_and(|segment| {
+                        segment.incarnation() == incarnation
+                            && matches!(segment.state(), State::Live | State::Sealed)
+                    });
+                    if !held {
+                        lost += 1;
+                    }
+                }
+            }
+            assert!(cache.stats().evictions.load(Ordering::Relaxed) > 0);
+            assert_eq!(lost, 0, "{lost} of {} SETs lost", THREADS * sets);
+        }
+
         #[test]
         fn a_deleted_key_stays_deleted_when_sole_segments_are_reused() {
             let cache = single_ttl_layer_cache();
