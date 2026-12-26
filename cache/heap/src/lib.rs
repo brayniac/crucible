@@ -1236,6 +1236,51 @@ impl HeapCache {
         Some(TypedLocation::type_from_location(location))
     }
 
+    /// The type of the hash, list or set that `key` holds. `None` if the key
+    /// is absent, holds a string, or holds a collection that has expired or
+    /// been removed since the lookup.
+    ///
+    /// A string under the same key is not seen: see [`Self::key_type`].
+    pub fn collection_type(&self, key: &[u8]) -> Option<ValueType> {
+        let verifier = self.multi_type_verifier();
+        let (location, _freq) = self.hashtable.lookup(key, &verifier)?;
+        let typed_loc = TypedLocation::from_location(location);
+        let (idx, generation) = (typed_loc.slot_index(), typed_loc.generation());
+        // Each length read is `None` for an expired collection, or a slot
+        // that no longer holds this generation. A collection is removed when
+        // it becomes empty, so a live one has a length of at least 1.
+        let len = match typed_loc.value_type() {
+            ValueType::String => return None,
+            ValueType::Hash => self.hash_storage.hlen(idx, generation),
+            ValueType::List => self.list_storage.llen(idx, generation),
+            ValueType::Set => self.set_storage.scard(idx, generation),
+        };
+        len.filter(|&n| n > 0).map(|_| typed_loc.value_type())
+    }
+
+    /// Delete `key` if it holds a hash, list or set, and free its storage.
+    ///
+    /// Returns `true` if this call removed a collection that had not
+    /// expired. An expired one is removed and freed too, but the call
+    /// returns `false`. A string under the key is left alone: delete it with
+    /// [`Cache::delete`].
+    pub fn delete_collection(&self, key: &[u8]) -> bool {
+        let verifier = self.multi_type_verifier();
+        let Some((location, _freq)) = self.hashtable.lookup(key, &verifier) else {
+            return false;
+        };
+        let typed_loc = TypedLocation::from_location(location);
+        if typed_loc.value_type() == ValueType::String {
+            return false;
+        }
+        let live = !self.typed_expired(typed_loc);
+        if !self.hashtable.remove(key, location) {
+            return false;
+        }
+        self.deallocate_typed_slot(typed_loc);
+        live
+    }
+
     /// Lookup a key and verify it matches the expected type.
     ///
     /// Returns the slot index and generation if the key exists and matches the type.
@@ -3716,8 +3761,8 @@ mod tests {
     fn test_list_basic_operations() {
         let cache = create_test_cache();
 
-        // lpush - elements are inserted at head in order given
-        // lpush([a, b]) means: push b to front, then push a to front -> [a, b]
+        // lpush pushes each element onto the head in turn, as Redis does:
+        // lpush([a, b]) pushes a, then b -> [b, a]
         assert_eq!(cache.lpush(b"mylist", &[b"a", b"b"], None).unwrap(), 2);
         assert_eq!(cache.llen(b"mylist").unwrap(), 2);
 
@@ -3727,13 +3772,13 @@ mod tests {
         // lrange
         let range = cache.lrange(b"mylist", 0, -1).unwrap();
         assert_eq!(range.len(), 3);
-        // After lpush([a, b]), list is [a, b]. After rpush([c]), list is [a, b, c]
-        assert_eq!(range[0], b"a");
-        assert_eq!(range[1], b"b");
+        // After lpush([a, b]), list is [b, a]. After rpush([c]), list is [b, a, c]
+        assert_eq!(range[0], b"b");
+        assert_eq!(range[1], b"a");
         assert_eq!(range[2], b"c");
 
         // lindex
-        assert_eq!(cache.lindex(b"mylist", 0).unwrap(), Some(b"a".to_vec()));
+        assert_eq!(cache.lindex(b"mylist", 0).unwrap(), Some(b"b".to_vec()));
         assert_eq!(cache.lindex(b"mylist", -1).unwrap(), Some(b"c".to_vec()));
     }
 

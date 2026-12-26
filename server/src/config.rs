@@ -103,6 +103,14 @@ pub struct CacheConfig {
     #[serde(default = "default_small_queue_percent")]
     pub small_queue_percent: u8,
 
+    /// Run the RESP hash, list and set commands (heap backend only; default
+    /// false). When false they answer an error. Enabling them allocates their
+    /// storage up front: about 68 bytes per hashtable slot
+    /// (2^hashtable_power * 8 slots), on top of the 16 bytes per slot that
+    /// string items take. For `hashtable_power = 20` that is about 570 MB.
+    #[serde(default)]
+    pub data_structures: bool,
+
     /// Maximum time (in microseconds) to retry a SET that failed due to eviction
     /// pressure (OutOfMemory / HashTableFull). Only applies to the async server.
     ///
@@ -328,6 +336,7 @@ impl Default for CacheConfig {
             max_value_size: default_max_value_size(),
             hashtable_power: default_hashtable_power(),
             small_queue_percent: default_small_queue_percent(),
+            data_structures: false,
             set_retry_timeout_us: default_set_retry_timeout_us(),
             hugepage: HugepageConfig::default(),
             numa_node: None,
@@ -1181,7 +1190,8 @@ impl Config {
     }
 
     /// Reject a per-component NUMA override the configured backend and
-    /// policy would ignore.
+    /// policy would ignore, and `data_structures` with a backend other than
+    /// heap.
     ///
     /// - `hashtable_numa_node`: segment and slab backends.
     /// - `layer0_numa_node`: segment backend.
@@ -1218,6 +1228,10 @@ impl Config {
                 Vec::new()
             }
         };
+        let mut unsupported = unsupported;
+        if c.data_structures && c.backend != CacheBackend::Heap {
+            unsupported.push("data_structures");
+        }
         if !unsupported.is_empty() {
             return Err(format!(
                 "backend {:?} does not use cache.{}",

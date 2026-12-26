@@ -17,6 +17,10 @@ use std::time::Duration;
 pub trait ListCache: Send + Sync {
     /// Push elements to the left (head) of a list.
     ///
+    /// Each element is pushed onto the head in turn, as Redis's `LPUSH`
+    /// does, so the last one ends up first: pushing `[a, b, c]` onto an
+    /// empty list gives `[c, b, a]`.
+    ///
     /// Creates the list if it doesn't exist.
     /// Returns the length of the list after the push.
     ///

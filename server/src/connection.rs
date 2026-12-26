@@ -631,6 +631,47 @@ fn push_binary_reply(write_buf: &mut BytesMut, encode: impl FnOnce(&mut [u8]) ->
 
 /// The RESP reply for a large SET whose commit failed: the error's text
 /// for a client error, and `-ERR Failed to store value` for any other error.
+/// Redis's reply to a request whose arguments do not parse, where
+/// `resp_proto`'s error text differs from it: a wrong number of arguments
+/// names the command as Redis does, and an argument that is not an integer
+/// answers Redis's integer error. `None` for any other error.
+fn redis_argument_error(e: &resp_proto::ParseError) -> Option<Vec<u8>> {
+    match e {
+        // The message starts with the command's name, such as "HSET
+        // requires key and field-value pairs".
+        resp_proto::ParseError::WrongArity(msg) => {
+            let name = msg.split(' ').next().unwrap_or_default();
+            Some(
+                format!(
+                    "-ERR wrong number of arguments for '{}' command\r\n",
+                    name.to_ascii_lowercase()
+                )
+                .into_bytes(),
+            )
+        }
+        // The count of LPOP, RPOP, SPOP and SRANDMEMBER. Redis answers this
+        // for the first three; for SRANDMEMBER it answers the integer error.
+        resp_proto::ParseError::Protocol(msg)
+            if msg == "invalid count value" || msg == "invalid UTF-8 in count" =>
+        {
+            Some(b"-ERR value is out of range, must be positive\r\n".to_vec())
+        }
+        resp_proto::ParseError::Protocol(msg)
+            if ["delta", "increment", "index", "start", "stop"]
+                .iter()
+                .any(|arg| {
+                    *msg == format!("invalid {arg} value")
+                        || *msg == format!("invalid UTF-8 in {arg}")
+                }) =>
+        {
+            Some(RESP_ERR_NOT_INTEGER_REPLY.to_vec())
+        }
+        _ => None,
+    }
+}
+
+const RESP_ERR_NOT_INTEGER_REPLY: &[u8] = b"-ERR value is not an integer or out of range\r\n";
+
 fn write_resp_commit_error(write_buf: &mut BytesMut, e: &CacheError) {
     if e.is_client_error() {
         write_buf.extend_from_slice(b"-ERR ");
@@ -1464,6 +1505,8 @@ impl Connection {
         if msg.contains("expected array") {
             self.write_buf
                 .extend_from_slice(b"-ERR Protocol error: expected Redis RESP protocol\r\n");
+        } else if let Some(reply) = redis_argument_error(e) {
+            self.write_buf.extend_from_slice(&reply);
         } else {
             self.write_buf.extend_from_slice(b"-ERR ");
             self.write_buf.extend_from_slice(msg.as_bytes());

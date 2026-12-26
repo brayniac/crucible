@@ -2,9 +2,11 @@
 
 use bytes::BytesMut;
 use cache_core::{Cache, HashCache, ListCache, SetCache};
+use heap_cache::{HeapCache, ValueType};
 use memcache_proto::Command as MemcacheCommand;
 use memcache_proto::binary::{BinaryCommand, BinaryResponse, Opcode};
 use resp_proto::Command as RespCommand;
+use std::any::Any;
 use std::time::Duration;
 
 use crate::metrics::{DELETES, FLUSHES, GETS, HITS, MISSES, SET_ERRORS, SETS};
@@ -142,6 +144,54 @@ fn count_set_error() {
     }
 }
 
+/// `cache` as a [`HeapCache`], the only backend with hashes, lists and sets.
+///
+/// `None` for every other backend. `execute_resp` is compiled once per cache
+/// type, and the type comparison is a constant in each, so the check costs
+/// nothing at run time and the other backends' code for these commands is
+/// only the error reply.
+#[inline(always)]
+fn as_heap<C: Cache>(cache: &C) -> Option<&HeapCache> {
+    (cache as &dyn Any).downcast_ref::<HeapCache>()
+}
+
+/// Run a hash, list or set command (`kind`): on the heap backend with
+/// `data_structures` enabled, else answer the error that says what it needs.
+#[inline]
+fn run_data_structure_command<C: Cache>(
+    cmd: &RespCommand<'_>,
+    cache: &C,
+    write_buf: &mut BytesMut,
+    version: &RespVersion,
+    kind: &[u8],
+) {
+    match as_heap(cache) {
+        Some(heap) if heap.data_structures_enabled() => {
+            execute_resp_data_structures(cmd, heap, write_buf, version)
+        }
+        Some(_) => {
+            write_buf.extend_from_slice(b"-ERR ");
+            write_buf.extend_from_slice(kind);
+            write_buf.extend_from_slice(b" commands require data_structures = true in [cache]\r\n");
+        }
+        None => {
+            write_buf.extend_from_slice(b"-ERR ");
+            write_buf.extend_from_slice(kind);
+            write_buf.extend_from_slice(b" commands require heap backend\r\n");
+        }
+    }
+}
+
+/// The `TYPE` reply's name for the hash, list or set `key` holds, or `none`.
+fn heap_collection_type(cache: &HeapCache, key: &[u8]) -> &'static [u8] {
+    match cache.collection_type(key) {
+        Some(ValueType::Hash) => b"hash",
+        Some(ValueType::List) => b"list",
+        Some(ValueType::Set) => b"set",
+        Some(ValueType::String) | None => b"none",
+    }
+}
+
 pub fn execute_resp<C: Cache>(
     cmd: &RespCommand<'_>,
     cache: &C,
@@ -255,7 +305,10 @@ pub fn execute_resp<C: Cache>(
         }
         RespCommand::Del { key } => {
             DELETES.increment();
-            let deleted = cache.delete(key);
+            // A hash, list or set is not a string item, so `delete` does
+            // not find it.
+            let deleted =
+                cache.delete(key) || as_heap(cache).is_some_and(|h| h.delete_collection(key));
             write_buf.extend_from_slice(if deleted { b":1\r\n" } else { b":0\r\n" });
         }
         RespCommand::MGet { keys } => {
@@ -443,8 +496,8 @@ pub fn execute_resp<C: Cache>(
                 }
             }
         }
-        // Hash commands - currently only supported on caches that implement HashCache
-        // For now, return error for unsupported backends
+        // Hash, list and set commands run only on the heap backend, the only
+        // one that implements `HashCache`, `ListCache` and `SetCache`.
         RespCommand::HSet { .. }
         | RespCommand::HGet { .. }
         | RespCommand::HMGet { .. }
@@ -456,10 +509,9 @@ pub fn execute_resp<C: Cache>(
         | RespCommand::HVals { .. }
         | RespCommand::HSetNx { .. }
         | RespCommand::HIncrBy { .. } => {
-            write_buf.extend_from_slice(b"-ERR hash commands require heap backend\r\n");
+            run_data_structure_command(cmd, cache, write_buf, version, b"hash")
         }
 
-        // List commands - currently only supported on caches that implement ListCache
         RespCommand::LPush { .. }
         | RespCommand::RPush { .. }
         | RespCommand::LPop { .. }
@@ -471,10 +523,9 @@ pub fn execute_resp<C: Cache>(
         | RespCommand::LTrim { .. }
         | RespCommand::LPushX { .. }
         | RespCommand::RPushX { .. } => {
-            write_buf.extend_from_slice(b"-ERR list commands require heap backend\r\n");
+            run_data_structure_command(cmd, cache, write_buf, version, b"list")
         }
 
-        // Set commands - currently only supported on caches that implement SetCache
         RespCommand::SAdd { .. }
         | RespCommand::SRem { .. }
         | RespCommand::SMembers { .. }
@@ -483,16 +534,20 @@ pub fn execute_resp<C: Cache>(
         | RespCommand::SCard { .. }
         | RespCommand::SPop { .. }
         | RespCommand::SRandMember { .. } => {
-            write_buf.extend_from_slice(b"-ERR set commands require heap backend\r\n");
+            run_data_structure_command(cmd, cache, write_buf, version, b"set")
         }
 
-        // Type command - returns none for generic caches
         RespCommand::Type { key } => {
-            if cache.contains(key) {
-                write_buf.extend_from_slice(b"+string\r\n");
+            let type_name: &[u8] = if cache.contains(key) {
+                b"string"
+            } else if let Some(heap) = as_heap(cache) {
+                heap_collection_type(heap, key)
             } else {
-                write_buf.extend_from_slice(b"+none\r\n");
-            }
+                b"none"
+            };
+            write_buf.extend_from_slice(b"+");
+            write_buf.extend_from_slice(type_name);
+            write_buf.extend_from_slice(b"\r\n");
         }
 
         RespCommand::Cluster { .. }
@@ -519,7 +574,7 @@ pub fn execute_resp<C: Cache>(
             }
 
             write_buf.extend_from_slice(b"$6\r\nserver\r\n");
-            write_buf.extend_from_slice(b"$16\r\ncrucible-server\r\n");
+            write_buf.extend_from_slice(b"$15\r\ncrucible-server\r\n");
             write_buf.extend_from_slice(b"$7\r\nversion\r\n");
             write_buf.extend_from_slice(b"$5\r\n0.1.0\r\n");
             write_buf.extend_from_slice(b"$5\r\nproto\r\n");
@@ -539,10 +594,38 @@ pub fn execute_resp<C: Cache>(
     None
 }
 
+/// Write the header of a reply that is a set of `len` members: a RESP3 set,
+/// or a RESP2 array.
+fn write_set_header(write_buf: &mut BytesMut, version: &RespVersion, len: usize) {
+    write_buf.extend_from_slice(if *version == RespVersion::Resp3 {
+        b"~"
+    } else {
+        b"*"
+    });
+    write_buf.extend_from_slice(itoa::Buffer::new().format(len).as_bytes());
+    write_buf.extend_from_slice(b"\r\n");
+}
+
+/// Write a null array: `*-1` in RESP2, null in RESP3.
+fn write_null_array(write_buf: &mut BytesMut, version: &RespVersion) {
+    write_buf.extend_from_slice(if *version == RespVersion::Resp3 {
+        b"_\r\n"
+    } else {
+        b"*-1\r\n"
+    });
+}
+
+/// Whether an `LPOP` or `RPOP` of `count` elements that popped none found a
+/// list. A list is removed once empty, so a pop of 1 or more from one that
+/// exists pops something; only a pop of 0 needs to look.
+fn list_exists<C: ListCache>(cache: &C, key: &[u8], count: usize) -> bool {
+    count == 0 && cache.llen(key).is_ok_and(|len| len > 0)
+}
+
 /// Execute data structure commands (hash, list, set) for the heap backend.
 ///
-/// This function handles commands that require the HashCache, ListCache, or SetCache traits.
-/// It's called from execute_resp_heap when the heap backend is in use.
+/// [`execute_resp`] calls this for those commands when the backend is the heap
+/// backend.
 #[inline]
 pub fn execute_resp_data_structures<C: Cache + HashCache + ListCache + SetCache>(
     cmd: &RespCommand<'_>,
@@ -635,10 +718,16 @@ pub fn execute_resp_data_structures<C: Cache + HashCache + ListCache + SetCache>
             GETS.increment();
             match cache.hgetall(key) {
                 Ok(pairs) => {
-                    // Return as flat array: field1, value1, field2, value2, ...
-                    write_buf.extend_from_slice(b"*");
+                    // A map in RESP3; in RESP2 a flat array: field1, value1,
+                    // field2, value2, ...
                     let mut buf = itoa::Buffer::new();
-                    write_buf.extend_from_slice(buf.format(pairs.len() * 2).as_bytes());
+                    if *version == RespVersion::Resp3 {
+                        write_buf.extend_from_slice(b"%");
+                        write_buf.extend_from_slice(buf.format(pairs.len()).as_bytes());
+                    } else {
+                        write_buf.extend_from_slice(b"*");
+                        write_buf.extend_from_slice(buf.format(pairs.len() * 2).as_bytes());
+                    }
                     write_buf.extend_from_slice(b"\r\n");
                     for (field, value) in pairs {
                         write_buf.extend_from_slice(b"$");
@@ -824,6 +913,9 @@ pub fn execute_resp_data_structures<C: Cache + HashCache + ListCache + SetCache>
             GETS.increment();
             match count {
                 Some(n) => match cache.lpop_count(key, *n) {
+                    Ok(values) if values.is_empty() && !list_exists(cache, key, *n) => {
+                        write_null_array(write_buf, version);
+                    }
                     Ok(values) => {
                         write_buf.extend_from_slice(b"*");
                         let mut buf = itoa::Buffer::new();
@@ -875,6 +967,9 @@ pub fn execute_resp_data_structures<C: Cache + HashCache + ListCache + SetCache>
             GETS.increment();
             match count {
                 Some(n) => match cache.rpop_count(key, *n) {
+                    Ok(values) if values.is_empty() && !list_exists(cache, key, *n) => {
+                        write_null_array(write_buf, version);
+                    }
                     Ok(values) => {
                         write_buf.extend_from_slice(b"*");
                         let mut buf = itoa::Buffer::new();
@@ -1099,10 +1194,8 @@ pub fn execute_resp_data_structures<C: Cache + HashCache + ListCache + SetCache>
             GETS.increment();
             match cache.smembers(key) {
                 Ok(members) => {
-                    write_buf.extend_from_slice(b"*");
+                    write_set_header(write_buf, version, members.len());
                     let mut buf = itoa::Buffer::new();
-                    write_buf.extend_from_slice(buf.format(members.len()).as_bytes());
-                    write_buf.extend_from_slice(b"\r\n");
                     for m in members {
                         write_buf.extend_from_slice(b"$");
                         write_buf.extend_from_slice(buf.format(m.len()).as_bytes());
@@ -1169,10 +1262,8 @@ pub fn execute_resp_data_structures<C: Cache + HashCache + ListCache + SetCache>
             match count {
                 Some(n) => match cache.spop_count(key, *n) {
                     Ok(members) => {
-                        write_buf.extend_from_slice(b"*");
+                        write_set_header(write_buf, version, members.len());
                         let mut buf = itoa::Buffer::new();
-                        write_buf.extend_from_slice(buf.format(members.len()).as_bytes());
-                        write_buf.extend_from_slice(b"\r\n");
                         for m in members {
                             write_buf.extend_from_slice(b"$");
                             write_buf.extend_from_slice(buf.format(m.len()).as_bytes());

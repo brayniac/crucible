@@ -303,7 +303,8 @@ fn create_heap(
         .memory_limit(config.cache.heap_size)
         .hashtable_power(config.cache.hashtable_power)
         .eviction_policy(heap_policy)
-        .small_queue_percent(config.cache.small_queue_percent);
+        .small_queue_percent(config.cache.small_queue_percent)
+        .data_structures(config.cache.data_structures);
 
     let cache = builder.build()?;
 
