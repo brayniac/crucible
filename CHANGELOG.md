@@ -116,6 +116,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   first
 
 ### Fixed
+- With the segment backend and several workers, a SET, ADD, REPLACE or CAS answered OK could be
+  missing from the next read, as if never stored, when the cache evicted at the same moment.
+  Such a key was not counted as evicted, and its entry stayed in the hashtable naming freed memory.
+  A value large enough to be received straight into the cache was not affected.
+  Affects v0.2.0 to v0.5.1
 - With the segment backend and any policy but `s3fifo`, SETs could fail with out-of-memory on
   nearly every request once each segment in use held items of a different TTL range. From v0.5.0
   they recovered only when one of those segments expired, which a segment of items with no TTL
