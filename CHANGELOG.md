@@ -22,9 +22,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   absent, -1 when it has no expiry, else the time left in milliseconds or whole seconds, rounded
   down. A SET without `EX` or `PX` stores the key with the default TTL of one hour, so it answers
   the time left of that hour, not -1; on the slab and heap backends a key stored with `EX 0` has no
-  expiry and answers -1. The segment backend expires whole segments, and files a key under its TTL
-  bucket, up to 1/16 sooner than asked for: the reply is when the key stops being served, never
-  later. A key on the disk tier answers as one in RAM. The server refuses the hash, list and set
+  expiry and answers -1. The segment backend expires whole segments: the reply is when the key's
+  segment expires, which is when the key stops being served, and never later. That can be much
+  sooner than the TTL asked for, because a segment is filed under the shortest TTL of its bucket
+  (1 s for TTLs under 8 s, a multiple of 8 s under 2048 s, of 128 s under 32768 s) and takes
+  writes until it expires; with `policy = "s3fifo"` a key in the small queue keeps its own TTL. A key on the disk tier answers as one in RAM. The server refuses the hash, list and set
   commands, so it holds only string keys. With this, `crucible-proxy`'s local cache keeps
   values from `crucible-server`
 - `cache-core` library: `Cache::expiry` and `KeyExpiry`, when a key stops being served because it

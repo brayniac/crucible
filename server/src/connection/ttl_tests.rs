@@ -113,9 +113,11 @@ fn heap() -> heap_cache::HeapCache {
 }
 
 /// Whether `pttl` is a plausible reply for a key set with a TTL of
-/// `secs` seconds a moment ago. The segment backend files a key under its
-/// TTL bucket's shortest TTL, up to 1/16 shorter than asked for (8 s in 100
-/// s, 128 s in an hour), and never longer.
+/// `secs` seconds a moment ago, into a segment opened a moment ago. The
+/// segment backend files a key under its TTL bucket's shortest TTL, for
+/// these two TTLs up to 1/16 shorter than asked for (4 s of 100 s, 128 s of
+/// an hour), and never longer. A key written into an older segment of its
+/// bucket expires with that segment, sooner still.
 fn near(pttl: i64, secs: i64) -> bool {
     (secs * 1000 - secs * 1000 / 16 - 1000..=secs * 1000).contains(&pttl)
 }
