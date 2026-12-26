@@ -815,6 +815,14 @@ fn argument_errors_reply_as_redis() {
                 "INCRBY x abc",
                 "-ERR value is not an integer or out of range\r\n",
             ),
+            (
+                "SET k v EX abc",
+                "-ERR value is not an integer or out of range\r\n",
+            ),
+            (
+                "SET k v PX abc",
+                "-ERR value is not an integer or out of range\r\n",
+            ),
         ],
     );
 }

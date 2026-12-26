@@ -629,8 +629,6 @@ fn push_binary_reply(write_buf: &mut BytesMut, encode: impl FnOnce(&mut [u8]) ->
     write_buf.truncate(start + len);
 }
 
-/// The RESP reply for a large SET whose commit failed: the error's text
-/// for a client error, and `-ERR Failed to store value` for any other error.
 /// Redis's reply to a request whose arguments do not parse, where
 /// `resp_proto`'s error text differs from it: a wrong number of arguments
 /// names the command as Redis does, and an argument that is not an integer
@@ -657,7 +655,7 @@ fn redis_argument_error(e: &resp_proto::ParseError) -> Option<Vec<u8>> {
             Some(b"-ERR value is out of range, must be positive\r\n".to_vec())
         }
         resp_proto::ParseError::Protocol(msg)
-            if ["delta", "increment", "index", "start", "stop"]
+            if ["delta", "increment", "index", "start", "stop", "TTL"]
                 .iter()
                 .any(|arg| {
                     *msg == format!("invalid {arg} value")
@@ -670,6 +668,8 @@ fn redis_argument_error(e: &resp_proto::ParseError) -> Option<Vec<u8>> {
     }
 }
 
+/// The RESP reply for a large SET whose commit failed: the error's text
+/// for a client error, and `-ERR Failed to store value` for any other error.
 fn write_resp_commit_error(write_buf: &mut BytesMut, e: &CacheError) {
     if e.is_client_error() {
         write_buf.extend_from_slice(b"-ERR ");
