@@ -2,11 +2,11 @@
 //!
 //! Each script's expected replies are the bytes Redis 7.4.12 answered to the
 //! same requests, sent in the same order to a server flushed beforehand.
-//! The scripts leave out the cases where this server still answers
-//! differently: GET, APPEND, INCR and the other string commands on a key
-//! that holds a hash, list or set (CRUCIBLE-44), and LINDEX with an index
-//! that is not an integer on an absent key, which Redis answers as a miss
-//! because it looks the key up first.
+//! The scripts leave out the one case where this server still answers
+//! differently: LINDEX with an index that is not an integer on an absent
+//! key, which Redis answers as a miss because it looks the key up first.
+//! String commands on a key that holds a hash, list or set are tested in
+//! `string_on_collection_tests`.
 
 use super::ttl_tests::{VecBuf, req, segment, slab};
 use super::*;
@@ -861,10 +861,10 @@ fn srandmember_refuses_counts_it_cannot_answer() {
     );
 }
 
-/// DEL of a key that holds both a collection and a string, which a SET of
-/// a collection's key leaves (CRUCIBLE-44), removes both.
+/// SET of a collection's key replaces the collection, leaving one entry,
+/// so DEL then removes the key.
 #[test]
-fn del_removes_a_string_and_a_collection_under_one_key() {
+fn set_replaces_a_collection_and_del_removes_the_key() {
     let cache = heap();
     let mut conn = Connection::default();
     check(
@@ -873,6 +873,7 @@ fn del_removes_a_string_and_a_collection_under_one_key() {
         &[
             ("HSET k f v", ":1\r\n"),
             ("SET k x", "+OK\r\n"),
+            ("TYPE k", "+string\r\n"),
             ("DEL k", ":1\r\n"),
             ("TYPE k", "+none\r\n"),
             ("HLEN k", ":0\r\n"),

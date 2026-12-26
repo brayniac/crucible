@@ -81,6 +81,8 @@ mod s3fifo_policy;
 mod set_storage;
 mod slot;
 mod storage;
+#[cfg(all(test, not(feature = "loom")))]
+mod string_command_tests;
 mod sync;
 mod verifier;
 
@@ -110,7 +112,7 @@ use list_storage::ListStorage;
 use location::{SlotLocation, TypedLocation};
 use set_storage::SetStorage;
 use storage::SlotStorage;
-use verifier::{HeapCacheVerifier, MultiTypeVerifier};
+use verifier::{HeapCacheVerifier, MultiTypeVerifier, StringCommandVerifier};
 
 /// Number of random slots to sample when selecting an eviction victim.
 const EVICTION_SAMPLES: usize = 5;
@@ -350,7 +352,7 @@ impl HeapCache {
         let slot_loc = SlotLocation::new(slot_loc.slot_index(), generation);
 
         // Insert into hashtable using insert_if_absent
-        let verifier = HeapCacheVerifier::new(&self.storage);
+        let verifier = self.string_verifier();
 
         // Counted before the entry is published: once it is, a DELETE or a
         // flush can unlink and free it and subtract its size at once.
@@ -436,7 +438,7 @@ impl HeapCache {
         let slot_loc = SlotLocation::new(slot_loc.slot_index(), generation);
 
         // Update in hashtable using update_if_present
-        let verifier = HeapCacheVerifier::new(&self.storage);
+        let verifier = self.string_verifier();
 
         // Counted before the entry is published: once it is, a DELETE or a
         // flush can unlink and free it and subtract its size at once.
@@ -541,7 +543,7 @@ impl HeapCache {
         let (slot_loc, item_size) = self.store_entry(key, value, ttl, true)?;
 
         // Insert into hashtable
-        let verifier = HeapCacheVerifier::new(&self.storage);
+        let verifier = self.string_verifier();
 
         // Counted before the entry is published: once it is, a DELETE or a
         // flush can unlink and free it and subtract its size at once.
@@ -573,7 +575,8 @@ impl HeapCache {
 
     /// Read `key`'s string item for a read-modify-write: the location its
     /// entry names and `f` applied to its value. `None` if the key is absent
-    /// or its item has expired.
+    /// or its item has expired; `WrongType` if it holds a hash, list or set
+    /// that has not expired.
     ///
     /// A lookup can return an entry whose slot another write frees before it
     /// is read. That is not an absent key: the entry has changed, and the
@@ -583,22 +586,38 @@ impl HeapCache {
         &self,
         key: &[u8],
         f: impl FnOnce(&HeapEntry) -> R,
-    ) -> Option<(cache_core::Location, u64, R)> {
-        let verifier = HeapCacheVerifier::new(&self.storage);
+    ) -> CacheResult<Option<(cache_core::Location, u64, R)>> {
+        let verifier = self.string_verifier();
         let mut f = Some(f);
         loop {
-            let (location, _freq) = self.hashtable.lookup(key, &verifier)?;
+            let Some((location, _freq)) = self.hashtable.lookup(key, &verifier) else {
+                return Ok(None);
+            };
             let slot_loc = SlotLocation::from_location(location);
-            let slot = self.storage.get(slot_loc.slot_index())?;
+            if slot_loc.value_type() != ValueType::String {
+                match self.collection_expired(slot_loc) {
+                    Some(false) => return Err(CacheError::WrongType),
+                    Some(true) if self.hashtable.remove(key, location) => {
+                        self.deallocate_typed_slot(slot_loc);
+                        return Ok(None);
+                    }
+                    // Removed by another write, or freed since the lookup.
+                    _ => {}
+                }
+                continue;
+            }
+            let Some(slot) = self.storage.get(slot_loc.slot_index()) else {
+                return Ok(None);
+            };
             if let Some(entry) = slot.get(slot_loc.generation(), false) {
                 let token = entry.cas_token();
                 let result = (f.take().expect("read once"))(entry);
                 slot.release_read();
-                return Some((location, token, result));
+                return Ok(Some((location, token, result)));
             }
             if self.hashtable.remove(key, location) {
                 self.deallocate_and_track(slot_loc);
-                return None;
+                return Ok(None);
             }
         }
     }
@@ -656,7 +675,7 @@ impl HeapCache {
         }
         // The entry was replaced in place; settle removes any duplicate a
         // concurrent write of the key published meanwhile.
-        let verifier = HeapCacheVerifier::new(&self.storage);
+        let verifier = self.string_verifier();
         let displaced = self.hashtable.settle(key, location, &verifier);
         self.deallocate_typed_slot(TypedLocation::from_location(expected));
         for old_loc in displaced.locations() {
@@ -683,7 +702,7 @@ impl HeapCache {
         mut update: impl FnMut(Option<&[u8]>) -> CacheResult<(Vec<u8>, R)>,
     ) -> CacheResult<R> {
         loop {
-            match self.read_for_update(key, |entry| update(Some(entry.value()))) {
+            match self.read_for_update(key, |entry| update(Some(entry.value())))? {
                 Some((location, token, result)) => {
                     let (value, out) = result?;
                     if self.replace_at(key, location, token, &value, ttl)? {
@@ -771,10 +790,15 @@ impl HeapCache {
 
     /// Retrieve an item's value from the cache.
     fn get_item(&self, key: &[u8]) -> Option<Vec<u8>> {
-        let verifier = HeapCacheVerifier::new(&self.storage);
+        let verifier = self.string_verifier();
         let (location, _freq) = self.hashtable.lookup(key, &verifier)?;
 
+        // A hash, list or set reads as absent: its slot index is not a
+        // string slot's.
         let slot_loc = SlotLocation::from_location(location);
+        if slot_loc.value_type() != ValueType::String {
+            return None;
+        }
         let slot = self.storage.get(slot_loc.slot_index())?;
 
         let entry = slot.get(slot_loc.generation(), false)?;
@@ -789,10 +813,15 @@ impl HeapCache {
     where
         F: FnOnce(&[u8]) -> R,
     {
-        let verifier = HeapCacheVerifier::new(&self.storage);
+        let verifier = self.string_verifier();
         let (location, _freq) = self.hashtable.lookup(key, &verifier)?;
 
+        // A hash, list or set reads as absent: its slot index is not a
+        // string slot's.
         let slot_loc = SlotLocation::from_location(location);
+        if slot_loc.value_type() != ValueType::String {
+            return None;
+        }
         let slot = self.storage.get(slot_loc.slot_index())?;
 
         let entry = slot.get(slot_loc.generation(), false)?;
@@ -802,25 +831,28 @@ impl HeapCache {
         Some(result)
     }
 
-    /// Delete an item from the cache.
+    /// Delete `key`'s item, whatever its type, and free its storage.
     ///
-    /// Returns `true` if this call removed a live item. An expired item is
-    /// removed and freed too, but the call returns `false`.
+    /// Returns `true` if this call removed an item that had not expired. An
+    /// expired item is removed and freed too, but the call returns `false`.
     fn delete_item(&self, key: &[u8]) -> bool {
-        let verifier = HeapCacheVerifier::new(&self.storage);
+        let verifier = self.string_verifier();
 
         let (location, _freq) = match self.hashtable.lookup(key, &verifier) {
             Some(result) => result,
             None => return false,
         };
-        let slot_loc = SlotLocation::from_location(location);
-        let live = self.is_live(slot_loc);
+        let typed_loc = TypedLocation::from_location(location);
+        let live = match typed_loc.value_type() {
+            ValueType::String => self.is_live(typed_loc),
+            _ => self.collection_expired(typed_loc) == Some(false),
+        };
 
         if !self.hashtable.remove(key, location) {
             return false;
         }
 
-        self.deallocate_and_track(slot_loc);
+        self.deallocate_typed_slot(typed_loc);
 
         live
     }
@@ -830,7 +862,8 @@ impl HeapCache {
         self.lookup_live(key).is_some()
     }
 
-    /// Look up `key`'s string item, treating an expired item as absent.
+    /// Look up `key`'s item, of any type, treating an expired item as
+    /// absent.
     ///
     /// The hashtable indexes an expired item until it is evicted, deleted or
     /// overwritten. This removes its entry, matched on its exact location so
@@ -838,14 +871,19 @@ impl HeapCache {
     /// key is not indexed, its item has expired, or its slot was reused since
     /// the lookup.
     fn lookup_live(&self, key: &[u8]) -> Option<cache_core::Location> {
-        let verifier = HeapCacheVerifier::new(&self.storage);
+        let verifier = self.string_verifier();
         let (location, _freq) = self.hashtable.lookup(key, &verifier)?;
-        let slot_loc = SlotLocation::from_location(location);
-        if self.is_live(slot_loc) {
+        let typed_loc = TypedLocation::from_location(location);
+        let live = match typed_loc.value_type() {
+            ValueType::String => self.is_live(typed_loc),
+            // `None`: freed since the lookup.
+            _ => !self.collection_expired(typed_loc)?,
+        };
+        if live {
             return Some(location);
         }
         if self.hashtable.remove(key, location) {
-            self.deallocate_and_track(slot_loc);
+            self.deallocate_typed_slot(typed_loc);
         }
         None
     }
@@ -1227,6 +1265,75 @@ impl HeapCache {
         )
     }
 
+    /// The verifier for a string command's lookups. With data structures
+    /// enabled, it finds a hash, list or set under the key too, so every
+    /// string command sees a key of any type, and a SET replaces a
+    /// collection rather than indexing a second entry beside it. Without
+    /// them no key can hold a collection, and it checks string storage only.
+    #[inline]
+    fn string_verifier(&self) -> StringCommandVerifier<'_> {
+        if self.data_structures_enabled {
+            StringCommandVerifier::AllTypes(self.multi_type_verifier())
+        } else {
+            StringCommandVerifier::Strings(HeapCacheVerifier::new(&self.storage))
+        }
+    }
+
+    /// Whether the hash, list or set at `typed_loc` has expired: `None` if
+    /// its slot no longer holds that generation, as when it has been freed
+    /// since the lookup that found it.
+    fn collection_expired(&self, typed_loc: TypedLocation) -> Option<bool> {
+        let expire_at = self.collection_expire_at(typed_loc)?;
+        Some(expire_at != 0 && entry::current_time_secs() >= expire_at)
+    }
+
+    /// The expiry deadline of the hash, list or set at `typed_loc`, 0 for
+    /// none: `None` if its slot no longer holds that generation, or
+    /// `typed_loc` is a string.
+    fn collection_expire_at(&self, typed_loc: TypedLocation) -> Option<u32> {
+        let (idx, generation) = (typed_loc.slot_index(), typed_loc.generation());
+        match typed_loc.value_type() {
+            ValueType::String => None,
+            ValueType::Hash => self.hash_storage.expire_at(idx, generation),
+            ValueType::List => self.list_storage.expire_at(idx, generation),
+            ValueType::Set => self.set_storage.expire_at(idx, generation),
+        }
+    }
+
+    /// The type of the value `key` holds, or `None` if it holds none. An
+    /// expired item is removed and reported absent, as for `contains`.
+    ///
+    /// Unlike [`Self::key_type`], which reports an entry whether or not its
+    /// item has expired.
+    pub fn live_type(&self, key: &[u8]) -> Option<ValueType> {
+        self.lookup_live(key).map(TypedLocation::type_from_location)
+    }
+
+    /// A copy of the string value at `slot_loc`, as a [`ValueRef`], or
+    /// `None` if the slot no longer holds that item, or it has expired.
+    fn value_ref_at(&self, slot_loc: SlotLocation) -> Option<ValueRef> {
+        let slot = self.storage.get(slot_loc.slot_index())?;
+
+        let entry = slot.get(slot_loc.generation(), false)?;
+        let value = entry.value();
+
+        let ref_count = Box::leak(Box::new(AtomicU32::new(1)));
+        let value_copy = value.to_vec().leak();
+
+        slot.release_read();
+
+        unsafe {
+            Some(ValueRef::new(
+                ref_count as *const AtomicU32,
+                value_copy.as_ptr(),
+                value_copy.len(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+            ))
+        }
+    }
+
     /// Get the type of a key if it exists.
     ///
     /// Returns `None` if the key doesn't exist.
@@ -1238,9 +1345,8 @@ impl HeapCache {
 
     /// The type of the hash, list or set that `key` holds. `None` if the key
     /// is absent, holds a string, or holds a collection that has expired or
-    /// been removed since the lookup.
-    ///
-    /// A string under the same key is not seen: see [`Self::key_type`].
+    /// been removed since the lookup. For a key of any type, see
+    /// [`Self::live_type`].
     pub fn collection_type(&self, key: &[u8]) -> Option<ValueType> {
         let verifier = self.multi_type_verifier();
         let (location, _freq) = self.hashtable.lookup(key, &verifier)?;
@@ -1256,29 +1362,6 @@ impl HeapCache {
             ValueType::Set => self.set_storage.scard(idx, generation),
         };
         len.filter(|&n| n > 0).map(|_| typed_loc.value_type())
-    }
-
-    /// Delete `key` if it holds a hash, list or set, and free its storage.
-    ///
-    /// Returns `true` if this call removed a collection that had not
-    /// expired. An expired one is removed and freed too, but the call
-    /// returns `false`. A string under the key is left alone: delete it with
-    /// [`Cache::delete`].
-    pub fn delete_collection(&self, key: &[u8]) -> bool {
-        let verifier = self.multi_type_verifier();
-        let Some((location, _freq)) = self.hashtable.lookup(key, &verifier) else {
-            return false;
-        };
-        let typed_loc = TypedLocation::from_location(location);
-        if typed_loc.value_type() == ValueType::String {
-            return false;
-        }
-        let live = !self.typed_expired(typed_loc);
-        if !self.hashtable.remove(key, location) {
-            return false;
-        }
-        self.deallocate_typed_slot(typed_loc);
-        live
     }
 
     /// Lookup a key and verify it matches the expected type.
@@ -1520,41 +1603,35 @@ impl Cache for HeapCache {
         self.with_item(key, f)
     }
 
+    /// A hash, list or set under `key` reads as absent; see
+    /// [`HeapCache::collection_type`].
     fn get_value_ref(&self, key: &[u8]) -> Option<ValueRef> {
-        let verifier = HeapCacheVerifier::new(&self.storage);
+        let verifier = self.string_verifier();
         let (location, _freq) = self.hashtable.lookup(key, &verifier)?;
-
         let slot_loc = SlotLocation::from_location(location);
-        let slot = self.storage.get(slot_loc.slot_index())?;
-
-        let entry = slot.get(slot_loc.generation(), false)?;
-        let value = entry.value();
-
-        let ref_count = Box::leak(Box::new(AtomicU32::new(1)));
-        let value_copy = value.to_vec().leak();
-
-        slot.release_read();
-
-        unsafe {
-            Some(ValueRef::new(
-                ref_count as *const AtomicU32,
-                value_copy.as_ptr(),
-                value_copy.len(),
-                std::ptr::null(),
-                std::ptr::null(),
-                0,
-            ))
+        if slot_loc.value_type() != ValueType::String {
+            return None;
         }
+        self.value_ref_at(slot_loc)
     }
 
-    /// Answers for string items only. A hash, list or set key reads as
-    /// absent, as it does for `get`.
+    /// Answers for a key of any type: a hash, list or set's expiry is its
+    /// own, as Redis's TTL answers.
     fn expiry(&self, key: &[u8]) -> cache_core::KeyExpiry {
-        let verifier = HeapCacheVerifier::new(&self.storage);
+        let verifier = self.string_verifier();
         let Some((location, _freq)) = self.hashtable.lookup(key, &verifier) else {
             return cache_core::KeyExpiry::Absent;
         };
         let slot_loc = SlotLocation::from_location(location);
+        if slot_loc.value_type() != ValueType::String {
+            // `None`: freed since the lookup.
+            return match self.collection_expire_at(slot_loc) {
+                Some(expire_at) => {
+                    cache_core::KeyExpiry::from_deadline(expire_at, entry::current_time_secs())
+                }
+                None => cache_core::KeyExpiry::Absent,
+            };
+        }
         let Some(slot) = self.storage.get(slot_loc.slot_index()) else {
             return cache_core::KeyExpiry::Absent;
         };
@@ -1610,10 +1687,15 @@ impl Cache for HeapCache {
     }
 
     fn get_with_cas(&self, key: &[u8]) -> Option<(Vec<u8>, u64)> {
-        let verifier = HeapCacheVerifier::new(&self.storage);
+        let verifier = self.string_verifier();
         let (location, _freq) = self.hashtable.lookup(key, &verifier)?;
 
+        // A hash, list or set reads as absent: its slot index is not a
+        // string slot's.
         let slot_loc = SlotLocation::from_location(location);
+        if slot_loc.value_type() != ValueType::String {
+            return None;
+        }
         let slot = self.storage.get(slot_loc.slot_index())?;
 
         let entry = slot.get(slot_loc.generation(), false)?;
@@ -1628,10 +1710,15 @@ impl Cache for HeapCache {
     where
         F: FnOnce(&[u8]) -> R,
     {
-        let verifier = HeapCacheVerifier::new(&self.storage);
+        let verifier = self.string_verifier();
         let (location, _freq) = self.hashtable.lookup(key, &verifier)?;
 
+        // A hash, list or set reads as absent: its slot index is not a
+        // string slot's.
         let slot_loc = SlotLocation::from_location(location);
+        if slot_loc.value_type() != ValueType::String {
+            return None;
+        }
         let slot = self.storage.get(slot_loc.slot_index())?;
 
         let entry = slot.get(slot_loc.generation(), false)?;
@@ -1651,7 +1738,7 @@ impl Cache for HeapCache {
     ) -> Result<bool, CacheError> {
         let ttl = ttl.unwrap_or(self.default_ttl);
         let (location, current_cas, ()) = self
-            .read_for_update(key, |_| ())
+            .read_for_update(key, |_| ())?
             .ok_or(CacheError::KeyNotFound)?;
         if current_cas != expected_cas {
             return Ok(false);
@@ -2529,10 +2616,10 @@ impl HeapCacheBuilder {
 mod tests {
     use super::*;
 
-    /// `Cache::expiry` answers for string keys only: a hash, list or set key
-    /// reads as absent, as it does for `get`.
+    /// `Cache::expiry` answers for a key of any type: a hash, list or set
+    /// answers its own expiry, as Redis's TTL does, though `get` misses it.
     #[test]
-    fn expiry_of_hash_list_and_set_keys_is_absent() {
+    fn expiry_of_hash_list_and_set_keys_is_their_own() {
         let cache = HeapCache::builder()
             .memory_limit(1024 * 1024)
             .data_structures(true)
@@ -2542,9 +2629,13 @@ mod tests {
         cache.hset(b"h", b"f", b"v", ttl).unwrap();
         cache.lpush(b"l", &[b"v"], ttl).unwrap();
         cache.sadd(b"s", &[b"v"], ttl).unwrap();
+        let now = entry::current_time_secs();
         for key in [&b"h"[..], b"l", b"s"] {
             assert!(cache.get(key).is_none());
-            assert_eq!(Cache::expiry(&cache, key), cache_core::KeyExpiry::Absent);
+            match Cache::expiry(&cache, key) {
+                cache_core::KeyExpiry::At(at) => assert!((now + 99..=now + 101).contains(&at)),
+                other => panic!("{key:?}: {other:?}"),
+            }
         }
         Cache::set(&cache, b"k", b"v", ttl).unwrap();
         assert!(matches!(
@@ -3025,7 +3116,7 @@ mod tests {
         let ttl = Duration::from_secs(3600);
         cache.set_item(b"counter", b"0", ttl).unwrap();
 
-        let (location, token, ()) = cache.read_for_update(b"counter", |_| ()).unwrap();
+        let (location, token, ()) = cache.read_for_update(b"counter", |_| ()).unwrap().unwrap();
         // Update until the key's entry names the location read above again,
         // or 100,000 times.
         let verifier = HeapCacheVerifier::new(&cache.storage);

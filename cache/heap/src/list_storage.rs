@@ -738,6 +738,23 @@ impl ListStorage {
         Some(data.expire_at != 0 && is_expired(data.expire_at))
     }
 
+    /// The expiry deadline of the list at a slot (0 for none), or `None` if the slot no
+    /// longer holds generation `expected_gen`.
+    pub fn expire_at(&self, idx: u32, expected_gen: u16) -> Option<u32> {
+        let slot = self.get(idx)?;
+        if slot.generation() != expected_gen {
+            return None;
+        }
+        let guard = slot.data.lock();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return None;
+        }
+        let data = guard.as_ref()?;
+        Some(data.expire_at)
+    }
+
     /// Verify that the key at a slot matches the expected key.
     pub fn verify_key(&self, idx: u32, expected_gen: u16, key: &[u8]) -> bool {
         let Some(slot) = self.get(idx) else {

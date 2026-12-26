@@ -26,7 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   segment expires, which is when the key stops being served, and never later. That can be much
   sooner than the TTL asked for, because a segment is filed under the shortest TTL of its bucket
   (1 s for TTLs under 8 s, a multiple of 8 s under 2048 s, of 128 s under 32768 s) and takes
-  writes until it expires; with `policy = "s3fifo"` a key in the small queue keeps its own TTL. A key on the disk tier answers as one in RAM. A key that holds a hash, list or set answers -2.
+  writes until it expires; with `policy = "s3fifo"` a key in the small queue keeps its own TTL. A key on the disk tier answers as one in RAM. A key that holds a hash, list or set answers its time left.
   With this, `crucible-proxy`'s local cache keeps
   values from `crucible-server`
 - **RESP hash, list and set commands on the heap backend.** In v0.5.1 `crucible-server` answered
@@ -42,22 +42,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   off by default, and refused at startup with another backend, because the storage is allocated
   when the server starts: about 68 bytes per hashtable slot (`2^hashtable_power * 8` slots), so
   about 570 MB at `hashtable_power = 20` and 9 GB at 24 (`server/config/heap.toml`). A hash, list
-  or set expires after the default TTL of one hour, and there is no command to change it. Not yet
-  as Redis: `GET`, `SET`, `APPEND`, `INCR` and the other string commands do not see a hash, list or
-  set under the same key, so `GET` misses rather than answering WRONGTYPE, and `SET` or `APPEND`
-  stores a string beside it; `DEL` removes both. An `SRANDMEMBER` count below -1048576 is refused
+  or set expires after the default TTL of one hour, and there is no command to change it.
+  The string commands see a hash, list or set under their key, as Redis's do: `GET`, `APPEND`,
+  `INCR`, `DECR`, `INCRBY` and `DECRBY` answer WRONGTYPE, `SET` (with or without `XX`) replaces it
+  and frees its memory, `SET NX` does not store, `MGET` answers nil for it, and `TTL` and `PTTL`
+  answer its time left. Over memcache, `get` and `gets` miss such a key, `set` replaces it, `delete`
+  removes it, `add` answers `NOT_STORED`, and `incr`, `decr`, `append`, `prepend` and `cas` answer
+  `CLIENT_ERROR WRONGTYPE Operation against a key holding the wrong kind of value`. Not yet as
+  Redis: an `SRANDMEMBER` count below -1048576 is refused
   with `-ERR value is out of range`, since the server builds a reply in memory before it sends
   it; Redis builds one of any size. Without the option the heap backend answers `-ERR hash commands
   require data_structures = true in [cache]`, and so on; the segment and slab backends answer as
   before
-- `heap-cache` library: `HeapCache::collection_type` and `HeapCache::delete_collection`, the type
-  of a key's hash, list or set, and its removal
+- `heap-cache` library: `HeapCache::collection_type`, the type of a key's hash, list or set, and
+  `HeapCache::live_type`, the type of a key's value of any kind, an expired one counting as absent
 - `cache-core` library: `Cache::expiry` and `KeyExpiry`, when a key stops being served because it
   expires, implemented by the segment, slab and heap backends
 - `slab-cache` library: `SlabCache::slabs_evicted`, the number of slabs evicted to make room since
   the cache was built
 
 ### Changed
+- **`heap-cache` library: with `data_structures(true)`, the `Cache` methods see a hash, list or set
+  under their key.** In v0.4.1, v0.5.0 and v0.5.1 they looked in string storage only. `set` and
+  `add` indexed a string as a second entry for the key, beside the collection, which kept its memory
+  and its replies until both were deleted (unless the string's slot index happened to equal the
+  collection's, when `set` replaced the collection); `replace` and `cas` answered `KeyNotFound`;
+  `increment`, `decrement`, `append` and `prepend` answered `KeyNotFound` or, given an initial
+  value, created a second entry; `delete` and `contains` answered `false`. Now `set` and `replace`
+  replace the collection and free it, `add` answers `KeyExists`, `increment`, `decrement`,
+  `append`, `prepend` and `cas` answer `CacheError::WrongType`, `delete` removes the collection,
+  `contains` answers `true`, and the new `expiry` answers the collection's expiry. An expired collection is
+  absent to all of them. `get`, `with_value`, `get_value_ref`, `get_with_cas` and `with_value_cas`
+  still miss a collection. `crucible-server` v0.4.1 to v0.5.1 were not affected: they created no
+  hash, list or set. Without `data_structures(true)` nothing changes
 - RESP requests with the wrong number of arguments answer Redis's error, such as
   `-ERR wrong number of arguments for 'get' command`; before, `-ERR wrong number of arguments: GET
   requires exactly 1 argument`. An argument that must be an integer and is not (the increment of

@@ -52,7 +52,7 @@ const FLAG_NUMERIC: u32 = 1 << 1;
 
 /// Get current time as seconds since Unix epoch.
 #[inline]
-fn current_time_secs() -> u32 {
+pub(crate) fn current_time_secs() -> u32 {
     clocksource::coarse::UnixInstant::now()
         .duration_since(clocksource::coarse::UnixInstant::EPOCH)
         .as_secs()
