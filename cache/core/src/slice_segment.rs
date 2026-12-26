@@ -3527,6 +3527,140 @@ mod tests {
         }
     }
 
+    /// A scan's bound waits for an append that has reserved its bytes and
+    /// not yet written them (CRUCIBLE-80), and covers the item once it has.
+    ///
+    /// The writer is parked between `reserve_space` and its copy, where
+    /// `write_offset` already covers the item and its header is still zero.
+    #[test]
+    fn the_scan_bound_waits_for_an_append_between_reserve_and_copy() {
+        use crate::segment::interpose;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (segment, ptr, layout) = create_test_segment(0, false, 0, 4096);
+        assert!(segment.try_reserve());
+        let first = segment.append_item(b"first", b"1", b"").unwrap();
+        let settled_before = segment.settled_write_offset();
+        assert_eq!(settled_before, segment.write_offset());
+
+        let (parked_tx, parked_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let (bound_tx, bound_rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let writer = &segment;
+            scope.spawn(move || {
+                let hook = interpose::install(Box::new(move |phase| {
+                    if phase == interpose::APPEND_AFTER_RESERVE {
+                        parked_tx.send(()).unwrap();
+                        let _ = go_rx.recv();
+                    }
+                }));
+                writer.append_item(b"second", b"2", b"").unwrap();
+                drop(hook);
+            });
+            // Owned by this closure, so a failed assertion below drops it
+            // while unwinding and the parked writer finishes; otherwise the
+            // scope would wait on the writer forever.
+            let go_tx = go_tx;
+            parked_rx.recv().unwrap();
+            assert!(segment.write_offset() > settled_before, "reserved");
+
+            let scanner = &segment;
+            scope.spawn(move || bound_tx.send(scanner.settled_write_offset()).unwrap());
+            assert!(
+                bound_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+                "the bound must not be given while the append is mid-copy"
+            );
+            go_tx.send(()).unwrap();
+            let bound = bound_rx.recv().unwrap();
+            assert_eq!(bound, segment.write_offset());
+        });
+
+        // Both items are whole below the bound.
+        let mut offset = first;
+        let mut keys = Vec::new();
+        while offset < segment.settled_write_offset() {
+            let data = segment.header_ptr(offset, BasicHeader::SIZE).unwrap();
+            let header = unsafe { BasicHeader::try_from_ptr(data) }.unwrap();
+            let key_start = offset as usize + BasicHeader::SIZE + header.optional_len() as usize;
+            keys.push(
+                segment
+                    .data_slice(key_start as u32, header.key_len() as usize)
+                    .unwrap()
+                    .to_vec(),
+            );
+            offset += segment.item_stride(header.padded_size());
+        }
+        assert_eq!(keys, [b"first".to_vec(), b"second".to_vec()]);
+
+        unsafe { free_test_segment(ptr, layout) };
+    }
+
+    /// A streamed append whose value is never received (CRUCIBLE-28's
+    /// stalled SET) does not hold up a scan: it leaves the gate once its
+    /// header and key are written, and the scan sees the item as deleted.
+    ///
+    /// Called on the thread holding the reservation, so a gate held across
+    /// the receive would hang this test rather than fail it.
+    #[test]
+    fn a_stalled_streamed_append_does_not_hold_up_a_scan() {
+        for per_item_ttl in [false, true] {
+            let (segment, ptr, layout) = create_test_segment(0, per_item_ttl, 0, 4096);
+            assert!(segment.try_reserve());
+            let (offset, _, _value) = if per_item_ttl {
+                segment.begin_append_with_ttl(b"stalled", 512, b"", 0)
+            } else {
+                segment.begin_append(b"stalled", 512, b"")
+            }
+            .unwrap();
+
+            assert_eq!(segment.settled_write_offset(), segment.write_offset());
+            let header_size = if per_item_ttl {
+                TtlHeader::SIZE
+            } else {
+                BasicHeader::SIZE
+            };
+            let data = segment.header_ptr(offset, header_size).unwrap();
+            let deleted = if per_item_ttl {
+                unsafe { TtlHeader::try_from_ptr(data) }
+                    .unwrap()
+                    .is_deleted()
+            } else {
+                unsafe { BasicHeader::try_from_ptr(data) }
+                    .unwrap()
+                    .is_deleted()
+            };
+            assert!(deleted, "an unfinished streamed item is skipped by a scan");
+
+            unsafe { free_test_segment(ptr, layout) };
+        }
+    }
+
+    /// The pool flags share a word with the segment id; neither leaks into
+    /// the other.
+    #[test]
+    fn the_segment_id_and_pool_flags_round_trip() {
+        let layout = Layout::from_size_align(4096, 64).unwrap();
+        let ptr = unsafe { alloc(layout) };
+        let free_queue_ptr: *const crossbeam_deque::Injector<u32> = &*TEST_FREE_QUEUE;
+        for (pool_id, per_item_ttl, id, align) in [
+            (0u8, false, 0u32, 8usize),
+            (3, true, INVALID_SEGMENT_ID - 1, 1 << 31),
+            (2, false, 12345, 64),
+            (1, true, 0xAB_CDEF, 4096),
+        ] {
+            let segment = unsafe {
+                SliceSegment::new(pool_id, per_item_ttl, id, ptr, 4096, free_queue_ptr, align)
+            };
+            assert_eq!(segment.id(), id);
+            assert_eq!(segment.pool_id(), pool_id);
+            assert_eq!(segment.is_per_item_ttl(), per_item_ttl);
+            assert_eq!(segment.align_bytes() as usize, align);
+        }
+        unsafe { dealloc(ptr, layout) };
+    }
+
     #[test]
     fn test_capacity_exhausted() {
         let (segment, ptr, layout) = create_test_segment(0, false, 0, 64);
