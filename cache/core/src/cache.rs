@@ -6381,12 +6381,16 @@ mod tests {
         /// Each key is written once, so an entry that resolves to nothing
         /// at the end is one whose segment was swept before its publish.
         #[test]
+        #[cfg_attr(
+            miri,
+            ignore = "a stress test, too slow under Miri; the interpose test above covers the race"
+        )]
         fn concurrent_sets_leave_no_entry_in_an_evicted_segment() {
             const THREADS: usize = 8;
             // Few segments per bucket, so a segment just sealed is soon its
             // bucket's head and the one eviction takes.
             const BUCKETS: usize = 6;
-            let sets: usize = if cfg!(miri) { 200 } else { 20_000 };
+            let sets: usize = 20_000;
             let ttl = TtlLayerBuilder::new()
                 .layer_id(0)
                 .pool_id(0)
