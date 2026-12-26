@@ -148,11 +148,19 @@ mod loom_tests {
         }
     }
 
+    /// Preemption-bounded, as the `slice_segment` models are: the scan's
+    /// wait loop makes the unbounded schedule space too large to finish.
+    fn bounded() -> loom::model::Builder {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(3);
+        builder
+    }
+
     /// A scan bounded by `settled_write_offset` reads only written items,
     /// and reads them whole.
     #[test]
     fn a_scan_reads_only_items_whose_append_finished() {
-        loom::model(|| {
+        bounded().check(|| {
             let segment = Arc::new(Segment::new());
             let writers: Vec<_> = [1u8, 2]
                 .into_iter()
@@ -176,9 +184,9 @@ mod loom_tests {
     /// before the gate, reads an item while its append writes it. Loom
     /// reports the race as a panic.
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "Causality violation")]
     fn a_scan_to_the_reserved_offset_races_the_append() {
-        loom::model(|| {
+        bounded().check(|| {
             let segment = Arc::new(Segment::new());
             let writer = {
                 let segment = Arc::clone(&segment);
