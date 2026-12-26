@@ -58,9 +58,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `-ERR wrong number of arguments for 'get' command`; before, `-ERR wrong number of arguments: GET
   requires exactly 1 argument`. An argument that must be an integer and is not (the increment of
   `INCRBY`, `DECRBY` and `HINCRBY`, the start and stop of `LRANGE` and `LTRIM`, the index of
-  `LINDEX` and `LSET`, the TTL of SET's `EX` and `PX`) answers `-ERR value is not an integer or out of range`, and a count of
-  `LPOP`, `RPOP`, `SPOP` or `SRANDMEMBER` that is not a positive integer answers `-ERR value is out
-  of range, must be positive`; before, `-ERR protocol error: invalid increment value` and the like
+  `LINDEX` and `LSET`, the TTL of SET's `EX` and `PX`) answers `-ERR value is not an integer or
+  out of range`, and a count of `LPOP`, `RPOP`, `SPOP` or `SRANDMEMBER` that is not a positive
+  integer answers `-ERR value is out of range, must be positive`; before, `-ERR protocol error:
+  invalid increment value` and the like
 - `heap-cache` library: `lpush` and `lpushx` push each value onto the head in turn, as Redis's
   `LPUSH` does, so pushing `[a, b, c]` onto an empty list gives `[c, b, a]`. Before, it gave
   `[a, b, c]`
