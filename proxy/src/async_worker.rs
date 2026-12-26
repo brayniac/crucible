@@ -13,8 +13,9 @@ use crate::pttl::{self, Outcome, PttlSupport};
 
 use bytes::{Bytes, BytesMut};
 use resp_proto::{Command, ParseError, Value};
-use ringline::{AsyncEventHandler, ConnCtx, DriverCtx, RinglineBuilder};
+use ringline::{AsyncEventHandler, ConnCtx, ConnToken, DriverCtx, RinglineBuilder};
 use ringline_redis::Client;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
@@ -82,6 +83,7 @@ impl AsyncEventHandler for AsyncProxyHandler {
     }
 
     fn on_tick(&mut self, ctx: &mut DriverCtx<'_>) {
+        close_orphaned(ctx);
         if self.shutdown.load(Ordering::Relaxed) {
             ctx.request_shutdown();
         }
@@ -137,7 +139,7 @@ async fn handle_client(
     backends: Arc<Backends>,
     cache: Arc<SharedCache>,
 ) {
-    let mut conns: HashMap<usize, Client> = HashMap::new();
+    let mut conns = BackendConns::default();
     let mut buf = BytesMut::with_capacity(4096);
 
     loop {
@@ -154,9 +156,7 @@ async fn handle_client(
 
         if got == 0 {
             // Client disconnected.
-            for (_, conn) in conns.drain() {
-                conn.conn().close();
-            }
+            conns.close_all();
             break;
         }
 
@@ -170,57 +170,14 @@ async fn handle_client(
                 Ok((cmd, consumed)) => {
                     // Route the command to the appropriate backend.
                     let endpoint_idx = route_command(&cmd, &ring, backends.nodes.len());
-                    let backend = match get_or_connect(&mut conns, &backends, endpoint_idx).await {
-                        Some(conn) => conn,
-                        None => {
-                            let _ = client.send(b"-ERR backend unavailable\r\n");
-                            for (_, conn) in conns.drain() {
-                                conn.conn().close();
-                            }
-                            return;
-                        }
-                    };
-
                     let node = Node {
                         backends: &backends,
                         idx: endpoint_idx,
                     };
-                    match process_command(&cmd, &client, backend, node, &cache).await {
-                        CommandResult::Responded => {}
-                        CommandResult::ForwardedAndResponded => {}
-                        CommandResult::BackendDisconnected => {
-                            // Remove the failed backend; next use will reconnect.
-                            if let Some(conn) = conns.remove(&endpoint_idx) {
-                                conn.conn().close();
-                            }
-                            let _ = client.send(b"-ERR backend disconnected\r\n");
-                        }
-                        CommandResult::RetryGet => {
-                            // The connection closed during the pipeline; send
-                            // the GET alone over a new one.
-                            if let Some(conn) = conns.remove(&endpoint_idx) {
-                                conn.conn().close();
-                            }
-                            let Command::Get { key } = cmd else {
-                                unreachable!("only a GET is retried")
-                            };
-                            let Some(backend) =
-                                get_or_connect(&mut conns, &backends, endpoint_idx).await
-                            else {
-                                let _ = client.send(b"-ERR backend disconnected\r\n");
-                                let _ = buf.split_to(consumed);
-                                continue;
-                            };
-                            let result = backend.get(key).await;
-                            if let CommandResult::BackendDisconnected =
-                                send_get_result(&client, result)
-                            {
-                                if let Some(conn) = conns.remove(&endpoint_idx) {
-                                    conn.conn().close();
-                                }
-                                let _ = client.send(b"-ERR backend disconnected\r\n");
-                            }
-                        }
+                    if !run_command(&cmd, &client, &mut conns, node, &cache).await {
+                        let _ = client.send(b"-ERR backend unavailable\r\n");
+                        conns.close_all();
+                        return;
                     }
                     let _ = buf.split_to(consumed);
                 }
@@ -228,13 +185,76 @@ async fn handle_client(
                 Err(e) => {
                     warn!(error = ?e, "Client parse error");
                     let _ = client.send(b"-ERR protocol error\r\n");
-                    for (_, conn) in conns.drain() {
-                        conn.conn().close();
-                    }
+                    conns.close_all();
                     return;
                 }
             }
         }
+    }
+}
+
+/// Run one command on its node and answer the client. Returns false, with the
+/// client not answered, if no connection to the node could be made for it.
+///
+/// A command the connection refused to send, because the backend had closed
+/// it, is sent once more over a new connection: the backend never received
+/// it. A command whose connection closed after it was sent is not, since the
+/// backend may have applied it; the exception is a GET pipelined with `PTTL`,
+/// which is a read.
+async fn run_command(
+    cmd: &Command<'_>,
+    client: &ConnCtx,
+    conns: &mut BackendConns,
+    node: Node<'_>,
+    cache: &SharedCache,
+) -> bool {
+    let idx = node.idx;
+    let mut resent = false;
+    loop {
+        let Some(backend) = conns.get_or_connect(node.backends, idx).await else {
+            if resent {
+                // The client is still answered, as when the first attempt
+                // fails after its connection was made.
+                let _ = client.send(b"-ERR backend disconnected\r\n");
+                return true;
+            }
+            return false;
+        };
+        match process_command(cmd, client, backend, node, cache).await {
+            CommandResult::Responded | CommandResult::ForwardedAndResponded => {}
+            CommandResult::ConnectionBroken => conns.discard(idx),
+            CommandResult::NotSent if !resent => {
+                conns.discard(idx);
+                resent = true;
+                continue;
+            }
+            CommandResult::NotSent | CommandResult::BackendDisconnected => {
+                conns.discard(idx);
+                let _ = client.send(b"-ERR backend disconnected\r\n");
+            }
+            CommandResult::RetryGet => {
+                // The connection closed during the pipeline; send the GET
+                // alone over a new one.
+                conns.discard(idx);
+                let Command::Get { key } = cmd else {
+                    unreachable!("only a GET is retried")
+                };
+                let Some(backend) = conns.get_or_connect(node.backends, idx).await else {
+                    let _ = client.send(b"-ERR backend disconnected\r\n");
+                    return true;
+                };
+                let result = backend.get(*key).await;
+                match send_get_result(client, result) {
+                    CommandResult::Responded | CommandResult::ForwardedAndResponded => {}
+                    CommandResult::ConnectionBroken => conns.discard(idx),
+                    _ => {
+                        conns.discard(idx);
+                        let _ = client.send(b"-ERR backend disconnected\r\n");
+                    }
+                }
+            }
+        }
+        return true;
     }
 }
 
@@ -301,29 +321,89 @@ fn route_command(cmd: &Command<'_>, ring: &ketama::Ring, num_backends: usize) ->
     }
 }
 
-/// Get an existing backend connection or establish a new one lazily.
-async fn get_or_connect<'a>(
-    conns: &'a mut HashMap<usize, Client>,
-    backends: &Backends,
-    idx: usize,
-) -> Option<&'a mut Client> {
-    if let std::collections::hash_map::Entry::Vacant(e) = conns.entry(idx) {
-        let addr = backends.nodes[idx];
-        let mut backend = match connect(backends, idx, backends.connect_timeout_ms).await {
-            Ok(backend) => backend,
-            Err(e) => {
-                warn!(error = %e, backend_addr = %addr, "Backend connect failed");
+/// A client's connections to the backend nodes, by node index.
+///
+/// When ringline drops a client's task, because the client disconnected while
+/// a command was in flight, its driver state is not installed, so
+/// `ConnCtx::close` would do nothing. Dropping this hands the connections
+/// still held to [`ORPHANED`], and the worker's `on_tick` closes them.
+#[derive(Default)]
+struct BackendConns(HashMap<usize, Client>);
+
+thread_local! {
+    /// Backend connections of client tasks dropped on this worker, to be
+    /// closed by `on_tick`.
+    static ORPHANED: RefCell<Vec<ConnToken>> = const { RefCell::new(Vec::new()) };
+}
+
+impl BackendConns {
+    /// Get the connection to node `idx`, making one if there is none.
+    async fn get_or_connect(&mut self, backends: &Backends, idx: usize) -> Option<&mut Client> {
+        if let std::collections::hash_map::Entry::Vacant(e) = self.0.entry(idx) {
+            let addr = backends.nodes[idx];
+            let mut backend = match connect(backends, idx, backends.connect_timeout_ms).await {
+                Ok(backend) => backend,
+                Err(e) => {
+                    warn!(error = %e, backend_addr = %addr, "Backend connect failed");
+                    return None;
+                }
+            };
+            if let Err(e) = authenticate(&mut backend, backends).await {
+                warn!(error = %e, backend_addr = %addr, "Backend auth failed");
+                close_backend(&backend);
                 return None;
             }
-        };
-        if let Err(e) = authenticate(&mut backend, backends).await {
-            warn!(error = %e, backend_addr = %addr, "Backend auth failed");
-            backend.conn().close();
-            return None;
+            e.insert(backend);
         }
-        e.insert(backend);
+        self.0.get_mut(&idx)
     }
-    conns.get_mut(&idx)
+
+    /// Remove and close the connection to node `idx`, which is unusable.
+    fn discard(&mut self, idx: usize) {
+        if let Some(conn) = self.0.remove(&idx) {
+            close_backend(&conn);
+        }
+    }
+
+    /// Close every connection.
+    fn close_all(&mut self) {
+        for (_, conn) in self.0.drain() {
+            close_backend(&conn);
+        }
+    }
+}
+
+impl Drop for BackendConns {
+    fn drop(&mut self) {
+        if self.0.is_empty() {
+            return;
+        }
+        let tokens = self.0.drain().map(|(_, conn)| conn.conn().token());
+        // `try_with`: the thread may be exiting, when nothing is left to close.
+        let _ = ORPHANED.try_with(|orphaned| orphaned.borrow_mut().extend(tokens));
+    }
+}
+
+/// Close a backend connection, unless it is closed already.
+///
+/// `ConnCtx::close` does not check the connection's generation: on a
+/// connection the backend has closed and ringline has released, it would
+/// close whatever connection now holds the slot, so `is_alive` is checked
+/// first.
+fn close_backend(conn: &Client) {
+    let conn = conn.conn();
+    if conn.is_alive() {
+        conn.close();
+    }
+}
+
+/// Close the backend connections of client tasks dropped on this worker.
+fn close_orphaned(ctx: &mut DriverCtx<'_>) {
+    let tokens = ORPHANED.with(|orphaned| std::mem::take(&mut *orphaned.borrow_mut()));
+    for token in tokens {
+        // Checks the generation, so a connection released meanwhile is left.
+        ctx.close(token);
+    }
 }
 
 /// Connect to node `idx`, with TLS if configured. A `timeout_ms` of 0 sets no
@@ -369,7 +449,9 @@ async fn probe_pttl(backends: &Backends, idx: usize, key: &[u8]) -> Outcome {
         Ok(reply) => Ok(reply.await),
         Err(no_timer) => Err(no_timer),
     };
-    conn.close();
+    if conn.is_alive() {
+        conn.close();
+    }
     let reply = match reply {
         Ok(reply) => reply,
         Err(no_timer) => return Outcome::Failed(no_timer.to_string()),
@@ -391,8 +473,15 @@ enum CommandResult {
     Responded,
     /// Command was forwarded to backend and response sent to client.
     ForwardedAndResponded,
-    /// Backend connection was lost.
+    /// The connection closed after the command was sent; the client has not
+    /// been answered.
     BackendDisconnected,
+    /// The client was answered with an error that left the connection
+    /// unusable, such as a reply that could not be parsed.
+    ConnectionBroken,
+    /// The connection refused the command, because it had closed; the backend
+    /// never received it, and the client has not been answered.
+    NotSent,
     /// The connection closed during a GET pipelined with `PTTL`; the client
     /// has not been answered, and the GET is to be sent alone over a new
     /// connection.
@@ -877,11 +966,29 @@ fn send_result(client: &ConnCtx, result: Result<Value, ringline_redis::Error>) -
             CommandResult::ForwardedAndResponded
         }
         Err(ringline_redis::Error::ConnectionClosed) => CommandResult::BackendDisconnected,
+        // On the paths the proxy uses, an I/O error comes only from the send,
+        // which refuses the command before any of it is queued.
+        Err(ringline_redis::Error::Io(_)) => CommandResult::NotSent,
         Err(e) => {
             send_error(client, &e.to_string());
-            CommandResult::ForwardedAndResponded
+            if leaves_connection_usable(&e) {
+                CommandResult::ForwardedAndResponded
+            } else {
+                CommandResult::ConnectionBroken
+            }
         }
     }
+}
+
+/// Whether the connection can carry another command after `e`: a reply the
+/// backend sent as a RESP error, or a well-formed reply of the wrong type,
+/// leaves the stream in step. Anything else, such as a reply that could not be
+/// parsed, does not.
+fn leaves_connection_usable(e: &ringline_redis::Error) -> bool {
+    matches!(
+        e,
+        ringline_redis::Error::Redis(_) | ringline_redis::Error::UnexpectedResponse
+    )
 }
 
 /// Answer the client with the result of a plain GET.

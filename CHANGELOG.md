@@ -151,6 +151,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Proxy: a value read into the local cache was answered for `cache.ttl_ms` (5 minutes by default)
   after the GET that read it, even when the key had expired at the backend sooner, so a key set
   with `EX` or `PX` could be read after it expired. Affects v0.2.10 to v0.5.1
+- Proxy: after a backend closed a client's connection to it while no command was in flight, as
+  Redis's `timeout` or a restart does, every later command from that client to that node failed
+  with `-ERR io error: invalid connection` until the client reconnected; in v0.4.0 and v0.4.1 the
+  next command got no reply. The proxy now sends such a command over a new connection. A command
+  whose connection closes after it was sent is still answered with an error and not sent again,
+  since the backend may have applied it. Affects v0.4.0 to v0.5.1
+- Proxy: when a client disconnected while its command was waiting on the backend, the proxy's
+  connection to the backend stayed open until the backend closed it, counting against the worker's
+  connection limit (16,000 by default). It is now closed. Affects v0.4.0 to v0.5.1
 - With `policy = "s3fifo"`, SETs could fail with out-of-memory while a large SET was still being
   received, until that SET ended. A large SET that would leave the small queue too few segments to
   evict is now received into a buffer and stored when it completes, as on the slab and heap
