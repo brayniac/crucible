@@ -139,8 +139,8 @@ fn increments_in_an_evicting_cache_count_with_eight_slabs() {
 /// INCR here returned an older value of its counter dozens of times a run.
 ///
 /// Not checked: that no SET or INCR fails. Eight writers can hold a write
-/// reference on each of the four slabs, so every eviction is abandoned and
-/// hundreds of stores a run return `OutOfMemory`.
+/// reference on each of the four slabs, so evictions are often abandoned,
+/// and hundreds of stores a run return `OutOfMemory`, before this fix too.
 #[test]
 fn increments_in_an_evicting_cache_count_with_four_slabs() {
     increments_in_an_evicting_cache_count(4, false);

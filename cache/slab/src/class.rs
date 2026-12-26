@@ -1085,7 +1085,10 @@ impl SlabClass {
         // Phase 3: Transition Draining → Locked
         // This ensures no readers can sneak in during item processing.
         if !packed_state::try_lock(state_atom) {
-            // Should not happen if state machine is correct, but be safe
+            // Should not happen if state machine is correct, but be safe.
+            // A slab left `Draining` would hold every write of its keys in
+            // `SlabAllocator::pin_slot_after_drain`.
+            packed_state::abort_drain(state_atom);
             return None;
         }
 

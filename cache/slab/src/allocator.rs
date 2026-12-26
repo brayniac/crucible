@@ -322,11 +322,12 @@ impl SlabAllocator {
     /// [`Self::pin_slot`], waiting out a drain of the slot's slab rather
     /// than answering `None` while the slab is `Draining`.
     ///
-    /// A drain ends within `SlabClass`'s drain wait: it is abandoned and the
-    /// slab returns to `Live`, so the slot is pinned, or the slab is locked,
-    /// and every item in it has been unindexed by the time it can be reused.
-    /// A drain the caller holds a slab reference against is one that is
-    /// abandoned.
+    /// A drain ends about `SlabClass`'s drain wait after it begins, by the
+    /// evicting thread's clock: it is abandoned and the slab returns to
+    /// `Live`, so the slot is pinned, or the slab is locked, and the
+    /// eviction removes every item's entry, or repoints it at a disk copy,
+    /// before the slab can be reused. A drain the caller holds a slab
+    /// reference against is one that is abandoned.
     pub fn pin_slot_after_drain(&self, location: SlabLocation) -> Option<ItemPin<'_>> {
         let (class_id, slab_id, _) = location.unpack();
         let class = self.classes.get(class_id as usize)?;

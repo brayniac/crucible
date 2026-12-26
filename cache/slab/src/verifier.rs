@@ -170,7 +170,14 @@ impl<'a> SlabTieredVerifier<'a> {
     /// that took such an entry for absent would leave the key with two
     /// entries: a SET or an ADD would publish a second one, and a DELETE
     /// would leave the old one. Waiting gives a write the drain's outcome:
-    /// the old item still the key's, or unindexed by the eviction.
+    /// the old item still the key's, or about to be unindexed by the
+    /// eviction, which removes its entry once the slab is locked.
+    ///
+    /// With a disk tier, the eviction instead repoints the old entry at a
+    /// disk copy, so a write while the slab is locked can still leave two
+    /// entries; see the relocation exception on
+    /// [`cache_core::Hashtable::insert_pinned`]. The server does not run
+    /// the slab backend with a disk tier.
     ///
     /// Reads do not wait. A GET answers that the key is absent while its
     /// slab drains, as it does once the slab is evicted.
