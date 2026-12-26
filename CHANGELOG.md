@@ -26,13 +26,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   segment expires, which is when the key stops being served, and never later. That can be much
   sooner than the TTL asked for, because a segment is filed under the shortest TTL of its bucket
   (1 s for TTLs under 8 s, a multiple of 8 s under 2048 s, of 128 s under 32768 s) and takes
-  writes until it expires; with `policy = "s3fifo"` a key in the small queue keeps its own TTL. A key on the disk tier answers as one in RAM. The server refuses the hash, list and set
-  commands, so it holds only string keys. With this, `crucible-proxy`'s local cache keeps
+  writes until it expires; with `policy = "s3fifo"` a key in the small queue keeps its own TTL. A key on the disk tier answers as one in RAM. A key that holds a hash, list or set answers -2.
+  With this, `crucible-proxy`'s local cache keeps
   values from `crucible-server`
+- **RESP hash, list and set commands on the heap backend.** In v0.5.1 `crucible-server` answered
+  every one of the 30 commands the README listed (`HSET`, `HGET`, `HMGET`, `HGETALL`, `HDEL`,
+  `HEXISTS`, `HLEN`, `HKEYS`, `HVALS`, `HSETNX`, `HINCRBY`, `LPUSH`, `RPUSH`, `LPOP`, `RPOP`,
+  `LRANGE`, `LLEN`, `LINDEX`, `LSET`, `LTRIM`, `LPUSHX`, `RPUSHX`, `SADD`, `SREM`, `SMEMBERS`,
+  `SISMEMBER`, `SMISMEMBER`, `SCARD`, `SPOP`, `SRANDMEMBER`) with `-ERR hash commands require heap
+  backend`, or the same for lists and sets, on every backend, heap included. With
+  `backend = "heap"` and the new `[cache]` option `data_structures = true` they run, and answer as
+  Redis does in RESP2 and RESP3 (`HGETALL` a map, `SMEMBERS` and `SPOP` with a count a set, `LPOP`
+  and `RPOP` with a count null for an absent key), with WRONGTYPE for a command on another kind of
+  key. `TYPE` answers `hash`, `list` or `set` for such a key, and `DEL` removes it. The option is
+  off by default, and refused at startup with another backend, because the storage is allocated
+  when the server starts: about 68 bytes per hashtable slot (`2^hashtable_power * 8` slots), so
+  about 570 MB at `hashtable_power = 20` and 9 GB at 24 (`server/config/heap.toml`). A hash, list
+  or set expires after the default TTL of one hour, and there is no command to change it. Not yet
+  as Redis: `GET`, `SET`, `APPEND`, `INCR` and the other string commands do not see a hash, list or
+  set under the same key, so `GET` misses rather than answering WRONGTYPE, and `SET` or `APPEND`
+  stores a string beside it. Without the option the heap backend answers `-ERR hash commands
+  require data_structures = true in [cache]`, and so on; the segment and slab backends answer as
+  before
+- `heap-cache` library: `HeapCache::collection_type` and `HeapCache::delete_collection`, the type
+  of a key's hash, list or set, and its removal
 - `cache-core` library: `Cache::expiry` and `KeyExpiry`, when a key stops being served because it
   expires, implemented by the segment, slab and heap backends
 
 ### Changed
+- RESP requests with the wrong number of arguments answer Redis's error, such as
+  `-ERR wrong number of arguments for 'get' command`; before, `-ERR wrong number of arguments: GET
+  requires exactly 1 argument`. An argument that must be an integer and is not (the increment of
+  `INCRBY`, `DECRBY` and `HINCRBY`, the start and stop of `LRANGE` and `LTRIM`, the index of
+  `LINDEX` and `LSET`) answers `-ERR value is not an integer or out of range`, and a count of
+  `LPOP`, `RPOP`, `SPOP` or `SRANDMEMBER` that is not a positive integer answers `-ERR value is out
+  of range, must be positive`; before, `-ERR protocol error: invalid increment value` and the like
+- `heap-cache` library: `lpush` and `lpushx` push each value onto the head in turn, as Redis's
+  `LPUSH` does, so pushing `[a, b, c]` onto an empty list gives `[c, b, a]`. Before, it gave
+  `[a, b, c]`
 - **The server refuses to start with `backend = "slab"` when `max_value_size` is more than the
   largest slab class holds.** That is the largest class of `slab_size`, less 263 bytes of item header
   and a 255-byte key, and at most 16,777,215 bytes. For a 1 MB slab the largest class is 896,480
@@ -116,6 +147,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   first
 
 ### Fixed
+- The RESP `HELLO` reply gave the length of the server name `crucible-server` as 16 bytes, one
+  more than it is, so a client that reads the reply as RESP misread every field after it. In
+  every release up to v0.5.1
 - With the segment backend and any policy but `s3fifo`, SETs could fail with out-of-memory on
   nearly every request once each segment in use held items of a different TTL range. From v0.5.0
   they recovered only when one of those segments expired, which a segment of items with no TTL

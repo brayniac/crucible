@@ -161,13 +161,15 @@ See [docs/design.md](docs/design.md) for design rationale.
 ### Redis (RESP)
 
 Supported commands:
-- **Basic**: `GET`, `SET`, `MGET`, `DEL`, `APPEND`, `TYPE`
+- **Basic**: `GET`, `SET`, `MGET`, `DEL`, `APPEND`, `TYPE` (`string`, `hash`, `list`, `set` or `none`)
 - **SET options**: `EX` (seconds), `PX` (milliseconds), `NX`, `XX`
 - **Expiry**: `TTL`, `PTTL`: -2 when the key is absent, -1 when it has no expiry, else the time left, rounded down. A SET without `EX` or `PX` gets a TTL of one hour. With the segment backend the time left is that of the key's segment, which can be much less than the TTL asked for (a segment is filed under the shortest TTL of its TTL bucket and takes writes until it expires), and never more than the key is served for
 - **Counters**: `INCR`, `DECR`, `INCRBY`, `DECRBY`
 - **Hashes** (heap backend): `HSET`, `HGET`, `HMGET`, `HGETALL`, `HDEL`, `HEXISTS`, `HLEN`, `HKEYS`, `HVALS`, `HSETNX`, `HINCRBY`
 - **Lists** (heap backend): `LPUSH`, `RPUSH`, `LPOP`, `RPOP`, `LRANGE`, `LLEN`, `LINDEX`, `LSET`, `LTRIM`, `LPUSHX`, `RPUSHX`
 - **Sets** (heap backend): `SADD`, `SREM`, `SMEMBERS`, `SISMEMBER`, `SMISMEMBER`, `SCARD`, `SPOP`, `SRANDMEMBER`
+
+The hash, list and set commands need `backend = "heap"` and `data_structures = true` in `[cache]`, and answer an error otherwise. Their storage is allocated at startup: about 68 bytes per hashtable slot (`2^hashtable_power * 8` slots), so about 570 MB at `hashtable_power = 20` and 9 GB at 24. Their replies are Redis's, in RESP2 and RESP3, including WRONGTYPE for a command on another kind of key, and `DEL` and `TYPE` work on each kind. Not yet as Redis: `GET`, `SET`, `APPEND`, `INCR` and the other string commands do not see a hash, list or set under the same key, so `GET` misses rather than answering WRONGTYPE, and `SET` or `APPEND` stores a string beside it. `TTL` and `PTTL` answer -2 for such a key. A key's hash, list or set gets the default TTL of one hour and cannot be given another
 - **Admin**: `PING`, `HELLO`, `CONFIG GET/SET`
 - **Flush**: `FLUSHDB`, `FLUSHALL` remove every item when `allow_flush` is enabled, and return an error otherwise
 
