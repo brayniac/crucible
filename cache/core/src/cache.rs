@@ -3127,7 +3127,12 @@ mod tests {
                 .expect("set");
         }
         assert_eq!(cache.layers[0].free_segment_count(), 1);
-        for i in 0..100u64 {
+        // Fewer writes under Miri, which interprets ~100x slower: the extra
+        // iterations repeat the same paths, and this test once took 20 of the
+        // CI shard's 75 minutes. Three per bucket still exercises the
+        // tail-fit check in every bucket.
+        let more = if cfg!(miri) { 12u64 } else { 100 };
+        for i in 0..more {
             let key = format!("more{i}");
             cache
                 .set(key.as_bytes(), &[b'm'; 100], b"", bucket_ttl(i % 3))
@@ -3138,7 +3143,7 @@ mod tests {
         for i in 0..3 {
             assert!(cache.contains(format!("k{i}").as_bytes()), "k{i}");
         }
-        for i in 0..100 {
+        for i in 0..more {
             assert!(cache.contains(format!("more{i}").as_bytes()), "more{i}");
         }
     }
@@ -6284,8 +6289,11 @@ mod tests {
             assert_eq!(cache.get(b"key"), None);
             // One small item per use of a segment, so the bytes of `key`
             // survive. The location's incarnation tag has 6 bits: 64 reuses
-            // of a segment make an entry left in it valid again.
-            for i in 0..2000 {
+            // of a segment make an entry left in it valid again. Under Miri
+            // (~100x slower) two wraps of the tag are enough; natively the
+            // loop covers 31.
+            let reuses = if cfg!(miri) { 130 } else { 2000 };
+            for i in 0..reuses {
                 cache.set(b"r", b"x", b"", TTL * 2).expect("set");
                 assert_eq!(cache.get(b"key"), None, "deleted key read at reuse {i}");
                 cache.evict_from_layer_by(0, true);
