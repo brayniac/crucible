@@ -81,31 +81,8 @@ impl KeyVerifier for SlabVerifier<'_> {
             return;
         }
 
-        let slab_loc = SlabLocation::from_location(location);
-        let (class_id, slab_id, slot_index) = slab_loc.unpack();
-
-        // Check if slab is live before accessing its memory
-        if let Some(class) = self.allocator.class(class_id)
-            && class.is_slab_live(slab_id)
-        {
-            // SAFETY: slab is live, so the pointer is valid
-            unsafe {
-                let ptr = class.slot_ptr(slab_id, slot_index);
-                // Prefetch the header and likely the key
-                #[cfg(target_arch = "x86_64")]
-                {
-                    std::arch::x86_64::_mm_prefetch(
-                        ptr as *const i8,
-                        std::arch::x86_64::_MM_HINT_T0,
-                    );
-                }
-                // Note: ARM prefetch requires nightly, so we skip it for now
-                #[cfg(not(target_arch = "x86_64"))]
-                {
-                    let _ = ptr; // suppress unused warning
-                }
-            }
-        }
+        self.allocator
+            .prefetch_slot(SlabLocation::from_location(location));
     }
 }
 
@@ -121,6 +98,8 @@ pub struct SlabTieredVerifier<'a> {
     disk_pool: Option<&'a FilePool>,
     disk_pool_id: u8,
     allow_expired: bool,
+    /// Wait out a drain of an entry's slab; see [`Self::waiting_out_drains`].
+    wait_out_drains: bool,
 }
 
 impl<'a> SlabTieredVerifier<'a> {
@@ -132,6 +111,7 @@ impl<'a> SlabTieredVerifier<'a> {
             disk_pool: None,
             disk_pool_id: 2,
             allow_expired: false,
+            wait_out_drains: false,
         }
     }
 
@@ -148,6 +128,7 @@ impl<'a> SlabTieredVerifier<'a> {
             disk_pool: Some(disk_pool),
             disk_pool_id,
             allow_expired: false,
+            wait_out_drains: false,
         }
     }
 
@@ -158,6 +139,30 @@ impl<'a> SlabTieredVerifier<'a> {
         self
     }
 
+    /// A verifier for writes: an entry whose slab is being drained is
+    /// checked once the drain ends, rather than taken as not the key's.
+    ///
+    /// While a slab drains, its items cannot be read. If the drain is
+    /// abandoned they are readable again, with their entries, so a write
+    /// that took such an entry for absent would leave the key with two
+    /// entries: a SET or an ADD would publish a second one, and a DELETE
+    /// would leave the old one. Waiting gives a write the drain's outcome:
+    /// the old item still the key's, or about to be unindexed by the
+    /// eviction, which removes its entry once the slab is locked.
+    ///
+    /// With a disk tier, the eviction instead repoints the old entry at a
+    /// disk copy, so a write while the slab is locked can still leave two
+    /// entries; see the relocation exception on
+    /// [`cache_core::Hashtable::insert_pinned`]. The server does not run
+    /// the slab backend with a disk tier.
+    ///
+    /// Reads do not wait. A GET answers that the key is absent while its
+    /// slab drains, as it does once the slab is evicted.
+    pub fn waiting_out_drains(mut self) -> Self {
+        self.wait_out_drains = true;
+        self
+    }
+
     /// Verify a key in RAM storage.
     fn verify_ram(&self, key: &[u8], location: Location, allow_deleted: bool) -> bool {
         let slab_loc = SlabLocation::from_location(location);
@@ -165,7 +170,12 @@ impl<'a> SlabTieredVerifier<'a> {
         // The pin keeps the slab in this class and the slot from being
         // rewritten while the header and key are read. A slot that is free
         // or mid-write holds no item to match.
-        let Some(pin) = self.allocator.pin_slot(slab_loc) else {
+        let pin = if self.wait_out_drains {
+            self.allocator.pin_slot_after_drain(slab_loc)
+        } else {
+            self.allocator.pin_slot(slab_loc)
+        };
+        let Some(pin) = pin else {
             return false;
         };
         let header = pin.header();
@@ -239,28 +249,8 @@ impl KeyVerifier for SlabTieredVerifier<'_> {
         let pool_id = SlabLocation::pool_id_from_location(location);
 
         if pool_id == self.ram_pool_id {
-            let slab_loc = SlabLocation::from_location(location);
-            let (class_id, slab_id, slot_index) = slab_loc.unpack();
-
-            // Check if slab is live before accessing its memory
-            if let Some(class) = self.allocator.class(class_id)
-                && class.is_slab_live(slab_id)
-            {
-                unsafe {
-                    let ptr = class.slot_ptr(slab_id, slot_index);
-                    #[cfg(target_arch = "x86_64")]
-                    {
-                        std::arch::x86_64::_mm_prefetch(
-                            ptr as *const i8,
-                            std::arch::x86_64::_MM_HINT_T0,
-                        );
-                    }
-                    #[cfg(not(target_arch = "x86_64"))]
-                    {
-                        let _ = ptr;
-                    }
-                }
-            }
+            self.allocator
+                .prefetch_slot(SlabLocation::from_location(location));
         }
         // No prefetch for disk - I/O latency dominates anyway
     }

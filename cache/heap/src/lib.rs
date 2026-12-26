@@ -1236,6 +1236,51 @@ impl HeapCache {
         Some(TypedLocation::type_from_location(location))
     }
 
+    /// The type of the hash, list or set that `key` holds. `None` if the key
+    /// is absent, holds a string, or holds a collection that has expired or
+    /// been removed since the lookup.
+    ///
+    /// A string under the same key is not seen: see [`Self::key_type`].
+    pub fn collection_type(&self, key: &[u8]) -> Option<ValueType> {
+        let verifier = self.multi_type_verifier();
+        let (location, _freq) = self.hashtable.lookup(key, &verifier)?;
+        let typed_loc = TypedLocation::from_location(location);
+        let (idx, generation) = (typed_loc.slot_index(), typed_loc.generation());
+        // Each length read is `None` for an expired collection, or a slot
+        // that no longer holds this generation. A collection is removed when
+        // it becomes empty, so a live one has a length of at least 1.
+        let len = match typed_loc.value_type() {
+            ValueType::String => return None,
+            ValueType::Hash => self.hash_storage.hlen(idx, generation),
+            ValueType::List => self.list_storage.llen(idx, generation),
+            ValueType::Set => self.set_storage.scard(idx, generation),
+        };
+        len.filter(|&n| n > 0).map(|_| typed_loc.value_type())
+    }
+
+    /// Delete `key` if it holds a hash, list or set, and free its storage.
+    ///
+    /// Returns `true` if this call removed a collection that had not
+    /// expired. An expired one is removed and freed too, but the call
+    /// returns `false`. A string under the key is left alone: delete it with
+    /// [`Cache::delete`].
+    pub fn delete_collection(&self, key: &[u8]) -> bool {
+        let verifier = self.multi_type_verifier();
+        let Some((location, _freq)) = self.hashtable.lookup(key, &verifier) else {
+            return false;
+        };
+        let typed_loc = TypedLocation::from_location(location);
+        if typed_loc.value_type() == ValueType::String {
+            return false;
+        }
+        let live = !self.typed_expired(typed_loc);
+        if !self.hashtable.remove(key, location) {
+            return false;
+        }
+        self.deallocate_typed_slot(typed_loc);
+        live
+    }
+
     /// Lookup a key and verify it matches the expected type.
     ///
     /// Returns the slot index and generation if the key exists and matches the type.
@@ -1260,93 +1305,142 @@ impl HeapCache {
         }
     }
 
+    /// Whether the item at `typed_loc` has expired. A hash, list or set whose
+    /// slot no longer holds that generation counts as not expired: the
+    /// caller's write to it fails on the generation and is retried. A string
+    /// counts as expired once it is no longer live, as in
+    /// [`Self::lookup_live`].
+    fn typed_expired(&self, typed_loc: TypedLocation) -> bool {
+        let (idx, generation) = (typed_loc.slot_index(), typed_loc.generation());
+        match typed_loc.value_type() {
+            ValueType::String => Some(!self.is_live(SlotLocation::new(idx, generation))),
+            ValueType::Hash => self.hash_storage.expired(idx, generation),
+            ValueType::List => self.list_storage.expired(idx, generation),
+            ValueType::Set => self.set_storage.expired(idx, generation),
+        }
+        .unwrap_or(false)
+    }
+
     /// Create or get a typed slot for a key.
     ///
     /// If the key exists with the correct type, returns its location.
     /// If the key doesn't exist, allocates a new slot and inserts it.
     /// If the key exists with wrong type, returns WrongType error.
+    /// A key whose item has expired counts as absent: its entry is removed,
+    /// its item freed, and a new slot created with the TTL `ttl`.
+    ///
+    /// The returned slot can expire, or be deleted, before the caller writes
+    /// to it. The storage writes return `None` then, and the caller calls
+    /// this again. The third value is whether this call created the slot:
+    /// the caller passes it to the storage write as `write_expired`, so a
+    /// slot created with a TTL under a second, which has expired when it is
+    /// created, is written once rather than replaced again and again.
     fn get_or_create_typed(
         &self,
         key: &[u8],
         value_type: ValueType,
         ttl: Duration,
     ) -> CacheResult<(u32, u16, bool)> {
-        // Check if key already exists
-        let verifier = self.multi_type_verifier();
-        if let Some((location, _freq)) = self.hashtable.lookup(key, &verifier) {
-            let typed_loc = TypedLocation::from_location(location);
-            if typed_loc.value_type() != value_type {
-                return Err(CacheError::WrongType);
+        // Loops while the key's item is replaced or created concurrently.
+        loop {
+            // Check if key already exists
+            let verifier = self.multi_type_verifier();
+            if let Some((location, _freq)) = self.hashtable.lookup(key, &verifier) {
+                let typed_loc = TypedLocation::from_location(location);
+                if !self.typed_expired(typed_loc) {
+                    if typed_loc.value_type() != value_type {
+                        return Err(CacheError::WrongType);
+                    }
+                    return Ok((typed_loc.slot_index(), typed_loc.generation(), false));
+                }
+                // Expired. The remove matches the entry's exact location, so of
+                // writers that find the same expired item one unlinks and frees
+                // it, and an item that has replaced it is left alone. Every
+                // writer then creates, or joins the one created first. (With
+                // a TTL under a second, that one has expired when created, so
+                // the next writer replaces it in turn: concurrent writers of
+                // such a key need not land in one structure, which no reader
+                // sees anyway.)
+                if self.hashtable.remove(key, location) {
+                    self.deallocate_typed_slot(typed_loc);
+                }
+                continue;
             }
-            return Ok((typed_loc.slot_index(), typed_loc.generation(), false));
-        }
 
-        // Held until the create has settled; see `KeyLocks`.
-        let add = self.add_locks.lock(key);
+            // Held until the create has settled; see `KeyLocks`.
+            let add = self.add_locks.lock(key);
 
-        // Allocate a new slot based on type
-        let (idx, generation) = match value_type {
-            ValueType::Hash => self
-                .hash_storage
-                .allocate()
-                .ok_or(CacheError::OutOfMemory)?,
-            ValueType::List => self
-                .list_storage
-                .allocate()
-                .ok_or(CacheError::OutOfMemory)?,
-            ValueType::Set => self.set_storage.allocate().ok_or(CacheError::OutOfMemory)?,
-            ValueType::String => {
-                // String uses regular storage, handle separately
-                return Err(CacheError::WrongType);
+            // Allocate a new slot based on type
+            let (idx, generation) = match value_type {
+                ValueType::Hash => self
+                    .hash_storage
+                    .allocate()
+                    .ok_or(CacheError::OutOfMemory)?,
+                ValueType::List => self
+                    .list_storage
+                    .allocate()
+                    .ok_or(CacheError::OutOfMemory)?,
+                ValueType::Set => self.set_storage.allocate().ok_or(CacheError::OutOfMemory)?,
+                ValueType::String => {
+                    // String uses regular storage, handle separately
+                    return Err(CacheError::WrongType);
+                }
+            };
+
+            // Initialize the slot
+            let cas_token = self.cas_counter.fetch_add(1, Ordering::Relaxed);
+            match value_type {
+                ValueType::Hash => self.hash_storage.init_slot(idx, key, Some(ttl), cas_token),
+                ValueType::List => self.list_storage.init_slot(idx, key, Some(ttl), cas_token),
+                ValueType::Set => self.set_storage.init_slot(idx, key, Some(ttl), cas_token),
+                ValueType::String => unreachable!(),
+            };
+
+            // Track base size for new key (key + metadata overhead)
+            // Base size: key length + 16 bytes for metadata (expire_at, cas_token)
+            let base_size = key.len() + 16;
+            self.bytes_used.fetch_add(base_size, Ordering::Relaxed);
+
+            // Index it unless the key is present. An ADD, so two concurrent
+            // creates of one key cannot both return a hash of their own.
+            let typed_loc = TypedLocation::with_type(value_type, idx, generation);
+            let verifier = self.multi_type_verifier();
+            let (result, displaced) = self.hashtable.insert_if_absent_pinned(
+                key,
+                typed_loc.to_location(),
+                &verifier,
+                |_| Some(()),
+            );
+            // Free each entry the ADD unlinked to make room in a full hashtable.
+            for old_loc in displaced.locations() {
+                self.deallocate_typed_slot(TypedLocation::from_location(old_loc));
             }
-        };
-
-        // Initialize the slot
-        let cas_token = self.cas_counter.fetch_add(1, Ordering::Relaxed);
-        match value_type {
-            ValueType::Hash => self.hash_storage.init_slot(idx, key, Some(ttl), cas_token),
-            ValueType::List => self.list_storage.init_slot(idx, key, Some(ttl), cas_token),
-            ValueType::Set => self.set_storage.init_slot(idx, key, Some(ttl), cas_token),
-            ValueType::String => unreachable!(),
-        };
-
-        // Track base size for new key (key + metadata overhead)
-        // Base size: key length + 16 bytes for metadata (expire_at, cas_token)
-        let base_size = key.len() + 16;
-        self.bytes_used.fetch_add(base_size, Ordering::Relaxed);
-
-        // Index it unless the key is present. An ADD, so two concurrent
-        // creates of one key cannot both return a hash of their own.
-        let typed_loc = TypedLocation::with_type(value_type, idx, generation);
-        let verifier = self.multi_type_verifier();
-        let (result, displaced) =
-            self.hashtable
-                .insert_if_absent_pinned(key, typed_loc.to_location(), &verifier, |_| Some(()));
-        // Free each entry the ADD unlinked to make room in a full hashtable.
-        for old_loc in displaced.locations() {
-            self.deallocate_typed_slot(TypedLocation::from_location(old_loc));
-        }
-        match result {
-            Ok(()) => Ok((idx, generation, true)),
-            Err(e) => {
-                // A write that unlinked the published entry frees the slot
-                // itself; otherwise roll back.
-                if !displaced.own_taken() {
-                    self.bytes_used.fetch_sub(base_size, Ordering::Relaxed);
-                    match value_type {
-                        ValueType::Hash => self.hash_storage.deallocate(idx),
-                        ValueType::List => self.list_storage.deallocate(idx),
-                        ValueType::Set => self.set_storage.deallocate(idx),
-                        ValueType::String => unreachable!(),
+            match result {
+                Ok(()) => return Ok((idx, generation, true)),
+                Err(e) => {
+                    // A write that unlinked the published entry frees the slot
+                    // itself; otherwise roll back.
+                    if !displaced.own_taken() {
+                        self.deallocate_typed_slot(typed_loc);
+                    }
+                    drop(add);
+                    match e {
+                        // Created concurrently; use that one.
+                        CacheError::KeyExists => continue,
+                        e => return Err(e),
                     }
                 }
-                drop(add);
-                match e {
-                    // Created concurrently; use that one.
-                    CacheError::KeyExists => self.get_or_create_typed(key, value_type, ttl),
-                    e => Err(e),
-                }
             }
+        }
+    }
+
+    /// Apply a signed change to the tracked bytes.
+    fn add_bytes_delta(&self, delta: isize) {
+        if delta > 0 {
+            self.bytes_used.fetch_add(delta as usize, Ordering::Relaxed);
+        } else if delta < 0 {
+            self.bytes_used
+                .fetch_sub(delta.unsigned_abs(), Ordering::Relaxed);
         }
     }
 
@@ -1358,32 +1452,16 @@ impl HeapCache {
                 self.deallocate_and_track(slot_loc);
             }
             ValueType::Hash => {
-                // Track bytes before deallocation
-                if let Some(size) = self
-                    .hash_storage
-                    .size_bytes(typed_loc.slot_index(), typed_loc.generation())
-                {
-                    self.bytes_used.fetch_sub(size, Ordering::Relaxed);
-                }
-                self.hash_storage.deallocate(typed_loc.slot_index());
+                let freed = self.hash_storage.deallocate(typed_loc.slot_index());
+                self.bytes_used.fetch_sub(freed, Ordering::Relaxed);
             }
             ValueType::List => {
-                if let Some(size) = self
-                    .list_storage
-                    .size_bytes(typed_loc.slot_index(), typed_loc.generation())
-                {
-                    self.bytes_used.fetch_sub(size, Ordering::Relaxed);
-                }
-                self.list_storage.deallocate(typed_loc.slot_index());
+                let freed = self.list_storage.deallocate(typed_loc.slot_index());
+                self.bytes_used.fetch_sub(freed, Ordering::Relaxed);
             }
             ValueType::Set => {
-                if let Some(size) = self
-                    .set_storage
-                    .size_bytes(typed_loc.slot_index(), typed_loc.generation())
-                {
-                    self.bytes_used.fetch_sub(size, Ordering::Relaxed);
-                }
-                self.set_storage.deallocate(typed_loc.slot_index());
+                let freed = self.set_storage.deallocate(typed_loc.slot_index());
+                self.bytes_used.fetch_sub(freed, Ordering::Relaxed);
             }
         }
     }
@@ -1665,21 +1743,18 @@ impl HashCache for HeapCache {
             return Err(CacheError::Unsupported);
         }
         let ttl = ttl.unwrap_or(self.default_ttl);
-        let (idx, generation, _created) = self.get_or_create_typed(key, ValueType::Hash, ttl)?;
-
-        match self.hash_storage.hset(idx, generation, field, value) {
-            Some((created, bytes_delta)) => {
-                // Track bytes change
-                if bytes_delta > 0 {
-                    self.bytes_used
-                        .fetch_add(bytes_delta as usize, Ordering::Relaxed);
-                } else if bytes_delta < 0 {
-                    self.bytes_used
-                        .fetch_sub((-bytes_delta) as usize, Ordering::Relaxed);
-                }
-                Ok(created)
-            }
-            None => Err(CacheError::KeyNotFound), // Generation mismatch
+        loop {
+            let (idx, generation, created) = self.get_or_create_typed(key, ValueType::Hash, ttl)?;
+            // `None`: the hash expired, or was deleted or replaced, since the
+            // lookup.
+            let Some((created, bytes_delta)) = self
+                .hash_storage
+                .hset(idx, generation, field, value, created)
+            else {
+                continue;
+            };
+            self.add_bytes_delta(bytes_delta);
+            return Ok(created);
         }
     }
 
@@ -1693,27 +1768,28 @@ impl HashCache for HeapCache {
             return Err(CacheError::Unsupported);
         }
         let ttl = ttl.unwrap_or(self.default_ttl);
-        let (idx, generation, _created) = self.get_or_create_typed(key, ValueType::Hash, ttl)?;
+        'attempt: loop {
+            let (idx, generation, created) = self.get_or_create_typed(key, ValueType::Hash, ttl)?;
 
-        let mut new_count = 0;
-        let mut total_bytes_delta: isize = 0;
-        for (field, value) in fields {
-            if let Some((created, bytes_delta)) =
-                self.hash_storage.hset(idx, generation, field, value)
-            {
+            let mut new_count = 0;
+            for (field, value) in fields {
+                // `None`: the hash expired, or was deleted or replaced, since
+                // the lookup. Write every field again to the hash that
+                // replaces it.
+                let Some((created, bytes_delta)) = self
+                    .hash_storage
+                    .hset(idx, generation, field, value, created)
+                else {
+                    continue 'attempt;
+                };
+                // Counted per field: the fields written before a retry are
+                // in the old hash's size, which is subtracted when it is
+                // freed.
+                self.add_bytes_delta(bytes_delta);
                 new_count += created;
-                total_bytes_delta += bytes_delta;
             }
+            return Ok(new_count);
         }
-        // Track bytes change
-        if total_bytes_delta > 0 {
-            self.bytes_used
-                .fetch_add(total_bytes_delta as usize, Ordering::Relaxed);
-        } else if total_bytes_delta < 0 {
-            self.bytes_used
-                .fetch_sub((-total_bytes_delta) as usize, Ordering::Relaxed);
-        }
-        Ok(new_count)
     }
 
     fn hget(&self, key: &[u8], field: &[u8]) -> CacheResult<Option<Vec<u8>>> {
@@ -1838,21 +1914,17 @@ impl HashCache for HeapCache {
         }
         let ttl = ttl.unwrap_or(self.default_ttl);
         loop {
-            let (idx, generation, _created) =
-                self.get_or_create_typed(key, ValueType::Hash, ttl)?;
+            let (idx, generation, created) = self.get_or_create_typed(key, ValueType::Hash, ttl)?;
             // The check and the set of the field happen under one lock.
-            // `None`: the hash was deleted or replaced since the lookup.
-            let Some((set, bytes_delta)) = self.hash_storage.hsetnx(idx, generation, field, value)
+            // `None`: the hash expired, or was deleted or replaced, since the
+            // lookup.
+            let Some((set, bytes_delta)) = self
+                .hash_storage
+                .hsetnx(idx, generation, field, value, created)
             else {
                 continue;
             };
-            if bytes_delta > 0 {
-                self.bytes_used
-                    .fetch_add(bytes_delta as usize, Ordering::Relaxed);
-            } else if bytes_delta < 0 {
-                self.bytes_used
-                    .fetch_sub((-bytes_delta) as usize, Ordering::Relaxed);
-            }
+            self.add_bytes_delta(bytes_delta);
             return Ok(set);
         }
     }
@@ -1863,21 +1935,18 @@ impl HashCache for HeapCache {
         }
         let ttl = self.default_ttl;
         loop {
-            let (idx, generation, _created) =
-                self.get_or_create_typed(key, ValueType::Hash, ttl)?;
+            let (idx, generation, created) = self.get_or_create_typed(key, ValueType::Hash, ttl)?;
             // The read and the write of the field happen under one lock.
-            // `None`: the hash was deleted or replaced since the lookup.
-            let Some(result) = self.hash_storage.hincrby(idx, generation, field, delta) else {
+            // `None`: the hash expired, or was deleted or replaced, since the
+            // lookup.
+            let Some(result) = self
+                .hash_storage
+                .hincrby(idx, generation, field, delta, created)
+            else {
                 continue;
             };
             let (new_value, bytes_delta) = result?;
-            if bytes_delta > 0 {
-                self.bytes_used
-                    .fetch_add(bytes_delta as usize, Ordering::Relaxed);
-            } else if bytes_delta < 0 {
-                self.bytes_used
-                    .fetch_sub((-bytes_delta) as usize, Ordering::Relaxed);
-            }
+            self.add_bytes_delta(bytes_delta);
             return Ok(new_value);
         }
     }
@@ -1889,14 +1958,17 @@ impl ListCache for HeapCache {
             return Err(CacheError::Unsupported);
         }
         let ttl = ttl.unwrap_or(self.default_ttl);
-        let (idx, generation, _created) = self.get_or_create_typed(key, ValueType::List, ttl)?;
-
-        match self.list_storage.lpush(idx, generation, values) {
-            Some((len, bytes_added)) => {
-                self.bytes_used.fetch_add(bytes_added, Ordering::Relaxed);
-                Ok(len)
-            }
-            None => Err(CacheError::KeyNotFound),
+        loop {
+            let (idx, generation, created) = self.get_or_create_typed(key, ValueType::List, ttl)?;
+            // `None`: the list expired, or was deleted or replaced, since the
+            // lookup.
+            let Some((len, bytes_added)) =
+                self.list_storage.lpush(idx, generation, values, created)
+            else {
+                continue;
+            };
+            self.bytes_used.fetch_add(bytes_added, Ordering::Relaxed);
+            return Ok(len);
         }
     }
 
@@ -1905,14 +1977,17 @@ impl ListCache for HeapCache {
             return Err(CacheError::Unsupported);
         }
         let ttl = ttl.unwrap_or(self.default_ttl);
-        let (idx, generation, _created) = self.get_or_create_typed(key, ValueType::List, ttl)?;
-
-        match self.list_storage.rpush(idx, generation, values) {
-            Some((len, bytes_added)) => {
-                self.bytes_used.fetch_add(bytes_added, Ordering::Relaxed);
-                Ok(len)
-            }
-            None => Err(CacheError::KeyNotFound),
+        loop {
+            let (idx, generation, created) = self.get_or_create_typed(key, ValueType::List, ttl)?;
+            // `None`: the list expired, or was deleted or replaced, since the
+            // lookup.
+            let Some((len, bytes_added)) =
+                self.list_storage.rpush(idx, generation, values, created)
+            else {
+                continue;
+            };
+            self.bytes_used.fetch_add(bytes_added, Ordering::Relaxed);
+            return Ok(len);
         }
     }
 
@@ -2073,13 +2148,15 @@ impl ListCache for HeapCache {
             return Err(CacheError::Unsupported);
         }
         match self.lookup_typed(key, ValueType::List)? {
-            Some((idx, generation)) => match self.list_storage.lpush(idx, generation, values) {
-                Some((len, bytes_added)) => {
-                    self.bytes_used.fetch_add(bytes_added, Ordering::Relaxed);
-                    Ok(len)
+            Some((idx, generation)) => {
+                match self.list_storage.lpush(idx, generation, values, false) {
+                    Some((len, bytes_added)) => {
+                        self.bytes_used.fetch_add(bytes_added, Ordering::Relaxed);
+                        Ok(len)
+                    }
+                    None => Ok(0),
                 }
-                None => Ok(0),
-            },
+            }
             None => Ok(0),
         }
     }
@@ -2089,13 +2166,15 @@ impl ListCache for HeapCache {
             return Err(CacheError::Unsupported);
         }
         match self.lookup_typed(key, ValueType::List)? {
-            Some((idx, generation)) => match self.list_storage.rpush(idx, generation, values) {
-                Some((len, bytes_added)) => {
-                    self.bytes_used.fetch_add(bytes_added, Ordering::Relaxed);
-                    Ok(len)
+            Some((idx, generation)) => {
+                match self.list_storage.rpush(idx, generation, values, false) {
+                    Some((len, bytes_added)) => {
+                        self.bytes_used.fetch_add(bytes_added, Ordering::Relaxed);
+                        Ok(len)
+                    }
+                    None => Ok(0),
                 }
-                None => Ok(0),
-            },
+            }
             None => Ok(0),
         }
     }
@@ -2107,16 +2186,17 @@ impl SetCache for HeapCache {
             return Err(CacheError::Unsupported);
         }
         let ttl = ttl.unwrap_or(self.default_ttl);
-        let (idx, generation, _created) = self.get_or_create_typed(key, ValueType::Set, ttl)?;
-
-        match self.set_storage.sadd(idx, generation, members) {
-            Some((added, bytes_added)) => {
-                if bytes_added > 0 {
-                    self.bytes_used.fetch_add(bytes_added, Ordering::Relaxed);
-                }
-                Ok(added)
-            }
-            None => Err(CacheError::KeyNotFound),
+        loop {
+            let (idx, generation, created) = self.get_or_create_typed(key, ValueType::Set, ttl)?;
+            // `None`: the set expired, or was deleted or replaced, since the
+            // lookup.
+            let Some((added, bytes_added)) =
+                self.set_storage.sadd(idx, generation, members, created)
+            else {
+                continue;
+            };
+            self.bytes_used.fetch_add(bytes_added, Ordering::Relaxed);
+            return Ok(added);
         }
     }
 
@@ -2270,8 +2350,10 @@ impl SetCache for HeapCache {
                         .duration_since(SystemTime::UNIX_EPOCH)
                         .map(|d| d.as_nanos() as u64)
                         .unwrap_or(0);
-                    let count = (-count) as usize;
-                    let mut result = Vec::with_capacity(count);
+                    let count = usize::try_from(count.unsigned_abs()).unwrap_or(usize::MAX);
+                    // Grown as it fills: a count can ask for more elements
+                    // than fit in memory.
+                    let mut result = Vec::with_capacity(count.min(1 << 16));
                     for i in 0..count {
                         let idx = ((seed.wrapping_mul(2654435761).wrapping_add(i as u64))
                             % members.len() as u64) as usize;
@@ -3681,8 +3763,8 @@ mod tests {
     fn test_list_basic_operations() {
         let cache = create_test_cache();
 
-        // lpush - elements are inserted at head in order given
-        // lpush([a, b]) means: push b to front, then push a to front -> [a, b]
+        // lpush pushes each element onto the head in turn, as Redis does:
+        // lpush([a, b]) pushes a, then b -> [b, a]
         assert_eq!(cache.lpush(b"mylist", &[b"a", b"b"], None).unwrap(), 2);
         assert_eq!(cache.llen(b"mylist").unwrap(), 2);
 
@@ -3692,13 +3774,13 @@ mod tests {
         // lrange
         let range = cache.lrange(b"mylist", 0, -1).unwrap();
         assert_eq!(range.len(), 3);
-        // After lpush([a, b]), list is [a, b]. After rpush([c]), list is [a, b, c]
-        assert_eq!(range[0], b"a");
-        assert_eq!(range[1], b"b");
+        // After lpush([a, b]), list is [b, a]. After rpush([c]), list is [b, a, c]
+        assert_eq!(range[0], b"b");
+        assert_eq!(range[1], b"a");
         assert_eq!(range[2], b"c");
 
         // lindex
-        assert_eq!(cache.lindex(b"mylist", 0).unwrap(), Some(b"a".to_vec()));
+        assert_eq!(cache.lindex(b"mylist", 0).unwrap(), Some(b"b".to_vec()));
         assert_eq!(cache.lindex(b"mylist", -1).unwrap(), Some(b"c".to_vec()));
     }
 

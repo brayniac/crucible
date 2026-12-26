@@ -272,6 +272,13 @@ impl SlabCache {
         }
     }
 
+    /// The verifier for writes: [`Self::tiered_verifier`] waiting out the
+    /// drain of an entry's slab; see
+    /// [`SlabTieredVerifier::waiting_out_drains`].
+    fn write_verifier(&self) -> SlabTieredVerifier<'_> {
+        self.tiered_verifier().waiting_out_drains()
+    }
+
     /// Read an item from the disk tier.
     ///
     /// Returns the value if found and not expired.
@@ -436,7 +443,7 @@ impl SlabCache {
         let _add = self.add_locks.lock(key);
 
         // Check if key already exists
-        let verifier = self.tiered_verifier();
+        let verifier = self.write_verifier();
         if self.hashtable.contains(key, &verifier) {
             return Err(CacheError::KeyExists);
         }
@@ -472,7 +479,7 @@ impl SlabCache {
     fn index_if_absent(&self, key: &[u8], slab_loc: SlabLocation) -> CacheResult<()> {
         let (class_id, slab_id, slot_index) = slab_loc.unpack();
         let location = slab_loc.to_location();
-        let verifier = self.tiered_verifier();
+        let verifier = self.write_verifier();
 
         let (result, displaced) =
             self.hashtable
@@ -515,7 +522,7 @@ impl SlabCache {
         }
 
         // Check if key exists
-        let verifier = self.tiered_verifier();
+        let verifier = self.write_verifier();
         if !self.hashtable.contains(key, &verifier) {
             return Err(CacheError::KeyNotFound);
         }
@@ -543,7 +550,7 @@ impl SlabCache {
 
         // Update in hashtable using update_if_present
         let location = SlabLocation::new(class_id, slab_id, slot_index).to_location();
-        let verifier = self.tiered_verifier();
+        let verifier = self.write_verifier();
 
         match self.hashtable.update_if_present_pinned(
             key,
@@ -625,7 +632,7 @@ impl SlabCache {
 
         // Insert into hashtable
         let location = SlabLocation::new(class_id, slab_id, slot_index).to_location();
-        let verifier = self.tiered_verifier();
+        let verifier = self.write_verifier();
 
         match self.hashtable.insert_pinned(
             key,
@@ -663,18 +670,19 @@ impl SlabCache {
     /// new item is allocated would stop an eviction that allocation starts
     /// from draining the old item's slab.
     ///
-    /// A lookup can return an entry whose slot another write frees, or
-    /// whose slab is being drained, before it is pinned. The lookup then
-    /// runs again. An entry that still names the same unpinnable item after
-    /// `PIN_ATTEMPTS` lookups is treated as absent, as `get_item` does. While
-    /// its slab drains, an ADD of the key then succeeds beside the old entry,
-    /// and if the drain is abandoned the old value can be read again.
+    /// The lookup waits out a drain of the entry's slab (see
+    /// [`Self::write_verifier`]), but a drain can begin, or another write
+    /// free the slot, between the lookup and the pin. The lookup then runs
+    /// again. An entry that still names the same unpinnable item after
+    /// `PIN_ATTEMPTS` lookups is treated as absent, as `get_item` does; the
+    /// ADD that follows waits out the drain too, and refuses if the key
+    /// is still there.
     fn read_for_update<R>(
         &self,
         key: &[u8],
         f: impl FnOnce(&[u8]) -> R,
     ) -> Option<(cache_core::Location, R, ReadItem)> {
-        let verifier = self.tiered_verifier();
+        let verifier = self.write_verifier();
         let mut f = Some(f);
         let mut last = None;
         let mut attempts = 0;
@@ -810,7 +818,7 @@ impl SlabCache {
         // The entry was replaced in place; settle removes any duplicate a
         // concurrent write of the key published meanwhile. The write ref is
         // held until then, because settling can publish the entry again.
-        let verifier = self.tiered_verifier();
+        let verifier = self.write_verifier();
         let displaced = self.hashtable.settle_pinned(
             key,
             location,
@@ -968,7 +976,7 @@ impl SlabCache {
 
     /// Delete an item from the cache.
     pub fn delete_item(&self, key: &[u8]) -> bool {
-        let verifier = self.tiered_verifier();
+        let verifier = self.write_verifier();
 
         // Lookup to get location
         let (location, _freq) = match self.hashtable.lookup(key, &verifier) {
@@ -1121,7 +1129,7 @@ impl SlabCache {
 
         // Insert into hashtable
         let loc = location.to_location();
-        let verifier = self.tiered_verifier();
+        let verifier = self.write_verifier();
 
         let key = reservation.key();
         match self.hashtable.insert_pinned(
@@ -1161,9 +1169,18 @@ impl SlabCache {
         self.allocator.cancel_write_item(reservation.location());
     }
 
-    /// Get the total memory used.
+    /// Bytes of heap in slabs that hold, or can hold, items of a slab
+    /// class: `slab_size` times the slabs in use. At most
+    /// [`Self::memory_limit`]; a slab evicted back to the free pool is not
+    /// counted, and `reset` sets it to 0.
     pub fn memory_used(&self) -> usize {
         self.allocator.memory_used()
+    }
+
+    /// The number of slabs evicted to make room since the cache was built.
+    /// `reset` does not clear it.
+    pub fn slabs_evicted(&self) -> u64 {
+        self.allocator.slabs_evicted()
     }
 
     /// Get the memory limit.
@@ -2851,6 +2868,114 @@ mod tests {
             |_| false
         ));
         assert_eq!(class.item_count(), 0);
+    }
+
+    /// A write of a key whose only entry is in a slab being drained.
+    #[derive(Clone, Copy, Debug)]
+    enum DrainWrite {
+        Set,
+        Add,
+        Incr,
+        Delete,
+    }
+
+    impl DrainWrite {
+        const ALL: [DrainWrite; 4] = [Self::Set, Self::Add, Self::Incr, Self::Delete];
+
+        /// Run the write on `counter`, describing its result.
+        fn run(self, cache: &SlabCache) -> String {
+            let ttl = Some(Duration::from_secs(3600));
+            match self {
+                Self::Set => format!("{:?}", cache.set(b"counter", b"600", ttl)),
+                Self::Add => format!("{:?}", cache.add(b"counter", b"600", ttl)),
+                Self::Incr => format!("{:?}", cache.increment(b"counter", 1, Some(0), ttl)),
+                Self::Delete => format!("{:?}", cache.delete(b"counter")),
+            }
+        }
+    }
+
+    /// Set `counter` to 500, start draining its slab, run `write` on
+    /// another thread, and after 50 ms end the drain: abandon it, as a
+    /// drain is when a reader still holds an item in the slab, or complete
+    /// it. Returns the write's result, and the value a GET then reads.
+    ///
+    /// Checks that `counter` then has one entry (after a DELETE, a GET finds
+    /// nothing), and that the write waited for the drain to end.
+    fn write_during_drain(write: DrainWrite, abandon: bool) -> (String, Option<Vec<u8>>) {
+        use crate::class::packed_state;
+
+        let cache = two_slab_cache();
+        cache
+            .set(b"counter", b"500", Some(Duration::from_secs(3600)))
+            .unwrap();
+        let verifier = cache.allocator.verifier();
+        let (location, _) = cache.hashtable.lookup(b"counter", &verifier).unwrap();
+        let (class_id, slab_id, _) = SlabLocation::from_location(location).unpack();
+        let state = cache.allocator.class(class_id).unwrap().state_word(slab_id);
+
+        assert!(packed_state::try_start_drain(state));
+        let (result, waited) = std::thread::scope(|s| {
+            let writer = s.spawn(|| write.run(&cache));
+            std::thread::sleep(Duration::from_millis(50));
+            let waited = !writer.is_finished();
+            if abandon {
+                assert!(packed_state::abort_drain(state));
+            } else {
+                assert!(
+                    cache
+                        .allocator
+                        .finish_eviction(class_id, slab_id, &*cache.hashtable)
+                );
+            }
+            (writer.join().unwrap(), waited)
+        });
+        let value = cache.get(b"counter").map(|v| v.value().to_vec());
+
+        let context = format!("{write:?} (drain abandoned: {abandon}) returned {result}");
+        cache.delete(b"counter");
+        assert_eq!(
+            cache.get(b"counter").map(|v| v.value().to_vec()),
+            None,
+            "{context}, and left a second entry"
+        );
+        assert!(waited, "{context} while the slab was draining");
+        (result, value)
+    }
+
+    /// A write that finds its key only in a draining slab waits for the
+    /// drain to end. If the drain is abandoned, the old item is the key's,
+    /// and the write acts on it: no second entry is left for the old value
+    /// to come back from.
+    #[test]
+    fn a_write_during_an_abandoned_drain_leaves_one_entry() {
+        for write in DrainWrite::ALL {
+            let (result, value) = write_during_drain(write, true);
+            let (expected_result, expected_value): (&str, Option<&[u8]>) = match write {
+                DrainWrite::Set => ("Ok(())", Some(b"600")),
+                DrainWrite::Add => ("Err(KeyExists)", Some(b"500")),
+                DrainWrite::Incr => ("Ok(501)", Some(b"501")),
+                DrainWrite::Delete => ("true", None),
+            };
+            assert_eq!(result, expected_result, "{write:?}");
+            assert_eq!(value.as_deref(), expected_value, "{write:?}");
+        }
+    }
+
+    /// If the drain completes, the old item is gone, and the write finds
+    /// the key absent.
+    #[test]
+    fn a_write_during_a_completed_drain_finds_the_key_absent() {
+        for write in DrainWrite::ALL {
+            let (result, value) = write_during_drain(write, false);
+            let (expected_result, expected_value): (&str, Option<&[u8]>) = match write {
+                DrainWrite::Set => ("Ok(())", Some(b"600")),
+                DrainWrite::Add => ("Ok(())", Some(b"600")),
+                DrainWrite::Incr => ("Ok(1)", Some(b"1")),
+                DrainWrite::Delete => ("false", None),
+            };
+            assert_eq!(result, expected_result, "{write:?}");
+            assert_eq!(value.as_deref(), expected_value, "{write:?}");
+        }
     }
 
     #[test]

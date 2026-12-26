@@ -310,3 +310,135 @@ fn test_concurrent_connections() {
     drop(connections);
     stop_test_server(handle, shutdown);
 }
+
+/// Start a test server on the heap backend with hashes, lists and sets
+/// enabled.
+fn start_heap_test_server(cache_port: u16) -> (thread::JoinHandle<()>, Arc<AtomicBool>) {
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_clone = shutdown.clone();
+
+    let handle = thread::spawn(move || {
+        let config_str = format!(
+            r#"
+            [workers]
+            threads = 2
+
+            [cache]
+            backend = "heap"
+            heap_size = "64MB"
+            hashtable_power = 12
+            data_structures = true
+
+            [[listener]]
+            protocol = "resp"
+            address = "127.0.0.1:{cache_port}"
+
+            [metrics]
+            address = "127.0.0.1:0"
+            "#
+        );
+
+        let config: server::Config = toml::from_str(&config_str).unwrap();
+        config.validate().unwrap();
+        let cache = heap_cache::HeapCache::builder()
+            .memory_limit(config.cache.heap_size)
+            .hashtable_power(config.cache.hashtable_power)
+            .data_structures(config.cache.data_structures)
+            .build()
+            .unwrap();
+
+        let drain_timeout = Duration::from_millis(500);
+        let _ = server::async_native::run(&config, cache, shutdown_clone, drain_timeout);
+    });
+
+    (handle, shutdown)
+}
+
+/// A RESP request of the space-separated `args`.
+fn request(args: &str) -> Vec<u8> {
+    let args: Vec<&str> = args.split(' ').collect();
+    let mut out = format!("*{}\r\n", args.len()).into_bytes();
+    for arg in args {
+        out.extend_from_slice(format!("${}\r\n{arg}\r\n", arg.len()).as_bytes());
+    }
+    out
+}
+
+/// Send `args` and read until `expected.len()` bytes have arrived, or a
+/// read times out.
+fn exchange(stream: &mut TcpStream, args: &str, expected: &[u8]) -> Vec<u8> {
+    stream.write_all(&request(args)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut reply = Vec::new();
+    let mut buf = [0u8; 4096];
+    while reply.len() < expected.len() {
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => reply.extend_from_slice(&buf[..n]),
+        }
+    }
+    reply
+}
+
+/// The hash, list and set commands, and TYPE and DEL of each kind of key,
+/// through a server on the heap backend.
+#[test]
+#[serial]
+fn test_heap_data_structures() {
+    let cache_port = get_available_port();
+    let (handle, shutdown) = start_heap_test_server(cache_port);
+
+    let addr: SocketAddr = format!("127.0.0.1:{}", cache_port).parse().unwrap();
+    assert!(
+        wait_for_server(addr, Duration::from_secs(5)),
+        "Server failed to start within timeout"
+    );
+
+    let mut conn = TcpStream::connect(addr).expect("Failed to connect");
+    conn.set_nodelay(true).unwrap();
+
+    let wrongtype: &[u8] =
+        b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+    for (args, expected) in [
+        ("HSET h f1 v1 f2 v2", &b":2\r\n"[..]),
+        ("HGET h f1", b"$2\r\nv1\r\n"),
+        (
+            "HGETALL h",
+            b"*4\r\n$2\r\nf1\r\n$2\r\nv1\r\n$2\r\nf2\r\n$2\r\nv2\r\n",
+        ),
+        ("HINCRBY h n 5", b":5\r\n"),
+        ("LPUSH l a b c", b":3\r\n"),
+        ("LRANGE l 0 -1", b"*3\r\n$1\r\nc\r\n$1\r\nb\r\n$1\r\na\r\n"),
+        ("RPOP l", b"$1\r\na\r\n"),
+        ("LPOP nokey 2", b"*-1\r\n"),
+        ("SADD s a", b":1\r\n"),
+        ("SMEMBERS s", b"*1\r\n$1\r\na\r\n"),
+        ("SISMEMBER s a", b":1\r\n"),
+        ("SET str v", b"+OK\r\n"),
+        ("HGET str f", wrongtype),
+        ("LPUSH h a", wrongtype),
+        ("SADD l a", wrongtype),
+        ("HSET s f v", wrongtype),
+        ("TYPE h", b"+hash\r\n"),
+        ("TYPE l", b"+list\r\n"),
+        ("TYPE s", b"+set\r\n"),
+        ("TYPE str", b"+string\r\n"),
+        ("DEL h", b":1\r\n"),
+        ("DEL l", b":1\r\n"),
+        ("DEL s", b":1\r\n"),
+        ("DEL h", b":0\r\n"),
+        ("TYPE h", b"+none\r\n"),
+        ("HLEN h", b":0\r\n"),
+    ] {
+        assert_eq!(
+            String::from_utf8_lossy(&exchange(&mut conn, args, expected)),
+            String::from_utf8_lossy(expected),
+            "{args}"
+        );
+    }
+
+    drop(conn);
+    stop_test_server(handle, shutdown);
+}

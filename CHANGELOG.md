@@ -26,13 +26,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   segment expires, which is when the key stops being served, and never later. That can be much
   sooner than the TTL asked for, because a segment is filed under the shortest TTL of its bucket
   (1 s for TTLs under 8 s, a multiple of 8 s under 2048 s, of 128 s under 32768 s) and takes
-  writes until it expires; with `policy = "s3fifo"` a key in the small queue keeps its own TTL. A key on the disk tier answers as one in RAM. The server refuses the hash, list and set
-  commands, so it holds only string keys. With this, `crucible-proxy`'s local cache keeps
+  writes until it expires; with `policy = "s3fifo"` a key in the small queue keeps its own TTL. A key on the disk tier answers as one in RAM. A key that holds a hash, list or set answers -2.
+  With this, `crucible-proxy`'s local cache keeps
   values from `crucible-server`
+- **RESP hash, list and set commands on the heap backend.** In v0.5.1 `crucible-server` answered
+  every one of the 30 commands the README listed (`HSET`, `HGET`, `HMGET`, `HGETALL`, `HDEL`,
+  `HEXISTS`, `HLEN`, `HKEYS`, `HVALS`, `HSETNX`, `HINCRBY`, `LPUSH`, `RPUSH`, `LPOP`, `RPOP`,
+  `LRANGE`, `LLEN`, `LINDEX`, `LSET`, `LTRIM`, `LPUSHX`, `RPUSHX`, `SADD`, `SREM`, `SMEMBERS`,
+  `SISMEMBER`, `SMISMEMBER`, `SCARD`, `SPOP`, `SRANDMEMBER`) with `-ERR hash commands require heap
+  backend`, or the same for lists and sets, on every backend, heap included. With
+  `backend = "heap"` and the new `[cache]` option `data_structures = true` they run, and answer as
+  Redis does in RESP2 and RESP3 (`HGETALL` a map, `SMEMBERS` and `SPOP` with a count a set, `LPOP`
+  and `RPOP` with a count null for an absent key), with WRONGTYPE for a command on another kind of
+  key. `TYPE` answers `hash`, `list` or `set` for such a key, and `DEL` removes it. The option is
+  off by default, and refused at startup with another backend, because the storage is allocated
+  when the server starts: about 68 bytes per hashtable slot (`2^hashtable_power * 8` slots), so
+  about 570 MB at `hashtable_power = 20` and 9 GB at 24 (`server/config/heap.toml`). A hash, list
+  or set expires after the default TTL of one hour, and there is no command to change it. Not yet
+  as Redis: `GET`, `SET`, `APPEND`, `INCR` and the other string commands do not see a hash, list or
+  set under the same key, so `GET` misses rather than answering WRONGTYPE, and `SET` or `APPEND`
+  stores a string beside it; `DEL` removes both. An `SRANDMEMBER` count below -1048576 is refused
+  with `-ERR value is out of range`, since the server builds a reply in memory before it sends
+  it; Redis builds one of any size. Without the option the heap backend answers `-ERR hash commands
+  require data_structures = true in [cache]`, and so on; the segment and slab backends answer as
+  before
+- `heap-cache` library: `HeapCache::collection_type` and `HeapCache::delete_collection`, the type
+  of a key's hash, list or set, and its removal
 - `cache-core` library: `Cache::expiry` and `KeyExpiry`, when a key stops being served because it
   expires, implemented by the segment, slab and heap backends
+- `slab-cache` library: `SlabCache::slabs_evicted`, the number of slabs evicted to make room since
+  the cache was built
 
 ### Changed
+- RESP requests with the wrong number of arguments answer Redis's error, such as
+  `-ERR wrong number of arguments for 'get' command`; before, `-ERR wrong number of arguments: GET
+  requires exactly 1 argument`. An argument that must be an integer and is not (the increment of
+  `INCRBY`, `DECRBY` and `HINCRBY`, the start and stop of `LRANGE` and `LTRIM`, the index of
+  `LINDEX` and `LSET`, the TTL of SET's `EX` and `PX`) answers `-ERR value is not an integer or
+  out of range`, and a count of `LPOP`, `RPOP` or `SPOP` that is not a positive integer answers
+  `-ERR value is out of range, must be positive`; before, `-ERR protocol error: invalid increment
+  value` and the like. Where this server still differs from Redis: a negative TTL for `EX` or `PX`
+  answers the integer error (Redis: `-ERR invalid expire time in 'set' command`), an `SRANDMEMBER`
+  count that is not an integer answers the must-be-positive error, and `DEL` of more than one key
+  and `PING` with a message, which Redis runs, are refused as a wrong number of arguments
+- `heap-cache` library: `lpush` and `lpushx` push each value onto the head in turn, as Redis's
+  `LPUSH` does, so pushing `[a, b, c]` onto an empty list gives `[c, b, a]`. Before, it gave
+  `[a, b, c]`
 - **The server refuses to start with `backend = "slab"` when `max_value_size` is more than the
   largest slab class holds.** That is the largest class of `slab_size`, less 263 bytes of item header
   and a 255-byte key, and at most 16,777,215 bytes. For a 1 MB slab the largest class is 896,480
@@ -121,6 +160,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Such a key was not counted as evicted, and its entry stayed in the hashtable naming freed memory.
   A value large enough to be received straight into the cache was not affected.
   Affects v0.2.0 to v0.5.1
+- The RESP `HELLO` reply gave the length of the server name `crucible-server` as 16 bytes, one
+  more than it is, so a client that reads the reply as RESP misread every field after it. In
+  every release up to v0.5.1
 - With the segment backend and any policy but `s3fifo`, SETs could fail with out-of-memory on
   nearly every request once each segment in use held items of a different TTL range. From v0.5.0
   they recovered only when one of those segments expired, which a segment of items with no TTL
@@ -137,6 +179,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `hset`, `hmset`, `hsetnx`, `hincrby`, `lpush`, `rpush` and `sadd` on a key that did not exist
   could each create the key, and all but one lose what they wrote. Of several `hsetnx` of one
   field, one that returned `false` could still replace the value. Affects v0.2.7 to v0.5.1
+- `heap-cache` library: `hset`, `hmset`, `hsetnx`, `hincrby`, `lpush`, `rpush` and `sadd` on a key
+  whose hash, list or set had expired wrote into the expired one, so what they stored could not be
+  read back, and the old fields, elements or members kept their memory until the key was evicted.
+  They now replace it with a new one, holding only what they wrote, with the TTL of the call.
+  `lpushx` and `rpushx` on an expired list now store nothing and return 0. Affects v0.2.7 to v0.5.1
+- `heap-cache` library: `bytes_used` could wrap below zero, and `estimated_memory_used` then
+  overflow (a panic in a debug build). A hash of more than 8 fields, or a set of more than 16
+  members, had its fields or members taken back at a larger size than they were counted at when
+  they were removed, or when it was deleted or evicted. A write to a hash, list or set while it
+  was being deleted or evicted could also stay counted after it was freed. Affects v0.2.7 to
+  v0.5.1
 - `heap-cache` library: a hash, list or set operation that ran while its key was deleted or evicted
   could read or change another key that had just been created. Affects v0.2.7 to v0.5.1
 - With the slab and heap backends, RESP APPEND to a key that did not exist, from several
@@ -144,6 +197,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - With `backend = "slab"` and more than one worker, concurrent SETs could evict a whole slab of live
   items while free slabs remained, or be refused if `policy = "none"`. With 1 MiB slabs and 64-byte
   slots, one eviction lost up to 16,384 items. Affects v0.2.0 to v0.5.1
+- With `backend = "slab"` and more than one worker, the cache could evict live items while it still
+  had room for every item written. When the last free slab was being added to a slab class, every
+  SET of that class that ran out of slots at the same moment evicted a slab of its own, although
+  the new slab had room for all of them. With 1 MiB slabs, 64-byte slots and 8 writers storing
+  160,000 items in 163,840 slots, 1 to 6 slabs (16,384 to 98,304 items) were evicted in 27 to 30 of
+  30 runs; now none are. A SET now waits for a slab another SET is adding to its class. Once the
+  cache is full, SETs that run out of slots together still each evict a slab, so up to one slab
+  per worker is evicted before it is needed. Affects v0.2.0 to v0.5.1
+- `slab-cache` library: `SlabCache::memory_used` grew by a slab each time an evicted slab was
+  reused and never came down, so it could report many times `memory_limit`: a 1 MiB cache
+  reported 41,943,040 bytes after 5,000 SETs of 7,000 bytes. It now counts the slabs that belong
+  to a slab class, and is at most `memory_limit`. Affects v0.2.0 to v0.5.1
+- With `backend = "slab"`, a write to a key whose slab was being evicted could leave the key with
+  two items, and an old value then came back. While a slab is evicted its items cannot be read, so
+  a SET, ADD or INCR took the key as absent and stored a second item, and a DELETE found nothing
+  to delete. An eviction gives up on a slab when a reader or writer holds an item in it for longer
+  than the eviction waits (20 µs since v0.5.0), and the old item was then readable again: after an
+  INCR returned 1, a GET could answer the value before it, and an INCR could return a value that
+  was neither the last one plus one nor 1. A write now waits until the eviction locks the slab or
+  gives up on it, and then acts on the old item or finds the key absent. A GET does not wait: it
+  answers that the key is absent while its slab is evicted. Affects v0.2.5 to v0.5.1
 - `slab-cache` library: each `SlabCache::begin_slab_set` that added a slab to a class left one slot
   unused, and that slab could not be evicted. With one slot per slab, almost every call
   returned `OutOfMemory`. Affects v0.2.0 to v0.5.1
