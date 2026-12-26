@@ -2816,8 +2816,15 @@ impl Hashtable for MultiChoiceHashtable {
         self.write(key, location, verifier, pin, pin_evicted, Write::Replace)
     }
 
-    fn settle(&self, key: &[u8], location: Location, verifier: &impl KeyVerifier) -> Displaced<()> {
-        self.write(key, location, verifier, |_| (), |_| Some(()), Write::Placed)
+    fn settle_pinned<G>(
+        &self,
+        key: &[u8],
+        location: Location,
+        verifier: &impl KeyVerifier,
+        pin: impl FnMut(Location) -> G,
+        pin_evicted: impl FnMut(Location) -> Option<G>,
+    ) -> Displaced<G> {
+        self.write(key, location, verifier, pin, pin_evicted, Write::Placed)
             .unwrap_or_else(|e| unreachable!("a write that placed its entry failed: {e}"))
     }
 

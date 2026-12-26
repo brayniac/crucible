@@ -9,6 +9,7 @@
 
 use crate::cache::SharedCache;
 use crate::config::Config;
+use crate::pttl::{self, Outcome, PttlSupport};
 
 use bytes::{Bytes, BytesMut};
 use resp_proto::{Command, ParseError, Value};
@@ -19,7 +20,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
 // ── Config channel ──────────────────────────────────────────────────────
@@ -29,6 +30,8 @@ pub struct AsyncProxyWorkerConfig {
     pub worker_id: usize,
     pub config: Config,
     pub cache: Arc<SharedCache>,
+    /// Whether each backend node answers `PTTL`, shared by all workers.
+    pub(crate) pttl: Arc<PttlSupport>,
     pub shutdown: Arc<AtomicBool>,
     pub cpu_id: Option<usize>,
 }
@@ -55,33 +58,27 @@ pub struct AsyncProxyHandler {
     worker_id: usize,
     shutdown: Arc<AtomicBool>,
     cache: Arc<SharedCache>,
-    backends: Vec<SocketAddr>,
+    backends: Arc<Backends>,
     ring: ketama::Ring,
+}
+
+/// The backend nodes and how to connect to them.
+struct Backends {
+    nodes: Vec<SocketAddr>,
     password: Option<String>,
     username: Option<String>,
     tls_server_name: Option<String>,
     connect_timeout_ms: u64,
+    /// Whether each node answers `PTTL`.
+    pttl: Arc<PttlSupport>,
 }
 
 impl AsyncEventHandler for AsyncProxyHandler {
     fn on_accept(&self, client: ConnCtx) -> impl Future<Output = ()> + 'static {
         let cache = Arc::clone(&self.cache);
-        let backends = self.backends.clone();
+        let backends = Arc::clone(&self.backends);
         let ring = self.ring.clone();
-        let password = self.password.clone();
-        let username = self.username.clone();
-        let tls_server_name = self.tls_server_name.clone();
-        let connect_timeout_ms = self.connect_timeout_ms;
-        Box::pin(handle_client(
-            client,
-            ring,
-            backends,
-            cache,
-            password,
-            username,
-            tls_server_name,
-            connect_timeout_ms,
-        ))
+        Box::pin(handle_client(client, ring, backends, cache))
     }
 
     fn on_tick(&mut self, ctx: &mut DriverCtx<'_>) {
@@ -117,12 +114,15 @@ impl AsyncEventHandler for AsyncProxyHandler {
             worker_id: cfg.worker_id,
             shutdown: cfg.shutdown,
             cache: cfg.cache,
-            backends,
+            backends: Arc::new(Backends {
+                nodes: backends,
+                password: cfg.config.backend.password.clone(),
+                username: cfg.config.backend.username.clone(),
+                tls_server_name: cfg.config.backend.tls_server_name.clone(),
+                connect_timeout_ms: cfg.config.backend.connect_timeout_ms,
+                pttl: cfg.pttl,
+            }),
             ring,
-            password: cfg.config.backend.password.clone(),
-            username: cfg.config.backend.username.clone(),
-            tls_server_name: cfg.config.backend.tls_server_name.clone(),
-            connect_timeout_ms: cfg.config.backend.connect_timeout_ms,
         }
     }
 }
@@ -131,16 +131,11 @@ impl AsyncEventHandler for AsyncProxyHandler {
 
 /// Handle a single client connection: route commands to backends via
 /// ketama consistent hashing, establishing backend connections lazily.
-#[allow(clippy::too_many_arguments)]
 async fn handle_client(
     client: ConnCtx,
     ring: ketama::Ring,
-    backends: Vec<SocketAddr>,
+    backends: Arc<Backends>,
     cache: Arc<SharedCache>,
-    password: Option<String>,
-    username: Option<String>,
-    tls_server_name: Option<String>,
-    connect_timeout_ms: u64,
 ) {
     let mut conns: HashMap<usize, Client> = HashMap::new();
     let mut buf = BytesMut::with_capacity(4096);
@@ -174,19 +169,8 @@ async fn handle_client(
             match Command::parse(&buf) {
                 Ok((cmd, consumed)) => {
                     // Route the command to the appropriate backend.
-                    let endpoint_idx = route_command(&cmd, &ring, backends.len());
-                    let backend = match get_or_connect(
-                        &client,
-                        &mut conns,
-                        &backends,
-                        endpoint_idx,
-                        password.as_deref(),
-                        username.as_deref(),
-                        tls_server_name.as_deref(),
-                        connect_timeout_ms,
-                    )
-                    .await
-                    {
+                    let endpoint_idx = route_command(&cmd, &ring, backends.nodes.len());
+                    let backend = match get_or_connect(&mut conns, &backends, endpoint_idx).await {
                         Some(conn) => conn,
                         None => {
                             let _ = client.send(b"-ERR backend unavailable\r\n");
@@ -197,7 +181,11 @@ async fn handle_client(
                         }
                     };
 
-                    match process_command(&cmd, &client, backend, &cache).await {
+                    let node = Node {
+                        backends: &backends,
+                        idx: endpoint_idx,
+                    };
+                    match process_command(&cmd, &client, backend, node, &cache).await {
                         CommandResult::Responded => {}
                         CommandResult::ForwardedAndResponded => {}
                         CommandResult::BackendDisconnected => {
@@ -206,6 +194,32 @@ async fn handle_client(
                                 conn.conn().close();
                             }
                             let _ = client.send(b"-ERR backend disconnected\r\n");
+                        }
+                        CommandResult::RetryGet => {
+                            // The connection closed during the pipeline; send
+                            // the GET alone over a new one.
+                            if let Some(conn) = conns.remove(&endpoint_idx) {
+                                conn.conn().close();
+                            }
+                            let Command::Get { key } = cmd else {
+                                unreachable!("only a GET is retried")
+                            };
+                            let Some(backend) =
+                                get_or_connect(&mut conns, &backends, endpoint_idx).await
+                            else {
+                                let _ = client.send(b"-ERR backend disconnected\r\n");
+                                let _ = buf.split_to(consumed);
+                                continue;
+                            };
+                            let result = backend.get(key).await;
+                            if let CommandResult::BackendDisconnected =
+                                send_get_result(&client, result)
+                            {
+                                if let Some(conn) = conns.remove(&endpoint_idx) {
+                                    conn.conn().close();
+                                }
+                                let _ = client.send(b"-ERR backend disconnected\r\n");
+                            }
                         }
                     }
                     let _ = buf.split_to(consumed);
@@ -288,70 +302,87 @@ fn route_command(cmd: &Command<'_>, ring: &ketama::Ring, num_backends: usize) ->
 }
 
 /// Get an existing backend connection or establish a new one lazily.
-#[allow(clippy::too_many_arguments)]
 async fn get_or_connect<'a>(
-    client: &ConnCtx,
     conns: &'a mut HashMap<usize, Client>,
-    backends: &[SocketAddr],
+    backends: &Backends,
     idx: usize,
-    password: Option<&str>,
-    username: Option<&str>,
-    tls_server_name: Option<&str>,
-    connect_timeout_ms: u64,
 ) -> Option<&'a mut Client> {
     if let std::collections::hash_map::Entry::Vacant(e) = conns.entry(idx) {
-        let addr = backends[idx];
-
-        // Submit the connect request (with optional TLS and timeout).
-        let connect_fut = match (tls_server_name, connect_timeout_ms > 0) {
-            (Some(sni), true) => client.connect_tls_with_timeout(addr, sni, connect_timeout_ms),
-            (Some(sni), false) => client.connect_tls(addr, sni),
-            (None, true) => client.connect_with_timeout(addr, connect_timeout_ms),
-            (None, false) => client.connect(addr),
-        };
-
-        let connect_fut = match connect_fut {
-            Ok(fut) => fut,
-            Err(e) => {
-                warn!(error = %e, backend_addr = %addr, "Backend connect submission failed");
-                return None;
-            }
-        };
-
-        let ctx: ConnCtx = match connect_fut.await {
-            Ok(ctx) => {
-                debug!(
-                    client_index = client.index(),
-                    backend_index = ctx.index(),
-                    backend_addr = %addr,
-                    "Backend connected"
-                );
-                ctx
-            }
+        let addr = backends.nodes[idx];
+        let mut backend = match connect(backends, idx, backends.connect_timeout_ms).await {
+            Ok(backend) => backend,
             Err(e) => {
                 warn!(error = %e, backend_addr = %addr, "Backend connect failed");
                 return None;
             }
         };
-
-        let mut redis_client = Client::new(ctx);
-
-        // Authenticate if credentials are configured.
-        if let Some(pw) = password {
-            let auth_result = match username {
-                Some(user) => redis_client.auth_username(user, pw).await,
-                None => redis_client.auth(pw).await,
-            };
-            if let Err(e) = auth_result {
-                warn!(error = %e, backend_addr = %addr, "Backend auth failed");
-                redis_client.conn().close();
-                return None;
-            }
+        if let Err(e) = authenticate(&mut backend, backends).await {
+            warn!(error = %e, backend_addr = %addr, "Backend auth failed");
+            backend.conn().close();
+            return None;
         }
-
-        e.insert(redis_client);
+        e.insert(backend);
     }
     conns.get_mut(&idx)
+}
+
+/// Connect to node `idx`, with TLS if configured. A `timeout_ms` of 0 sets no
+/// timeout.
+async fn connect(backends: &Backends, idx: usize, timeout_ms: u64) -> std::io::Result<Client> {
+    let addr = backends.nodes[idx];
+    let connecting = match (backends.tls_server_name.as_deref(), timeout_ms > 0) {
+        (Some(sni), true) => ringline::connect_tls_with_timeout(addr, sni, timeout_ms),
+        (Some(sni), false) => ringline::connect_tls(addr, sni),
+        (None, true) => ringline::connect_with_timeout(addr, timeout_ms),
+        (None, false) => ringline::connect(addr),
+    }?;
+    let conn = connecting.await?;
+    debug!(backend_index = conn.index(), backend_addr = %addr, "Backend connected");
+    Ok(Client::new(conn))
+}
+
+/// Authenticate a new backend connection if credentials are configured.
+async fn authenticate(
+    backend: &mut Client,
+    backends: &Backends,
+) -> Result<(), ringline_redis::Error> {
+    match (backends.username.as_deref(), backends.password.as_deref()) {
+        (Some(user), Some(password)) => backend.auth_username(user, password).await,
+        (None, Some(password)) => backend.auth(password).await,
+        (_, None) => Ok(()),
+    }
+}
+
+/// Send `PTTL key` to node `idx` over a new connection, and close it.
+async fn probe_pttl(backends: &Backends, idx: usize, key: &[u8]) -> Outcome {
+    let timeout = pttl::PROBE_TIMEOUT;
+    let mut backend = match connect(backends, idx, timeout.as_millis() as u64).await {
+        Ok(backend) => backend,
+        Err(e) => return Outcome::Failed(e.to_string()),
+    };
+    let conn = backend.conn();
+    let reply = ringline::try_timeout(timeout, async {
+        authenticate(&mut backend, backends).await?;
+        backend.cmd(&pttl_request(key)).await
+    });
+    let reply = match reply {
+        Ok(reply) => Ok(reply.await),
+        Err(no_timer) => Err(no_timer),
+    };
+    conn.close();
+    let reply = match reply {
+        Ok(reply) => reply,
+        Err(no_timer) => return Outcome::Failed(no_timer.to_string()),
+    };
+    match reply {
+        Ok(Ok(Value::Integer(_))) => Outcome::Answers,
+        Ok(Ok(other)) => Outcome::DoesNotAnswer(format!("{other:?}")),
+        Ok(Err(ringline_redis::Error::Redis(msg))) if pttl::is_unknown_command(&msg) => {
+            Outcome::DoesNotAnswer(msg)
+        }
+        Ok(Err(e)) => Outcome::Failed(e.to_string()),
+        Err(_elapsed) => Outcome::Failed("timed out".into()),
+    }
 }
 
 /// Result of processing a single command.
@@ -362,6 +393,58 @@ enum CommandResult {
     ForwardedAndResponded,
     /// Backend connection was lost.
     BackendDisconnected,
+    /// The connection closed during a GET pipelined with `PTTL`; the client
+    /// has not been answered, and the GET is to be sent alone over a new
+    /// connection.
+    RetryGet,
+}
+
+/// The backend node a command is sent to.
+#[derive(Clone, Copy)]
+struct Node<'a> {
+    backends: &'a Arc<Backends>,
+    idx: usize,
+}
+
+impl Node<'_> {
+    fn answers_pttl(&self) -> bool {
+        self.backends.pttl.answers(self.idx)
+    }
+
+    fn record(&self, outcome: Outcome) {
+        self.backends.pttl.record(self.idx, outcome);
+    }
+
+    /// Probe the node with `PTTL key` in a task of its own, unless a probe is
+    /// running or not yet due.
+    fn probe_if_due(&self, key: &[u8]) {
+        if !self.backends.pttl.claim_probe(self.idx) {
+            return;
+        }
+        let backends = Arc::clone(self.backends);
+        let idx = self.idx;
+        let key = key.to_vec();
+        let task = ringline::spawn(async move {
+            let outcome = probe_pttl(&backends, idx, &key).await;
+            backends.pttl.record(idx, outcome);
+        });
+        if let Err(e) = task {
+            self.record(Outcome::Failed(e.to_string()));
+        }
+    }
+}
+
+/// Deletes a key from the local cache when dropped: at the end of a write, or
+/// when the task is dropped because its client disconnected.
+struct DeleteOnDrop<'a> {
+    cache: &'a SharedCache,
+    key: &'a [u8],
+}
+
+impl Drop for DeleteOnDrop<'_> {
+    fn drop(&mut self) {
+        self.cache.delete(self.key);
+    }
 }
 
 /// Process a single parsed command.
@@ -369,6 +452,7 @@ async fn process_command(
     cmd: &Command<'_>,
     client: &ConnCtx,
     backend: &mut Client,
+    node: Node<'_>,
     cache: &SharedCache,
 ) -> CommandResult {
     match cmd {
@@ -386,23 +470,17 @@ async fn process_command(
                 return CommandResult::Responded;
             }
 
-            match backend.get(*key).await {
-                Ok(Some(value)) => {
-                    // Cache the raw value bytes.
-                    cache.set(key, &value);
-                    send_bulk_string(client, &value);
-                    CommandResult::ForwardedAndResponded
-                }
-                Ok(None) => {
-                    let _ = client.send(Value::NULL_BULK);
-                    CommandResult::ForwardedAndResponded
-                }
-                Err(ringline_redis::Error::ConnectionClosed) => CommandResult::BackendDisconnected,
-                Err(e) => {
-                    send_error(client, &e.to_string());
-                    CommandResult::ForwardedAndResponded
-                }
+            if !cache.is_enabled() {
+                return send_get_result(client, backend.get(*key).await);
             }
+            if node.answers_pttl() {
+                return get_with_pttl(client, backend, node, cache, key).await;
+            }
+            let result = backend.get(*key).await;
+            if matches!(result, Ok(Some(_))) {
+                node.probe_if_due(key);
+            }
+            send_get_result(client, result)
         }
 
         // ── SET: forward to backend, invalidate cache ───────────────
@@ -414,45 +492,18 @@ async fn process_command(
             nx,
             xx,
         } => {
+            let ex = ex.map(|secs| secs.to_string());
+            let px = px.map(|ms| ms.to_string());
+            let req = set_request(key, value, ex.as_deref(), px.as_deref(), *nx, *xx);
+            // The local cache only holds values read from the backend, so a
+            // SET, stored or not, removes the key and never writes it. It is
+            // removed before the send, because the backend may apply the SET
+            // and never reply, and again afterwards, because a GET on another
+            // connection may have cached the old value meanwhile.
             cache.delete(key);
-
-            let result = if *nx {
-                backend.set_nx(*key, *value).await.map(|was_set| {
-                    if was_set {
-                        Value::SimpleString(Bytes::from_static(b"OK"))
-                    } else {
-                        Value::Null
-                    }
-                })
-            } else if let Some(secs) = ex {
-                // SET with XX + EX is not directly supported by typed methods;
-                // for simplicity we ignore XX here since it's rare for proxies.
-                if *xx {
-                    forward_raw_value(backend, cmd).await
-                } else {
-                    backend
-                        .set_ex(*key, *value, *secs)
-                        .await
-                        .map(|()| Value::SimpleString(Bytes::from_static(b"OK")))
-                }
-            } else if let Some(ms) = px {
-                if *xx {
-                    forward_raw_value(backend, cmd).await
-                } else {
-                    backend
-                        .set_px(*key, *value, *ms)
-                        .await
-                        .map(|()| Value::SimpleString(Bytes::from_static(b"OK")))
-                }
-            } else if *xx {
-                forward_raw_value(backend, cmd).await
-            } else {
-                backend
-                    .set(*key, *value)
-                    .await
-                    .map(|()| Value::SimpleString(Bytes::from_static(b"OK")))
-            };
-
+            let delete_again = DeleteOnDrop { cache, key };
+            let result = backend.cmd(&req).await;
+            drop(delete_again);
             send_result(client, result)
         }
 
@@ -833,41 +884,139 @@ fn send_result(client: &ConnCtx, result: Result<Value, ringline_redis::Error>) -
     }
 }
 
+/// Answer the client with the result of a plain GET.
+fn send_get_result(
+    client: &ConnCtx,
+    result: Result<Option<Bytes>, ringline_redis::Error>,
+) -> CommandResult {
+    match result {
+        Ok(Some(value)) => {
+            send_bulk_string(client, &value);
+            CommandResult::ForwardedAndResponded
+        }
+        Ok(None) => {
+            let _ = client.send(Value::NULL_BULK);
+            CommandResult::ForwardedAndResponded
+        }
+        Err(e) => send_result(client, Err(e)),
+    }
+}
+
+/// GET from a node that answers `PTTL`: GET and `PTTL` pipelined. The PTTL is
+/// read right after the GET on the same connection, so unless another write
+/// lands between the two it is the expiry of the value the GET returned.
+async fn get_with_pttl(
+    client: &ConnCtx,
+    backend: &mut Client,
+    node: Node<'_>,
+    cache: &SharedCache,
+    key: &[u8],
+) -> CommandResult {
+    let sent = Instant::now();
+    let result = backend
+        .pipeline()
+        .get(key)
+        .cmd(&pttl_request(key))
+        .execute()
+        .await;
+    match result.as_deref() {
+        Ok([Value::BulkString(value), Value::Integer(ms)]) => {
+            if let Some(ttl) = local_ttl(*ms, sent.elapsed(), cache.default_ttl()) {
+                cache.set_with_ttl(key, value, ttl);
+            }
+            send_bulk_string(client, value);
+            CommandResult::ForwardedAndResponded
+        }
+        Ok([Value::Null, _]) => {
+            let _ = client.send(Value::NULL_BULK);
+            CommandResult::ForwardedAndResponded
+        }
+        Ok([Value::BulkString(value), other]) => {
+            node.record(Outcome::DoesNotAnswer(format!("{other:?}")));
+            send_bulk_string(client, value);
+            CommandResult::ForwardedAndResponded
+        }
+        Ok(_) => send_result(client, Err(ringline_redis::Error::UnexpectedResponse)),
+        Err(ringline_redis::Error::Redis(msg)) => {
+            // The pipeline reports one error for either command. Send the GET
+            // alone: an error of its own, such as WRONGTYPE, comes back from
+            // that, and a value means PTTL was the one refused.
+            let msg = msg.clone();
+            let get = backend.get(key).await;
+            if get.is_ok() && pttl::is_unknown_command(&msg) {
+                node.record(Outcome::DoesNotAnswer(msg));
+            }
+            send_get_result(client, get)
+        }
+        Err(ringline_redis::Error::ConnectionClosed) => {
+            node.backends.pttl.pipeline_closed(node.idx);
+            CommandResult::RetryGet
+        }
+        Err(_) => send_result(client, result.map(|_| Value::Null)),
+    }
+}
+
+/// `PTTL key`: the milliseconds until `key` expires, -1 if it has no expiry,
+/// -2 if it does not exist.
+fn pttl_request(key: &[u8]) -> resp_proto::Request<'_> {
+    resp_proto::Request::cmd(b"PTTL").arg(key)
+}
+
+/// How long the local cache may keep a value read from the backend, or `None`
+/// if it must not keep it.
+///
+/// `pttl` is the backend's `PTTL` reply for the key, read after the value, and
+/// `elapsed` the time since the request was sent. The backend measured `pttl`
+/// after the request was sent, so the value expires no earlier than `pttl -
+/// elapsed` from now. The local cache drops the fraction of a second from a
+/// TTL, so a TTL under one second would be expired on arrival and is not
+/// stored.
+fn local_ttl(pttl: i64, elapsed: Duration, default: Duration) -> Option<Duration> {
+    let ttl = match pttl {
+        -1 => default,
+        ms if ms >= 0 => Duration::from_millis(ms as u64)
+            .checked_sub(elapsed)?
+            .min(default),
+        // -2: the key was deleted or expired after the GET.
+        _ => return None,
+    };
+    (ttl >= Duration::from_secs(1)).then_some(ttl)
+}
+
+/// The SET sent to the backend for a client's SET: every option the client
+/// gave, in the order EX, PX, NX, XX. The backend answers the combinations it
+/// does not accept, such as EX with PX or NX with XX, with an error, as it
+/// would for the client.
+fn set_request<'a>(
+    key: &'a [u8],
+    value: &'a [u8],
+    ex: Option<&'a str>,
+    px: Option<&'a str>,
+    nx: bool,
+    xx: bool,
+) -> resp_proto::Request<'a> {
+    let mut req = resp_proto::Request::cmd(b"SET").arg(key).arg(value);
+    if let Some(secs) = ex {
+        req = req.arg(b"EX").arg(secs.as_bytes());
+    }
+    if let Some(ms) = px {
+        req = req.arg(b"PX").arg(ms.as_bytes());
+    }
+    if nx {
+        req = req.arg(b"NX");
+    }
+    if xx {
+        req = req.arg(b"XX");
+    }
+    req
+}
+
 /// Forward a command to the backend using raw `cmd()` and return the raw Value.
 /// Used for commands with complex flags not covered by typed methods.
 async fn forward_raw_value(
     backend: &mut Client,
     cmd: &Command<'_>,
 ) -> Result<Value, ringline_redis::Error> {
-    // SET with EX/PX needs special handling: the numeric values are formatted
-    // into stack buffers here so they live long enough for the request.
-    if let Command::Set {
-        key,
-        value,
-        ex,
-        px,
-        nx,
-        xx,
-    } = cmd
-    {
-        let ex_str = ex.map(|s| s.to_string());
-        let px_str = px.map(|s| s.to_string());
-        let mut req = resp_proto::Request::cmd(b"SET").arg(key).arg(value);
-        if let Some(ref s) = ex_str {
-            req = req.arg(b"EX" as &[u8]).arg(s.as_bytes());
-        }
-        if let Some(ref s) = px_str {
-            req = req.arg(b"PX" as &[u8]).arg(s.as_bytes());
-        }
-        if *nx {
-            req = req.arg(b"NX" as &[u8]);
-        }
-        if *xx {
-            req = req.arg(b"XX" as &[u8]);
-        }
-        return backend.cmd(&req).await;
-    }
-
     let req = build_request(cmd);
     backend.cmd(&req).await
 }
@@ -876,7 +1025,7 @@ async fn forward_raw_value(
 fn build_request<'a>(cmd: &Command<'a>) -> resp_proto::Request<'a> {
     match cmd {
         Command::Get { key } => resp_proto::Request::get(key),
-        Command::Set { .. } => unreachable!("SET is handled directly in forward_raw_value"),
+        Command::Set { .. } => unreachable!("SET is sent with set_request"),
         Command::Del { key } => resp_proto::Request::del(key),
         Command::Config { subcommand, args } => {
             let mut req = resp_proto::Request::cmd(b"CONFIG").arg(subcommand);
@@ -951,6 +1100,8 @@ pub fn run_async(
         );
     }
 
+    let pttl = Arc::new(PttlSupport::new(&config.backend.nodes));
+
     // Set up config channel.
     let (config_tx, config_rx) = crossbeam_channel::bounded::<AsyncProxyWorkerConfig>(num_workers);
     for worker_id in 0..num_workers {
@@ -963,6 +1114,7 @@ pub fn run_async(
                 worker_id,
                 config: config.clone(),
                 cache: Arc::clone(&cache),
+                pttl: Arc::clone(&pttl),
                 shutdown: Arc::clone(&shutdown),
                 cpu_id,
             })
@@ -1025,3 +1177,84 @@ fn set_cpu_affinity(cpu: usize) {
 
 #[cfg(not(target_os = "linux"))]
 fn set_cpu_affinity(_cpu: usize) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode(req: &resp_proto::Request<'_>) -> Vec<u8> {
+        let mut buf = vec![0u8; req.encoded_len()];
+        req.encode(&mut buf);
+        buf
+    }
+
+    fn resp_array(args: &[&[u8]]) -> Vec<u8> {
+        let mut out = format!("*{}\r\n", args.len()).into_bytes();
+        for arg in args {
+            out.extend_from_slice(format!("${}\r\n", arg.len()).as_bytes());
+            out.extend_from_slice(arg);
+            out.extend_from_slice(b"\r\n");
+        }
+        out
+    }
+
+    #[test]
+    fn set_request_sends_every_option() {
+        for bits in 0..16u8 {
+            let ex = (bits & 1 != 0).then_some("10");
+            let px = (bits & 2 != 0).then_some("1500");
+            let nx = bits & 4 != 0;
+            let xx = bits & 8 != 0;
+            let mut expected: Vec<&[u8]> = vec![b"SET", b"k", b"v"];
+            if let Some(s) = ex {
+                expected.extend([b"EX" as &[u8], s.as_bytes()]);
+            }
+            if let Some(s) = px {
+                expected.extend([b"PX" as &[u8], s.as_bytes()]);
+            }
+            if nx {
+                expected.push(b"NX");
+            }
+            if xx {
+                expected.push(b"XX");
+            }
+            assert_eq!(
+                encode(&set_request(b"k", b"v", ex, px, nx, xx)),
+                resp_array(&expected),
+                "ex={ex:?} px={px:?} nx={nx} xx={xx}"
+            );
+        }
+    }
+
+    const DEFAULT: Duration = Duration::from_secs(300);
+
+    #[test]
+    fn local_ttl_without_expiry_is_the_default() {
+        assert_eq!(local_ttl(-1, Duration::ZERO, DEFAULT), Some(DEFAULT));
+    }
+
+    #[test]
+    fn local_ttl_of_a_missing_key_is_none() {
+        assert_eq!(local_ttl(-2, Duration::ZERO, DEFAULT), None);
+    }
+
+    #[test]
+    fn local_ttl_is_the_backend_ttl_less_the_elapsed_time() {
+        assert_eq!(
+            local_ttl(5_000, Duration::from_millis(200), DEFAULT),
+            Some(Duration::from_millis(4_800))
+        );
+    }
+
+    #[test]
+    fn local_ttl_never_exceeds_the_default() {
+        assert_eq!(local_ttl(600_000, Duration::ZERO, DEFAULT), Some(DEFAULT));
+    }
+
+    #[test]
+    fn local_ttl_under_a_second_is_none() {
+        assert_eq!(local_ttl(999, Duration::ZERO, DEFAULT), None);
+        assert_eq!(local_ttl(1_100, Duration::from_millis(200), DEFAULT), None);
+        assert_eq!(local_ttl(100, Duration::from_millis(200), DEFAULT), None);
+    }
+}

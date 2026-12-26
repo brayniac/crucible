@@ -194,6 +194,8 @@ pub struct HeapCache {
 
     /// Whether data structures (hash, list, set) are enabled.
     data_structures_enabled: bool,
+    /// Taken by each ADD, so two ADDs of one key never both store.
+    add_locks: cache_core::KeyLocks,
 }
 
 /// Random slots tried per eviction sample before the sample gives up.
@@ -297,6 +299,9 @@ impl HeapCache {
         if key.len() > u16::MAX as usize {
             return Err(CacheError::KeyTooLong);
         }
+
+        // Held until the ADD has settled; see `KeyLocks`.
+        let _add = self.add_locks.lock(key);
 
         if self.lookup_live(key).is_some() {
             return Err(CacheError::KeyExists);
@@ -461,8 +466,22 @@ impl HeapCache {
         }
     }
 
-    /// Store an item in the cache.
-    fn set_item(&self, key: &[u8], value: &[u8], ttl: Duration) -> CacheResult<()> {
+    /// Allocate a string entry for `key` and store it in a slot. Returns its
+    /// slot and its size for `bytes_used`; the entry is not yet counted or
+    /// indexed.
+    ///
+    /// With `evict_first`, evicts until the entry fits the memory limit
+    /// first. Without it, the memory limit is not enforced here: the caller
+    /// evicts after it has indexed the entry (see [`Self::replace_at`]).
+    /// Either way, an entry larger than the limit is refused with
+    /// `ValueTooLong`, and a full slot table evicts one item.
+    fn store_entry(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        ttl: Duration,
+        evict_first: bool,
+    ) -> CacheResult<(SlotLocation, usize)> {
         // Validate key length
         if key.len() > u16::MAX as usize {
             return Err(CacheError::KeyTooLong);
@@ -472,7 +491,11 @@ impl HeapCache {
         let item_size = entry::item_size(key.len(), value.len());
 
         // Check memory and evict if necessary
-        self.ensure_memory_available(item_size)?;
+        if evict_first {
+            self.ensure_memory_available(item_size)?;
+        } else {
+            self.check_fits_limit(item_size)?;
+        }
 
         // Periodic calibration check
         self.maybe_calibrate();
@@ -510,6 +533,13 @@ impl HeapCache {
         // Update slot location with actual generation
         let slot_loc = SlotLocation::new(slot_loc.slot_index(), generation);
 
+        Ok((slot_loc, item_size))
+    }
+
+    /// Store an item in the cache.
+    fn set_item(&self, key: &[u8], value: &[u8], ttl: Duration) -> CacheResult<()> {
+        let (slot_loc, item_size) = self.store_entry(key, value, ttl, true)?;
+
         // Insert into hashtable
         let verifier = HeapCacheVerifier::new(&self.storage);
 
@@ -541,6 +571,148 @@ impl HeapCache {
         }
     }
 
+    /// Read `key`'s string item for a read-modify-write: the location its
+    /// entry names and `f` applied to its value. `None` if the key is absent
+    /// or its item has expired.
+    ///
+    /// A lookup can return an entry whose slot another write frees before it
+    /// is read. That is not an absent key: the entry has changed, and the
+    /// lookup runs again. An entry that still names an unreadable item is
+    /// stale (expired) and is removed, as `lookup_live` does.
+    fn read_for_update<R>(
+        &self,
+        key: &[u8],
+        f: impl FnOnce(&HeapEntry) -> R,
+    ) -> Option<(cache_core::Location, u64, R)> {
+        let verifier = HeapCacheVerifier::new(&self.storage);
+        let mut f = Some(f);
+        loop {
+            let (location, _freq) = self.hashtable.lookup(key, &verifier)?;
+            let slot_loc = SlotLocation::from_location(location);
+            let slot = self.storage.get(slot_loc.slot_index())?;
+            if let Some(entry) = slot.get(slot_loc.generation(), false) {
+                let token = entry.cas_token();
+                let result = (f.take().expect("read once"))(entry);
+                slot.release_read();
+                return Some((location, token, result));
+            }
+            if self.hashtable.remove(key, location) {
+                self.deallocate_and_track(slot_loc);
+                return None;
+            }
+        }
+    }
+
+    /// Store `value` for `key` only if the key's entry still names
+    /// `expected`, the item a read-modify-write read, whose CAS token was
+    /// `expected_token`. Returns `Ok(false)`, storing nothing, if another
+    /// write replaced or removed that entry first.
+    ///
+    /// A location's generation has 9 bits, so after 512 reuses of its slot
+    /// a location can name a newer item of the same key. The swap is made
+    /// while holding a read of the slot whose item has `expected_token`:
+    /// the slot cannot be cleared and reused while it is held, so if the
+    /// entry names `expected` it names the item that was read.
+    ///
+    /// Eviction to the memory limit runs after the swap, not before it:
+    /// evicting first could pick the item being updated, and the swap would
+    /// then fail as if a DELETE had removed it. Until then, the cache can
+    /// exceed its limit by the new items of all updates in progress. A full
+    /// slot table still evicts one item before the swap, which can be this
+    /// one.
+    fn replace_at(
+        &self,
+        key: &[u8],
+        expected: cache_core::Location,
+        expected_token: u64,
+        value: &[u8],
+        ttl: Duration,
+    ) -> CacheResult<bool> {
+        let (slot_loc, item_size) = self.store_entry(key, value, ttl, false)?;
+        let location = slot_loc.to_location();
+
+        // Counted before the entry is published, as in `set_item`.
+        self.bytes_used.fetch_add(item_size, Ordering::Relaxed);
+        let old = SlotLocation::from_location(expected);
+        let held = self.storage.get(old.slot_index()).filter(|slot| {
+            match slot.get_with_flags(old.generation(), true, false) {
+                Some(entry) if entry.cas_token() == expected_token => true,
+                Some(_) => {
+                    slot.release_read();
+                    false
+                }
+                None => false,
+            }
+        });
+        let swapped = held.is_some() && self.hashtable.cas_location(key, expected, location, true);
+        // Released before `expected` is freed below, which waits for readers.
+        if let Some(slot) = held {
+            slot.release_read();
+        }
+        if !swapped {
+            self.bytes_used.fetch_sub(item_size, Ordering::Relaxed);
+            self.storage.deallocate(slot_loc);
+            return Ok(false);
+        }
+        // The entry was replaced in place; settle removes any duplicate a
+        // concurrent write of the key published meanwhile.
+        let verifier = HeapCacheVerifier::new(&self.storage);
+        let displaced = self.hashtable.settle(key, location, &verifier);
+        self.deallocate_typed_slot(TypedLocation::from_location(expected));
+        for old_loc in displaced.locations() {
+            self.deallocate_typed_slot(TypedLocation::from_location(old_loc));
+        }
+        self.maybe_record_insert(key);
+        // The update is stored; an eviction that cannot get back under the
+        // limit does not undo it.
+        let _ = self.make_room(0, Some(key));
+        Ok(true)
+    }
+
+    /// Apply `update` to `key`'s value and store the result, retrying when
+    /// another write changes the key in between, so no write is lost.
+    ///
+    /// `update` gets the current value, or `None` if the key is absent, and
+    /// returns the new value and what to return to the caller. An absent
+    /// key is created with ADD; if `update` refuses an absent key, it
+    /// returns the error.
+    fn read_modify_write<R>(
+        &self,
+        key: &[u8],
+        ttl: Duration,
+        mut update: impl FnMut(Option<&[u8]>) -> CacheResult<(Vec<u8>, R)>,
+    ) -> CacheResult<R> {
+        loop {
+            match self.read_for_update(key, |entry| update(Some(entry.value()))) {
+                Some((location, token, result)) => {
+                    let (value, out) = result?;
+                    if self.replace_at(key, location, token, &value, ttl)? {
+                        return Ok(out);
+                    }
+                }
+                None => {
+                    let (value, out) = update(None)?;
+                    match self.add_item(key, &value, ttl) {
+                        Ok(()) => return Ok(out),
+                        Err(CacheError::KeyExists) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+        }
+    }
+
+    /// An item of `needed` bytes scaled by the fragmentation ratio, or
+    /// `ValueTooLong` if that exceeds the memory limit.
+    fn check_fits_limit(&self, needed: usize) -> CacheResult<usize> {
+        let ratio = self.fragmentation_ratio.load(Ordering::Relaxed) as usize;
+        let needed = needed.saturating_mul(ratio) / 100;
+        if needed > self.bytes_limit {
+            return Err(CacheError::ValueTooLong);
+        }
+        Ok(needed)
+    }
+
     /// Ensure enough memory is available for an item of `needed` bytes.
     ///
     /// The item's size is scaled by the fragmentation ratio, as
@@ -550,11 +722,13 @@ impl HeapCache {
     /// items as were cached at the start; returns `OutOfMemory` if it still
     /// does not fit.
     fn ensure_memory_available(&self, needed: usize) -> CacheResult<()> {
-        let ratio = self.fragmentation_ratio.load(Ordering::Relaxed) as usize;
-        let needed = needed.saturating_mul(ratio) / 100;
-        if needed > self.bytes_limit {
-            return Err(CacheError::ValueTooLong);
-        }
+        self.make_room(needed, None)
+    }
+
+    /// As [`Self::ensure_memory_available`], without evicting `keep`, a key
+    /// the caller has just stored, if the policy is LFU or random.
+    fn make_room(&self, needed: usize, keep: Option<&[u8]>) -> CacheResult<()> {
+        let needed = self.check_fits_limit(needed)?;
 
         let max_evictions = self.len();
         let mut evictions = 0;
@@ -565,7 +739,7 @@ impl HeapCache {
             }
 
             // Need to evict
-            if !self.evict_one() {
+            if !self.evict_one_except(keep) {
                 // Can't evict, check if we're really over limit
                 // (might have been concurrent evictions)
                 let estimated = self.estimated_memory();
@@ -698,10 +872,17 @@ impl HeapCache {
     /// - LFU: Approximate least-frequently-used via random sampling
     /// - Random: evicts an item at a randomly sampled occupied slot
     fn evict_one(&self) -> bool {
+        self.evict_one_except(None)
+    }
+
+    /// As [`Self::evict_one`]. LFU and random eviction do not pick the key
+    /// `keep`. S3-FIFO takes the next item of its queues, which can be `keep`
+    /// if every item ahead of it is promoted.
+    fn evict_one_except(&self, keep: Option<&[u8]>) -> bool {
         match &self.eviction_state {
             EvictionState::S3Fifo(policy) => self.evict_s3fifo(policy),
-            EvictionState::Lfu => self.evict_lfu(),
-            EvictionState::Random => self.evict_random(),
+            EvictionState::Lfu => self.evict_lfu(keep),
+            EvictionState::Random => self.evict_random(keep),
         }
     }
 
@@ -720,8 +901,9 @@ impl HeapCache {
     /// Evict using approximate LFU via random sampling.
     ///
     /// Samples EVICTION_SAMPLES random occupied slots across all storage types
-    /// and evicts the one with the lowest frequency.
-    fn evict_lfu(&self) -> bool {
+    /// and evicts the one with the lowest frequency. The key `keep` is passed
+    /// over.
+    fn evict_lfu(&self, keep: Option<&[u8]>) -> bool {
         let start = self.eviction_counter.fetch_add(1, Ordering::Relaxed);
 
         // Get occupancy counts for all storage types
@@ -747,7 +929,7 @@ impl HeapCache {
             // Determine which storage type this sample falls into
             let (key, value_type) = if sample_idx < string_occupied {
                 // Sample from string storage
-                match self.sample_string_slot(start, i) {
+                match self.sample_string_slot(start, i, keep) {
                     // An expired item is the victim outright.
                     Some((k, true)) => {
                         victim_key = Some(k);
@@ -759,21 +941,21 @@ impl HeapCache {
                 }
             } else if sample_idx < string_occupied + hash_occupied {
                 // Sample from hash storage
-                if let Some((k, _)) = self.sample_hash_slot(start, i) {
+                if let Some((k, _)) = self.sample_hash_slot(start, i, keep) {
                     (k, ValueType::Hash)
                 } else {
                     continue;
                 }
             } else if sample_idx < string_occupied + hash_occupied + list_occupied {
                 // Sample from list storage
-                if let Some((k, _)) = self.sample_list_slot(start, i) {
+                if let Some((k, _)) = self.sample_list_slot(start, i, keep) {
                     (k, ValueType::List)
                 } else {
                     continue;
                 }
             } else {
                 // Sample from set storage
-                if let Some((k, _)) = self.sample_set_slot(start, i) {
+                if let Some((k, _)) = self.sample_set_slot(start, i, keep) {
                     (k, ValueType::Set)
                 } else {
                     continue;
@@ -814,9 +996,9 @@ impl HeapCache {
 
     /// Evict using random selection.
     ///
-    /// Samples an occupied slot
-    /// across all storage types and evicts it.
-    fn evict_random(&self) -> bool {
+    /// Samples an occupied slot across all storage types and evicts it,
+    /// passing over the key `keep`.
+    fn evict_random(&self, keep: Option<&[u8]>) -> bool {
         let start = self.eviction_counter.fetch_add(1, Ordering::Relaxed);
 
         // Get occupancy counts for all storage types
@@ -836,13 +1018,14 @@ impl HeapCache {
 
             // Determine which storage type this sample falls into
             let key = if sample_idx < string_occupied {
-                self.sample_string_slot(start, i).map(|(k, _expired)| k)
+                self.sample_string_slot(start, i, keep)
+                    .map(|(k, _expired)| k)
             } else if sample_idx < string_occupied + hash_occupied {
-                self.sample_hash_slot(start, i).map(|(k, _)| k)
+                self.sample_hash_slot(start, i, keep).map(|(k, _)| k)
             } else if sample_idx < string_occupied + hash_occupied + list_occupied {
-                self.sample_list_slot(start, i).map(|(k, _)| k)
+                self.sample_list_slot(start, i, keep).map(|(k, _)| k)
             } else {
-                self.sample_set_slot(start, i).map(|(k, _)| k)
+                self.sample_set_slot(start, i, keep).map(|(k, _)| k)
             };
 
             if let Some(key) = key {
@@ -864,9 +1047,15 @@ impl HeapCache {
     /// Sample a random occupied slot from string storage, returning its key
     /// and whether the item has expired.
     ///
+    /// A slot that holds the key `keep` is passed over, as if it were free.
     /// Expired items are sampled too: no read path frees them, so without
     /// this a cache whose items have all expired could not evict.
-    fn sample_string_slot(&self, start: u32, offset: u32) -> Option<(Vec<u8>, bool)> {
+    fn sample_string_slot(
+        &self,
+        start: u32,
+        offset: u32,
+        keep: Option<&[u8]>,
+    ) -> Option<(Vec<u8>, bool)> {
         sample_slot(start, offset, self.storage.high_water(), |idx| {
             if !self.storage.is_slot_occupied(idx) {
                 return None;
@@ -874,42 +1063,64 @@ impl HeapCache {
             let slot = self.storage.get(idx)?;
             // The slot can be freed or reused since the occupancy check.
             let entry = slot.get(slot.generation(), true)?;
-            let sampled = (entry.key().to_vec(), entry.is_expired());
+            let sampled =
+                (keep != Some(entry.key())).then(|| (entry.key().to_vec(), entry.is_expired()));
             slot.release_read();
-            Some(sampled)
+            sampled
         })
     }
 
-    /// Sample a random occupied slot from hash storage.
-    fn sample_hash_slot(&self, start: u32, offset: u32) -> Option<(Vec<u8>, u16)> {
+    /// Sample a random occupied slot from hash storage, passing over one that
+    /// holds the key `keep`.
+    fn sample_hash_slot(
+        &self,
+        start: u32,
+        offset: u32,
+        keep: Option<&[u8]>,
+    ) -> Option<(Vec<u8>, u16)> {
         sample_slot(start, offset, self.hash_storage.high_water(), |idx| {
             if !self.hash_storage.is_slot_occupied(idx) {
                 return None;
             }
             let generation = self.hash_storage.get(idx)?.generation();
-            Some((self.hash_storage.get_key(idx, generation)?, generation))
+            let key = self.hash_storage.get_key(idx, generation)?;
+            (keep != Some(key.as_slice())).then_some((key, generation))
         })
     }
 
-    /// Sample a random occupied slot from list storage.
-    fn sample_list_slot(&self, start: u32, offset: u32) -> Option<(Vec<u8>, u16)> {
+    /// Sample a random occupied slot from list storage, passing over one that
+    /// holds the key `keep`.
+    fn sample_list_slot(
+        &self,
+        start: u32,
+        offset: u32,
+        keep: Option<&[u8]>,
+    ) -> Option<(Vec<u8>, u16)> {
         sample_slot(start, offset, self.list_storage.high_water(), |idx| {
             if !self.list_storage.is_slot_occupied(idx) {
                 return None;
             }
             let generation = self.list_storage.get(idx)?.generation();
-            Some((self.list_storage.get_key(idx, generation)?, generation))
+            let key = self.list_storage.get_key(idx, generation)?;
+            (keep != Some(key.as_slice())).then_some((key, generation))
         })
     }
 
-    /// Sample a random occupied slot from set storage.
-    fn sample_set_slot(&self, start: u32, offset: u32) -> Option<(Vec<u8>, u16)> {
+    /// Sample a random occupied slot from set storage, passing over one that
+    /// holds the key `keep`.
+    fn sample_set_slot(
+        &self,
+        start: u32,
+        offset: u32,
+        keep: Option<&[u8]>,
+    ) -> Option<(Vec<u8>, u16)> {
         sample_slot(start, offset, self.set_storage.high_water(), |idx| {
             if !self.set_storage.is_slot_occupied(idx) {
                 return None;
             }
             let generation = self.set_storage.get(idx)?.generation();
-            Some((self.set_storage.get_key(idx, generation)?, generation))
+            let key = self.set_storage.get_key(idx, generation)?;
+            (keep != Some(key.as_slice())).then_some((key, generation))
         })
     }
 
@@ -1070,6 +1281,9 @@ impl HeapCache {
             return Ok((typed_loc.slot_index(), typed_loc.generation(), false));
         }
 
+        // Held until the create has settled; see `KeyLocks`.
+        let add = self.add_locks.lock(key);
+
         // Allocate a new slot based on type
         let (idx, generation) = match value_type {
             ValueType::Hash => self
@@ -1101,39 +1315,37 @@ impl HeapCache {
         let base_size = key.len() + 16;
         self.bytes_used.fetch_add(base_size, Ordering::Relaxed);
 
-        // Insert into hashtable
+        // Index it unless the key is present. An ADD, so two concurrent
+        // creates of one key cannot both return a hash of their own.
         let typed_loc = TypedLocation::with_type(value_type, idx, generation);
         let verifier = self.multi_type_verifier();
-
-        match self
-            .hashtable
-            .insert(key, typed_loc.to_location(), &verifier)
-        {
-            Ok(displaced) => {
-                // Free each unlinked entry's slot: the entry this replaced,
-                // a duplicate from a concurrent create of the same key, or
-                // another key's entry evicted to make room.
-                let mut lost = false;
-                for old_loc in displaced.locations() {
-                    lost |= old_loc == typed_loc.to_location();
-                    self.deallocate_typed_slot(TypedLocation::from_location(old_loc));
-                }
-                if lost {
-                    // A concurrent create of this key kept its entry; use it.
-                    return self.get_or_create_typed(key, value_type, ttl);
-                }
-                Ok((idx, generation, true))
-            }
+        let (result, displaced) =
+            self.hashtable
+                .insert_if_absent_pinned(key, typed_loc.to_location(), &verifier, |_| Some(()));
+        // Free each entry the ADD unlinked to make room in a full hashtable.
+        for old_loc in displaced.locations() {
+            self.deallocate_typed_slot(TypedLocation::from_location(old_loc));
+        }
+        match result {
+            Ok(()) => Ok((idx, generation, true)),
             Err(e) => {
-                // Rollback: deallocate the slot and undo bytes_used tracking
-                self.bytes_used.fetch_sub(base_size, Ordering::Relaxed);
-                match value_type {
-                    ValueType::Hash => self.hash_storage.deallocate(idx),
-                    ValueType::List => self.list_storage.deallocate(idx),
-                    ValueType::Set => self.set_storage.deallocate(idx),
-                    ValueType::String => unreachable!(),
+                // A write that unlinked the published entry frees the slot
+                // itself; otherwise roll back.
+                if !displaced.own_taken() {
+                    self.bytes_used.fetch_sub(base_size, Ordering::Relaxed);
+                    match value_type {
+                        ValueType::Hash => self.hash_storage.deallocate(idx),
+                        ValueType::List => self.list_storage.deallocate(idx),
+                        ValueType::Set => self.set_storage.deallocate(idx),
+                        ValueType::String => unreachable!(),
+                    }
                 }
-                Err(e)
+                drop(add);
+                match e {
+                    // Created concurrently; use that one.
+                    CacheError::KeyExists => self.get_or_create_typed(key, value_type, ttl),
+                    e => Err(e),
+                }
             }
         }
     }
@@ -1272,10 +1484,10 @@ impl Cache for HeapCache {
 
     /// Unlinks every hashtable entry and frees each unlinked item's storage
     /// through the path DELETE uses. A string item is freed only by the
-    /// thread that unlinked it. Hash, list and set operations re-check the
-    /// slot generation, so one racing the flush either fails or, if the slot
-    /// was reused in between, can write to the new occupant, as with a racing
-    /// DELETE. A write that runs concurrently with the flush may survive it.
+    /// thread that unlinked it. Hash, list and set operations check the slot
+    /// generation again under the slot's lock, so one racing the flush
+    /// fails rather than changing a slot reused for another key. A write
+    /// that runs concurrently with the flush may survive it.
     fn flush(&self) {
         // Drop the eviction policy's queued entries first, while every item
         // they track is still indexed: the drain below frees each of those
@@ -1340,33 +1552,15 @@ impl Cache for HeapCache {
         ttl: Option<Duration>,
         expected_cas: u64,
     ) -> Result<bool, CacheError> {
-        let verifier = HeapCacheVerifier::new(&self.storage);
-
-        let (location, _freq) = self
-            .hashtable
-            .lookup(key, &verifier)
+        let ttl = ttl.unwrap_or(self.default_ttl);
+        let (location, current_cas, ()) = self
+            .read_for_update(key, |_| ())
             .ok_or(CacheError::KeyNotFound)?;
-
-        let slot_loc = SlotLocation::from_location(location);
-        let slot = self
-            .storage
-            .get(slot_loc.slot_index())
-            .ok_or(CacheError::KeyNotFound)?;
-
-        let entry = slot
-            .get(slot_loc.generation(), false)
-            .ok_or(CacheError::KeyNotFound)?;
-        let current_cas = entry.cas_token();
-        slot.release_read();
-
         if current_cas != expected_cas {
             return Ok(false);
         }
-
-        let ttl = ttl.unwrap_or(self.default_ttl);
-        self.set_item(key, value, ttl)?;
-
-        Ok(true)
+        // Stores only if the entry still names the item whose token matched.
+        self.replace_at(key, location, current_cas, value, ttl)
     }
 
     fn increment(
@@ -1377,42 +1571,18 @@ impl Cache for HeapCache {
         ttl: Option<Duration>,
     ) -> Result<u64, CacheError> {
         let ttl = ttl.unwrap_or(self.default_ttl);
-
-        // Try to get the current value
-        let current_value = self.get_item(key);
-
-        match current_value {
-            Some(data) => {
-                // Parse existing value as ASCII decimal
-                let value_str = std::str::from_utf8(&data).map_err(|_| CacheError::NotNumeric)?;
-                let current: u64 = value_str
-                    .trim()
-                    .parse()
-                    .map_err(|_| CacheError::NotNumeric)?;
-
-                // Compute new value with overflow check
-                let new_value = current.checked_add(delta).ok_or(CacheError::Overflow)?;
-
-                // Store the new value
-                let new_str = new_value.to_string();
-                self.set_item(key, new_str.as_bytes(), ttl)?;
-
-                Ok(new_value)
-            }
-            None => {
-                // Key doesn't exist
-                match initial {
-                    Some(init) => {
-                        // Create with initial + delta
-                        let new_value = init.checked_add(delta).ok_or(CacheError::Overflow)?;
-                        let new_str = new_value.to_string();
-                        self.set_item(key, new_str.as_bytes(), ttl)?;
-                        Ok(new_value)
-                    }
-                    None => Err(CacheError::KeyNotFound),
-                }
-            }
-        }
+        self.read_modify_write(key, ttl, |current| {
+            let new_value = match current {
+                Some(data) => parse_counter(data)?
+                    .checked_add(delta)
+                    .ok_or(CacheError::Overflow)?,
+                None => initial
+                    .ok_or(CacheError::KeyNotFound)?
+                    .checked_add(delta)
+                    .ok_or(CacheError::Overflow)?,
+            };
+            Ok((new_value.to_string().into_bytes(), new_value))
+        })
     }
 
     fn decrement(
@@ -1423,73 +1593,45 @@ impl Cache for HeapCache {
         ttl: Option<Duration>,
     ) -> Result<u64, CacheError> {
         let ttl = ttl.unwrap_or(self.default_ttl);
-
-        // Try to get the current value
-        let current_value = self.get_item(key);
-
-        match current_value {
-            Some(data) => {
-                // Parse existing value as ASCII decimal
-                let value_str = std::str::from_utf8(&data).map_err(|_| CacheError::NotNumeric)?;
-                let current: u64 = value_str
-                    .trim()
-                    .parse()
-                    .map_err(|_| CacheError::NotNumeric)?;
-
-                // Compute new value with saturating subtraction (clamp to 0)
-                let new_value = current.saturating_sub(delta);
-
-                // Store the new value
-                let new_str = new_value.to_string();
-                self.set_item(key, new_str.as_bytes(), ttl)?;
-
-                Ok(new_value)
-            }
-            None => {
-                // Key doesn't exist
-                match initial {
-                    Some(init) => {
-                        // Create with initial - delta (saturating)
-                        let new_value = init.saturating_sub(delta);
-                        let new_str = new_value.to_string();
-                        self.set_item(key, new_str.as_bytes(), ttl)?;
-                        Ok(new_value)
-                    }
-                    None => Err(CacheError::KeyNotFound),
-                }
-            }
-        }
+        self.read_modify_write(key, ttl, |current| {
+            // Clamps at 0, as memcache does.
+            let new_value = match current {
+                Some(data) => parse_counter(data)?.saturating_sub(delta),
+                None => initial
+                    .ok_or(CacheError::KeyNotFound)?
+                    .saturating_sub(delta),
+            };
+            Ok((new_value.to_string().into_bytes(), new_value))
+        })
     }
 
     fn append(&self, key: &[u8], data: &[u8]) -> Result<usize, CacheError> {
-        // Get the current value
-        let current_value = self.get_item(key).ok_or(CacheError::KeyNotFound)?;
-
-        // Create new value with appended data
-        let mut new_value = current_value;
-        new_value.extend_from_slice(data);
-        let new_len = new_value.len();
-
-        // Store the new value
-        self.set_item(key, &new_value, self.default_ttl)?;
-
-        Ok(new_len)
+        self.read_modify_write(key, self.default_ttl, |current| {
+            let mut new_value = current.ok_or(CacheError::KeyNotFound)?.to_vec();
+            new_value.extend_from_slice(data);
+            let new_len = new_value.len();
+            Ok((new_value, new_len))
+        })
     }
 
     fn prepend(&self, key: &[u8], data: &[u8]) -> Result<usize, CacheError> {
-        // Get the current value
-        let current_value = self.get_item(key).ok_or(CacheError::KeyNotFound)?;
-
-        // Create new value with prepended data
-        let mut new_value = data.to_vec();
-        new_value.extend_from_slice(&current_value);
-        let new_len = new_value.len();
-
-        // Store the new value
-        self.set_item(key, &new_value, self.default_ttl)?;
-
-        Ok(new_len)
+        self.read_modify_write(key, self.default_ttl, |current| {
+            let current = current.ok_or(CacheError::KeyNotFound)?;
+            let mut new_value = Vec::with_capacity(data.len() + current.len());
+            new_value.extend_from_slice(data);
+            new_value.extend_from_slice(current);
+            let new_len = new_value.len();
+            Ok((new_value, new_len))
+        })
     }
+}
+
+/// Parse a stored counter: ASCII decimal, surrounding whitespace allowed.
+fn parse_counter(data: &[u8]) -> CacheResult<u64> {
+    std::str::from_utf8(data)
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .ok_or(CacheError::NotNumeric)
 }
 
 impl HashCache for HeapCache {
@@ -1676,22 +1818,23 @@ impl HashCache for HeapCache {
             return Err(CacheError::Unsupported);
         }
         let ttl = ttl.unwrap_or(self.default_ttl);
-        let (idx, generation, _created) = self.get_or_create_typed(key, ValueType::Hash, ttl)?;
-
-        // Check if field exists first
-        if let Some(true) = self.hash_storage.hexists(idx, generation, field) {
-            return Ok(false);
-        }
-
-        match self.hash_storage.hset(idx, generation, field, value) {
-            Some((created, bytes_delta)) => {
-                if bytes_delta > 0 {
-                    self.bytes_used
-                        .fetch_add(bytes_delta as usize, Ordering::Relaxed);
-                }
-                Ok(created > 0)
+        loop {
+            let (idx, generation, _created) =
+                self.get_or_create_typed(key, ValueType::Hash, ttl)?;
+            // The check and the set of the field happen under one lock.
+            // `None`: the hash was deleted or replaced since the lookup.
+            let Some((set, bytes_delta)) = self.hash_storage.hsetnx(idx, generation, field, value)
+            else {
+                continue;
+            };
+            if bytes_delta > 0 {
+                self.bytes_used
+                    .fetch_add(bytes_delta as usize, Ordering::Relaxed);
+            } else if bytes_delta < 0 {
+                self.bytes_used
+                    .fetch_sub((-bytes_delta) as usize, Ordering::Relaxed);
             }
-            None => Err(CacheError::KeyNotFound),
+            return Ok(set);
         }
     }
 
@@ -1700,37 +1843,23 @@ impl HashCache for HeapCache {
             return Err(CacheError::Unsupported);
         }
         let ttl = self.default_ttl;
-        let (idx, generation, _created) = self.get_or_create_typed(key, ValueType::Hash, ttl)?;
-
-        // Get current value
-        let current = match self.hash_storage.hget(idx, generation, field) {
-            Some(data) => {
-                let s = std::str::from_utf8(&data).map_err(|_| CacheError::NotNumeric)?;
-                s.trim()
-                    .parse::<i64>()
-                    .map_err(|_| CacheError::NotNumeric)?
+        loop {
+            let (idx, generation, _created) =
+                self.get_or_create_typed(key, ValueType::Hash, ttl)?;
+            // The read and the write of the field happen under one lock.
+            // `None`: the hash was deleted or replaced since the lookup.
+            let Some(result) = self.hash_storage.hincrby(idx, generation, field, delta) else {
+                continue;
+            };
+            let (new_value, bytes_delta) = result?;
+            if bytes_delta > 0 {
+                self.bytes_used
+                    .fetch_add(bytes_delta as usize, Ordering::Relaxed);
+            } else if bytes_delta < 0 {
+                self.bytes_used
+                    .fetch_sub((-bytes_delta) as usize, Ordering::Relaxed);
             }
-            None => 0,
-        };
-
-        let new_value = current.checked_add(delta).ok_or(CacheError::Overflow)?;
-        let value_str = new_value.to_string();
-
-        match self
-            .hash_storage
-            .hset(idx, generation, field, value_str.as_bytes())
-        {
-            Some((_, bytes_delta)) => {
-                if bytes_delta > 0 {
-                    self.bytes_used
-                        .fetch_add(bytes_delta as usize, Ordering::Relaxed);
-                } else if bytes_delta < 0 {
-                    self.bytes_used
-                        .fetch_sub((-bytes_delta) as usize, Ordering::Relaxed);
-                }
-                Ok(new_value)
-            }
-            None => Err(CacheError::KeyNotFound),
+            return Ok(new_value);
         }
     }
 }
@@ -2290,6 +2419,7 @@ impl HeapCacheBuilder {
             fragmentation_ratio: AtomicU32::new(self.initial_fragmentation_ratio),
             ops_counter: AtomicU64::new(0),
             data_structures_enabled: self.data_structures,
+            add_locks: cache_core::KeyLocks::new(),
         })
     }
 }
@@ -2759,6 +2889,83 @@ mod tests {
             calls += 1;
         }
         assert_eq!(cache.len(), 0, "live items are tracked by no S3-FIFO queue");
+    }
+
+    /// A read-modify-write whose item was replaced, and whose location then
+    /// names a newer item of the same key again (its slot reused until the
+    /// 9-bit generation wrapped), does not store.
+    #[test]
+    fn a_stale_update_does_not_store_over_a_wrapped_generation() {
+        let cache = create_test_cache();
+        let ttl = Duration::from_secs(3600);
+        cache.set_item(b"counter", b"0", ttl).unwrap();
+
+        let (location, token, ()) = cache.read_for_update(b"counter", |_| ()).unwrap();
+        // Update until the key's entry names the location read above again,
+        // or 100,000 times.
+        let verifier = HeapCacheVerifier::new(&cache.storage);
+        let mut count = 0;
+        let mut wrapped = false;
+        while count < 100_000 {
+            count += 1;
+            assert_eq!(cache.increment(b"counter", 1, None, Some(ttl)), Ok(count));
+            if cache
+                .hashtable
+                .lookup(b"counter", &verifier)
+                .map(|(l, _)| l)
+                == Some(location)
+            {
+                wrapped = true;
+                break;
+            }
+        }
+        assert!(
+            wrapped,
+            "the location was never reused; the test checks nothing"
+        );
+
+        assert_eq!(
+            cache.replace_at(b"counter", location, token, b"1", ttl),
+            Ok(false)
+        );
+        let value = count.to_string();
+        assert_eq!(cache.get_item(b"counter"), Some(value.into_bytes()));
+    }
+
+    /// Matches only the entry at its location, so an insert with it does
+    /// not see the key's other entries and publishes a duplicate.
+    struct OnlyAt(cache_core::Location);
+
+    impl cache_core::KeyVerifier for OnlyAt {
+        fn verify(&self, _key: &[u8], location: cache_core::Location, _: bool) -> bool {
+            location == self.0
+        }
+    }
+
+    /// An update of a key with two entries leaves one: its settle removes
+    /// the other and frees it.
+    #[test]
+    fn an_update_removes_a_duplicate_entry_of_its_key() {
+        let cache = create_test_cache();
+        let ttl = Duration::from_secs(3600);
+        cache.set_item(b"k", b"1", ttl).unwrap();
+        let (slot_loc, size) = cache.store_entry(b"k", b"5", ttl, true).unwrap();
+        cache.bytes_used.fetch_add(size, Ordering::Relaxed);
+        let location = slot_loc.to_location();
+        let displaced = cache
+            .hashtable
+            .insert(b"k", location, &OnlyAt(location))
+            .unwrap();
+        assert_eq!(displaced.locations().count(), 0);
+
+        let value = cache.increment(b"k", 1, None, None).unwrap();
+        assert!(value == 2 || value == 6, "{value}");
+
+        assert!(cache.delete_item(b"k"));
+        assert_eq!(cache.get_item(b"k"), None, "a duplicate entry is left");
+        cache.flush();
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.bytes_used(), 0);
     }
 
     fn create_test_cache() -> HeapCache {

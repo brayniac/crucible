@@ -5006,13 +5006,16 @@ mod merge_retention_budget {
                 .cas_location(key, old_location, new_location, preserve_freq)
         }
 
-        fn settle(
+        fn settle_pinned<G>(
             &self,
             key: &[u8],
             location: Location,
             verifier: &impl KeyVerifier,
-        ) -> crate::Displaced<()> {
-            self.inner.settle(key, location, verifier)
+            pin: impl FnMut(Location) -> G,
+            pin_evicted: impl FnMut(Location) -> Option<G>,
+        ) -> crate::Displaced<G> {
+            self.inner
+                .settle_pinned(key, location, verifier, pin, pin_evicted)
         }
 
         fn get_item_frequency(&self, key: &[u8], location: Location) -> Option<u8> {

@@ -95,6 +95,12 @@ impl SharedCache {
         }
     }
 
+    /// The TTL of a value whose backend key has no expiry: `ttl_ms`.
+    #[inline]
+    pub fn default_ttl(&self) -> Duration {
+        self.default_ttl
+    }
+
     /// Delete a key from the cache.
     #[inline]
     pub fn delete(&self, key: &[u8]) {

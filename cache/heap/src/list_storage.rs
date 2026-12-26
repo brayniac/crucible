@@ -273,6 +273,11 @@ impl ListStorage {
             return None;
         }
         let guard = slot.data.lock();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return None;
+        }
         guard.as_ref().map(|data| data.key.to_vec())
     }
 
@@ -312,6 +317,11 @@ impl ListStorage {
         }
 
         let mut guard = slot.data.lock();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return None;
+        }
         let data = guard.as_mut()?;
 
         let mut bytes_added = 0;
@@ -334,6 +344,11 @@ impl ListStorage {
         }
 
         let mut guard = slot.data.lock();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return None;
+        }
         let data = guard.as_mut()?;
 
         let mut bytes_added = 0;
@@ -355,6 +370,11 @@ impl ListStorage {
         }
 
         let mut guard = slot.data.lock();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return None;
+        }
         let data = guard.as_mut()?;
 
         // Check expiration
@@ -378,6 +398,11 @@ impl ListStorage {
         }
 
         let mut guard = slot.data.lock();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return None;
+        }
         let data = guard.as_mut()?;
 
         // Check expiration
@@ -406,6 +431,11 @@ impl ListStorage {
         }
 
         let mut guard = slot.data.lock();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return None;
+        }
         let data = guard.as_mut()?;
 
         // Check expiration
@@ -442,6 +472,11 @@ impl ListStorage {
         }
 
         let mut guard = slot.data.lock();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return None;
+        }
         let data = guard.as_mut()?;
 
         // Check expiration
@@ -479,6 +514,11 @@ impl ListStorage {
         }
 
         let guard = slot.data.lock();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return None;
+        }
         let data = guard.as_ref()?;
 
         // Check expiration
@@ -519,6 +559,11 @@ impl ListStorage {
         }
 
         let guard = slot.data.lock();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return None;
+        }
         let data = guard.as_ref()?;
 
         // Check expiration
@@ -539,6 +584,11 @@ impl ListStorage {
         }
 
         let guard = slot.data.lock();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return None;
+        }
         let data = guard.as_ref()?;
 
         // Check expiration
@@ -569,6 +619,11 @@ impl ListStorage {
         }
 
         let mut guard = slot.data.lock();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return None;
+        }
         let data = guard.as_mut()?;
 
         let len = data.items.len() as i64;
@@ -593,6 +648,11 @@ impl ListStorage {
         }
 
         let mut guard = slot.data.lock();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return None;
+        }
         let data = guard.as_mut()?;
 
         let len = data.items.len() as i64;
@@ -628,6 +688,11 @@ impl ListStorage {
         }
 
         let guard = slot.data.lock();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return false;
+        }
         match guard.as_ref() {
             Some(data) => data.key.as_ref() == key,
             None => false,
@@ -642,6 +707,11 @@ impl ListStorage {
         }
 
         let guard = slot.data.lock();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return None;
+        }
         let data = guard.as_ref()?;
         Some(data.items.is_empty())
     }
@@ -654,6 +724,11 @@ impl ListStorage {
         }
 
         let guard = slot.data.lock();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return None;
+        }
         let data = guard.as_ref()?;
 
         // Base size: key + metadata
