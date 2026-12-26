@@ -116,6 +116,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   first
 
 ### Fixed
+- With the segment backend and any policy but `s3fifo`, SETs could fail with out-of-memory on
+  nearly every request once each segment in use held items of a different TTL range. From v0.5.0
+  they recovered only when one of those segments expired, which a segment of items with no TTL
+  never does; before v0.5.0 they did not recover. From v0.2.13, with 1 MiB segments, 3 TTL ranges
+  were enough on an 8 MiB heap and 27 on 32 MiB. A SET that needs a new segment now evicts the
+  oldest of them. A heap with more TTL ranges in use than segments for them still keeps few items.
+  Affects v0.2.0 to v0.5.1
 - With the slab and heap backends, INCR, DECR, INCRBY, DECRBY, APPEND and PREPEND of one key from
   several connections at once could lose updates: of two INCRs, one could be lost, and an INCR could
   put back a value computed before a SET that ran at the same moment, undoing the SET. With the heap

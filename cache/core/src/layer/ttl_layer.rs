@@ -345,6 +345,31 @@ impl TtlLayer {
         segment.state() == State::Live && (expire_at == 0 || now < expire_at)
     }
 
+    /// Whether an item with `ttl` and these lengths fits in the Live tail of
+    /// its bucket, so writing it needs no new segment.
+    ///
+    /// Read without a pin or the chain mutex, so a concurrent writer can fill
+    /// or seal the tail before the item is written; the write then reserves
+    /// a segment as it would have otherwise.
+    pub fn write_segment_has_room(
+        &self,
+        ttl: Duration,
+        key_len: usize,
+        value_len: usize,
+        optional_len: usize,
+    ) -> bool {
+        let size = BasicHeader::SIZE + key_len + value_len + optional_len;
+        let bucket_index = self.buckets.get_bucket_index(ttl);
+        let bucket = self.buckets.get_bucket_by_index(bucket_index);
+        let Some(segment) = bucket.tail().and_then(|id| self.pool.get(id)) else {
+            return false;
+        };
+        segment.bucket_id() == Some(bucket_index as u16)
+            && Self::is_writable(segment, Self::now_secs())
+            && segment.write_offset() as usize + segment.item_stride(size) as usize
+                <= segment.capacity()
+    }
+
     /// Get or allocate the write segment for a TTL.
     ///
     /// An expired tail is not written to: a new segment is appended, which
@@ -1015,7 +1040,8 @@ impl TtlLayer {
     /// - still carrying a bucket id, so there is a chain to unlink it from;
     /// - in a bucket holding at least two segments. A bucket's only segment
     ///   is usually its Live tail, which the `Sealed` check already
-    ///   excludes; a sole segment that is `Sealed` is left to expiry.
+    ///   excludes; a sole segment that is `Sealed` is left to expiry, or to
+    ///   [`Self::evict_sole_segment`] once no bucket holds two.
     ///
     /// The scan is over the pool rather than the chains, because `Random`,
     /// `Fifo` and `Cte` all rank segments layer-wide and a chain walk would
@@ -1138,6 +1164,79 @@ impl TtlLayer {
             bucket.evict_head_segment(&self.pool).ok()
         } else {
             bucket.remove_segment(segment_id, &self.pool).ok()
+        }
+    }
+
+    /// Detach the oldest segment that is its bucket's only one, if no bucket
+    /// holds two or more.
+    ///
+    /// Every strategy picks only from buckets holding at least two segments.
+    /// When each segment in use is the only one of a different TTL bucket,
+    /// they find nothing, and a write that needs a segment fails with
+    /// `OutOfMemory` until one of those segments expires. A segment of items
+    /// with no TTL never does.
+    ///
+    /// A segment with an append pin is skipped: its writer has not yet
+    /// published its item, and a sweep before the publish would leave the
+    /// entry naming a freed segment. [`TtlBucket::evict_sole_segment`]
+    /// checks again after sealing.
+    fn detach_sole_segment(&self) -> Option<u32> {
+        let mut oldest: Option<(u32, usize, u32)> = None;
+        for (index, bucket) in self.buckets.iter().enumerate() {
+            match bucket.segment_count() {
+                0 => continue,
+                1 => {}
+                _ => return None,
+            }
+            let Some(head) = bucket.head() else {
+                continue;
+            };
+            let Some(segment) = self.pool.get(head) else {
+                continue;
+            };
+            if segment.append_pins_seqcst() > 0 {
+                continue;
+            }
+            let seq = segment.create_seq();
+            if oldest.is_none_or(|(best, _, _)| crate::slice_segment::is_older(seq, best)) {
+                oldest = Some((seq, index, head));
+            }
+        }
+        let (_, index, head) = oldest?;
+        self.buckets
+            .get_bucket_by_index(index)
+            .evict_sole_segment(&self.pool, head)
+            .ok()
+    }
+
+    /// Evict the oldest segment that is its bucket's only one, when no
+    /// bucket holds two. Items whose fate is `Demote` are unlinked.
+    ///
+    /// For `TieredCache::ensure_space`, after ordinary eviction freed too
+    /// little. Returns whether a segment was evicted.
+    pub fn evict_sole_segment<H: Hashtable>(&self, hashtable: &H) -> bool {
+        match self.detach_sole_segment() {
+            Some(segment_id) => {
+                self.process_evicted_segment(segment_id, hashtable);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// As [`Self::evict_sole_segment`], passing items whose fate is `Demote`
+    /// to `demoter`.
+    pub fn evict_sole_segment_with_demoter<H, F>(&self, hashtable: &H, demoter: F) -> bool
+    where
+        H: Hashtable,
+        F: FnMut(&[u8], &[u8], &[u8], Duration, Location),
+    {
+        match self.detach_sole_segment() {
+            Some(segment_id) => {
+                self.process_evicted_segment_with_demoter(segment_id, hashtable, demoter);
+                true
+            }
+            None => false,
         }
     }
 

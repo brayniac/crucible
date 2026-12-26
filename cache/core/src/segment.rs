@@ -628,6 +628,14 @@ pub trait Segment: SegmentKeyVerify + Send + Sync {
     /// which.
     fn ref_count_seqcst(&self) -> u32;
 
+    /// The number of append pins held, loaded `SeqCst` like
+    /// [`Self::ref_count_seqcst`]. A segment type that does not count append
+    /// pins apart from readers returns its whole reference count, which
+    /// over-counts and never under-counts.
+    fn append_pins_seqcst(&self) -> u32 {
+        self.ref_count_seqcst()
+    }
+
     // ========== State Machine ==========
 
     /// Get the current state.

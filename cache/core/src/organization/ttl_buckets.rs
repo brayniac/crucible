@@ -73,7 +73,8 @@ pub enum TtlBucketError {
     StateTransitionFailed,
     /// Bucket is empty.
     EmptyBucket,
-    /// The head is the bucket's only segment, which only expiry evicts.
+    /// The head is the bucket's only segment, which only expiry and
+    /// [`TtlBucket::evict_sole_segment`] evict.
     CannotEvictLiveSegment,
     /// Cannot remove head segment directly (use evict_head instead).
     CannotRemoveHead,
@@ -639,8 +640,9 @@ impl TtlBucket {
     /// Evict and remove the head segment from this bucket.
     ///
     /// The head must be `Sealed` and must not be the bucket's only segment:
-    /// a sole segment is the newest in the bucket, and only expiry takes it
-    /// ([`Self::evict_expired_head`]).
+    /// a sole segment is the newest in the bucket, and only expiry
+    /// ([`Self::evict_expired_head`]) or, when no bucket holds two segments,
+    /// [`Self::evict_sole_segment`] takes it.
     ///
     /// Returns the segment ID in Draining state (ready for clearing).
     /// The caller is responsible for waiting for readers, clearing items,
@@ -714,6 +716,51 @@ impl TtlBucket {
         // bucket that receives no further writes keeps it allocated.
         if head == self.tail.load(Ordering::Acquire) {
             segment.cas_metadata(State::Live, State::Sealed, None, None);
+        }
+        self.evict_head_locked(pool, true)
+    }
+
+    /// Evict `segment_id` if it is this bucket's only segment, sealing it
+    /// first if it is the Live write target.
+    ///
+    /// For eviction when no bucket holds two segments. A writer that finds
+    /// the segment sealed allocates a new one for the bucket.
+    ///
+    /// A writer holds an append pin from its append until its hashtable
+    /// entry is published; a sweep in between would leave that entry naming
+    /// a freed segment. So the segment is sealed first and its append pins
+    /// counted after. A writer pins (`SeqCst` add) and then loads the state
+    /// (`SeqCst`); the seal is a `SeqCst` CAS and the count a `SeqCst` load,
+    /// so either the writer sees `Sealed` and backs out, or the count sees
+    /// its pin. With a pin, a segment sealed here is put back to `Live` and
+    /// `ActiveReaders` returned. The chain mutex is held throughout, so the
+    /// segment is still the tail when it is put back.
+    ///
+    /// Returns the segment ID in Draining state, as `evict_head_segment`.
+    pub fn evict_sole_segment<P: RamPool>(
+        &self,
+        pool: &P,
+        segment_id: u32,
+    ) -> Result<u32, TtlBucketError>
+    where
+        P::Segment: Segment,
+    {
+        let _guard = self.chain_mutex.lock();
+
+        let head = self.head.load(Ordering::Acquire);
+        if head == INVALID_SEGMENT_ID {
+            return Err(TtlBucketError::EmptyBucket);
+        }
+        if head != segment_id || head != self.tail.load(Ordering::Acquire) {
+            return Err(TtlBucketError::InvalidState);
+        }
+        let segment = pool.get(head).ok_or(TtlBucketError::InvalidSegmentId)?;
+        let sealed = segment.cas_metadata(State::Live, State::Sealed, None, None);
+        if segment.append_pins_seqcst() > 0 {
+            if sealed {
+                segment.cas_metadata(State::Sealed, State::Live, None, None);
+            }
+            return Err(TtlBucketError::ActiveReaders);
         }
         self.evict_head_locked(pool, true)
     }
@@ -1308,6 +1355,44 @@ mod tests {
         let buckets = TtlBuckets::new();
         let count = buckets.iter().count();
         assert_eq!(count, MAX_TTL_BUCKETS);
+    }
+
+    #[test]
+    fn evict_sole_segment_backs_out_of_a_segment_with_an_append_pin() {
+        let pool = create_test_pool();
+        let bucket = TtlBucket::new(Duration::from_secs(100), 12);
+        let seg_id = pool.reserve().expect("reserve");
+        bucket.append_segment(seg_id, &pool).expect("append");
+        let segment = pool.get(seg_id).unwrap();
+
+        assert!(segment.try_pin_for_append());
+        assert_eq!(
+            bucket.evict_sole_segment(&pool, seg_id),
+            Err(TtlBucketError::ActiveReaders)
+        );
+        assert_eq!(segment.state(), State::Live, "the seal is undone");
+        assert_eq!(bucket.segment_count(), 1);
+
+        segment.unpin_for_append();
+        assert_eq!(bucket.evict_sole_segment(&pool, seg_id), Ok(seg_id));
+        assert_eq!(segment.state(), State::Draining);
+        assert!(bucket.is_empty());
+    }
+
+    #[test]
+    fn evict_sole_segment_refuses_a_bucket_of_two() {
+        let pool = create_test_pool();
+        let bucket = TtlBucket::new(Duration::from_secs(100), 12);
+        let first = pool.reserve().expect("reserve");
+        bucket.append_segment(first, &pool).expect("append");
+        let second = pool.reserve().expect("reserve");
+        bucket.append_segment(second, &pool).expect("append");
+
+        assert_eq!(
+            bucket.evict_sole_segment(&pool, first),
+            Err(TtlBucketError::InvalidState)
+        );
+        assert_eq!(bucket.segment_count(), 2);
     }
 
     #[test]

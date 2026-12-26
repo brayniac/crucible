@@ -25,6 +25,10 @@ use crate::sync::{AtomicU64, Ordering, fence};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// How many times a layer-0 write that failed with `OutOfMemory` makes space
+/// again and retries. See `TieredCache::write_layer0_pinned`.
+const WRITE_RETRIES: usize = 3;
+
 /// Cache layer type enumeration.
 ///
 /// Since the Layer trait has GAT (not object-safe), we use an enum
@@ -222,6 +226,47 @@ impl CacheLayer {
         F: FnMut(&[u8], &[u8], &[u8], Duration, Location),
     {
         dispatch!(self, evict_with_demoter(hashtable, demoter))
+    }
+
+    /// Evict the oldest segment that is its TTL bucket's only one, when no
+    /// bucket holds two. Only a TTL layer has buckets; every other layer
+    /// returns `false`. See [`TtlLayer::evict_sole_segment`].
+    pub fn evict_sole_segment<H: Hashtable>(&self, hashtable: &H) -> bool {
+        match self {
+            CacheLayer::Ttl(layer) => layer.evict_sole_segment(hashtable),
+            _ => false,
+        }
+    }
+
+    /// As [`Self::evict_sole_segment`], passing items whose fate is `Demote`
+    /// to `demoter`.
+    pub fn evict_sole_segment_with_demoter<H, F>(&self, hashtable: &H, demoter: F) -> bool
+    where
+        H: Hashtable,
+        F: FnMut(&[u8], &[u8], &[u8], Duration, Location),
+    {
+        match self {
+            CacheLayer::Ttl(layer) => layer.evict_sole_segment_with_demoter(hashtable, demoter),
+            _ => false,
+        }
+    }
+
+    /// Whether an item with `ttl` and these lengths fits in the Live tail of
+    /// its TTL bucket. Only a TTL layer has buckets; every other layer
+    /// returns `false`. See [`TtlLayer::write_segment_has_room`].
+    pub fn write_segment_has_room(
+        &self,
+        ttl: Duration,
+        key_len: usize,
+        value_len: usize,
+        optional_len: usize,
+    ) -> bool {
+        match self {
+            CacheLayer::Ttl(layer) => {
+                layer.write_segment_has_room(ttl, key_len, value_len, optional_len)
+            }
+            _ => false,
+        }
     }
 
     /// Try to evict without blocking on ref_count.
@@ -799,14 +844,11 @@ impl<H: Hashtable> TieredCache<H> {
         }
 
         // Ensure we have space in Layer 0
-        self.ensure_space_for(key.len(), value.len(), optional.len())?;
-
         // Write to Layer 0
-        let layer = self.layers.first().ok_or(CacheError::OutOfMemory)?;
         // `pin` is held until the entry is published, which keeps a
         // compaction or merge pass from relocating the segment's items before
         // the entry exists (see `Layer::write_item_pinned`).
-        let (location, pin) = layer.write_item_pinned(key, value, optional, ttl)?;
+        let (layer, location, pin) = self.write_layer0_pinned(key, value, optional, ttl)?;
 
         #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
         crate::segment::interpose::fire(crate::segment::interpose::SET_BEFORE_PUBLISH);
@@ -833,6 +875,38 @@ impl<H: Hashtable> TieredCache<H> {
         }
 
         Ok(())
+    }
+
+    /// Make space in layer 0 and write the item there, pinned as
+    /// [`CacheLayer::write_item_pinned`] pins it.
+    ///
+    /// With several writers, another thread can take the segment
+    /// `ensure_space` freed before this write reserves it. A write that then
+    /// fails with `OutOfMemory` makes space again and retries, at most
+    /// `WRITE_RETRIES` times.
+    fn write_layer0_pinned(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        optional: &[u8],
+        ttl: Duration,
+    ) -> CacheResult<(
+        &CacheLayer,
+        ItemLocation,
+        Option<crate::cache_trait::ValueRef>,
+    )> {
+        self.ensure_space_for(key.len(), value.len(), optional.len(), ttl)?;
+        let layer = self.layers.first().ok_or(CacheError::OutOfMemory)?;
+        let mut retries = 0;
+        loop {
+            match layer.write_item_pinned(key, value, optional, ttl) {
+                Err(CacheError::OutOfMemory) if retries < WRITE_RETRIES => {
+                    retries += 1;
+                    self.ensure_space(None)?;
+                }
+                result => return result.map(|(location, pin)| (layer, location, pin)),
+            }
+        }
     }
 
     /// After a write of `key` that stored its item: mark the item of each
@@ -895,12 +969,20 @@ impl<H: Hashtable> TieredCache<H> {
         ttl: Duration,
     ) -> CacheResult<crate::SegmentReservation> {
         // Ensure we have space in Layer 0
-        self.ensure_space_for(key.len(), value_len, 0)?;
+        self.ensure_space_for(key.len(), value_len, 0, ttl)?;
 
-        // Reserve space in Layer 0
+        // Reserve space in Layer 0, retrying as `write_layer0_pinned` does.
         let layer = self.layers.first().ok_or(CacheError::OutOfMemory)?;
-        let (location, value_ptr, item_size, pin) =
-            layer.begin_write_item(key, value_len, &[], ttl)?;
+        let mut retries = 0;
+        let (location, value_ptr, item_size, pin) = loop {
+            match layer.begin_write_item(key, value_len, &[], ttl) {
+                Err(CacheError::OutOfMemory) if retries < WRITE_RETRIES => {
+                    retries += 1;
+                    self.ensure_space(None)?;
+                }
+                result => break result?,
+            }
+        };
 
         // SAFETY: `pin` holds a reference on the segment, which keeps
         // `value_ptr..value_ptr + value_len` in it until the reservation is
@@ -1052,11 +1134,8 @@ impl<H: Hashtable> TieredCache<H> {
         }
 
         // Ensure we have space in Layer 0
-        self.ensure_space_for(key.len(), value.len(), optional.len())?;
-
         // Write to Layer 0
-        let layer = self.layers.first().ok_or(CacheError::OutOfMemory)?;
-        let (location, pin) = layer.write_item_pinned(key, value, optional, ttl)?;
+        let (layer, location, pin) = self.write_layer0_pinned(key, value, optional, ttl)?;
         #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
         crate::segment::interpose::fire(crate::segment::interpose::SET_BEFORE_PUBLISH);
 
@@ -1120,11 +1199,8 @@ impl<H: Hashtable> TieredCache<H> {
         }
 
         // Ensure we have space in Layer 0
-        self.ensure_space_for(key.len(), value.len(), optional.len())?;
-
         // Write to Layer 0
-        let layer = self.layers.first().ok_or(CacheError::OutOfMemory)?;
-        let (location, pin) = layer.write_item_pinned(key, value, optional, ttl)?;
+        let (layer, location, pin) = self.write_layer0_pinned(key, value, optional, ttl)?;
         #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
         crate::segment::interpose::fire(crate::segment::interpose::SET_BEFORE_PUBLISH);
 
@@ -1455,11 +1531,9 @@ impl<H: Hashtable> TieredCache<H> {
         }
 
         // CAS matches - perform the update (same as replace but we've already verified)
-        self.ensure_space_for(key.len(), value.len(), optional.len())?;
-
         // Write to Layer 0
-        let write_layer = self.layers.first().ok_or(CacheError::OutOfMemory)?;
-        let (new_location, pin) = write_layer.write_item_pinned(key, value, optional, ttl)?;
+        let (write_layer, new_location, pin) =
+            self.write_layer0_pinned(key, value, optional, ttl)?;
         #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
         crate::segment::interpose::fire(crate::segment::interpose::SET_BEFORE_PUBLISH);
 
@@ -1964,10 +2038,13 @@ impl<H: Hashtable> TieredCache<H> {
         key_len: usize,
         value_len: usize,
         optional_len: usize,
+        ttl: Duration,
     ) -> CacheResult<()> {
         let layer = self.layers.first().ok_or(CacheError::OutOfMemory)?;
         layer.check_item_fits(key_len, value_len, optional_len)?;
-        self.ensure_space()
+        self.ensure_space(Some(&|| {
+            layer.write_segment_has_room(ttl, key_len, value_len, optional_len)
+        }))
     }
 
     /// Ensure Layer 0 has space for a new item.
@@ -1975,7 +2052,12 @@ impl<H: Hashtable> TieredCache<H> {
     /// Uses cascading eviction: before evicting from a layer that demotes to a
     /// downstream layer, ensure the downstream layer has free space first.
     /// This works bottom-up: disk → Layer 1 → Layer 0.
-    fn ensure_space(&self) -> CacheResult<()> {
+    ///
+    /// When ordinary eviction frees too little and `fits` says the item fits
+    /// the segment it will be written to, nothing more is evicted. Otherwise
+    /// a segment that is its TTL bucket's only one is evicted
+    /// ([`Self::evict_sole_segments`]).
+    fn ensure_space(&self, fits: Option<&dyn Fn() -> bool>) -> CacheResult<()> {
         let layer = self.layers.first().ok_or(CacheError::OutOfMemory)?;
 
         // Check if we need to evict
@@ -2032,7 +2114,9 @@ impl<H: Hashtable> TieredCache<H> {
         }
 
         // Try to evict until we have enough space.
-        let made_space = self.evict_until(self.eviction_threshold);
+        let made_space = self.evict_until(self.eviction_threshold)
+            || fits.is_some_and(|fits| fits())
+            || self.evict_sole_segments();
 
         // Timed whether or not it succeeded: a pass that ran the full attempt
         // budget and failed is the longest stall a `set` can absorb, and
@@ -2045,6 +2129,34 @@ impl<H: Hashtable> TieredCache<H> {
         } else {
             Err(CacheError::OutOfMemory)
         }
+    }
+
+    /// Evict layer 0's sole bucket segments, oldest first, until it has more
+    /// than `eviction_threshold` free segments, for at most
+    /// `max_eviction_attempts` segments. Returns whether it got there.
+    ///
+    /// For `ensure_space` once ordinary eviction has freed too little. Every
+    /// eviction strategy of a TTL layer takes segments only from buckets that
+    /// hold two or more, so when each segment in use is the only one of a
+    /// different TTL bucket, nothing is evictable and every write that needs
+    /// space fails with `OutOfMemory`. This takes one of those segments
+    /// instead. It runs only here: `maintain` and the eviction of layer 1
+    /// keep to the strategy, so a short heap is not emptied by a background
+    /// pass, and an S3-FIFO main layer is not emptied of its hot items.
+    fn evict_sole_segments(&self) -> bool {
+        let Some(layer) = self.layers.first() else {
+            return false;
+        };
+        for _ in 0..self.max_eviction_attempts {
+            // A concurrent writer can give a bucket a second segment, which
+            // makes the sole-segment scan decline and ordinary eviction
+            // possible again; so each round tries both.
+            let _ = self.evict_from_layer_by(0, true) || self.evict_from_layer(0);
+            if layer.free_segment_count() > self.eviction_threshold {
+                return true;
+            }
+        }
+        false
     }
 
     /// Run the eviction cascade until layer 0 has more than `target` free
@@ -2115,6 +2227,13 @@ impl<H: Hashtable> TieredCache<H> {
     /// it is deferred (AwaitingRelease) and an emergency eviction of a different
     /// ref_count==0 segment is attempted instead.
     fn evict_from_layer(&self, layer_idx: usize) -> bool {
+        self.evict_from_layer_by(layer_idx, false)
+    }
+
+    /// As [`Self::evict_from_layer`]; with `sole`, the segment evicted is
+    /// the oldest that is its TTL bucket's only one, and only when no bucket
+    /// holds two ([`CacheLayer::evict_sole_segment`]).
+    fn evict_from_layer_by(&self, layer_idx: usize, sole: bool) -> bool {
         let layer = match self.layers.get(layer_idx) {
             Some(l) => l,
             None => return false,
@@ -2165,6 +2284,9 @@ impl<H: Hashtable> TieredCache<H> {
                 }
             };
 
+            if sole {
+                return layer.evict_sole_segment_with_demoter(hashtable, demoter);
+            }
             return match layer.evict_nonblocking_with_demoter(hashtable, demoter) {
                 EvictResult::Freed => true,
                 EvictResult::Deferred => {
@@ -2176,6 +2298,13 @@ impl<H: Hashtable> TieredCache<H> {
         }
 
         // No next layer — just evict (discard items)
+        if sole {
+            let evicted = layer.evict_sole_segment(self.hashtable.as_ref());
+            if evicted {
+                self.stats.evictions.fetch_add(1, Ordering::Relaxed);
+            }
+            return evicted;
+        }
         let result = match layer.evict_nonblocking(self.hashtable.as_ref()) {
             EvictResult::Freed => true,
             EvictResult::Deferred => {
@@ -2955,6 +3084,96 @@ mod tests {
             .with_fifo_layer(fifo)
             .with_ttl_layer(ttl)
             .build()
+    }
+
+    /// A TTL layer 0 of four segments, demoting items read at least twice
+    /// into a TTL layer 1. A SET that needs a segment while layer 0 has one
+    /// free must evict.
+    fn two_ttl_layer_cache() -> TieredCache<MultiChoiceHashtable> {
+        let layer = |id: u8, segments: usize| {
+            TtlLayerBuilder::new()
+                .layer_id(id)
+                .pool_id(id)
+                .segment_size(64 * 1024)
+                .heap_size(segments * 64 * 1024)
+                .spare_capacity(0)
+                .config(LayerConfig::new().with_demotion_threshold(2))
+                .build()
+                .expect("ttl layer")
+        };
+        TieredCacheBuilder::new(Arc::new(MultiChoiceHashtable::new(10)))
+            .with_ttl_layer(layer(0, 4))
+            .with_ttl_layer(layer(1, 8))
+            .eviction_threshold(1)
+            .build()
+    }
+
+    // Day-scale so no key expires while the test runs: CI runs these tests
+    // under Miri with `-Zmiri-disable-isolation`, where the real clock keeps
+    // ticking while one test takes minutes. The values only need to land in
+    // distinct TTL buckets.
+    fn bucket_ttl(i: u64) -> Duration {
+        Duration::from_secs(86_400 * (1 + i))
+    }
+
+    /// With each segment of layer 0 the only one of its TTL bucket, the
+    /// sole segment `ensure_space` evicts demotes its read items to layer 1.
+    #[test]
+    fn a_sole_segment_evicted_for_a_set_demotes_to_the_next_layer() {
+        let cache = two_ttl_layer_cache();
+        for i in 0..3 {
+            let key = format!("k{i}");
+            cache
+                .set(key.as_bytes(), b"value", b"", bucket_ttl(i))
+                .expect("set");
+        }
+        for _ in 0..3 {
+            assert!(cache.get(b"k0").is_some());
+        }
+        // A fourth bucket needs a segment, and no bucket holds two.
+        cache.set(b"k3", b"value", b"", bucket_ttl(3)).expect("set");
+
+        assert_eq!(cache.stats().demotions.load(Ordering::Relaxed), 1);
+        assert_eq!(cache.get(b"k0").as_deref(), Some(&b"value"[..]));
+        let verifier = cache.create_key_verifier();
+        let (location, _) = cache.hashtable.lookup(b"k0", &verifier).expect("k0");
+        assert_eq!(ItemLocation::from_location(location).pool_id(), 1);
+        for key in ["k1", "k2", "k3"] {
+            assert!(cache.contains(key.as_bytes()), "{key}");
+        }
+    }
+
+    /// While an item fits the tail of its bucket, a SET at the free-segment
+    /// threshold evicts nothing, even when ordinary eviction finds nothing.
+    #[test]
+    fn a_set_that_fits_its_bucket_tail_evicts_no_sole_segment() {
+        let cache = two_ttl_layer_cache();
+        for i in 0..3 {
+            let key = format!("k{i}");
+            cache
+                .set(key.as_bytes(), b"value", b"", bucket_ttl(i))
+                .expect("set");
+        }
+        assert_eq!(cache.layers[0].free_segment_count(), 1);
+        // Fewer writes under Miri, which interprets ~100x slower: the extra
+        // iterations repeat the same paths, and this test once took 20 of the
+        // CI shard's 75 minutes. Three per bucket still exercises the
+        // tail-fit check in every bucket.
+        let more = if cfg!(miri) { 12u64 } else { 100 };
+        for i in 0..more {
+            let key = format!("more{i}");
+            cache
+                .set(key.as_bytes(), &[b'm'; 100], b"", bucket_ttl(i % 3))
+                .expect("set");
+        }
+        assert_eq!(cache.stats().demotions.load(Ordering::Relaxed), 0);
+        assert_eq!(cache.stats().demotion_failures.load(Ordering::Relaxed), 0);
+        for i in 0..3 {
+            assert!(cache.contains(format!("k{i}").as_bytes()), "k{i}");
+        }
+        for i in 0..more {
+            assert!(cache.contains(format!("more{i}").as_bytes()), "more{i}");
+        }
     }
 
     /// After `flush()`, no item written before it is readable, and a full
@@ -6008,6 +6227,105 @@ mod tests {
             TieredCacheBuilder::new(Arc::new(MultiChoiceHashtable::new(12)))
                 .with_ttl_layer(ttl)
                 .build()
+        }
+
+        /// SET `key` into a segment that also holds `pad`, with a sole-segment
+        /// eviction of layer 0 run between the append and the publish of its
+        /// entry. Returns whether that eviction took a segment.
+        fn set_with_a_sole_eviction_before_publish(
+            cache: &TieredCache<MultiChoiceHashtable>,
+        ) -> bool {
+            cache.set(b"pad", &[b'p'; 4096], b"", TTL).expect("pad");
+            let evicted = Rc::new(Cell::new(None));
+            let result = Rc::clone(&evicted);
+            let cache_ptr: *const TieredCache<MultiChoiceHashtable> = cache;
+            let hook = interpose::install(Box::new(move |phase| {
+                if phase != interpose::SET_BEFORE_PUBLISH || result.get().is_some() {
+                    return;
+                }
+                // SAFETY: `cache` outlives `hook`, which uninstalls this.
+                result.set(Some(unsafe { &*cache_ptr }.evict_from_layer_by(0, true)));
+            }));
+            cache.set(b"key", b"v1", b"", TTL).expect("set");
+            drop(hook);
+            evicted.get().expect("the hook must have run")
+        }
+
+        #[test]
+        fn a_set_is_readable_when_sole_segment_eviction_runs_before_its_publish() {
+            let cache = single_ttl_layer_cache();
+            assert!(
+                !set_with_a_sole_eviction_before_publish(&cache),
+                "the segment holds the SET's append pin"
+            );
+            assert_eq!(cache.get(b"key").as_deref(), Some(&b"v1"[..]));
+            assert_eq!(cache.get(b"pad").map(|v| v.len()), Some(4096));
+
+            // With the pin released, the same eviction takes the segment.
+            assert!(cache.evict_from_layer_by(0, true));
+            assert_eq!(cache.get(b"key"), None);
+            assert_eq!(cache.stats().evictions.load(Ordering::Relaxed), 1);
+        }
+
+        /// Fails: ordinary eviction takes a `Sealed` head without counting
+        /// its append pins, so a SET whose segment another writer sealed is
+        /// lost after it answers OK. Checking the pins in `TtlLayer::detach`
+        /// would make a head held by a streamed receive unevictable, which
+        /// with one TTL bucket stops every write until the receive ends.
+        #[test]
+        #[ignore = "ordinary eviction ignores append pins; a lost SET, not fixed here"]
+        fn a_set_is_readable_when_its_segment_is_sealed_and_evicted_before_its_publish() {
+            let cache = single_ttl_layer_cache();
+            cache.set(b"pad", &[b'p'; 4096], b"", TTL).expect("pad");
+            let first = segment_of(&cache, b"pad").expect("pad's segment");
+            let evicted = Rc::new(Cell::new(None));
+            let result = Rc::clone(&evicted);
+            let cache_ptr: *const TieredCache<MultiChoiceHashtable> = &cache;
+            let hook = interpose::install(Box::new(move |phase| {
+                if phase != interpose::SET_BEFORE_PUBLISH || result.get().is_some() {
+                    return;
+                }
+                // SAFETY: `cache` outlives `hook`, which uninstalls this.
+                let cache = unsafe { &*cache_ptr };
+                // Too large for what is left of the segment: the bucket gets
+                // a second segment and the first is sealed.
+                cache
+                    .set(b"big", &[b'b'; SEGMENT - 1024], b"", TTL)
+                    .expect("big");
+                result.set(Some(cache.evict_from(0)));
+            }));
+            cache.set(b"key", b"v1", b"", TTL).expect("set");
+            drop(hook);
+            assert_ne!(segment_of(&cache, b"big"), Some(first));
+            assert_eq!(
+                evicted.get(),
+                Some(false),
+                "the sealed head holds the SET's append pin"
+            );
+            assert_eq!(cache.get(b"key").as_deref(), Some(&b"v1"[..]));
+
+            // With the pin released, the head is evictable.
+            assert!(cache.evict_from(0));
+            assert_eq!(cache.get(b"key"), None);
+        }
+
+        #[test]
+        fn a_deleted_key_stays_deleted_when_sole_segments_are_reused() {
+            let cache = single_ttl_layer_cache();
+            set_with_a_sole_eviction_before_publish(&cache);
+            cache.delete(b"key");
+            assert_eq!(cache.get(b"key"), None);
+            // One small item per use of a segment, so the bytes of `key`
+            // survive. The location's incarnation tag has 6 bits: 64 reuses
+            // of a segment make an entry left in it valid again. Under Miri
+            // (~100x slower) two wraps of the tag are enough; natively the
+            // loop covers 31.
+            let reuses = if cfg!(miri) { 130 } else { 2000 };
+            for i in 0..reuses {
+                cache.set(b"r", b"x", b"", TTL * 2).expect("set");
+                assert_eq!(cache.get(b"key"), None, "deleted key read at reuse {i}");
+                cache.evict_from_layer_by(0, true);
+            }
         }
 
         fn segment_of(cache: &TieredCache<MultiChoiceHashtable>, key: &[u8]) -> Option<u32> {

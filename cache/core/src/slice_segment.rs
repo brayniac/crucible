@@ -1075,6 +1075,10 @@ impl Segment for SliceSegment<'_> {
         self.ref_count.load(Ordering::SeqCst)
     }
 
+    fn append_pins_seqcst(&self) -> u32 {
+        SliceSegment::append_pins_seqcst(self)
+    }
+
     fn state(&self) -> State {
         let packed = self.metadata.load(Ordering::Acquire);
         Metadata::unpack(packed).state
@@ -5179,6 +5183,69 @@ mod shuttle_tests {
                 }
                 writer.join().unwrap();
                 sealer.join().unwrap();
+            },
+            shuttle_iters(50_000),
+        );
+    }
+
+    /// `TtlBucket::evict_sole_segment` against a SET's append: the evictor
+    /// seals the Live tail itself, then counts append pins and puts the
+    /// segment back to Live if it finds one. A sweep never misses an append
+    /// that is not yet indexed, and no append is reserved after a count of
+    /// zero.
+    ///
+    /// Counting the pins before the seal fails this model. A mirror: the
+    /// production call is pinned by `cache::tests::compaction_races`.
+    #[test]
+    fn shuttle_a_sole_segment_eviction_never_sweeps_an_unindexed_append() {
+        shuttle::check_random(
+            || {
+                let m = Arc::new(AtomicU64::new(Metadata::new(State::Live).pack()));
+                let rc = Arc::new(AtomicU32::new(0));
+                let reserved = Arc::new(AtomicU32::new(0));
+                let indexed = Arc::new(AtomicU32::new(0));
+
+                let writer = {
+                    let (m, rc) = (Arc::clone(&m), Arc::clone(&rc));
+                    let (reserved, indexed) = (Arc::clone(&reserved), Arc::clone(&indexed));
+                    thread::spawn(move || {
+                        let live = |m: &AtomicU64| {
+                            Metadata::unpack(m.load(Ordering::SeqCst)).state == State::Live
+                        };
+                        if !live(&m) {
+                            return;
+                        }
+                        rc.fetch_add(1 + APPEND_PIN, Ordering::SeqCst);
+                        if live(&m) {
+                            reserved.store(1, Ordering::SeqCst);
+                            thread::yield_now();
+                            indexed.store(1, Ordering::SeqCst);
+                        }
+                        rc.fetch_sub(APPEND_PIN, Ordering::SeqCst);
+                        model_release_ref(&rc, &m);
+                    })
+                };
+
+                let sealed = model_cas_state(&m, State::Live, State::Sealed);
+                if rc.load(Ordering::SeqCst) / APPEND_PIN > 0 {
+                    if sealed {
+                        assert!(model_cas_state(&m, State::Sealed, State::Live));
+                    }
+                } else if model_cas_state(&m, State::Sealed, State::Draining) {
+                    let write_offset = reserved.load(Ordering::SeqCst);
+                    assert_eq!(
+                        indexed.load(Ordering::SeqCst),
+                        write_offset,
+                        "swept an append that is not indexed"
+                    );
+                    thread::yield_now();
+                    assert_eq!(
+                        reserved.load(Ordering::SeqCst),
+                        write_offset,
+                        "an append was reserved after the eviction counted no pins"
+                    );
+                }
+                writer.join().unwrap();
             },
             shuttle_iters(50_000),
         );
