@@ -311,7 +311,9 @@ pub trait Hashtable: Send + Sync {
     ///   ADD removes its own on seeing another. When the write had replaced
     ///   an entry in place, that is a key whose earlier SET has returned.
     /// - Two ADDs can both return `Ok` when a third write replaces one's
-    ///   entry in place and unlinks the other's before the first scans.
+    ///   entry in place and unlinks the other's before the first scans. A
+    ///   caller that serialises its ADDs of a key, for example with
+    ///   [`crate::KeyLocks`], does not meet this.
     /// - A location that does not change when its storage is reused can come
     ///   to hold another key's item with the same tag. If that happens after
     ///   a write's check of its own entry
@@ -457,8 +459,9 @@ pub trait Hashtable: Send + Sync {
 
     /// Update an item's location atomically.
     ///
-    /// Used during compaction and tier migration, and by CAS, which then
-    /// calls [`Hashtable::settle`]. The entry must match the expected old
+    /// Used during compaction and tier migration, and by the
+    /// read-modify-write commands (CAS, INCR, DECR, APPEND, PREPEND), which
+    /// then call [`Hashtable::settle`]. The entry must match the expected old
     /// location for the update to succeed.
     ///
     /// # Parameters
@@ -486,7 +489,21 @@ pub trait Hashtable: Send + Sync {
     /// entry can be withdrawn and published again. Publishing again can
     /// evict another key's entry ([`Displaced::evicted`]), and happens even
     /// if a DELETE removed the key's last entry in between.
-    fn settle(&self, key: &[u8], location: Location, verifier: &impl KeyVerifier) -> Displaced<()>;
+    fn settle(&self, key: &[u8], location: Location, verifier: &impl KeyVerifier) -> Displaced<()> {
+        self.settle_pinned(key, location, verifier, |_| (), |_| Some(()))
+    }
+
+    /// As [`Hashtable::settle`], with `pin` and `pin_evicted` as for
+    /// [`Hashtable::insert_pinned`]: each is called for an entry before it is
+    /// unlinked, and its guard is returned with the entry.
+    fn settle_pinned<G>(
+        &self,
+        key: &[u8],
+        location: Location,
+        verifier: &impl KeyVerifier,
+        pin: impl FnMut(Location) -> G,
+        pin_evicted: impl FnMut(Location) -> Option<G>,
+    ) -> Displaced<G>;
 
     /// Get the frequency of an item by key.
     ///
