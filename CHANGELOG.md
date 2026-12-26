@@ -172,6 +172,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   first
 
 ### Fixed
+- With the segment backend and several workers, evicting a segment could read an item that a SET
+  on another worker was still copying into it. The eviction could then misread that item's length,
+  and with it where every later item in the segment starts: an item it skipped or misread kept its
+  hashtable entry, naming freed memory.
+  Compaction, the `merge` policy and the disk tier's eviction and flush read segments the same way;
+  a flush could write a half-copied item to disk. Each now waits for the copies in progress in the
+  segment, which take no longer than copying the item; a large SET still being received is not
+  waited for. Affects v0.2.0 to v0.5.1
 - With the segment backend and several workers, a SET, ADD, REPLACE or CAS answered OK could be
   missing from the next read, as if never stored, when the cache evicted at the same moment.
   Such a key was not counted as evicted, and its entry stayed in the hashtable naming freed memory.
