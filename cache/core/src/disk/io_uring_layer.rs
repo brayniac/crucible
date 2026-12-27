@@ -662,6 +662,13 @@ impl IoUringDiskLayer {
         };
         {
             let buf_ptr = pin.into_raw() as *const u8;
+            // Every item below this offset is whole, value included: this
+            // layer takes only one-shot appends, which hold the append gate
+            // until the value is copied. A streamed SET, which leaves the
+            // gate before its value arrives and so could be snapshotted
+            // half-received, never lands here -- `begin_write_item` refuses
+            // it, and `TieredCache::begin_segment_set` reserves in layer 0
+            // only.
             let write_offset = segment.settled_write_offset();
             let block_size = self.pool.block_size() as u64;
 
@@ -1571,6 +1578,21 @@ mod tests {
                 "the flushed key lost its entry"
             );
         });
+    }
+
+    /// The flush hands `[0, settled_write_offset)` to the kernel, which is
+    /// whole only because every item in an io_uring segment was copied in
+    /// one shot, under the append gate. A streamed write, whose value is
+    /// received after it leaves the gate, would let a flush write a
+    /// half-received value to disk, so the layer must keep refusing one.
+    #[test]
+    fn the_layer_refuses_a_streamed_write_so_a_flush_sees_only_whole_items() {
+        let layer = test_layer();
+        let result = layer.begin_write_item(b"key", 4096, b"", Duration::from_secs(60));
+        assert!(
+            matches!(result, Err(CacheError::Unsupported)),
+            "a streamed write must not reach a segment the flush snapshots"
+        );
     }
 
     fn test_layer() -> IoUringDiskLayer {
