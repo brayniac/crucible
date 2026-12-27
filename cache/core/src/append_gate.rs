@@ -222,4 +222,100 @@ mod loom_tests {
             writer.join().unwrap();
         });
     }
+
+    /// One streamed item: its header and key, the flags byte, and the value
+    /// received after the append leaves the gate.
+    struct StreamedSegment {
+        write_offset: AtomicU32,
+        in_flight: AtomicU16,
+        header: UnsafeCell<u8>,
+        flags: loom::sync::atomic::AtomicU8,
+        value: UnsafeCell<u8>,
+    }
+
+    const DELETED: u8 = 0x40;
+
+    impl StreamedSegment {
+        fn new() -> Self {
+            Self {
+                write_offset: AtomicU32::new(0),
+                in_flight: AtomicU16::new(0),
+                header: UnsafeCell::new(0),
+                flags: loom::sync::atomic::AtomicU8::new(0),
+                value: UnsafeCell::new(0),
+            }
+        }
+
+        /// `begin_append`, the value's receive, then `finalize_append`.
+        fn streamed_append(&self, value: u8) {
+            enter(&self.in_flight);
+            let slot = self.write_offset.fetch_add(1, Ordering::AcqRel);
+            assert_eq!(slot, 0);
+            self.header.with_mut(|p| unsafe { *p = 7 });
+            // Written deleted, as part of the header copy.
+            self.flags.store(DELETED, Ordering::Relaxed);
+            leave(&self.in_flight);
+
+            // The receive, outside the gate.
+            self.value.with_mut(|p| unsafe { *p = value });
+            // `finalize_append`.
+            self.flags.fetch_and(!DELETED, Ordering::Release);
+        }
+
+        /// The sweep: decode the header below the bound, and read the value
+        /// only if the flags byte, loaded with `flags_order`, says it is
+        /// there.
+        fn scan(&self, flags_order: Ordering) -> Option<u8> {
+            let bound = settled_write_offset(&self.write_offset, &self.in_flight);
+            if bound == 0 {
+                return None;
+            }
+            let header = self.header.with(|p| unsafe { *p });
+            assert_eq!(header, 7, "a scan read a header mid-copy");
+            if self.flags.load(flags_order) & DELETED != 0 {
+                return None;
+            }
+            Some(self.value.with(|p| unsafe { *p }))
+        }
+    }
+
+    /// A streamed append leaves the gate before its value is received, so
+    /// the scan does not wait for the receive; the flags byte, `Acquire` as
+    /// `read_flags` loads it, is what orders the value before a scan that
+    /// reads it.
+    #[test]
+    fn a_scan_reads_a_streamed_value_only_once_finalize_published_it() {
+        bounded().check(|| {
+            let segment = Arc::new(StreamedSegment::new());
+            let writer = {
+                let segment = Arc::clone(&segment);
+                thread::spawn(move || segment.streamed_append(9))
+            };
+
+            if let Some(value) = segment.scan(Ordering::Acquire) {
+                assert_eq!(value, 9, "a scan read a value before it was received");
+            }
+
+            writer.join().unwrap();
+        });
+    }
+
+    /// The control: with a `Relaxed` flags load, as `read_flags` was, a scan
+    /// that sees the deleted bit clear is not ordered after the value's
+    /// receive, and loom reports the read of it.
+    #[test]
+    #[should_panic(expected = "Causality violation")]
+    fn a_relaxed_flags_load_does_not_order_a_streamed_value() {
+        bounded().check(|| {
+            let segment = Arc::new(StreamedSegment::new());
+            let writer = {
+                let segment = Arc::clone(&segment);
+                thread::spawn(move || segment.streamed_append(9))
+            };
+
+            let _ = segment.scan(Ordering::Relaxed);
+
+            writer.join().unwrap();
+        });
+    }
 }
