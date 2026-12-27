@@ -54,6 +54,29 @@
 //!
 //! An append that reserves after the scan's load of `write_offset` is not
 //! covered by the offset, and the scan does not read its bytes.
+//!
+//! The argument leans on every change to `write_offset` being a CAS. The
+//! resets are plain `Relaxed` stores (`try_reserve` on the Free -> Reserved
+//! transition, `reset`, `force_free`), and a plain store ends a release
+//! sequence, so an `enter` from before a reset would not be ordered by a CAS
+//! after it. None exists: a layer appends to a pool segment only under
+//! `try_pin_for_append`, which succeeds only on a Live segment, and a pinned
+//! segment is not freed, so every `enter` and its `leave` fall within one
+//! incarnation, after the reset that began it. A merge destination is
+//! written by its one owner. A future append path without the pin would
+//! reopen this gap.
+//!
+//! # What the gate does not cover: value bytes of a streamed SET
+//!
+//! A streamed append leaves the gate before its value is received, so the
+//! offset [`settled_write_offset`] returns covers that item's header and key
+//! but not its value. A scan must decide from the item's flags byte whether
+//! the value is there: `finalize_append` clears the deleted bit with a
+//! `Release` RMW after the value is written, and `read_flags` loads the byte
+//! with `Acquire`, so a scan that sees the bit clear also sees the value. A
+//! scan that sees it set skips the item and does not read its value. Any
+//! new reader of value bytes found by a scan, rather than through a
+//! hashtable lookup, must go through `read_flags` before the value.
 
 use crate::sync::{AtomicU16, AtomicU32, Ordering};
 
