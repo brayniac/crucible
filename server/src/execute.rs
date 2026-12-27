@@ -24,6 +24,20 @@ pub struct PendingSetRetry {
     pub opaque: u32,
     /// Whether the memcache binary command was quiet (no response needed).
     pub quiet: bool,
+    /// The condition a RESP SET with `NX` or `XX` put on the store.
+    pub condition: SetCondition,
+}
+
+/// What a SET requires of the key's current state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SetCondition {
+    /// Store whether or not the key exists.
+    #[default]
+    None,
+    /// `NX`: store only if the key is absent.
+    IfAbsent,
+    /// `XX`: store only if the key is present.
+    IfPresent,
 }
 
 // RESP error responses
@@ -252,6 +266,12 @@ pub fn execute_resp<C: Cache>(
         } => {
             SETS.increment();
 
+            // Redis refuses NX with XX.
+            if *nx && *xx {
+                write_buf.extend_from_slice(b"-ERR syntax error\r\n");
+                return None;
+            }
+
             // Handle TTL: EX (seconds) or PX (milliseconds)
             let ttl = if let Some(secs) = ex {
                 Some(Duration::from_secs(*secs))
@@ -293,6 +313,11 @@ pub fn execute_resp<C: Cache>(
                             ttl,
                             opaque: 0,
                             quiet: false,
+                            condition: match (*nx, *xx) {
+                                (true, _) => SetCondition::IfAbsent,
+                                (_, true) => SetCondition::IfPresent,
+                                _ => SetCondition::None,
+                            },
                         });
                     }
                     count_set_error();
@@ -1502,6 +1527,7 @@ pub fn execute_memcache<C: Cache>(
                                 ttl,
                                 opaque: 0,
                                 quiet: false,
+                                condition: SetCondition::None,
                             }),
                         );
                     }
@@ -1809,6 +1835,7 @@ pub fn execute_memcache_binary<C: Cache>(
                                 ttl,
                                 opaque: *opaque,
                                 quiet: false,
+                                condition: SetCondition::None,
                             }),
                         );
                     }
@@ -1851,6 +1878,7 @@ pub fn execute_memcache_binary<C: Cache>(
                                 ttl,
                                 opaque: *opaque,
                                 quiet: true,
+                                condition: SetCondition::None,
                             }),
                         );
                     }

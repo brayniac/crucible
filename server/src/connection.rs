@@ -82,7 +82,8 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use crate::execute::{
-    PendingSetRetry, RespVersion, execute_memcache, execute_memcache_binary, execute_resp,
+    PendingSetRetry, RespVersion, SetCondition, execute_memcache, execute_memcache_binary,
+    execute_resp,
 };
 use crate::metrics::PROTOCOL_ERRORS;
 
@@ -327,6 +328,29 @@ fn parse_set_options(
         )),
         Err(e) => Err(e),
     }
+}
+
+/// The length of the RESP request at the start of `data` if it is a SET
+/// whose arguments are all well-framed bulk strings, so that it ends where
+/// its last argument does whether or not its options are valid.
+fn framed_set_len(data: &[u8], max_len: usize) -> Option<usize> {
+    let rest = data.strip_prefix(b"*")?;
+    let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 || digits > 9 || !rest[digits..].starts_with(b"\r\n") {
+        return None;
+    }
+    let count: usize = std::str::from_utf8(&rest[..digits]).ok()?.parse().ok()?;
+    let header = 1 + digits + 2;
+    // `SET key value` and its options.
+    if count < 3 {
+        return None;
+    }
+    let OptionsScan::Complete(end) = scan_bulk_strings(&data[header..], count, max_len) else {
+        return None;
+    };
+    // The command's name is the first argument: `$3\r\nSET\r\n`.
+    let name = data[header..].strip_prefix(b"$3\r\n")?.get(..3)?;
+    name.eq_ignore_ascii_case(b"set").then_some(header + end)
 }
 
 /// The number of elements in the RESP array that starts `data`, a request
@@ -761,7 +785,27 @@ impl Connection {
     /// Returns `false` if still `OutOfMemory`/`HashTableFull` (worth retrying).
     pub fn retry_set<C: Cache>(&mut self, cache: &C) -> bool {
         let retry = self.pending_retry.as_ref().unwrap();
-        match cache.set(&retry.key, &retry.value, retry.ttl) {
+        let result = match retry.condition {
+            SetCondition::None => cache.set(&retry.key, &retry.value, retry.ttl),
+            SetCondition::IfAbsent => cache.add(&retry.key, &retry.value, retry.ttl),
+            SetCondition::IfPresent => cache.replace(&retry.key, &retry.value, retry.ttl),
+        };
+        match result {
+            // NX found the key, or XX did not: the SET stores nothing.
+            Err(cache_core::CacheError::KeyExists | cache_core::CacheError::KeyNotFound) => {
+                if self.resp_version == RespVersion::Resp3 {
+                    self.write_buf.extend_from_slice(b"_\r\n");
+                } else {
+                    self.write_buf.extend_from_slice(b"$-1\r\n");
+                }
+                self.pending_retry = None;
+                if self.key_memo.pending_resolve().is_some() {
+                    self.suspended = Some(Suspended::Resolve);
+                } else {
+                    self.key_memo.clear();
+                }
+                true
+            }
             Ok(()) => {
                 self.write_set_success_response();
                 self.pending_retry = None;
@@ -1415,6 +1459,15 @@ impl Connection {
                     self.write_resp_parse_error(&e);
                     // Reset streaming state on error
                     self.streaming_state = StreamingState::None;
+                    // A SET whose framing is valid but whose options are not
+                    // ends where its last argument does: the commands after
+                    // it are run.
+                    if let Some(end) =
+                        framed_set_len(buf.as_slice(), self.resp_parse_options.max_bulk_string_len)
+                    {
+                        buf.consume(end);
+                        continue;
+                    }
                     // Consume all remaining data on error
                     let len = buf.len();
                     buf.consume(len);
@@ -5247,6 +5300,7 @@ mod tests {
             ttl: None,
             opaque: 7,
             quiet: false,
+            condition: SetCondition::None,
         });
         assert!(conn.retry_set(&cache));
         assert_eq!(binary_statuses(conn.pending_write_data()), [0x0004]);
@@ -5612,8 +5666,7 @@ mod tests {
 
     /// The outcome of a 1,000-byte SET with `options`, the reference a
     /// large SET must match, with the value replaced by `value`. The PING is
-    /// sent in its own read: a small SET whose options fail to parse
-    /// discards the rest of its read, PING included.
+    /// sent in its own read.
     fn small_set_reference<C: TtlCache>(
         cache: &C,
         options: &[&[u8]],
@@ -5836,6 +5889,183 @@ mod tests {
                 RESP_PING,
                 "{len} bytes: only the PING is left"
             );
+        }
+    }
+
+    /// A heap cache whose first `set`, `add` or `replace` is refused for lack
+    /// of memory, as a full cache refuses one before eviction frees room.
+    struct RefusesOnce {
+        inner: heap_cache::HeapCache,
+        refused: std::sync::atomic::AtomicBool,
+    }
+
+    impl RefusesOnce {
+        fn new() -> Self {
+            Self {
+                inner: heap_cache(),
+                refused: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+
+        fn refuse(&self) -> Result<(), CacheError> {
+            if self.refused.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err(CacheError::OutOfMemory)
+            }
+        }
+    }
+
+    impl Cache for RefusesOnce {
+        fn get(&self, key: &[u8]) -> Option<cache_core::OwnedGuard> {
+            self.inner.get(key)
+        }
+
+        fn with_value<F, R>(&self, key: &[u8], f: F) -> Option<R>
+        where
+            F: FnOnce(&[u8]) -> R,
+        {
+            self.inner.with_value(key, f)
+        }
+
+        fn get_value_ref(&self, key: &[u8]) -> Option<cache_core::ValueRef> {
+            self.inner.get_value_ref(key)
+        }
+
+        fn set(&self, key: &[u8], value: &[u8], ttl: Option<Duration>) -> Result<(), CacheError> {
+            self.refuse()?;
+            self.inner.set(key, value, ttl)
+        }
+
+        fn add(&self, key: &[u8], value: &[u8], ttl: Option<Duration>) -> Result<(), CacheError> {
+            self.refuse()?;
+            self.inner.add(key, value, ttl)
+        }
+
+        fn replace(
+            &self,
+            key: &[u8],
+            value: &[u8],
+            ttl: Option<Duration>,
+        ) -> Result<(), CacheError> {
+            self.refuse()?;
+            self.inner.replace(key, value, ttl)
+        }
+
+        fn delete(&self, key: &[u8]) -> bool {
+            self.inner.delete(key)
+        }
+
+        fn contains(&self, key: &[u8]) -> bool {
+            self.inner.contains(key)
+        }
+
+        fn flush(&self) {
+            self.inner.flush()
+        }
+    }
+
+    /// An `NX` SET on a present key and an `XX` SET on an absent one, each
+    /// refused once for lack of memory, store nothing when retried and
+    /// answer null; the retry keeps the condition.
+    #[test]
+    fn resp_set_with_nx_or_xx_keeps_its_condition_when_retried() {
+        for len in [1000, 70_000] {
+            for (option, present) in [(&b"NX"[..], true), (b"XX", false)] {
+                for version in [RespVersion::Resp2, RespVersion::Resp3] {
+                    let cache = RefusesOnce::new();
+                    if present {
+                        cache.inner.set(b"k", b"old", None).unwrap();
+                    }
+                    let mut conn = Connection::with_retry(8 * 1024 * 1024, false);
+                    conn.resp_version = version;
+                    let mut request = resp_set_with(&value_of(len), &[option]);
+                    request.extend_from_slice(RESP_PING);
+                    let mut buf = TestRecvBuf::new(&request);
+                    conn.process_from(&mut buf, &cache);
+                    assert!(conn.has_pending_retry(), "{len} {option:?}");
+                    assert!(conn.pending_write_data().is_empty());
+                    assert!(conn.retry_set(&cache), "{len} {option:?}");
+                    let null: &[u8] = if version == RespVersion::Resp3 {
+                        b"_\r\n"
+                    } else {
+                        b"$-1\r\n"
+                    };
+                    assert_eq!(
+                        conn.pending_write_data(),
+                        null,
+                        "{len} {option:?} {version:?}"
+                    );
+                    let stored = cache.inner.with_value(b"k", |v| v.to_vec());
+                    assert_eq!(
+                        stored,
+                        present.then(|| b"old".to_vec()),
+                        "{len} {option:?} {version:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A refused `NX` SET on an absent key still stores when retried.
+    #[test]
+    fn resp_set_with_nx_stores_when_retried_and_the_key_is_absent() {
+        let cache = RefusesOnce::new();
+        let mut conn = Connection::with_retry(1024 * 1024, false);
+        let request = resp_set_with(&value_of(1000), &[b"NX"]);
+        conn.process_from(&mut TestRecvBuf::new(&request), &cache);
+        assert!(conn.retry_set(&cache));
+        assert_eq!(conn.pending_write_data(), b"+OK\r\n");
+        assert_eq!(cache.inner.with_value(b"k", |v| v.len()), Some(1000));
+    }
+
+    /// `NX` with `XX` is a syntax error, as in Redis, and stores nothing.
+    #[test]
+    fn resp_set_with_nx_and_xx_is_a_syntax_error() {
+        for len in [1000, 70_000] {
+            for options in [[&b"NX"[..], b"XX"], [b"xx", b"nx"]] {
+                for old in [None, Some(&b"old"[..])] {
+                    let cache = heap_cache();
+                    if let Some(old) = old {
+                        cache.set(b"k", old, None).unwrap();
+                    }
+                    let mut conn = Connection::with_options(8 * 1024 * 1024, false);
+                    let mut request = resp_set_with(&value_of(len), &options);
+                    request.extend_from_slice(RESP_PING);
+                    let mut buf = TestRecvBuf::new(&request);
+                    conn.process_from(&mut buf, &cache);
+                    assert_eq!(
+                        conn.pending_write_data(),
+                        b"-ERR syntax error\r\n+PONG\r\n",
+                        "{len}"
+                    );
+                    assert_eq!(
+                        cache.with_value(b"k", |v| v.to_vec()),
+                        old.map(<[u8]>::to_vec)
+                    );
+                }
+            }
+        }
+    }
+
+    /// A small SET with an unknown option is answered and the commands after
+    /// it in the same read are run, as for a large one.
+    #[test]
+    fn small_resp_set_with_an_invalid_option_does_not_discard_the_next_command() {
+        for len in [1000, 70_000] {
+            for options in [&[&b"FOO"[..]][..], &[b"EX", b"abc"], &[b"EX"]] {
+                let cache = heap_cache();
+                let mut conn = Connection::with_options(8 * 1024 * 1024, false);
+                let mut request = resp_set_with(&value_of(len), options);
+                request.extend_from_slice(RESP_PING);
+                let mut buf = TestRecvBuf::new(&request);
+                conn.process_from(&mut buf, &cache);
+                let out = conn.pending_write_data();
+                assert!(out.starts_with(b"-ERR "), "{len} {options:?}");
+                assert!(out.ends_with(b"\r\n+PONG\r\n"), "{len} {options:?}");
+                assert!(buf.is_empty());
+                assert!(!cache.contains(b"k"));
+            }
         }
     }
 
