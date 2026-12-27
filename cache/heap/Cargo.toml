@@ -22,3 +22,8 @@ tikv-jemalloc-ctl = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile = "3"
+criterion = { workspace = true }
+
+[[bench]]
+name = "add"
+harness = false

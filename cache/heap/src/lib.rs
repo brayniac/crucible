@@ -302,9 +302,6 @@ impl HeapCache {
             return Err(CacheError::KeyTooLong);
         }
 
-        // Held until the ADD has settled; see `KeyLocks`.
-        let _add = self.add_locks.lock(key);
-
         if self.lookup_live(key).is_some() {
             return Err(CacheError::KeyExists);
         }
@@ -357,6 +354,10 @@ impl HeapCache {
         // Counted before the entry is published: once it is, a DELETE or a
         // flush can unlink and free it and subtract its size at once.
         self.bytes_used.fetch_add(item_size, Ordering::Relaxed);
+        // Held until the ADD has settled; see `KeyLocks`. Taken only here,
+        // so that an ADD of a present key, and the allocation and eviction
+        // above, run without it: the insert checks for the key again.
+        let _add = self.add_locks.lock(key);
         let (result, displaced) =
             self.hashtable
                 .insert_if_absent_pinned(key, slot_loc.to_location(), &verifier, |_| Some(()));
@@ -1450,9 +1451,6 @@ impl HeapCache {
                 continue;
             }
 
-            // Held until the create has settled; see `KeyLocks`.
-            let add = self.add_locks.lock(key);
-
             // Allocate a new slot based on type
             let (idx, generation) = match value_type {
                 ValueType::Hash => self
@@ -1488,6 +1486,9 @@ impl HeapCache {
             // creates of one key cannot both return a hash of their own.
             let typed_loc = TypedLocation::with_type(value_type, idx, generation);
             let verifier = self.multi_type_verifier();
+            // Held until the create has settled; see `KeyLocks`. Taken only
+            // here, as in `add_item`: the insert checks for the key again.
+            let add = self.add_locks.lock(key);
             let (result, displaced) = self.hashtable.insert_if_absent_pinned(
                 key,
                 typed_loc.to_location(),

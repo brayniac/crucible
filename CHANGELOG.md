@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   configuration stores with a key of a given length, and the constants `MAX_KEY_LEN` and
   `MAX_VALUE_LEN`
 - `cache-core` library: `KeyLocks`, striped mutexes keyed by a key's hash. The slab and heap
-  backends take one around each ADD
+  backends take one around each ADD's hashtable insert
 - RESP `PTTL key` and `TTL key` on `crucible-server`, answered as Redis does: -2 when the key is
   absent, -1 when it has no expiry, else the time left in milliseconds or whole seconds, rounded
   down. A SET without `EX` or `PX` stores the key with the default TTL of one hour, so it answers

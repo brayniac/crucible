@@ -27,6 +27,10 @@ criterion = { workspace = true }
 name = "slab"
 harness = false
 
+[[bench]]
+name = "add"
+harness = false
+
 # `--cfg kani` is set by the Kani driver when verifying the #[kani::proof]
 # harnesses; declare it so normal builds don't flag the cfg as unexpected.
 [lints.rust.unexpected_cfgs]

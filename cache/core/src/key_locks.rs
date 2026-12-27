@@ -4,8 +4,11 @@
 //! absent key both report success when a third write of the key runs
 //! between them, keeping only one of the two values (see
 //! [`crate::Hashtable::insert_pinned`]). A backend that takes
-//! [`KeyLocks::lock`] around each ADD runs at most one ADD of a key at a
-//! time, so that case cannot arise. Other writes do not take the lock.
+//! [`KeyLocks::lock`] around each ADD's call of
+//! [`crate::Hashtable::insert_if_absent_pinned`] runs at most one such call
+//! for a key at a time, so that case cannot arise. The lock need not cover
+//! the rest of the ADD: a check for the key before it is only an early
+//! exit, since the insert checks again. Other writes do not take the lock.
 //!
 //! Every ADD of a key must take the same `KeyLocks` instance: ADDs that lock
 //! different instances are not serialised. A backend holds one for its
@@ -39,13 +42,16 @@ impl KeyLocks {
 
 /// The stripe for `key`.
 fn stripe(key: &[u8]) -> usize {
-    // FNV-1a: any fixed hash spreads keys over the stripes.
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in key {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    (hash as usize) % STRIPES
+    // Fixed seeds, so a key maps to the same stripe on every call. ahash
+    // reads the key a word or more at a time; a byte-at-a-time hash costs
+    // more per byte of key.
+    static HASHER: ahash::RandomState = ahash::RandomState::with_seeds(
+        0x243f_6a88_85a3_08d3,
+        0x1319_8a2e_0370_7344,
+        0xa409_3822_299f_31d0,
+        0x082e_fa98_ec4e_6c89,
+    );
+    (HASHER.hash_one(key) as usize) % STRIPES
 }
 
 impl Default for KeyLocks {

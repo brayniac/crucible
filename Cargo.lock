@@ -688,6 +688,7 @@ version = "0.5.2-alpha.0"
 dependencies = [
  "cache-core",
  "clocksource 1.0.0",
+ "criterion",
  "loom",
  "parking_lot",
  "smallvec",
