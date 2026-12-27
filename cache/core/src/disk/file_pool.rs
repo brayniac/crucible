@@ -448,6 +448,15 @@ impl FilePoolBuilder {
 
         let layout = LocationLayout::new(self.segment_size, self.align_bytes)?;
         layout.validate_segment_count(num_segments)?;
+        if num_segments > crate::slice_segment::SliceSegment::MAX_SEGMENT_COUNT {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "{num_segments} segments exceed the {} a segment id can name",
+                    crate::slice_segment::SliceSegment::MAX_SEGMENT_COUNT
+                ),
+            ));
+        }
 
         let total_file_size = HEADER_SIZE + num_segments * self.segment_size;
 

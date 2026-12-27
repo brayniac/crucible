@@ -191,6 +191,12 @@ impl<'a> SliceSegment<'a> {
     const ID_MASK: u32 = 0x00FF_FFFF;
     const FLAGS_SHIFT: u32 = 24;
 
+    /// How many segments a pool of `SliceSegment`s may hold: the id is packed
+    /// into 24 bits of `id_flags`, so ids run `0..MAX_SEGMENT_COUNT`. A
+    /// `LocationLayout` can address more (up to 2^31 - 1 for small
+    /// segments), so pool builders check this bound as well.
+    pub const MAX_SEGMENT_COUNT: usize = Self::ID_MASK as usize + 1;
+
     /// Create a new segment from a data pointer.
     ///
     /// # Safety
@@ -225,7 +231,9 @@ impl<'a> SliceSegment<'a> {
             "align_bytes {align_bytes} must be a power of two and at least 8"
         );
 
-        debug_assert!(id <= Self::ID_MASK, "segment id {id} exceeds 24 bits");
+        // A hard check, not a debug one: a truncated id would alias another
+        // segment's id in release builds. Construction is not a hot path.
+        assert!(id <= Self::ID_MASK, "segment id {id} exceeds 24 bits");
 
         let pool_flags = (pool_id & Self::POOL_ID_MASK)
             | if is_per_item_ttl {

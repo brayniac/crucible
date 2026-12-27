@@ -474,6 +474,15 @@ impl MemoryPoolBuilder {
 
         let layout = LocationLayout::new(self.segment_size, self.align_bytes)?;
         layout.validate_segment_count(num_segments)?;
+        if num_segments > SliceSegment::MAX_SEGMENT_COUNT {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "{num_segments} segments exceed the {} a segment id can name",
+                    SliceSegment::MAX_SEGMENT_COUNT
+                ),
+            ));
+        }
 
         // Ensure spare_capacity doesn't consume all segments.
         // We need at least 3 segments in free_queue for the cache to function:
@@ -586,6 +595,25 @@ mod tests {
             .expect("layout must reject a pool with more segments than it addresses");
         assert!(
             err.to_string().contains("addresses at most"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_pool_rejects_more_segments_than_a_segment_id_names() {
+        // 4 KB segments leave 27 segment bits, so the layout alone would
+        // accept 2^24 + 1 segments; the segment header packs its id into 24
+        // bits, and must refuse them rather than alias ids in release. The
+        // check runs before the heap is allocated.
+        let count = SliceSegment::MAX_SEGMENT_COUNT + 1;
+        let err = MemoryPoolBuilder::new(0)
+            .heap_size(count * 4096)
+            .segment_size(4096)
+            .build()
+            .err()
+            .expect("a pool past the 24-bit segment id must be rejected");
+        assert!(
+            err.to_string().contains("a segment id can name"),
             "unexpected error: {err}"
         );
     }
