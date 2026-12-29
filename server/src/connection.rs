@@ -251,14 +251,15 @@ pub(crate) struct SetOptions {
     xx: bool,
 }
 
-/// How far the option arguments after a large RESP SET's value have arrived.
+/// How far a run of RESP bulk strings, or a request made of them, has
+/// arrived.
 #[derive(Debug, PartialEq, Eq)]
 enum OptionsScan {
     /// More bytes are needed.
     Incomplete,
-    /// The options end this many bytes into the data.
+    /// It ends this many bytes into the data.
     Complete(usize),
-    /// The bytes are not a sequence of bulk strings.
+    /// The bytes are not such a run or request, or exceed a limit.
     Malformed,
 }
 
@@ -330,27 +331,42 @@ fn parse_set_options(
     }
 }
 
-/// The length of the RESP request at the start of `data` if it is a SET
-/// whose arguments are all well-framed bulk strings, so that it ends where
-/// its last argument does whether or not its options are valid.
-fn framed_set_len(data: &[u8], max_len: usize) -> Option<usize> {
-    let rest = data.strip_prefix(b"*")?;
-    let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
-    if digits == 0 || digits > 9 || !rest[digits..].starts_with(b"\r\n") {
-        return None;
-    }
-    let count: usize = std::str::from_utf8(&rest[..digits]).ok()?.parse().ok()?;
-    let header = 1 + digits + 2;
-    // `SET key value` and its options.
-    if count < 3 {
-        return None;
-    }
-    let OptionsScan::Complete(end) = scan_bulk_strings(&data[header..], count, max_len) else {
-        return None;
+/// Where the RESP request at the start of `data` ends, found from its
+/// framing alone — an array of bulk strings, each no longer than `max_len` —
+/// whether or not the command it holds is valid. `Malformed` is any other
+/// byte stream: not such an array, more than the parser's limit of 2^20
+/// elements, or a bulk string longer than `max_len`. Inline commands and
+/// negative array lengths, which Redis accepts, are `Malformed` too.
+fn framed_request_len(data: &[u8], max_len: usize) -> OptionsScan {
+    let Some(rest) = data.strip_prefix(b"*") else {
+        return if data.is_empty() {
+            OptionsScan::Incomplete
+        } else {
+            OptionsScan::Malformed
+        };
     };
-    // The command's name is the first argument: `$3\r\nSET\r\n`.
-    let name = data[header..].strip_prefix(b"$3\r\n")?.get(..3)?;
-    name.eq_ignore_ascii_case(b"set").then_some(header + end)
+    let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+    // 2^20, the parser's element limit, has 7 digits.
+    if digits > 7 {
+        return OptionsScan::Malformed;
+    }
+    match (rest.get(digits), rest.get(digits + 1)) {
+        _ if digits == 0 && !rest.is_empty() => return OptionsScan::Malformed,
+        (None, _) | (Some(b'\r'), None) => return OptionsScan::Incomplete,
+        (Some(b'\r'), Some(b'\n')) => {}
+        _ => return OptionsScan::Malformed,
+    }
+    let count = rest[..digits]
+        .iter()
+        .fold(0, |n, &b| n * 10 + usize::from(b - b'0'));
+    if count > 1024 * 1024 {
+        return OptionsScan::Malformed;
+    }
+    let header = 1 + digits + 2;
+    match scan_bulk_strings(&data[header..], count, max_len) {
+        OptionsScan::Complete(end) => OptionsScan::Complete(header + end),
+        scan => scan,
+    }
 }
 
 /// The number of elements in the RESP array that starts `data`, a request
@@ -1504,22 +1520,42 @@ impl Connection {
                             Some(TtlRun::Malformed) | None => {}
                         }
                     }
-                    self.write_resp_parse_error(&e);
-                    // Reset streaming state on error
-                    self.streaming_state = StreamingState::None;
-                    // A SET whose framing is valid but whose options are not
-                    // ends where its last argument does: the commands after
-                    // it are run.
-                    if let Some(end) =
-                        framed_set_len(buf.as_slice(), self.resp_parse_options.max_bulk_string_len)
-                    {
-                        buf.consume(end);
-                        continue;
+                    // The parser reports arity and unknown-command errors as
+                    // soon as it has read the command's name, which can be
+                    // before the whole request has arrived, and does not say
+                    // where the request ends; its framing does.
+                    match framed_request_len(
+                        buf.as_slice(),
+                        self.resp_parse_options.max_bulk_string_len,
+                    ) {
+                        // A well-framed array of bulk strings ends where its
+                        // last argument does: answer the error and run the
+                        // commands pipelined after it, as Redis does. An
+                        // empty array holds no command and gets no reply,
+                        // as in Redis.
+                        OptionsScan::Complete(end) => {
+                            if resp_array_len(buf.as_slice()) > 0 {
+                                self.write_resp_parse_error(&e);
+                            }
+                            buf.consume(end);
+                            continue;
+                        }
+                        // The request has not all arrived. Answering now
+                        // could reply to one request twice, so the error
+                        // waits until the request can be delimited.
+                        OptionsScan::Incomplete => break,
+                        // Not RESP framing: where the request ends is
+                        // unknown, so nothing after it can be run. Answer
+                        // the error and close, as Redis does for a protocol
+                        // error it detects.
+                        OptionsScan::Malformed => {
+                            self.write_resp_parse_error(&e);
+                            self.should_close = true;
+                            let len = buf.len();
+                            buf.consume(len);
+                            break;
+                        }
                     }
-                    // Consume all remaining data on error
-                    let len = buf.len();
-                    buf.consume(len);
-                    break;
                 }
             }
         }
@@ -1674,10 +1710,11 @@ impl Connection {
                 OptionsScan::Incomplete => return true,
                 OptionsScan::Complete(end) => buf.consume(end),
                 OptionsScan::Malformed => {
-                    // Where the request ends is unknown: discard the read,
-                    // as for any request that does not parse. The refusal
-                    // is the SET's only reply.
+                    // Where the request ends is unknown, so nothing after
+                    // it is run and the connection closes. The refusal is
+                    // the SET's only reply.
                     PROTOCOL_ERRORS.increment();
+                    self.should_close = true;
                     let len = buf.len();
                     buf.consume(len);
                 }
@@ -1881,9 +1918,11 @@ impl Connection {
                     }
                     OptionsScan::Malformed => {
                         // Where the request ends is unknown: reply as to a
-                        // small SET with these bytes, and discard the read.
+                        // small SET with these bytes, and close, as for any
+                        // request whose framing is not RESP.
                         let parsed =
                             parse_set_options(count, &trailing[2..], &self.resp_parse_options);
+                        self.should_close = true;
                         let len = buf.len();
                         buf.consume(len);
                         parsed.and(Err(resp_proto::ParseError::Protocol(
@@ -6202,6 +6241,113 @@ mod tests {
         }
     }
 
+    /// A request that is well-framed RESP but not a command the server runs
+    /// — the wrong number of arguments, or an unknown name — is answered and
+    /// consumed whole, so the commands pipelined after it in the same read
+    /// are run, as Redis runs them. The error is answered once, however the
+    /// request is split across reads.
+    #[test]
+    fn resp_request_the_parser_refuses_does_not_discard_the_next_command() {
+        let cache = segment_cache();
+        for bad in [
+            // GET's arity is checked by the zero-copy path's parser.
+            &b"*1\r\n$3\r\nGET\r\n"[..],
+            // A data-structure command's arity.
+            b"*2\r\n$4\r\nHSET\r\n$1\r\nh\r\n",
+            // The arity is known from the header, before the arguments
+            // arrive.
+            b"*3\r\n$4\r\nPING\r\n$1\r\na\r\n$1\r\nb\r\n",
+            // An unknown command.
+            b"*2\r\n$5\r\nWHERE\r\n$1\r\nx\r\n",
+        ] {
+            let mut input = bad.to_vec();
+            input.extend_from_slice(RESP_PING);
+            for chunk in [1, 2, 7, input.len()] {
+                let out = replies_in_chunks(&cache, &input, chunk);
+                let out = String::from_utf8_lossy(&out);
+                assert!(
+                    out.starts_with("-ERR "),
+                    "{} chunk {chunk}: {out:?}",
+                    bad.escape_ascii()
+                );
+                assert!(
+                    out.ends_with("\r\n+PONG\r\n"),
+                    "{} chunk {chunk}: {out:?}",
+                    bad.escape_ascii()
+                );
+                assert_eq!(
+                    out.matches("-ERR").count(),
+                    1,
+                    "{} chunk {chunk}: {out:?}",
+                    bad.escape_ascii()
+                );
+            }
+        }
+    }
+
+    /// Bytes that are not an array of bulk strings cannot be delimited, so
+    /// nothing after them can be run: the error is answered and the
+    /// connection closes.
+    #[test]
+    fn malformed_resp_closes_the_connection() {
+        let cache = segment_cache();
+        cache.set(b"kept", b"1", Duration::from_secs(60)).unwrap();
+        for bad in [
+            // An element that is not a bulk string.
+            &b"*2\r\n$3\r\nGET\r\n:5\r\n"[..],
+            // An array length that is not a number.
+            b"*abc\r\n",
+            // A negative bulk string length.
+            b"*2\r\n$3\r\nDEL\r\n$-1\r\n",
+        ] {
+            let mut input = bad.to_vec();
+            input.extend_from_slice(b"*2\r\n$3\r\nDEL\r\n$4\r\nkept\r\n");
+            let mut conn = Connection::with_options(8 * 1024 * 1024, false);
+            let mut buf = TestRecvBuf::new(&input);
+            conn.process_from(&mut buf, &cache);
+            let out = conn.pending_write_data();
+            assert!(out.starts_with(b"-ERR "), "{}", bad.escape_ascii());
+            assert!(conn.should_close(), "{}", bad.escape_ascii());
+            assert!(buf.is_empty(), "{}", bad.escape_ascii());
+            assert!(cache.contains(b"kept"), "{}", bad.escape_ascii());
+        }
+
+        // More elements than the parser accepts. Nothing follows them: a
+        // scan without the limit would wait for the rest.
+        let mut conn = Connection::with_options(8 * 1024 * 1024, false);
+        let mut buf = TestRecvBuf::new(b"*2000000\r\n$4\r\nPING\r\n");
+        conn.process_from(&mut buf, &cache);
+        assert!(conn.pending_write_data().starts_with(b"-ERR "));
+        assert!(conn.should_close());
+        assert!(buf.is_empty());
+
+        // A bulk string over the configured limit, which the parser refuses
+        // wherever reads end, closes too, as Redis does over
+        // proto-max-bulk-len.
+        let mut conn = Connection::new(16);
+        let mut input = b"*2\r\n$3\r\nGET\r\n$64\r\n".to_vec();
+        input.extend_from_slice(&[b'k'; 64]);
+        input.extend_from_slice(b"\r\n");
+        let mut buf = TestRecvBuf::new(&input);
+        conn.process_from(&mut buf, &cache);
+        assert!(conn.pending_write_data().starts_with(b"-ERR "));
+        assert!(conn.should_close());
+        assert!(buf.is_empty());
+    }
+
+    /// An empty array holds no command: it gets no reply, and the command
+    /// after it runs.
+    #[test]
+    fn an_empty_resp_array_gets_no_reply() {
+        let cache = segment_cache();
+        let mut conn = Connection::default();
+        let mut buf = TestRecvBuf::new(b"*0\r\n*1\r\n$4\r\nPING\r\n");
+        conn.process_from(&mut buf, &cache);
+        assert_eq!(conn.pending_write_data(), b"+PONG\r\n");
+        assert!(!conn.should_close());
+        assert!(buf.is_empty());
+    }
+
     /// A SET's options are found by their framing: bulk strings, each within
     /// the size limit.
     #[test]
@@ -6256,8 +6402,7 @@ mod tests {
     }
 
     /// A large SET whose options are not bulk strings gets the error a small
-    /// one gets, and the read is discarded, as for any request that does not
-    /// parse.
+    /// one gets, and the connection closes.
     #[test]
     fn large_resp_set_with_malformed_options_is_answered_with_an_error() {
         let cache = segment_cache();
@@ -6272,6 +6417,7 @@ mod tests {
                 let mut conn = Connection::default();
                 let mut buf = TestRecvBuf::new(&request);
                 conn.process_from(&mut buf, &cache);
+                assert!(conn.should_close());
                 assert!(buf.is_empty());
                 assert!(!cache.contains(b"k"));
                 assert!(matches!(conn.streaming_state, StreamingState::None));
@@ -6285,7 +6431,7 @@ mod tests {
     }
 
     /// A SET refused as larger than the configured limit, whose options are
-    /// not bulk strings, gets only its refusal, and the read is discarded.
+    /// not bulk strings, gets only its refusal, and the connection closes.
     #[test]
     fn refused_large_resp_set_with_malformed_options_gets_one_reply() {
         let cache = segment_cache();
@@ -6296,6 +6442,7 @@ mod tests {
         let mut conn = Connection::with_options(80_000, false);
         let mut buf = TestRecvBuf::new(&request);
         conn.process_from(&mut buf, &cache);
+        assert!(conn.should_close());
         assert!(buf.is_empty());
         assert_eq!(
             String::from_utf8_lossy(conn.pending_write_data()),
