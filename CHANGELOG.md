@@ -224,6 +224,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that memory and not the small queue's size limits what it holds. The default of 26 is unchanged
 
 ### Fixed
+- A RESP request the server refuses — the wrong number of arguments, an unknown command, or an
+  argument that does not parse — discarded the commands pipelined after it in the same read: only
+  the error was answered, the client got fewer replies than requests, and the bytes of the dropped
+  commands could be misread as new requests on the next read. The error is now answered and the
+  commands after it run, as Redis runs them, and the error is answered once even when the request
+  is split across reads. A request whose framing is broken is answered with an error and the
+  connection closes, as Redis does for a protocol error. So is one with more than 2^20 elements, or
+  with a key or argument longer than `max_value_size`. A SET whose value is longer than
+  `max_value_size` is still refused with the connection open, unless the framing of its options is
+  broken. Before, the connection stayed open with the rest of the read discarded, so later bytes of
+  the same request could run as commands. An empty array (`*0`) gets no reply, as in Redis; it was
+  answered with an error. Affects v0.2.0 to v0.5.1
 - With the segment backend and several workers, evicting a segment could read an item that a SET
   on another worker was still copying into it. The eviction could then misread that item's length,
   and with it where every later item in the segment starts: an item it skipped or misread kept its
