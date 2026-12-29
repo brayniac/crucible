@@ -2,7 +2,7 @@
 //! hashes, lists and sets: a collection persists until DEL or eviction
 //! (TTL answers -1) unless EXPIRE gives it a deadline, as Redis's do.
 
-use super::ttl_tests::{VecBuf, req, run_parts, segment, slab};
+use super::ttl_tests::{req, run_parts, segment, slab};
 use super::*;
 use std::time::Instant;
 
