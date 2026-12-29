@@ -61,7 +61,9 @@ fn run_with_holds(cache: &SegCache, held_sets: usize, held_readers: usize) -> (V
             holds.push(Hold::Set(r));
         } else {
             let name = format!("read{h}");
-            cache.set(name.as_bytes(), &value(h), TTL.unwrap()).expect("set");
+            cache
+                .set(name.as_bytes(), &value(h), TTL.unwrap())
+                .expect("set");
             let value_ref = cache
                 .get_value_ref(name.as_bytes())
                 .expect("get just-set key");
@@ -162,20 +164,14 @@ fn maintain_with_a_held_segment_does_not_empty_the_main_cache() {
             c.get(key.as_bytes()).expect("get just-set key");
         }
     }
-    let before = c
-        .internal_stats()
-        .expect("internal stats")
-        .resident_items;
+    let before = c.internal_stats().expect("internal stats").resident_items;
     assert!(before > 1000, "the cache holds items before maintenance");
 
     for _ in 0..100 {
         c.maintain(4);
     }
 
-    let after = c
-        .internal_stats()
-        .expect("internal stats")
-        .resident_items;
+    let after = c.internal_stats().expect("internal stats").resident_items;
     assert!(
         after * 2 >= before,
         "maintenance emptied the cache: {before} resident items before, {after} after"
