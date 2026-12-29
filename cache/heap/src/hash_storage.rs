@@ -937,6 +937,26 @@ unsafe impl Sync for HashStorage {}
 mod tests {
     use super::*;
 
+    /// `set_expire_at` checks the generation again once it holds the lock:
+    /// a slot freed and reused while it waited keeps the new key's expiry.
+    #[test]
+    fn set_expire_at_rechecks_the_generation_under_the_lock() {
+        let storage = HashStorage::new(4);
+        let (idx, _) = storage.allocate().unwrap();
+        let generation = storage.init_slot(idx, b"k", None, 1).unwrap();
+        let slot = storage.get(idx).unwrap();
+        let guard = slot.data.write();
+        std::thread::scope(|s| {
+            let setter = s.spawn(|| storage.set_expire_at(idx, generation, 12345));
+            // Let the setter pass its first check and wait on the lock.
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            slot.increment_generation();
+            drop(guard);
+            assert_eq!(setter.join().unwrap(), None);
+        });
+        assert_eq!(storage.expire_at(idx, slot.generation()), Some(0));
+    }
+
     #[test]
     fn test_hash_fields_small() {
         let mut fields = HashFields::new();

@@ -303,7 +303,8 @@ fn expire_in_any_case_and_any_split() {
     );
 }
 
-/// EXPIRE then PERSIST-like reads over RESP3 answer the same integers.
+/// After `HELLO 3`, EXPIRE answers the same integers as over RESP2: `:0`
+/// for an absent key, `:1` for a key whose TTL it set.
 #[test]
 fn expire_after_hello_3() {
     let cache = heap();
@@ -324,13 +325,11 @@ fn expire_after_hello_3() {
     );
 }
 
-/// A GET pipelined behind EXPIRE of the same key runs after it, and a key
-/// whose EXPIRE deadline has passed is not served: EXPIRE's deadline is
-/// rounded down as PTTL's reply is, so no read runs past it.
+/// EXPIRE changes only a collection's deadline: a field written before it
+/// and one written after it both read back, and the write after it leaves
+/// the deadline EXPIRE set.
 #[test]
 fn a_write_between_expire_and_its_deadline_is_kept() {
-    // EXPIRE changes only the deadline: a value written before EXPIRE, and
-    // one written after it, both read back while the key lives.
     let cache = heap();
     assert_eq!(reply(&cache, "HSET k f 1"), ":1\r\n");
     assert_eq!(reply(&cache, "EXPIRE k 100"), ":1\r\n");
@@ -461,4 +460,43 @@ fn expire_racing_set_keeps_the_new_value() {
     check("segment", &segment());
     check("slab", &slab());
     check("heap", &heap());
+}
+
+/// A cache whose `expire` fails answers the failure's error, never `:0`,
+/// which would say the key is absent: here the trait's default, which
+/// refuses as `Unsupported`.
+#[test]
+fn a_failed_expire_answers_an_error() {
+    let cache = super::ttl_tests::DiskKeyCache::default();
+    assert_eq!(
+        reply(&cache, "EXPIRE k 100"),
+        "-ERR operation not supported\r\n"
+    );
+    assert_eq!(
+        reply(&cache, "PEXPIRE k 100"),
+        "-ERR operation not supported\r\n"
+    );
+}
+
+/// Heap `expire` of a string that SETs keep replacing always finds it: an
+/// entry replaced between its lookup and its update is looked up again, not
+/// taken for an absent key.
+#[test]
+fn heap_expire_of_a_key_being_replaced_finds_it() {
+    let cache = heap();
+    cache.set(b"k", b"v", None).unwrap();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let misses = std::thread::scope(|s| {
+        s.spawn(|| {
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                cache.set(b"k", b"v", None).unwrap();
+            }
+        });
+        let misses = (0..200_000)
+            .filter(|_| cache.expire(b"k", Duration::from_secs(100)) != Ok(true))
+            .count();
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        misses
+    });
+    assert_eq!(misses, 0, "expire answered a live key absent");
 }

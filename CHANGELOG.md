@@ -32,16 +32,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **RESP `EXPIRE key seconds` and `PEXPIRE key milliseconds` on `crucible-server`**, answered as
   Redis does: `:1` with the key's time left set, `:0` for an absent key, and a time that has
   already passed deletes the key and answers whether it existed. They run on a key of any kind —
-  a string on every backend, and a hash, list or set on the heap backend. A time that is not an
-  integer answers `-ERR value is not an integer or out of range`. Not as Redis: the `NX`, `XX`,
-  `GT` and `LT` options are refused as a wrong number of arguments. On the heap backend the
-  deadline is changed in place; the segment and slab backends store the value again under the new
-  TTL, so on the segment backend the time left is the re-filed segment's, as for a SET, and a
-  write of the key concurrent with the EXPIRE can be lost to the rewrite
-- `cache-core` library: `Cache::expire`, a new TTL for a stored key, as Redis `EXPIRE` gives one.
-  The default implementation stores the key's value again under the new TTL; the heap backend
-  overrides it with an in-place update of the deadline (now atomic in the entry), for a key of
-  any type, which cannot lose a concurrent write
+  a string on every backend, and a hash, list or set on the heap backend. The time is parsed as
+  Redis parses an integer, so `+5`, `05` and `-0` answer `-ERR value is not an integer or out of
+  range`, and a time whose deadline in milliseconds overflows a signed 64-bit integer answers
+  `-ERR invalid expire time in 'expire' command` (`'pexpire'` for PEXPIRE). A write, `DEL` or
+  flush of the key at the same time is never undone: the heap backend changes the deadline in
+  place, and the segment and slab backends write the value again only over the item they read.
+  Not as Redis:
+  - The `NX`, `XX`, `GT` and `LT` options are refused as a wrong number of arguments.
+  - Deadlines are whole seconds, rounded down: on slab and heap a `PEXPIRE` under 1000 ms expires
+    the key at once, and on segment the key takes the time left of the segment it is written
+    into, as for a SET, so a time under 8 s expires it within the second.
+  - A time beyond a backend's furthest deadline is cut to it: about 96 days from now on segment,
+    mid-2032 on slab, 2106 on heap.
+  - On the segment backend's disk tier, a key whose item is on disk answers `-ERR cache error`,
+    as `INCR` does, and keeps its TTL.
+  - On the segment backend, with the cache full, the write of the value can evict the key's own
+    segment; the key is then gone and EXPIRE answers `:0`
+- `cache-core` library: `Cache::expire`, a new TTL for a stored key, as Redis `EXPIRE` gives one,
+  and `TieredCache::expire_key`, which the segment backend's uses: the value is written again
+  with a compare-and-swap on the item read, retried as `increment` retries. The slab backend's
+  writes it again with the read-modify-write APPEND uses, and the heap backend's changes the
+  deadline in place (now atomic in the entry), for a key of any type. The trait's default
+  returns `CacheError::Unsupported`. A key the call cannot read, such as one on the segment
+  backend's disk tier, returns `CacheError::SegmentNotAccessible`. `SegCache` has an inherent
+  `expire(&self)`, which expires segments, so on a `SegCache` call `Cache::expire(&cache, key,
+  ttl)`
 - **RESP hash, list and set commands on the heap backend.** In v0.5.1 `crucible-server` answered
   every one of the 30 commands the README listed (`HSET`, `HGET`, `HMGET`, `HGETALL`, `HDEL`,
   `HEXISTS`, `HLEN`, `HKEYS`, `HVALS`, `HSETNX`, `HINCRBY`, `LPUSH`, `RPUSH`, `LPOP`, `RPOP`,
@@ -54,9 +70,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   key. `TYPE` answers `hash`, `list` or `set` for such a key, and `DEL` removes it. The option is
   off by default, and refused at startup with another backend, because the storage is allocated
   when the server starts: about 68 bytes per hashtable slot (`2^hashtable_power * 8` slots), so
-  about 570 MB at `hashtable_power = 20` and 9 GB at 24. A hash, list or set persists until `DEL`
-  or eviction, as Redis's do — it never expires, and `TTL` answers -1, unless `EXPIRE` or
-  `PEXPIRE` gives it a deadline.
+  about 570 MB at `hashtable_power = 20` and 9 GB at 24. A hash, list or set never expires, as
+  Redis's do, and `TTL` answers -1 for it, until `EXPIRE` or `PEXPIRE` gives it a deadline. Under
+  `policy = "s3fifo"`, the heap backend's default, collections are not evicted either, so one
+  stays until `DEL`, and once the storage for a kind is full a new hash, list or set of that kind
+  is refused (CRUCIBLE-109).
   The string commands see a hash, list or set under their key, as Redis's do: `GET`, `APPEND`,
   `INCR`, `DECR`, `INCRBY` and `DECRBY` answer WRONGTYPE, `SET` (with or without `XX`) replaces it
   and frees its memory, `SET NX` does not store, `MGET` answers nil for it, and `TTL` and `PTTL`
@@ -93,7 +111,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   collections do: `hset`, `hmset`, `hsetnx`, `lpush`, `rpush` and `sadd` with `ttl: None`, and
   `hincrby`, create a collection with no expiry, and `Cache::expiry` answers `KeyExpiry::Never`
   for it. In v0.4.1 to v0.5.1 they created it with the cache's default TTL (one hour unless
-  `default_ttl` was set), so a collection silently vanished when that passed. A zero TTL also
+  `default_ttl` was set), so a collection expired when that passed. A zero TTL also
   means no expiry, as it does for a string. A TTL asked for is honoured as before, and
   `default_ttl` still applies to strings. `crucible-server` v0.4.1 to v0.5.1 were not affected:
   they created no hash, list or set
@@ -200,6 +218,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that memory and not the small queue's size limits what it holds. The default of 26 is unchanged
 
 ### Fixed
+- RESP `DEL` and memcache `delete` on the segment and slab backends no longer answer that a key
+  was absent, and leave it, when another write moved the key's entry between the delete's lookup
+  and its removal (an INCR, a CAS, a merge relink, or an EXPIRE); the delete looks the key up
+  again. In v0.5.1 such a delete answered `:0` (`NOT_FOUND`) for a key that stayed readable
 - A RESP `SET` with `NX` or `XX` that the server first refused for lack of memory and then retried
   after an eviction lost its condition: `NX` replaced a key that existed and `XX` created one that
   did not, and either answered `+OK`. The retry now keeps the condition and answers null when it is

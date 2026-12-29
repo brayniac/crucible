@@ -399,7 +399,7 @@ fn ttl_reply_values() {
 /// A cache whose first `expiry` meets a key only on disk, as `TieredCache`
 /// does through its verifier, and then answers.
 #[derive(Default)]
-struct DiskKeyCache {
+pub(super) struct DiskKeyCache {
     calls: std::sync::atomic::AtomicUsize,
 }
 
