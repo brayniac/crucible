@@ -107,7 +107,8 @@ pub struct SliceSegment<'a> {
     ref_count: AtomicU32,
 
     /// Segment ID within its pool in the low 24 bits (chain pointers are 24
-    /// bits, so no pool names a larger one), and in the high byte the pool
+    /// bits and reserve `INVALID_SEGMENT_ID` as their end-of-chain mark, so
+    /// ids run `0..MAX_SEGMENT_COUNT`), and in the high byte the pool
     /// flags: `[5 align_shift][1 is_per_item_ttl][2 pool_id]`.
     ///
     /// Packed so that `in_flight` fits the header's one cache line.
@@ -191,11 +192,15 @@ impl<'a> SliceSegment<'a> {
     const ID_MASK: u32 = 0x00FF_FFFF;
     const FLAGS_SHIFT: u32 = 24;
 
-    /// How many segments a pool of `SliceSegment`s may hold: the id is packed
-    /// into 24 bits of `id_flags`, so ids run `0..MAX_SEGMENT_COUNT`. A
+    /// How many segments a pool of `SliceSegment`s may hold, so ids run
+    /// `0..MAX_SEGMENT_COUNT`. The id is packed into 24 bits of `id_flags`,
+    /// and the chain pointers are 24 bits with `INVALID_SEGMENT_ID`
+    /// (`0xFF_FFFF`) as their end-of-chain mark, so that one id is never
+    /// issued: a segment carrying it would end every chain it joined. A
     /// `LocationLayout` can address more (up to 2^31 - 1 for small
-    /// segments), so pool builders check this bound as well.
-    pub const MAX_SEGMENT_COUNT: usize = Self::ID_MASK as usize + 1;
+    /// segments); `LocationLayout::validate_segment_count` enforces this
+    /// bound too, so every pool builder refuses a larger pool.
+    pub const MAX_SEGMENT_COUNT: usize = INVALID_SEGMENT_ID as usize;
 
     /// Create a new segment from a data pointer.
     ///
@@ -215,6 +220,13 @@ impl<'a> SliceSegment<'a> {
     /// - `align_bytes`: The owning pool's offset alignment factor. Items are
     ///   appended at multiples of it, so it must match the `LocationLayout`
     ///   the pool packs locations with. A power of two, at least 8.
+    ///
+    /// # Panics
+    ///
+    /// If `id` is not below `INVALID_SEGMENT_ID`, that is, not in
+    /// `0..MAX_SEGMENT_COUNT`. In release builds too: a truncated id would
+    /// alias another segment's, and the sentinel would end every chain the
+    /// segment joined.
     pub unsafe fn new(
         pool_id: u8,
         is_per_item_ttl: bool,
@@ -233,7 +245,10 @@ impl<'a> SliceSegment<'a> {
 
         // A hard check, not a debug one: a truncated id would alias another
         // segment's id in release builds. Construction is not a hot path.
-        assert!(id <= Self::ID_MASK, "segment id {id} exceeds 24 bits");
+        assert!(
+            id <= Self::ID_MASK,
+            "segment id {id} is not below INVALID_SEGMENT_ID ({INVALID_SEGMENT_ID})"
+        );
 
         let pool_flags = (pool_id & Self::POOL_ID_MASK)
             | if is_per_item_ttl {
@@ -1956,6 +1971,26 @@ mod tests {
             "a pre-wrap ticket is the older one"
         );
         assert!(!is_older(3, u32::MAX - 1));
+    }
+
+    /// The top 24-bit id is the chain's end mark: a segment carrying it would
+    /// read as the end of every chain it joined, so eviction from that chain
+    /// would find nothing. `new` refuses it in release builds too.
+    #[test]
+    #[should_panic(expected = "is not below INVALID_SEGMENT_ID")]
+    fn new_refuses_the_end_of_chain_id() {
+        let _ = create_test_segment(0, false, INVALID_SEGMENT_ID, 64 * 1024);
+    }
+
+    /// The highest id a pool issues, `MAX_SEGMENT_COUNT - 1`, is accepted and
+    /// read back whole.
+    #[test]
+    fn new_accepts_the_highest_issuable_id() {
+        let top = SliceSegment::MAX_SEGMENT_COUNT as u32 - 1;
+        let (segment, ptr, layout) = create_test_segment(0, false, top, 64 * 1024);
+        assert_eq!(segment.id(), top);
+        drop(segment);
+        unsafe { free_test_segment(ptr, layout) };
     }
 
     /// Dummy free queue for tests - segments won't actually be released back.
