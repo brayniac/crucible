@@ -858,6 +858,19 @@ impl TtlBucket {
             .get(segment_id)
             .ok_or(TtlBucketError::InvalidSegmentId)?;
 
+        // Still this bucket's, checked under the chain mutex. The caller
+        // resolved the bucket from `bucket_id()` outside it, and the segment
+        // can have been evicted, freed and reused into another bucket since:
+        // removing it then splices the *other* bucket's chain while the
+        // count, and on a tail removal the tail pointer, of *this* one are
+        // updated. The donor bucket is left with a head it no longer holds
+        // and a count one high, which eviction selects forever and can never
+        // detach -- every SET at the eviction threshold then fails
+        // (CRUCIBLE-103). `detach_empty_segment` makes the same re-check.
+        if segment.bucket_id() != Some(self.index) {
+            return Err(TtlBucketError::InvalidState);
+        }
+
         // Must be Sealed
         if segment.state() != State::Sealed {
             return Err(TtlBucketError::InvalidState);
@@ -1935,6 +1948,54 @@ mod tests {
         assert_eq!(bucket.head(), Some(segs[2]));
     }
 
+    /// `remove_segment` refuses a segment that was freed and reused into
+    /// another bucket since the caller resolved its bucket (CRUCIBLE-103).
+    ///
+    /// `TtlLayer::detach` reads `bucket_id()` outside the chain mutex. If
+    /// the segment moves buckets in that window, removing it here would
+    /// splice the new bucket's chain while updating this bucket's count --
+    /// leaving this bucket with a head it no longer holds and a count one
+    /// high, which eviction then selects forever and can never detach:
+    /// every SET at the eviction threshold fails with `OutOfMemory`.
+    #[test]
+    fn remove_segment_refuses_a_segment_reused_into_another_bucket() {
+        let pool = create_test_pool();
+        let stale = TtlBucket::new(Duration::from_secs(100), 12);
+        let owner = TtlBucket::new(Duration::from_secs(200), 13);
+
+        // `stale` holds two segments so `moved` is not its head.
+        for _ in 0..2 {
+            let id = pool.reserve().unwrap();
+            pool.get(id).unwrap().set_bucket_id(12);
+            stale.append_segment(id, &pool).unwrap();
+        }
+
+        // The segment the stale caller wants: head of `owner`'s chain of
+        // three, Sealed -- exactly what a segment freed and reused into
+        // another bucket looks like when the stale remove arrives.
+        let segs: Vec<u32> = (0..3)
+            .map(|_| {
+                let id = pool.reserve().unwrap();
+                pool.get(id).unwrap().set_bucket_id(13);
+                owner.append_segment(id, &pool).unwrap();
+                id
+            })
+            .collect();
+        let moved = segs[0];
+
+        assert_eq!(
+            stale.remove_segment(moved, &pool),
+            Err(TtlBucketError::InvalidState),
+            "a segment of another bucket must be refused"
+        );
+        // Nothing was spliced or counted anywhere.
+        assert_eq!(stale.segment_count(), 2);
+        assert_eq!(owner.segment_count(), 3);
+        assert_eq!(owner.head(), Some(moved));
+        assert_eq!(pool.get(moved).unwrap().state(), State::Sealed);
+        assert_eq!(pool.get(segs[1]).unwrap().prev(), Some(moved));
+    }
+
     #[test]
     fn test_remove_segment() {
         let pool = create_test_pool();
@@ -1944,9 +2005,10 @@ mod tests {
         let seg2 = pool.reserve().unwrap();
         let seg3 = pool.reserve().unwrap();
 
-        bucket.append_segment(seg1, &pool).unwrap();
-        bucket.append_segment(seg2, &pool).unwrap();
-        bucket.append_segment(seg3, &pool).unwrap();
+        for &seg in &[seg1, seg2, seg3] {
+            pool.get(seg).unwrap().set_bucket_id(12);
+            bucket.append_segment(seg, &pool).unwrap();
+        }
 
         // Remove middle segment (seg2)
         let removed = bucket
