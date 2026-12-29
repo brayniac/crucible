@@ -1993,9 +1993,11 @@ mod tests {
         assert_eq!(pool.get(segs[1]).unwrap().prev(), Some(moved));
     }
 
-    /// `remove_segment` refuses a segment that is free, still naming this
-    /// bucket, when the removal starts, and is sealed in another bucket
-    /// between the removal's two checks.
+    /// `remove_segment` reads the state before the bucket id. The segment
+    /// starts reserved, still naming this bucket, so the removal stops at the
+    /// state check and the hook does not run. With the checks the other way
+    /// round, the hook seals the segment in another bucket between them, and
+    /// the removal would take it.
     #[cfg(not(any(feature = "loom", feature = "shuttle")))]
     #[test]
     fn remove_segment_refuses_a_segment_reused_between_its_checks() {
@@ -2031,6 +2033,7 @@ mod tests {
 
         assert_eq!(removed, Err(TtlBucketError::InvalidState));
         assert_eq!(stale.segment_count(), 2);
+        assert_eq!(owner.segment_count(), 0, "the hook ran");
     }
 
     #[test]
