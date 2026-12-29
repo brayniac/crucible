@@ -1099,7 +1099,11 @@ fn every_waiting_client_of_a_worker_times_out() {
         std::thread::sleep(Duration::from_millis(1));
     }
     for (i, client) in clients.iter_mut().enumerate() {
-        assert_eq!(read_reply(client), "-ERR backend timed out\r\n", "client {i}");
+        assert_eq!(
+            read_reply(client),
+            "-ERR backend timed out\r\n",
+            "client {i}"
+        );
     }
 }
 
