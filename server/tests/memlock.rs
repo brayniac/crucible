@@ -77,6 +77,18 @@ impl Drop for Server {
 /// Start the server with soft and hard `RLIMIT_MEMLOCK` of `memlock` bytes,
 /// and `budget` as `CRUCIBLE_ZERO_COPY_BUDGET` when given.
 fn start(memlock: u64, budget: Option<&str>) -> Server {
+    // A connection attempt before the server listens can connect to itself
+    // when the kernel picks the server's port as the source port, and the
+    // server then cannot bind. Start again on other ports when it exits.
+    for _ in 0..5 {
+        if let Some(server) = try_start(memlock, budget) {
+            return server;
+        }
+    }
+    panic!("server did not come up");
+}
+
+fn try_start(memlock: u64, budget: Option<&str>) -> Option<Server> {
     let port = free_port();
     let metrics = free_port();
     let config = std::env::temp_dir().join(format!(
@@ -129,24 +141,28 @@ address = "127.0.0.1:{metrics}"
     }
     let child = cmd.spawn().expect("server starts");
     let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-    let server = Server {
+    let mut server = Server {
         child,
         addr,
         config,
     };
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
-        if let Ok(mut s) = TcpStream::connect(addr) {
+        if let Ok(mut s) = TcpStream::connect(addr)
+            && s.local_addr().ok() != Some(addr)
+        {
             s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             let mut b = [0u8; 7];
             if s.write_all(b"*1\r\n$4\r\nPING\r\n").is_ok()
                 && s.read_exact(&mut b).is_ok()
                 && &b == b"+PONG\r\n"
             {
-                return server;
+                return Some(server);
             }
         }
-        assert!(Instant::now() < deadline, "server did not come up");
+        if server.child.try_wait().unwrap().is_some() || Instant::now() > deadline {
+            return None;
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
 }

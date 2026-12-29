@@ -224,6 +224,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that memory and not the small queue's size limits what it holds. The default of 26 is unchanged
 
 ### Fixed
+- **A reply lost at the locked-memory limit no longer makes later replies answer the wrong
+  requests.** The kernel charges a zero-copy send to `RLIMIT_MEMLOCK` until the client has
+  acknowledged the bytes, and at the limit the send fails with `ENOMEM`. The limit is often 8 MiB,
+  shared by all processes of the user. The server lost such a reply without a sign and left the
+  connection open: the client waited for ever, or read the replies after the hole as the answers
+  to its earlier requests; a send cut short left the hole inside a value. It needs no pipelining
+  and no slow reader: 50 clients each with one GET of a 256 KiB value outstanding, 0.5 ms from the
+  server, hung 19 connections in 5 s. Every backend had it. Affected: v0.3.4 through v0.5.1
+  (built and run: v0.3.4, v0.3.5, v0.4.1, v0.5.1; the others between them send the same way).
+  v0.3.0 to v0.3.3 waited for each send and closed the connection when one failed; v0.2.18 does not
+  stall. Now the server keeps one send in flight per connection and closes the connection when a
+  send fails (metric `send_failures`). It also keeps the bytes of its zero-copy sends under a
+  budget derived from the limit, which it raises from the soft to the hard limit at startup and
+  logs, and sends a reply by copy past the budget (metric `zero_copy_fallbacks`). What operators
+  can do: raise the limit (`LimitMEMLOCK=infinity` in a systemd unit, `--ulimit memlock=-1:-1` in
+  Docker, `ulimit -l unlimited`) so large values keep being sent without a copy, and on a release
+  before this one, raise it to avoid the hang. See `docs/operations.md`, "Locked Memory"
 - A RESP request the server refuses — the wrong number of arguments, an unknown command, or an
   argument that does not parse — discarded the commands pipelined after it in the same read: only
   the error was answered, the client got fewer replies than requests, and the bytes of the dropped

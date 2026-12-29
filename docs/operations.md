@@ -26,6 +26,7 @@ Before deploying to production:
 - [ ] Set up monitoring (Prometheus endpoint)
 - [ ] Test with realistic workload using benchmark tool
 - [ ] Configure hugepages if cache > 1GB
+- [ ] Raise `RLIMIT_MEMLOCK` (see [Locked Memory](#locked-memory-rlimit_memlock)) if values are large
 
 ## Performance Tuning
 
@@ -182,6 +183,57 @@ sq_depth = 2048
 sqpoll = false
 ```
 
+### Locked Memory (`RLIMIT_MEMLOCK`)
+
+The server sends large values with io_uring zero-copy sends: the kernel
+sends straight from cache memory. It charges the pages of each such send to
+the locked-memory limit, `RLIMIT_MEMLOCK`, from when the send is submitted
+until the client has acknowledged the bytes. The io_uring rings are charged
+to the same limit. The usual soft limit for a process that is not root is
+8 MiB, and **all processes of the same user share one charge**. A process
+with `CAP_IPC_LOCK` in the initial user namespace (root, for one) is not
+charged. Root inside a user namespace or a rootless container is charged.
+
+At the limit a zero-copy send fails with `ENOMEM`. 50 connections each
+waiting for a 256 KiB value are 12.5 MiB in flight, so the limit is easy to
+reach. The server keeps below it in this way:
+
+- At startup it raises the soft limit to the hard limit and logs both
+  (`RLIMIT_MEMLOCK limits zero-copy sends ...`). It keeps a budget of
+  zero-copy bytes in flight: about half of the limit, after room for the
+  rings. A reply that would take it past the budget is sent by copy. The
+  metric `zero_copy_fallbacks` counts these. With an infinite limit or
+  `CAP_IPC_LOCK` there is no budget.
+- Other processes of the same user can still use up the allowance. If a
+  send fails anyway, the server closes that connection: a lost reply would
+  make the later replies answer the wrong requests. The metric
+  `send_failures` counts these. Clients reconnect and retry.
+
+In versions 0.3.4 to 0.5.1 a failed send was lost without a sign. The client waited for
+ever, or read the next replies as the answers to the wrong requests.
+
+Copying costs CPU, so give the server room when values are large:
+
+```ini
+# systemd unit, [Service] section
+LimitMEMLOCK=infinity
+```
+
+```bash
+# shell, before starting the server (needs a hard limit that allows it)
+ulimit -l unlimited
+
+# /etc/security/limits.d/crucible.conf, for logins of the service user
+crucible  soft  memlock  unlimited
+crucible  hard  memlock  unlimited
+
+# Docker
+docker run --ulimit memlock=-1:-1 ...
+```
+
+To override the budget, set `CRUCIBLE_ZERO_COPY_BUDGET` to a number of bytes,
+or to `unlimited` for no budget. The default fits nearly every case.
+
 ### Hashtable Sizing
 
 The table has 2^`hashtable_power` buckets of 8 slots each, and each bucket is
@@ -240,6 +292,8 @@ Key metrics:
 | `connections_active` | Current active connections |
 | `bytes_received_total` | Total bytes received |
 | `bytes_sent_total` | Total bytes sent |
+| `send_failures` | Connections closed because a reply send failed (see [Locked Memory](#locked-memory-rlimit_memlock)) |
+| `zero_copy_fallbacks` | Replies sent by copy because the zero-copy memlock budget was spent |
 
 ### Grafana Dashboard
 
@@ -380,6 +434,7 @@ CMD ["crucible-server", "/etc/crucible/config.toml"]
 - Or allow io_uring syscalls in seccomp profile
 - Mount hugepages if using: `-v /dev/hugepages:/dev/hugepages`
 - Set CPU affinity via cgroups or `--cpuset-cpus`
+- Raise the locked-memory limit: `--ulimit memlock=-1:-1` (see [Locked Memory](#locked-memory-rlimit_memlock))
 
 ### Kubernetes
 
