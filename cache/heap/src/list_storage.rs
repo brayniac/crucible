@@ -738,6 +738,30 @@ impl ListStorage {
         Some(data.expire_at != 0 && is_expired(data.expire_at))
     }
 
+    /// Set when the list at a slot expires: a deadline in unix seconds, or 0
+    /// for no expiry. Returns `Some(false)` without writing if the list has
+    /// already expired, and `None` if the slot no longer holds generation
+    /// `expected_gen`.
+    pub fn set_expire_at(&self, idx: u32, expected_gen: u16, expire_at: u32) -> Option<bool> {
+        let slot = self.get(idx)?;
+        if slot.generation() != expected_gen {
+            return None;
+        }
+        let mut guard = slot.data.lock();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return None;
+        }
+        let data = guard.as_mut()?;
+        // An expired list is absent: it cannot be revived.
+        if data.expire_at != 0 && is_expired(data.expire_at) {
+            return Some(false);
+        }
+        data.expire_at = expire_at;
+        Some(true)
+    }
+
     /// The expiry deadline of the list at a slot (0 for none), or `None` if the slot no
     /// longer holds generation `expected_gen`.
     pub fn expire_at(&self, idx: u32, expected_gen: u16) -> Option<u32> {

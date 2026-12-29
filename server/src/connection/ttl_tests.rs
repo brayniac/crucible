@@ -482,16 +482,43 @@ fn scan_ttl_request_needs_the_whole_request() {
     let request = req(&[b"PTTL", b"key"]);
     for end in 0..request.len() {
         assert_eq!(
-            scan_ttl_request(&request[..end], 1024),
-            TtlScan::Incomplete,
+            scan_resp_args::<1>(&request[..end], 1024),
+            ArgScan::Incomplete,
             "{end}"
         );
     }
     assert_eq!(
-        scan_ttl_request(&request, 1024),
-        TtlScan::Complete {
-            key: Some(b"key"),
+        scan_resp_args::<1>(&request, 1024),
+        ArgScan::Complete {
+            args: Some([b"key"]),
             consumed: request.len()
+        }
+    );
+}
+
+#[test]
+fn scan_expire_request_needs_the_whole_request() {
+    let request = req(&[b"EXPIRE", b"key", b"100"]);
+    for end in 0..request.len() {
+        assert_eq!(
+            scan_resp_args::<2>(&request[..end], 1024),
+            ArgScan::Incomplete,
+            "{end}"
+        );
+    }
+    assert_eq!(
+        scan_resp_args::<2>(&request, 1024),
+        ArgScan::Complete {
+            args: Some([b"key", b"100"]),
+            consumed: request.len()
+        }
+    );
+    // The wrong number of arguments still ends where the request does.
+    assert_eq!(
+        scan_resp_args::<2>(&req(&[b"EXPIRE", b"key"]), 1024),
+        ArgScan::Complete {
+            args: None,
+            consumed: req(&[b"EXPIRE", b"key"]).len()
         }
     );
 }

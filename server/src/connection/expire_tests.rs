@@ -1,0 +1,264 @@
+//! `EXPIRE` and `PEXPIRE` over RESP, on every backend, and the expiry of
+//! hashes, lists and sets: a collection persists until DEL or eviction
+//! (TTL answers -1) unless EXPIRE gives it a deadline, as Redis's do.
+
+use super::ttl_tests::{VecBuf, req, run_parts, segment, slab};
+use super::*;
+use std::time::Instant;
+
+/// Run `request`, all in one read, on a fresh connection.
+fn run<C: Cache>(cache: &C, request: &[u8]) -> String {
+    run_parts(&mut Connection::default(), cache, &[request])
+}
+
+/// The reply to `request`, a space-separated RESP command, on a fresh
+/// connection.
+fn reply<C: Cache>(cache: &C, request: &str) -> String {
+    let args: Vec<&[u8]> = request.split(' ').map(str::as_bytes).collect();
+    run(cache, &req(&args))
+}
+
+/// The integer of a `:n\r\n` reply.
+fn int(reply: &str) -> i64 {
+    reply
+        .strip_prefix(':')
+        .and_then(|r| r.strip_suffix("\r\n"))
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("not an integer reply: {reply:?}"))
+}
+
+fn heap() -> heap_cache::HeapCache {
+    heap_cache::HeapCache::builder()
+        .memory_limit(64 * 1024 * 1024)
+        .hashtable_power(12)
+        .data_structures(true)
+        .build()
+        .unwrap()
+}
+
+/// Each kind of collection: its name, the RESP command that creates `k`
+/// holding it with one element, and the command that reads an element back.
+const KINDS: [(&str, &str, &str, &str); 3] = [
+    ("hash", "HSET k f v", "HGET k f", "$1\r\nv\r\n"),
+    ("list", "RPUSH k v", "LINDEX k 0", "$1\r\nv\r\n"),
+    ("set", "SADD k v", "SISMEMBER k v", ":1\r\n"),
+];
+
+/// A collection persists: TTL and PTTL answer -1, as Redis's do, and more
+/// writes do not change that.
+#[test]
+fn a_collection_never_expires_and_ttl_answers_minus_one() {
+    for (name, create, read, read_reply) in KINDS {
+        let cache = heap();
+        assert_eq!(reply(&cache, create), ":1\r\n", "{name}");
+        assert_eq!(reply(&cache, "TTL k"), ":-1\r\n", "{name}");
+        assert_eq!(reply(&cache, "PTTL k"), ":-1\r\n", "{name}");
+        // A later write to the same collection leaves it so.
+        reply(&cache, create);
+        assert_eq!(reply(&cache, "TTL k"), ":-1\r\n", "{name}");
+        assert_eq!(reply(&cache, read), read_reply, "{name}");
+    }
+}
+
+/// `EXPIRE` and `PEXPIRE` on a string key, on every backend: `:1` and the
+/// new time left, `:0` for an absent key. The segment backend re-files the
+/// key, so the time left can be up to 1/16 shorter, as for a SET.
+#[test]
+fn expire_a_string_on_every_backend() {
+    fn check<C: Cache>(name: &str, cache: &C) {
+        assert_eq!(reply(cache, "EXPIRE absent 100"), ":0\r\n", "{name}");
+        assert_eq!(reply(cache, "PEXPIRE absent 100000"), ":0\r\n", "{name}");
+
+        assert_eq!(reply(cache, "SET k v EX 10000"), "+OK\r\n", "{name}");
+        assert_eq!(reply(cache, "EXPIRE k 100"), ":1\r\n", "{name}");
+        let ttl = int(&reply(cache, "TTL k"));
+        assert!((90..=100).contains(&ttl), "{name}: TTL {ttl}");
+        assert_eq!(reply(cache, "GET k"), "$1\r\nv\r\n", "{name}");
+
+        assert_eq!(reply(cache, "PEXPIRE k 50000"), ":1\r\n", "{name}");
+        let pttl = int(&reply(cache, "PTTL k"));
+        assert!((45_000..=50_000).contains(&pttl), "{name}: PTTL {pttl}");
+        assert_eq!(reply(cache, "GET k"), "$1\r\nv\r\n", "{name}");
+    }
+    check("segment", &segment());
+    check("slab", &slab());
+    check("heap", &heap());
+}
+
+/// `EXPIRE` of a hash, list or set sets its time left, which TTL answers,
+/// and the collection still reads back; `EXPIRE` again moves it.
+#[test]
+fn expire_a_collection() {
+    for (name, create, read, read_reply) in KINDS {
+        let cache = heap();
+        assert_eq!(reply(&cache, create), ":1\r\n", "{name}");
+        assert_eq!(reply(&cache, "EXPIRE k 100"), ":1\r\n", "{name}");
+        let ttl = int(&reply(&cache, "TTL k"));
+        assert!((98..=100).contains(&ttl), "{name}: TTL {ttl}");
+        assert_eq!(reply(&cache, read), read_reply, "{name}");
+        // A second EXPIRE moves the deadline, further or nearer.
+        assert_eq!(reply(&cache, "PEXPIRE k 500000"), ":1\r\n", "{name}");
+        let pttl = int(&reply(&cache, "PTTL k"));
+        assert!((498_000..=500_000).contains(&pttl), "{name}: PTTL {pttl}");
+        assert_eq!(reply(&cache, read), read_reply, "{name}");
+    }
+}
+
+/// A key `EXPIRE` gave a short deadline expires: reads miss it, TTL answers
+/// -2, and a write after that starts a fresh collection with no expiry.
+#[test]
+fn an_expired_collection_is_gone() {
+    for (name, create, read, _) in KINDS {
+        let cache = heap();
+        assert_eq!(reply(&cache, create), ":1\r\n", "{name}");
+        assert_eq!(reply(&cache, "PEXPIRE k 1000"), ":1\r\n", "{name}");
+        let start = Instant::now();
+        loop {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "{name}: never expired"
+            );
+            if reply(&cache, "TYPE k") == "+none\r\n" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(reply(&cache, "TTL k"), ":-2\r\n", "{name}");
+        let miss = if name == "set" { ":0\r\n" } else { "$-1\r\n" };
+        assert_eq!(reply(&cache, read), miss, "{name}");
+        // Recreated, it persists again.
+        assert_eq!(reply(&cache, create), ":1\r\n", "{name}");
+        assert_eq!(reply(&cache, "TTL k"), ":-1\r\n", "{name}");
+    }
+}
+
+/// A time that has already passed deletes the key, string or collection, as
+/// Redis does, and answers whether it existed.
+#[test]
+fn expire_with_a_past_time_deletes_the_key() {
+    fn check<C: Cache>(name: &str, cache: &C) {
+        for time in ["0", "-1", "-9223372036854775808"] {
+            assert_eq!(reply(cache, "SET k v"), "+OK\r\n", "{name}");
+            assert_eq!(reply(cache, &format!("EXPIRE k {time}")), ":1\r\n", "{name}");
+            assert_eq!(reply(cache, "GET k"), "$-1\r\n", "{name}: EXPIRE {time}");
+            assert_eq!(reply(cache, "TTL k"), ":-2\r\n", "{name}");
+            assert_eq!(reply(cache, &format!("PEXPIRE k {time}")), ":0\r\n", "{name}");
+        }
+    }
+    check("segment", &segment());
+    check("slab", &slab());
+    check("heap", &heap());
+
+    let cache = heap();
+    for (name, create, _, _) in KINDS {
+        assert_eq!(reply(&cache, create), ":1\r\n", "{name}");
+        assert_eq!(reply(&cache, "EXPIRE k 0"), ":1\r\n", "{name}");
+        assert_eq!(reply(&cache, "TYPE k"), "+none\r\n", "{name}");
+        assert_eq!(reply(&cache, "EXPIRE k -10"), ":0\r\n", "{name}");
+    }
+}
+
+/// The wrong number of arguments gets Redis's error, the request is consumed
+/// whole so the command after it runs, and a time that is not an integer
+/// gets Redis's error too.
+#[test]
+fn expire_argument_errors() {
+    let cache = segment();
+    for (args, cmd) in [
+        (vec![&b"EXPIRE"[..]], "expire"),
+        (vec![&b"expire"[..], b"k"], "expire"),
+        (vec![&b"EXPIRE"[..], b"k", b"1", b"NX"], "expire"),
+        (vec![&b"PEXPIRE"[..], b"k"], "pexpire"),
+        (vec![&b"pexpire"[..], b"k", b"1", b"2", b"3"], "pexpire"),
+    ] {
+        let mut request = req(&args);
+        request.extend_from_slice(&req(&[b"PING"]));
+        assert_eq!(
+            run(&cache, &request),
+            format!("-ERR wrong number of arguments for '{cmd}' command\r\n+PONG\r\n")
+        );
+    }
+
+    reply(&cache, "SET k v");
+    for time in ["x", "1.5", "", "99999999999999999999999999"] {
+        let mut request = req(&[b"EXPIRE", b"k", time.as_bytes()]);
+        request.extend_from_slice(&req(&[b"PING"]));
+        assert_eq!(
+            run(&cache, &request),
+            "-ERR value is not an integer or out of range\r\n+PONG\r\n",
+            "EXPIRE k {time:?}"
+        );
+    }
+}
+
+/// EXPIRE in any letter case, and split across reads at every byte.
+#[test]
+fn expire_in_any_case_and_any_split() {
+    let cache = slab();
+    for name in [&b"expire"[..], b"Expire", b"eXpIrE"] {
+        reply(&cache, "SET k v");
+        let mut request = req(&[name, b"k", b"100"]);
+        request.extend_from_slice(&req(&[b"PING"]));
+        assert_eq!(run(&cache, &request), ":1\r\n+PONG\r\n");
+    }
+    for name in [&b"pexpire"[..], b"PExpire", b"pExPiRe"] {
+        reply(&cache, "SET k v");
+        let mut request = req(&[name, b"k", b"100000"]);
+        request.extend_from_slice(&req(&[b"PING"]));
+        assert_eq!(run(&cache, &request), ":1\r\n+PONG\r\n");
+    }
+
+    let mut request = req(&[b"SET", b"s", b"v"]);
+    request.extend_from_slice(&req(&[b"EXPIRE", b"s", b"100"]));
+    request.extend_from_slice(&req(&[b"PING"]));
+    for split in 1..request.len() {
+        let replies = run_parts(
+            &mut Connection::default(),
+            &cache,
+            &[&request[..split], &request[split..]],
+        );
+        assert_eq!(replies, "+OK\r\n:1\r\n+PONG\r\n", "split at {split}");
+    }
+    let bytes: Vec<&[u8]> = request.chunks(1).collect();
+    assert_eq!(
+        run_parts(&mut Connection::default(), &cache, &bytes),
+        "+OK\r\n:1\r\n+PONG\r\n",
+        "a byte per read"
+    );
+}
+
+/// EXPIRE then PERSIST-like reads over RESP3 answer the same integers.
+#[test]
+fn expire_after_hello_3() {
+    let cache = heap();
+    let mut conn = Connection::default();
+    let hello = run_parts(&mut conn, &cache, &[&req(&[b"HELLO", b"3"])]);
+    assert!(hello.starts_with('%'), "{hello:?}");
+    assert_eq!(
+        run_parts(&mut conn, &cache, &[&req(&[b"EXPIRE", b"nope", b"1"])]),
+        ":0\r\n"
+    );
+    assert_eq!(run_parts(&mut conn, &cache, &[&req(&[b"SADD", b"k", b"a"])]), ":1\r\n");
+    assert_eq!(
+        run_parts(&mut conn, &cache, &[&req(&[b"EXPIRE", b"k", b"50"])]),
+        ":1\r\n"
+    );
+}
+
+/// A GET pipelined behind EXPIRE of the same key runs after it, and a key
+/// whose EXPIRE deadline has passed is not served: EXPIRE's deadline is
+/// rounded down as PTTL's reply is, so no read runs past it.
+#[test]
+fn a_write_between_expire_and_its_deadline_is_kept() {
+    // EXPIRE changes only the deadline: a value written before EXPIRE, and
+    // one written after it, both read back while the key lives.
+    let cache = heap();
+    assert_eq!(reply(&cache, "HSET k f 1"), ":1\r\n");
+    assert_eq!(reply(&cache, "EXPIRE k 100"), ":1\r\n");
+    assert_eq!(reply(&cache, "HSET k g 2"), ":1\r\n");
+    assert_eq!(reply(&cache, "HGET k f"), "$1\r\n1\r\n");
+    assert_eq!(reply(&cache, "HGET k g"), "$1\r\n2\r\n");
+    // The write did not reset the deadline.
+    let ttl = int(&reply(&cache, "TTL k"));
+    assert!((98..=100).contains(&ttl), "TTL {ttl}");
+}

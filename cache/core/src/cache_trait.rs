@@ -474,6 +474,30 @@ pub trait Cache: Send + Sync + 'static {
         }
     }
 
+    /// Give `key` a new time-to-live of `ttl` from now, as Redis `EXPIRE`
+    /// does, without changing its value. A zero `ttl` removes the expiry
+    /// where the backend stores keys without one (slab and heap), as a SET
+    /// with a zero TTL does.
+    ///
+    /// Returns `Ok(true)` if the key was found and its expiry set, and
+    /// `Ok(false)` if the key is absent (or has expired).
+    ///
+    /// The default implementation stores the key's value again with the new
+    /// TTL, so on a backend whose items carry their deadline immovably (the
+    /// segment backend files items in TTL buckets) the key is re-filed. A
+    /// write of the key concurrent with it can be overwritten by the
+    /// rewrite; the heap backend overrides this with an in-place update,
+    /// which cannot lose a concurrent write.
+    fn expire(&self, key: &[u8], ttl: Duration) -> Result<bool, CacheError> {
+        match self.get(key) {
+            Some(guard) => {
+                self.set(key, guard.value(), Some(ttl))?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
     /// Remove every item: once this returns, no key written before the call
     /// is readable. Safe under concurrent operations; a write concurrent
     /// with the flush may survive it.

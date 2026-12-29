@@ -48,15 +48,6 @@ fn reply<C: Cache>(conn: &mut Connection, cache: &C, request: &str) -> String {
     String::from_utf8(out).unwrap()
 }
 
-/// The integer of a `:n\r\n` reply.
-fn int(reply: &str) -> i64 {
-    reply
-        .strip_prefix(':')
-        .and_then(|r| r.strip_suffix("\r\n"))
-        .and_then(|n| n.parse().ok())
-        .unwrap_or_else(|| panic!("not an integer reply: {reply:?}"))
-}
-
 /// The cache's tracked bytes and its entries of each type.
 fn usage(cache: &HeapCache) -> (usize, usize, usize, usize, usize) {
     (
@@ -79,7 +70,7 @@ fn del_returns_the_memory_of(kind: usize) {
     // fix, GET and TTL answered as if it were absent already.
     assert_eq!(reply(&mut conn, &cache, "TYPE k"), format!("+{name}\r\n"));
     assert_eq!(reply(&mut conn, &cache, "GET k"), WRONGTYPE, "{name}");
-    assert!(int(&reply(&mut conn, &cache, "TTL k")) > 0, "{name}");
+    assert_eq!(reply(&mut conn, &cache, "TTL k"), ":-1\r\n", "{name}");
     assert_eq!(reply(&mut conn, &cache, "DEL k"), ":1\r\n", "{name}");
     // Gone, to every command.
     for (request, expected) in [
@@ -116,7 +107,8 @@ fn del_of_a_set_returns_its_memory() {
 
 /// Every RESP string command that needs a string answers WRONGTYPE, as
 /// Redis does, and leaves the collection as it was; MGET answers nil for
-/// it; TTL and PTTL answer its time left; SET NX does not store.
+/// it; TTL and PTTL answer -1, a collection having no expiry; SET NX does
+/// not store.
 #[test]
 fn resp_string_commands_on_a_collection_reply_as_redis() {
     for (name, create, len) in KINDS {
@@ -142,14 +134,10 @@ fn resp_string_commands_on_a_collection_reply_as_redis() {
             );
         }
         assert_eq!(usage(&cache), before, "{name}: a command stored something");
-        // A collection lives for the default TTL of one hour.
-        let ttl = int(&reply(&mut conn, &cache, "TTL k"));
-        assert!((3599..=3600).contains(&ttl), "{name}: TTL {ttl}");
-        let pttl = int(&reply(&mut conn, &cache, "PTTL k"));
-        assert!(
-            (3_598_000..=3_600_000).contains(&pttl),
-            "{name}: PTTL {pttl}"
-        );
+        // A collection persists until DEL or eviction, as Redis's do: TTL
+        // and PTTL answer -1 until EXPIRE gives it a deadline.
+        assert_eq!(reply(&mut conn, &cache, "TTL k"), ":-1\r\n", "{name}");
+        assert_eq!(reply(&mut conn, &cache, "PTTL k"), ":-1\r\n", "{name}");
     }
 }
 

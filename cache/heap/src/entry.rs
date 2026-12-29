@@ -64,8 +64,9 @@ pub(crate) fn current_time_secs() -> u32 {
 /// The header contains metadata for TTL, CAS, and deletion tracking.
 #[repr(C)]
 pub struct HeapEntry {
-    /// Expiration time (seconds since epoch, 0 = no expiry)
-    expire_at: u32,
+    /// Expiration time (seconds since epoch, 0 = no expiry). Atomic so that
+    /// EXPIRE can change it in place while readers check it.
+    expire_at: AtomicU32,
     /// Atomic flags (deleted, etc.)
     flags: AtomicU32,
     /// Atomic CAS token for compare-and-swap operations
@@ -122,7 +123,7 @@ impl HeapEntry {
         // Initialize the entry
         unsafe {
             // Write header fields
-            std::ptr::addr_of_mut!((*entry_ptr).expire_at).write(expire_at);
+            std::ptr::addr_of_mut!((*entry_ptr).expire_at).write(AtomicU32::new(expire_at));
             std::ptr::addr_of_mut!((*entry_ptr).flags).write(AtomicU32::new(0));
             std::ptr::addr_of_mut!((*entry_ptr).cas_token).write(AtomicU64::new(cas_token));
             std::ptr::addr_of_mut!((*entry_ptr).key_len).write(key.len() as u16);
@@ -197,7 +198,7 @@ impl HeapEntry {
     /// Check if the entry has expired.
     #[inline]
     pub fn is_expired(&self) -> bool {
-        let expire_at = self.expire_at;
+        let expire_at = self.expire_at.load(Ordering::Acquire);
         if expire_at == 0 {
             return false; // No expiry
         }
@@ -209,14 +210,25 @@ impl HeapEntry {
     /// the deadline in unix seconds.
     #[inline]
     pub fn expiry(&self) -> cache_core::KeyExpiry {
-        cache_core::KeyExpiry::from_deadline(self.expire_at, current_time_secs())
+        cache_core::KeyExpiry::from_deadline(
+            self.expire_at.load(Ordering::Acquire),
+            current_time_secs(),
+        )
+    }
+
+    /// Set when the entry expires: a deadline in unix seconds, or 0 for no
+    /// expiry. The write is atomic, so EXPIRE changes a live entry under
+    /// concurrent reads.
+    #[inline]
+    pub fn set_expire_at(&self, expire_at: u32) {
+        self.expire_at.store(expire_at, Ordering::Release);
     }
 
     /// Get the remaining TTL.
     #[allow(dead_code)]
     #[inline]
     pub fn remaining_ttl(&self) -> Option<Duration> {
-        let expire_at = self.expire_at;
+        let expire_at = self.expire_at.load(Ordering::Acquire);
         if expire_at == 0 {
             return None; // No expiry
         }
