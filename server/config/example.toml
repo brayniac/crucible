@@ -60,12 +60,16 @@ segment_size = "8MB"
 # down to a multiple of 8.
 max_value_size = "1MB"
 
-# Hashtable power (2^power buckets)
-# Size the hashtable for your expected item count:
-#   2^16 = 65K buckets, good for ~30K items
-#   2^20 = 1M buckets, good for ~500K items
-#   2^24 = 16M buckets, good for ~8M items
-hashtable_power = 16
+# Hashtable power: 2^power buckets of 8 slots, 64 bytes per bucket.
+# Size so your expected item count fills at most 60% of the 2^power * 8
+# slots (see docs/operations.md, "Hashtable Sizing"):
+#   2^18 = 2M slots, good for ~1M items (16 MiB table)
+#   2^21 = 16.8M slots, good for ~10M items (128 MiB table)
+#   2^25 = 268M slots, good for ~160M items (2 GiB table)
+# 2^21 indexes this 1GB heap down to ~128-byte items (~8M, ~50% load).
+# A table too small for the live items evicts them earlier than the heap
+# would; too large wastes memory.
+hashtable_power = 21
 
 # Maximum time (microseconds) to retry a SET that failed due to eviction
 # pressure. When the cache is full and readers hold pinned segments, the server

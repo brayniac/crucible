@@ -41,8 +41,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   key. `TYPE` answers `hash`, `list` or `set` for such a key, and `DEL` removes it. The option is
   off by default, and refused at startup with another backend, because the storage is allocated
   when the server starts: about 68 bytes per hashtable slot (`2^hashtable_power * 8` slots), so
-  about 570 MB at `hashtable_power = 20` and 9 GB at 24 (`server/config/heap.toml`). A hash, list
-  or set expires after the default TTL of one hour, and there is no command to change it.
+  about 570 MB at `hashtable_power = 20` and 9 GB at 24. A hash, list or set
+  expires after the default TTL of one hour, and there is no command to change it.
   The string commands see a hash, list or set under their key, as Redis's do: `GET`, `APPEND`,
   `INCR`, `DECR`, `INCRBY` and `DECRBY` answer WRONGTYPE, `SET` (with or without `XX`) replaces it
   and frees its memory, `SET NX` does not store, `MGET` answers nil for it, and `TTL` and `PTTL`
@@ -170,6 +170,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   commands in progress until the eviction has run. With `policy = "s3fifo"`, that eviction can
   remove the value just stored if the other items are read more often. Before, the eviction ran
   first
+- The example configs size the hashtable by its 8 slots per bucket, so a server started from one gets
+  a different table. `hashtable_power` in `example.toml`, which the packages install as
+  `/etc/crucible/server.toml.example`, is 21, was 16: a 128 MiB table, was 4 MiB. `redis.toml` and
+  `memcached.toml` are 22, were 21; `directio.toml` 17, was 16; `disk-tier.toml` 25, was 26;
+  `smoketest.toml` 17, was 14. `heap.toml` is 20, was 24, and sets `small_queue_percent = 50`, so
+  that memory and not the small queue's size limits what it holds. The default of 26 is unchanged
 
 ### Fixed
 - With the segment backend and several workers, an eviction could corrupt two TTL buckets' chains
@@ -294,8 +300,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   filled, on the segment, slab and heap backends. The server answered such a RESP SET with OK
   after retrying, and counted it in `cache_set_errors`. With the segment backend each refused
   write, and each retry, still used segment space, so the heap filled with them and segment
-  eviction then discarded live items. With `hashtable_power = 16` (524,288 slots), the value in
-  `server/config/example.toml`, and a 1 GiB heap, 524,288 of the first 6 million distinct keys
+  eviction then discarded live items. With `hashtable_power = 16` (524,288 slots), the value
+  `server/config/example.toml` had, and a 1 GiB heap, 524,288 of the first 6 million distinct keys
   with 100-byte values were stored. A write now evicts the least-read entry in its key's candidate
   buckets and frees that item. In the proxy, a response that its cache refused this way was not
   cached. Affects v0.4.1, v0.5.0 and v0.5.1

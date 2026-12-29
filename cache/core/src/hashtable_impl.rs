@@ -1,4 +1,4 @@
-//! Lock-free cuckoo hashtable implementation.
+//! Lock-free multi-choice hashtable implementation.
 //!
 //! This hashtable supports:
 //! - Configurable N-choice hashing (1-8 choices) for tunable load factors
@@ -212,8 +212,10 @@ pub struct MultiChoiceHashtable {
     num_buckets: usize,
     mask: u64,
     numa_node: Option<u32>,
-    /// Number of bucket choices (1-8). Higher values increase max load factor
-    /// but add probe overhead. Recommended: 2-3 for most workloads.
+    /// Number of bucket choices (1-8). More choices let the table run at a
+    /// higher load before inserts land on full buckets, but each lookup
+    /// probes one more cache line. See [`Self::with_choices`] for measured
+    /// rates; 2 (the default) suits a table sized for at most 60% load.
     num_choices: u8,
     /// Generator for ASFC's probabilistic increment.
     ///
@@ -303,10 +305,22 @@ impl MultiChoiceHashtable {
     /// # Parameters
     /// - `power`: Number of buckets = 2^power (minimum 4)
     /// - `num_choices`: Number of bucket choices (1-8)
-    ///   - 1: Single-choice, fastest probes, ~70% max load
-    ///   - 2: Two-choice, good balance, ~80% max load
-    ///   - 3: Three-choice, recommended, ~85% max load with <1% failures
-    ///   - 4+: Diminishing returns, higher probe cost
+    ///
+    /// An insert whose candidate buckets are all full evicts the least-read
+    /// entry in them, so a live item is lost. How often that happens was
+    /// measured in `docs/journal/2026-12-21-incremental-open-addressing.md`,
+    /// both while filling an empty table and under steady replacement
+    /// (removals and inserts at a constant live count, as in a running
+    /// cache); replacement is the figure to size by:
+    ///   - 1: 8.1% of inserts at 0.60 load replacing; filling, the first
+    ///     insert to find its bucket full comes at 0.12-0.13 load
+    ///     (2^20 buckets)
+    ///   - 2 (the default): 0.0003-0.0008% at 0.60 load replacing, ~1% at
+    ///     0.75, ~3.8% at 0.80; filling, none below ~0.70
+    ///   - 3: none at 0.60 load replacing, 0.002-0.003% at 0.75,
+    ///     0.12-0.13% at 0.80; each lookup probes one more cache line
+    ///   - 4: none at 0.75 load replacing, 0.0006-0.0009% at 0.80
+    ///   - 5-8: not measured; one more probed cache line per choice
     pub fn with_choices(power: u8, num_choices: u8) -> Self {
         Self::build_table(
             power,
