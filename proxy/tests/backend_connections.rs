@@ -142,6 +142,7 @@ struct OpenConnection;
 
 impl OpenConnection {
     fn new() -> Self {
+        eprintln!("[diag {:?}] Setup::new waiting for lock", std::time::SystemTime::now());
         OPEN_CONNECTIONS.fetch_add(1, Ordering::SeqCst);
         OpenConnection
     }
@@ -235,6 +236,7 @@ struct Setup {
 impl Setup {
     fn new() -> Self {
         let lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        eprintln!("[diag {:?}] lock acquired", std::time::SystemTime::now());
         {
             let mut b = backend();
             b.store.clear();
@@ -258,6 +260,7 @@ impl Setup {
             .bind(backend_addr.parse().unwrap())
             .launch::<FakeRedis>()
             .unwrap();
+        eprintln!("[diag {:?}] backend launched, waiting {backend_addr}", std::time::SystemTime::now());
         wait_for_server(&backend_addr);
         // The connections wait_for_server made were closed at once; wait
         // until the backend has seen them go.
@@ -273,6 +276,9 @@ listen = "127.0.0.1:{proxy_port}"
 
 [backend]
 nodes = ["{backend_addr}"]
+# These tests hold replies back on purpose; the read timeout has its own
+# tests.
+read_timeout_ms = 30000
 
 [workers]
 threads = 1
@@ -296,6 +302,7 @@ level = "warn"
             run_async(&proxy_config, flag).unwrap();
         });
         let proxy_addr = format!("127.0.0.1:{proxy_port}");
+        eprintln!("[diag {:?}] proxy launched, waiting {proxy_addr}", std::time::SystemTime::now());
         wait_for_server(&proxy_addr);
 
         let stream = connect(&proxy_addr);
@@ -323,6 +330,10 @@ level = "warn"
 
 impl Drop for Setup {
     fn drop(&mut self) {
+        eprintln!("[diag {:?}] Setup::drop begin", std::time::SystemTime::now());
+        struct End;
+        impl Drop for End { fn drop(&mut self) { eprintln!("[diag {:?}] Setup::drop end", std::time::SystemTime::now()); } }
+        let _end = End;
         backend().never_answer = None;
         let _ = self.stream.shutdown(std::net::Shutdown::Both);
         self.proxy_shutdown.store(true, Ordering::SeqCst);

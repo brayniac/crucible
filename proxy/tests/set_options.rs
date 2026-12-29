@@ -365,6 +365,8 @@ listen = "127.0.0.1:{proxy_port}"
 
 [backend]
 nodes = ["{backend_addr}"]
+# These tests hold replies back on purpose.
+read_timeout_ms = 30000
 
 [workers]
 threads = 1

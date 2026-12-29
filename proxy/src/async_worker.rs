@@ -70,8 +70,38 @@ struct Backends {
     username: Option<String>,
     tls_server_name: Option<String>,
     connect_timeout_ms: u64,
+    read_timeout_ms: u64,
     /// Whether each node answers `PTTL`.
     pttl: Arc<PttlSupport>,
+}
+
+/// How long a command may wait for its reply, or `None` for no limit.
+fn read_timeout(backends: &Backends) -> Option<Duration> {
+    (backends.read_timeout_ms > 0).then(|| Duration::from_millis(backends.read_timeout_ms))
+}
+
+/// Await `fut`, bounded by `limit` when one is set: `None` when the limit
+/// passed first, with `fut` dropped. When the timer pool is exhausted, `fut`
+/// runs without a limit.
+async fn bounded<F: Future>(limit: Option<Duration>, fut: F) -> Option<F::Output> {
+    let Some(limit) = limit else {
+        return Some(fut.await);
+    };
+    let Ok(sleep) = ringline::try_sleep(limit) else {
+        return Some(fut.await);
+    };
+    let mut fut = std::pin::pin!(fut);
+    let mut sleep = std::pin::pin!(sleep);
+    std::future::poll_fn(|cx| {
+        if let std::task::Poll::Ready(out) = fut.as_mut().poll(cx) {
+            return std::task::Poll::Ready(Some(out));
+        }
+        if sleep.as_mut().poll(cx).is_ready() {
+            return std::task::Poll::Ready(None);
+        }
+        std::task::Poll::Pending
+    })
+    .await
 }
 
 impl AsyncEventHandler for AsyncProxyHandler {
@@ -122,6 +152,7 @@ impl AsyncEventHandler for AsyncProxyHandler {
                 username: cfg.config.backend.username.clone(),
                 tls_server_name: cfg.config.backend.tls_server_name.clone(),
                 connect_timeout_ms: cfg.config.backend.connect_timeout_ms,
+                read_timeout_ms: cfg.config.backend.read_timeout_ms,
                 pttl: cfg.pttl,
             }),
             ring,
@@ -168,13 +199,30 @@ async fn handle_client(
 
             match Command::parse(&buf) {
                 Ok((cmd, consumed)) => {
-                    // Route the command to the appropriate backend.
-                    let endpoint_idx = route_command(&cmd, &ring, backends.nodes.len());
-                    let node = Node {
-                        backends: &backends,
-                        idx: endpoint_idx,
+                    // A GET the local cache answers does not reach a backend.
+                    if let Command::Get { key } = &cmd
+                        && let Some(data) = cache.with_value(key, Bytes::copy_from_slice)
+                    {
+                        send_bulk_string(&client, &data);
+                        let _ = buf.split_to(consumed);
+                        continue;
+                    }
+                    let ok = match &cmd {
+                        // Each key of an MGET goes to its own node.
+                        Command::MGet { keys } => {
+                            run_mget(keys, &client, &mut conns, &backends, &ring).await
+                        }
+                        _ => {
+                            // Route the command to the appropriate backend.
+                            let endpoint_idx = route_command(&cmd, &ring, backends.nodes.len());
+                            let node = Node {
+                                backends: &backends,
+                                idx: endpoint_idx,
+                            };
+                            run_command(&cmd, &client, &mut conns, node, &cache).await
+                        }
                     };
-                    if !run_command(&cmd, &client, &mut conns, node, &cache).await {
+                    if !ok {
                         let _ = client.send(b"-ERR backend unavailable\r\n");
                         conns.close_all();
                         return;
@@ -201,6 +249,11 @@ async fn handle_client(
 /// it. A command whose connection closed after it was sent is not, since the
 /// backend may have applied it; the exception is a GET pipelined with `PTTL`,
 /// which is a read.
+///
+/// A command whose reply does not arrive within `read_timeout_ms` is answered
+/// with an error. Its connection is discarded, because the reply may still
+/// arrive, and the command is not resent, because the backend may have
+/// applied it.
 async fn run_command(
     cmd: &Command<'_>,
     client: &ConnCtx,
@@ -220,7 +273,17 @@ async fn run_command(
             }
             return false;
         };
-        match process_command(cmd, client, backend, node, cache).await {
+        let timed = bounded(
+            read_timeout(node.backends),
+            process_command(cmd, client, backend, node, cache),
+        )
+        .await;
+        let Some(result) = timed else {
+            conns.discard(idx);
+            let _ = client.send(b"-ERR backend timed out\r\n");
+            return true;
+        };
+        match result {
             CommandResult::Responded | CommandResult::ForwardedAndResponded => {}
             CommandResult::ConnectionBroken => conns.discard(idx),
             CommandResult::NotSent if !resent => {
@@ -243,7 +306,12 @@ async fn run_command(
                     let _ = client.send(b"-ERR backend disconnected\r\n");
                     return true;
                 };
-                let result = backend.get(*key).await;
+                let timed = bounded(read_timeout(node.backends), backend.get(*key)).await;
+                let Some(result) = timed else {
+                    conns.discard(idx);
+                    let _ = client.send(b"-ERR backend timed out\r\n");
+                    return true;
+                };
                 match send_get_result(client, result) {
                     CommandResult::Responded | CommandResult::ForwardedAndResponded => {}
                     CommandResult::ConnectionBroken => conns.discard(idx),
@@ -256,6 +324,102 @@ async fn run_command(
         }
         return true;
     }
+}
+
+/// Run an MGET: the keys are grouped by node, each node is sent one MGET of
+/// its keys, and the replies are merged in the order the client gave the
+/// keys. Returns false, with the client not answered, if no connection to a
+/// node could be made.
+///
+/// MGET is a read, so one that was lost when its connection closed, sent or
+/// not, is sent once more over a new connection.
+async fn run_mget(
+    keys: &[&[u8]],
+    client: &ConnCtx,
+    conns: &mut BackendConns,
+    backends: &Arc<Backends>,
+    ring: &ketama::Ring,
+) -> bool {
+    let groups = mget_groups(keys, ring, backends.nodes.len());
+    let mut merged: Vec<Value> = std::iter::repeat_with(|| Value::Null)
+        .take(keys.len())
+        .collect();
+    for (idx, positions) in groups.iter().enumerate() {
+        if positions.is_empty() {
+            continue;
+        }
+        let node_keys: Vec<&[u8]> = positions.iter().map(|&pos| keys[pos]).collect();
+        let req = mget_request(&node_keys);
+        let mut resent = false;
+        let items = loop {
+            let Some(backend) = conns.get_or_connect(backends, idx).await else {
+                if resent {
+                    let _ = client.send(b"-ERR backend disconnected\r\n");
+                    return true;
+                }
+                return false;
+            };
+            let timed = bounded(read_timeout(backends), backend.cmd(&req)).await;
+            let Some(result) = timed else {
+                conns.discard(idx);
+                let _ = client.send(b"-ERR backend timed out\r\n");
+                return true;
+            };
+            match result {
+                Ok(Value::Array(items)) if items.len() == node_keys.len() => break items,
+                Ok(_) => {
+                    let _ = send_result(client, Err(ringline_redis::Error::UnexpectedResponse));
+                    return true;
+                }
+                Err(ringline_redis::Error::Io(_) | ringline_redis::Error::ConnectionClosed)
+                    if !resent =>
+                {
+                    conns.discard(idx);
+                    resent = true;
+                    continue;
+                }
+                Err(ringline_redis::Error::Io(_) | ringline_redis::Error::ConnectionClosed) => {
+                    conns.discard(idx);
+                    let _ = client.send(b"-ERR backend disconnected\r\n");
+                    return true;
+                }
+                Err(e) => {
+                    if matches!(
+                        send_result(client, Err(e)),
+                        CommandResult::ConnectionBroken
+                    ) {
+                        conns.discard(idx);
+                    }
+                    return true;
+                }
+            }
+        };
+        for (&pos, value) in positions.iter().zip(items) {
+            merged[pos] = value;
+        }
+    }
+    send_value(client, &Value::Array(merged));
+    true
+}
+
+/// The keys of an MGET grouped by node: element `idx` holds the positions in
+/// `keys` of the keys node `idx` serves, in the order the client gave them.
+fn mget_groups(keys: &[&[u8]], ring: &ketama::Ring, num_backends: usize) -> Vec<Vec<usize>> {
+    let mut groups = vec![Vec::new(); num_backends];
+    for (pos, key) in keys.iter().enumerate() {
+        let idx = if num_backends == 1 { 0 } else { ring.route(key) };
+        groups[idx].push(pos);
+    }
+    groups
+}
+
+/// `MGET key...`: the keys one node serves.
+fn mget_request<'a>(keys: &[&'a [u8]]) -> resp_proto::Request<'a> {
+    let mut req = resp_proto::Request::cmd(b"MGET");
+    for key in keys {
+        req = req.arg(key);
+    }
+    req
 }
 
 /// Determine the backend endpoint index for a command using the ketama ring.
@@ -308,14 +472,8 @@ fn route_command(cmd: &Command<'_>, ring: &ketama::Ring, num_backends: usize) ->
         | Command::SRandMember { key, .. } => ring.route(key),
         // Key commands
         Command::Type { key } => ring.route(key),
-        // MGet: route by first key (may span shards, but simple approach)
-        Command::MGet { keys } => {
-            if let Some(first) = keys.first() {
-                ring.route(first)
-            } else {
-                0
-            }
-        }
+        // MGet does not come here: each of its keys goes to its own node,
+        // through `run_mget`.
         // Non-keyed commands go to endpoint 0.
         _ => 0,
     }
@@ -536,6 +694,18 @@ impl Drop for DeleteOnDrop<'_> {
     }
 }
 
+/// Empties the local cache when dropped: at the end of a flush, or when the
+/// task is dropped because its client disconnected.
+struct ClearOnDrop<'a> {
+    cache: &'a SharedCache,
+}
+
+impl Drop for ClearOnDrop<'_> {
+    fn drop(&mut self) {
+        self.cache.clear();
+    }
+}
+
 /// Process a single parsed command.
 async fn process_command(
     cmd: &Command<'_>,
@@ -551,14 +721,8 @@ async fn process_command(
             CommandResult::Responded
         }
 
-        // ── GET: check cache first, then backend ────────────────────
+        // ── GET: the local cache was checked before routing ─────────
         Command::Get { key } => {
-            // Cache hit: encode the raw value as a RESP bulk string.
-            if let Some(data) = cache.with_value(key, Bytes::copy_from_slice) {
-                send_bulk_string(client, &data);
-                return CommandResult::Responded;
-            }
-
             if !cache.is_enabled() {
                 return send_get_result(client, backend.get(*key).await);
             }
@@ -597,52 +761,51 @@ async fn process_command(
         }
 
         // ── DEL: forward to backend, invalidate cache ───────────────
+        // DEL, INCR, DECR, INCRBY, DECRBY and APPEND change or remove a
+        // string value a GET may have cached, so each removes the key as a
+        // SET does: before the send, and again after the reply.
         Command::Del { key } => {
             cache.delete(key);
+            let delete_again = DeleteOnDrop { cache, key };
             let result = backend.del(*key).await.map(|n| Value::Integer(n as i64));
-            send_result(client, result)
-        }
-
-        // ── MGET: forward to backend ────────────────────────────────
-        Command::MGet { keys } => {
-            let key_slices: Vec<&[u8]> = keys.to_vec();
-            let result = backend.mget(&key_slices).await.map(|values| {
-                let arr: Vec<Value> = values
-                    .into_iter()
-                    .map(|v| match v {
-                        Some(data) => Value::BulkString(data),
-                        None => Value::Null,
-                    })
-                    .collect();
-                Value::Array(arr)
-            });
+            drop(delete_again);
             send_result(client, result)
         }
 
         // ── INCR/DECR/INCRBY/DECRBY ────────────────────────────────
         Command::Incr { key } => {
             cache.delete(key);
+            let delete_again = DeleteOnDrop { cache, key };
             let result = backend.incr(*key).await.map(Value::Integer);
+            drop(delete_again);
             send_result(client, result)
         }
         Command::Decr { key } => {
             cache.delete(key);
+            let delete_again = DeleteOnDrop { cache, key };
             let result = backend.decr(*key).await.map(Value::Integer);
+            drop(delete_again);
             send_result(client, result)
         }
         Command::IncrBy { key, delta } => {
             cache.delete(key);
+            let delete_again = DeleteOnDrop { cache, key };
             let result = backend.incrby(*key, *delta).await.map(Value::Integer);
+            drop(delete_again);
             send_result(client, result)
         }
         Command::DecrBy { key, delta } => {
             cache.delete(key);
+            let delete_again = DeleteOnDrop { cache, key };
             let result = backend.decrby(*key, *delta).await.map(Value::Integer);
+            drop(delete_again);
             send_result(client, result)
         }
         Command::Append { key, value } => {
             cache.delete(key);
+            let delete_again = DeleteOnDrop { cache, key };
             let result = backend.append(*key, *value).await.map(Value::Integer);
+            drop(delete_again);
             send_result(client, result)
         }
 
@@ -756,20 +919,35 @@ async fn process_command(
             let result = backend.rpush(*key, &val_slices).await.map(Value::Integer);
             send_result(client, result)
         }
-        Command::LPop { key, .. } => {
+        // LPOP, RPOP and SPOP answer a bulk string without a count and an
+        // array with one, so a count is forwarded and its reply passed
+        // through.
+        Command::LPop { key, count } => {
             cache.delete(key);
-            let result = backend.lpop(*key).await.map(|v| match v {
-                Some(data) => Value::BulkString(data),
-                None => Value::Null,
-            });
+            let result = match count {
+                Some(n) => {
+                    let n = n.to_string();
+                    backend.cmd(&count_request(b"LPOP", key, &n)).await
+                }
+                None => backend.lpop(*key).await.map(|v| match v {
+                    Some(data) => Value::BulkString(data),
+                    None => Value::Null,
+                }),
+            };
             send_result(client, result)
         }
-        Command::RPop { key, .. } => {
+        Command::RPop { key, count } => {
             cache.delete(key);
-            let result = backend.rpop(*key).await.map(|v| match v {
-                Some(data) => Value::BulkString(data),
-                None => Value::Null,
-            });
+            let result = match count {
+                Some(n) => {
+                    let n = n.to_string();
+                    backend.cmd(&count_request(b"RPOP", key, &n)).await
+                }
+                None => backend.rpop(*key).await.map(|v| match v {
+                    Some(data) => Value::BulkString(data),
+                    None => Value::Null,
+                }),
+            };
             send_result(client, result)
         }
         Command::LLen { key } => {
@@ -808,23 +986,24 @@ async fn process_command(
         }
         Command::LPushX { key, values } => {
             cache.delete(key);
-            // Client only supports single value lpushx; for multi, use first.
-            if let Some(first) = values.first() {
-                let result = backend.lpushx(*key, *first).await.map(Value::Integer);
+            // The typed client only supports single-value LPUSHX, so several
+            // values are sent as a raw command.
+            if let [value] = values[..] {
+                let result = backend.lpushx(*key, value).await.map(Value::Integer);
                 send_result(client, result)
             } else {
-                let _ = client.send(b":0\r\n");
-                CommandResult::Responded
+                let result = forward_raw_value(backend, cmd).await;
+                send_result(client, result)
             }
         }
         Command::RPushX { key, values } => {
             cache.delete(key);
-            if let Some(first) = values.first() {
-                let result = backend.rpushx(*key, *first).await.map(Value::Integer);
+            if let [value] = values[..] {
+                let result = backend.rpushx(*key, value).await.map(Value::Integer);
                 send_result(client, result)
             } else {
-                let _ = client.send(b":0\r\n");
-                CommandResult::Responded
+                let result = forward_raw_value(backend, cmd).await;
+                send_result(client, result)
             }
         }
 
@@ -871,20 +1050,35 @@ async fn process_command(
             });
             send_result(client, result)
         }
-        Command::SPop { key, .. } => {
+        Command::SPop { key, count } => {
             cache.delete(key);
-            let result = backend.spop(*key).await.map(|v| match v {
-                Some(data) => Value::BulkString(data),
-                None => Value::Null,
-            });
+            let result = match count {
+                Some(n) => {
+                    let n = n.to_string();
+                    backend.cmd(&count_request(b"SPOP", key, &n)).await
+                }
+                None => backend.spop(*key).await.map(|v| match v {
+                    Some(data) => Value::BulkString(data),
+                    None => Value::Null,
+                }),
+            };
             send_result(client, result)
         }
+        // SRANDMEMBER answers a bulk string without a count and an array with
+        // one, so it is forwarded as the client sent it and its reply passed
+        // through.
         Command::SRandMember { key, count } => {
-            let count = count.unwrap_or(1);
-            let result = backend
-                .srandmember(*key, count)
-                .await
-                .map(|members| Value::Array(members.into_iter().map(Value::BulkString).collect()));
+            let result = match count {
+                Some(n) => {
+                    let n = n.to_string();
+                    backend.cmd(&count_request(b"SRANDMEMBER", key, &n)).await
+                }
+                None => {
+                    backend
+                        .cmd(&resp_proto::Request::cmd(b"SRANDMEMBER").arg(key))
+                        .await
+                }
+            };
             send_result(client, result)
         }
 
@@ -898,18 +1092,28 @@ async fn process_command(
         }
 
         // ── Server commands ─────────────────────────────────────────
+        // A flush empties the backend, so the local cache is emptied too:
+        // before the send, because the backend may apply the flush and never
+        // reply, and again after the reply, because a GET on another
+        // connection may have cached a flushed value meanwhile.
         Command::FlushDb => {
+            cache.clear();
+            let clear_again = ClearOnDrop { cache };
             let result = backend
                 .flushdb()
                 .await
                 .map(|()| Value::SimpleString(Bytes::from_static(b"OK")));
+            drop(clear_again);
             send_result(client, result)
         }
         Command::FlushAll => {
+            cache.clear();
+            let clear_again = ClearOnDrop { cache };
             let result = backend
                 .flushall()
                 .await
                 .map(|()| Value::SimpleString(Bytes::from_static(b"OK")));
+            drop(clear_again);
             send_result(client, result)
         }
 
@@ -1118,6 +1322,16 @@ fn set_request<'a>(
     req
 }
 
+/// `NAME key count`: an LPOP, RPOP, SPOP or SRANDMEMBER with the count the
+/// client gave.
+fn count_request<'a>(
+    name: &'static [u8],
+    key: &'a [u8],
+    count: &'a str,
+) -> resp_proto::Request<'a> {
+    resp_proto::Request::cmd(name).arg(key).arg(count.as_bytes())
+}
+
 /// Forward a command to the backend using raw `cmd()` and return the raw Value.
 /// Used for commands with complex flags not covered by typed methods.
 async fn forward_raw_value(
@@ -1153,6 +1367,21 @@ fn build_request<'a>(cmd: &Command<'a>) -> resp_proto::Request<'a> {
             let mut req = resp_proto::Request::cmd(b"HSET").arg(key);
             for (field, value) in fields {
                 req = req.arg(field).arg(value);
+            }
+            req
+        }
+        // Multi-value LPUSHX and RPUSHX
+        Command::LPushX { key, values } => {
+            let mut req = resp_proto::Request::cmd(b"LPUSHX").arg(key);
+            for value in values {
+                req = req.arg(value);
+            }
+            req
+        }
+        Command::RPushX { key, values } => {
+            let mut req = resp_proto::Request::cmd(b"RPUSHX").arg(key);
+            for value in values {
+                req = req.arg(value);
             }
             req
         }
@@ -1331,6 +1560,76 @@ mod tests {
                 "ex={ex:?} px={px:?} nx={nx} xx={xx}"
             );
         }
+    }
+
+    #[test]
+    fn count_request_sends_the_count() {
+        assert_eq!(
+            encode(&count_request(b"LPOP", b"k", "2")),
+            resp_array(&[b"LPOP", b"k", b"2"])
+        );
+        assert_eq!(
+            encode(&count_request(b"SRANDMEMBER", b"k", "-3")),
+            resp_array(&[b"SRANDMEMBER", b"k", b"-3"])
+        );
+    }
+
+    #[test]
+    fn pushx_requests_send_every_value() {
+        assert_eq!(
+            encode(&build_request(&Command::LPushX {
+                key: b"k",
+                values: vec![b"a", b"b", b"c"],
+            })),
+            resp_array(&[b"LPUSHX", b"k", b"a", b"b", b"c"])
+        );
+        assert_eq!(
+            encode(&build_request(&Command::RPushX {
+                key: b"k",
+                values: vec![b"a", b"b"],
+            })),
+            resp_array(&[b"RPUSHX", b"k", b"a", b"b"])
+        );
+    }
+
+    #[test]
+    fn mget_request_sends_every_key() {
+        assert_eq!(
+            encode(&mget_request(&[b"a", b"b", b"c"])),
+            resp_array(&[b"MGET", b"a", b"b", b"c"])
+        );
+    }
+
+    /// Every key goes to the node the ring routes it to, in client order, and
+    /// each key exactly once.
+    #[test]
+    fn mget_groups_route_each_key_to_its_node() {
+        let ring = ketama::Ring::build(&["10.0.0.1:6379", "10.0.0.2:6379", "10.0.0.3:6379"]);
+        let keys: Vec<Vec<u8>> = (0..50).map(|i| format!("key:{i}").into_bytes()).collect();
+        let keys: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
+
+        let groups = mget_groups(&keys, &ring, 3);
+        assert_eq!(groups.len(), 3);
+        let mut seen = vec![false; keys.len()];
+        for (idx, positions) in groups.iter().enumerate() {
+            assert!(positions.is_sorted(), "client order is kept");
+            for &pos in positions {
+                assert_eq!(ring.route(keys[pos]), idx);
+                assert!(!seen[pos], "a key went to two nodes");
+                seen[pos] = true;
+            }
+        }
+        assert!(seen.iter().all(|&s| s), "a key went to no node");
+        // 50 keys over 3 nodes: the ring uses more than one.
+        assert!(groups.iter().filter(|g| !g.is_empty()).count() > 1);
+    }
+
+    /// With one node the ring is not consulted: every key goes to node 0.
+    #[test]
+    fn mget_groups_with_one_node_use_it_for_every_key() {
+        let ring = ketama::Ring::build(&["10.0.0.1:6379"]);
+        let groups = mget_groups(&[b"a", b"b"], &ring, 1);
+        assert_eq!(groups, vec![vec![0, 1]]);
     }
 
     const DEFAULT: Duration = Duration::from_secs(300);

@@ -160,6 +160,8 @@ listen = "127.0.0.1:{listen_port}"
 [backend]
 nodes = ["{backend_addr}"]
 pool_size = 1
+# A loaded test machine must not trip the read timeout.
+read_timeout_ms = 30000
 
 [workers]
 threads = 1

@@ -17,6 +17,20 @@ fn version_is_printed() {
     assert!(text.contains(env!("CARGO_PKG_VERSION")), "{text}");
 }
 
+/// The example configuration must be usable as printed.
+#[test]
+fn example_config_parses_and_validates() {
+    let out = run(&["--print-config"]);
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    let config: proxy::Config = toml::from_str(&text).unwrap_or_else(|e| {
+        panic!("the printed example config does not parse: {e}");
+    });
+    config.validate().unwrap_or_else(|e| {
+        panic!("the printed example config does not validate: {e}");
+    });
+}
+
 #[test]
 fn no_arguments_names_the_positional_path() {
     let out = run(&[]);
