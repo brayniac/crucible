@@ -398,6 +398,17 @@ impl Layer for FifoLayer {
         optional: &[u8],
         ttl: Duration,
     ) -> CacheResult<ItemLocation> {
+        self.write_item_pinned(key, value, optional, ttl)
+            .map(|(location, _pin)| location)
+    }
+
+    fn write_item_pinned(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        optional: &[u8],
+        ttl: Duration,
+    ) -> CacheResult<(ItemLocation, Option<crate::cache_trait::ValueRef>)> {
         // Validate inputs
         if key.is_empty() {
             return Err(CacheError::EmptyKey);
@@ -413,25 +424,56 @@ impl Layer for FifoLayer {
         // Try to append to current write segment
         loop {
             let segment_id = self.get_or_allocate_write_segment()?;
+            #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+            crate::segment::interpose::fire(crate::segment::interpose::WRITE_BEFORE_APPEND);
 
             if let Some(segment) = self.pool.get(segment_id) {
-                // Calculate expiration
-                let expire_at = crate::clock::deadline(Self::now_secs(), ttl);
+                // Pinned, then appended. Without the pin, a writer stalled
+                // here can reserve space in a segment eviction has freed and
+                // copy its item in after the segment is reused, overwriting
+                // the new incarnation's items (CRUCIBLE-105).
+                // `try_pin_for_append` admits only a `Live` segment, and
+                // eviction condemns a pinned segment instead of freeing it,
+                // so the append's bytes stay this incarnation's.
+                if segment.try_pin_for_append() {
+                    // Calculate expiration
+                    let expire_at = crate::clock::deadline(Self::now_secs(), ttl);
 
-                // Try to append with per-item TTL
-                if let Some(offset) = segment.append_item_with_ttl(key, value, optional, expire_at)
-                {
-                    return Ok(ItemLocation::new(
-                        self.pool.layout(),
-                        self.pool.pool_id(),
-                        segment_id,
-                        segment.incarnation(),
-                        offset,
-                    ));
+                    // Try to append with per-item TTL
+                    if let Some(offset) =
+                        segment.append_item_with_ttl(key, value, optional, expire_at)
+                    {
+                        let location = ItemLocation::new(
+                            self.pool.layout(),
+                            self.pool.pool_id(),
+                            segment_id,
+                            segment.incarnation(),
+                            offset,
+                        );
+                        // Kept, not released: until the caller publishes the
+                        // location, an eviction that took this segment would
+                        // free it with the entry still to come, and the item
+                        // would be lost with the write answered OK. The pin
+                        // makes such an eviction condemn instead.
+                        // SAFETY: `append_item_with_ttl` returned `offset`,
+                        // so it lies in this segment; the pin taken above is
+                        // handed over.
+                        let pin = unsafe {
+                            let item = segment.data_ptr().add(offset as usize);
+                            segment.value_ref_for_append(item, 0)
+                        };
+                        return Ok((location, Some(pin)));
+                    }
+
+                    // Segment is full, need to allocate a new one
+                    segment.unpin_for_append();
+                } else {
+                    // Sealed or freed since `get_or_allocate_write_segment`
+                    // saw it: re-check the tail, which allocates only if no
+                    // writable tail exists, so a refused pin cannot pile up
+                    // segments.
+                    continue;
                 }
-
-                // Segment is full, need to allocate a new one
-                // The next iteration will allocate
             }
 
             // Allocate a new segment

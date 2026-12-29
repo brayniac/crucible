@@ -893,11 +893,12 @@ impl<H: Hashtable> TieredCache<H> {
     /// after the evictor's sweep passed its item. The evictor publishes its
     /// state change, fences, then reads the hashtable; this side publishes
     /// the entry, fences, then reads the state. So either the sweep saw the
-    /// entry, or this load sees the state change, or a later one: a layer
-    /// that gives no pin (`FifoLayer`) can free and reuse the segment
-    /// meanwhile, which the incarnation shows. State and incarnation share
-    /// one word, so the incarnation, loaded second, is at least as new as
-    /// the state. As in [`Self::commit_segment_set`].
+    /// entry, or this load sees the state change, or a later one: a caller
+    /// without a pin (every layer 0 gives one since CRUCIBLE-105) could see
+    /// the segment freed and reused meanwhile, which the incarnation shows.
+    /// State and incarnation share one word, so the incarnation, loaded
+    /// second, is at least as new as the state. As in
+    /// [`Self::commit_segment_set`].
     fn unpublish_if_condemned(
         &self,
         layer: &CacheLayer,

@@ -62,19 +62,20 @@
 //! transition, `reset`, `force_free`), and a plain store ends a release
 //! sequence, so an `enter` from before a reset would not be ordered by a CAS
 //! after it. The appends that hold the segment have no such `enter`.
-//! `TtlLayer::write_item_pinned`, `DiskLayer::write_item` and the
-//! `begin_write_item`s of `TtlLayer`, `DiskLayer` and `FifoLayer` pin with
-//! `try_pin_for_append`, which succeeds only on a Live segment.
+//! The `write_item_pinned`s of `TtlLayer` and `FifoLayer`,
+//! `DiskLayer::write_item` and the `begin_write_item`s of `TtlLayer`,
+//! `DiskLayer` and `FifoLayer` pin with `try_pin_for_append`, which succeeds
+//! only on a Live segment.
 //! `IoUringDiskLayer::write_item_with_buffers` holds a segment reference via
 //! `pin_for_read`. A pinned or referenced segment is not freed, so those
 //! appends' `enter` and `leave` fall within one incarnation, after the reset
-//! that began it. A merge destination is
-//! written by its one owner. `FifoLayer::write_item` holds nothing: a writer
-//! that stalls after choosing a segment can reserve in it after it is freed
-//! and copy after it is reused, and the gate neither orders that copy before
-//! a scan of the new incarnation nor stops it overwriting that incarnation's
-//! items (CRUCIBLE-105). Any other append path without the pin would reopen
-//! the same gap.
+//! that began it. A merge destination is written by its one owner. Until
+//! CRUCIBLE-105 `FifoLayer::write_item` held nothing, and a writer that
+//! stalled after choosing a segment could reserve in it after it was freed
+//! and copy after it was reused -- the gate neither orders such a copy
+//! before a scan of the new incarnation nor stops it overwriting that
+//! incarnation's items. Any append path without the pin would reopen that
+//! gap.
 //!
 //! # What the gate does not cover: value bytes of a streamed SET
 //!
