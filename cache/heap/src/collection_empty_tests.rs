@@ -18,8 +18,13 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 /// Iterations of each thread in a race test. Enough for the old code to
-/// lose writes in each test, in debug and release builds.
-const ITERATIONS: u64 = 200_000;
+/// lose writes in each test, in debug and release builds: a release build
+/// runs each iteration faster, so its threads overlap less often.
+const ITERATIONS: u64 = if cfg!(debug_assertions) {
+    200_000
+} else {
+    2_000_000
+};
 
 fn new_cache() -> HeapCache {
     HeapCache::builder()
