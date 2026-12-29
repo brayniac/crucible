@@ -257,3 +257,123 @@ fn set_and_delete_racing_collection_writes_leave_one_entry() {
         assert_eq!((kind.count)(&cache), 0, "{name}");
     }
 }
+
+/// A collection created without a TTL, or with a zero one, never expires
+/// (CRUCIBLE-77), while a string without one gets the default TTL.
+#[test]
+fn a_collection_created_without_a_ttl_never_expires() {
+    use cache_core::KeyExpiry;
+    for kind in &KINDS {
+        let cache = cache();
+        (kind.create)(&cache, b"none", None);
+        assert_eq!(
+            Cache::expiry(&cache, b"none"),
+            KeyExpiry::Never,
+            "{}",
+            kind.name
+        );
+        (kind.create)(&cache, b"zero", Some(Duration::ZERO));
+        assert_eq!(
+            Cache::expiry(&cache, b"zero"),
+            KeyExpiry::Never,
+            "{}",
+            kind.name
+        );
+        // A TTL asked for is still honoured.
+        (kind.create)(&cache, b"ttl", Some(Duration::from_secs(100)));
+        assert!(
+            matches!(Cache::expiry(&cache, b"ttl"), KeyExpiry::At(_)),
+            "{}",
+            kind.name
+        );
+    }
+    let cache = cache();
+    Cache::set(&cache, b"s", b"v", None).unwrap();
+    assert!(matches!(
+        Cache::expiry(&cache, b"s"),
+        cache_core::KeyExpiry::At(_)
+    ));
+}
+
+/// `expire` sets a key's deadline in place, for a string and for each kind
+/// of collection, without touching the value; a zero TTL removes the
+/// expiry; an absent key answers false.
+#[test]
+fn expire_sets_a_deadline_on_any_type() {
+    use cache_core::KeyExpiry;
+    let now = || {
+        clocksource::coarse::UnixInstant::now()
+            .duration_since(clocksource::coarse::UnixInstant::EPOCH)
+            .as_secs()
+    };
+    let assert_deadline = |cache: &HeapCache, secs: u32, name: &str| {
+        let expiry = Cache::expiry(cache, b"k");
+        let (lo, hi) = (now() + secs - 1, now() + secs + 1);
+        assert!(
+            matches!(expiry, KeyExpiry::At(at) if (lo..=hi).contains(&at)),
+            "{name}: {expiry:?} not within {lo}..={hi}"
+        );
+    };
+    for kind in &KINDS {
+        let cache = cache();
+        let name = kind.name;
+        assert_eq!(cache.expire(b"k", Duration::from_secs(100)), Ok(false));
+        (kind.create)(&cache, b"k", None);
+        assert_eq!(
+            cache.expire(b"k", Duration::from_secs(100)),
+            Ok(true),
+            "{name}"
+        );
+        assert_deadline(&cache, 100, name);
+        assert_eq!((kind.len)(&cache, b"k"), Ok(1), "{name}");
+        // Moved, and removed again with a zero TTL.
+        assert_eq!(
+            cache.expire(b"k", Duration::from_secs(50)),
+            Ok(true),
+            "{name}"
+        );
+        assert_deadline(&cache, 50, name);
+        assert_eq!(cache.expire(b"k", Duration::ZERO), Ok(true), "{name}");
+        assert_eq!(Cache::expiry(&cache, b"k"), KeyExpiry::Never, "{name}");
+        assert_eq!((kind.len)(&cache, b"k"), Ok(1), "{name}");
+    }
+    let cache = cache();
+    Cache::set(&cache, b"k", b"v", None).unwrap();
+    assert_eq!(cache.expire(b"k", Duration::from_secs(100)), Ok(true));
+    assert_deadline(&cache, 100, "string");
+    assert_eq!(
+        Cache::get(&cache, b"k").map(|g| g.into_value()),
+        Some(b"v".to_vec())
+    );
+    assert_eq!(cache.expire(b"k", Duration::ZERO), Ok(true));
+    assert_eq!(Cache::expiry(&cache, b"k"), KeyExpiry::Never);
+}
+
+/// `expire` of a key whose item has expired answers false, as for an absent
+/// key, for a string and for each kind of collection, and the stale entry
+/// is removed and its memory freed.
+#[test]
+fn expire_of_an_expired_key_answers_false() {
+    let ttl = Some(Duration::from_secs(1));
+    let mut cases = Vec::new();
+    for kind in &KINDS {
+        let cache = cache();
+        let before = baseline(&cache);
+        (kind.create)(&cache, b"k", ttl);
+        cases.push((cache, before, kind.name));
+    }
+    let string = cache();
+    let string_before = baseline(&string);
+    Cache::set(&string, b"k", b"v", Duration::from_secs(1).into()).unwrap();
+    std::thread::sleep(Duration::from_millis(2100));
+    for (cache, before, name) in cases {
+        assert_eq!(
+            cache.expire(b"k", Duration::from_secs(100)),
+            Ok(false),
+            "{name}"
+        );
+        assert_eq!(baseline(&cache), before, "{name}: not freed");
+    }
+    assert_eq!(string.expire(b"k", Duration::from_secs(100)), Ok(false));
+    assert_eq!(baseline(&string), string_before, "string: not freed");
+}

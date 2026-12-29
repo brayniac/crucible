@@ -21,7 +21,9 @@ pub trait ListCache: Send + Sync {
     /// does, so the last one ends up first: pushing `[a, b, c]` onto an
     /// empty list gives `[c, b, a]`.
     ///
-    /// Creates the list if it doesn't exist.
+    /// Creates the list if it doesn't exist, with the time-to-live `ttl`:
+    /// `None` and it never expires, as Redis's collections do. The `ttl` of
+    /// a call that finds the list is ignored.
     /// Returns the length of the list after the push.
     ///
     /// # Errors
@@ -31,7 +33,8 @@ pub trait ListCache: Send + Sync {
 
     /// Push elements to the right (tail) of a list.
     ///
-    /// Creates the list if it doesn't exist.
+    /// Creates the list if it doesn't exist, with the time-to-live `ttl`,
+    /// as [`ListCache::lpush`] does.
     /// Returns the length of the list after the push.
     ///
     /// # Errors

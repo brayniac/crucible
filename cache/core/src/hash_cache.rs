@@ -17,7 +17,9 @@ use std::time::Duration;
 pub trait HashCache: Send + Sync {
     /// Set a field in a hash.
     ///
-    /// Creates the hash if it doesn't exist.
+    /// Creates the hash if it doesn't exist, with the time-to-live `ttl`:
+    /// `None` and it never expires, as Redis's collections do. The `ttl` of
+    /// a call that finds the hash is ignored.
     /// Returns the number of new fields created (0 if field was updated, 1 if created).
     ///
     /// # Errors
@@ -33,7 +35,8 @@ pub trait HashCache: Send + Sync {
 
     /// Set multiple fields in a hash atomically.
     ///
-    /// Creates the hash if it doesn't exist.
+    /// Creates the hash if it doesn't exist, with the time-to-live `ttl`,
+    /// as [`HashCache::hset`] does.
     /// Returns the number of new fields created.
     ///
     /// # Errors
@@ -123,6 +126,8 @@ pub trait HashCache: Send + Sync {
 
     /// Set a field only if it doesn't exist.
     ///
+    /// Creates the hash if it doesn't exist, with the time-to-live `ttl`,
+    /// as [`HashCache::hset`] does.
     /// Returns true if the field was set, false if it already existed.
     ///
     /// # Errors

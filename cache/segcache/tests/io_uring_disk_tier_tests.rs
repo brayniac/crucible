@@ -990,3 +990,88 @@ fn a_stored_replace_beside_an_unread_entry_is_not_run_again() {
     }
     panic!("no key met an unread entry with its tag");
 }
+
+/// INCR and DECR of a key whose item is in a disk tier answer
+/// `SegmentNotAccessible`: their compare-and-swap reads only items in RAM.
+/// They run on their own thread, so one that never returns fails the test.
+#[test]
+fn incr_and_decr_of_a_key_in_a_disk_tier_return() {
+    let ttl = Duration::from_secs(3600);
+    let builder = || {
+        SegCacheBuilder::new()
+            .heap_size(8 * 1024 * 1024)
+            .segment_size(1024 * 1024)
+            .hashtable_power(14)
+            .eviction_policy(segcache::EvictionPolicy::S3Fifo {
+                small_queue_percent: 25,
+                demotion_threshold: 1,
+            })
+    };
+    let dir = tempfile::TempDir::new().unwrap();
+    let mmap = segcache::DiskTierConfig::new(dir.path().join("disk.dat"), 8 * 1024 * 1024);
+    let io_uring = IoUringDiskTierConfig {
+        segment_count: 8,
+        block_size: 4096,
+        promotion_threshold: 2,
+        write_buffer_count: 4,
+        demotion_threshold: 0,
+    };
+    for (tier, builder) in [
+        ("mmap", builder().disk_tier(mmap)),
+        ("io_uring", builder().io_uring_disk_tier(io_uring)),
+    ] {
+        let cache = builder.build().unwrap();
+        // The number 7, padded: the counter commands trim it.
+        let value = format!("{:<1000}", 7);
+        for i in 0..12_000 {
+            let key = format!("k:{i}");
+            cache.set(key.as_bytes(), value.as_bytes(), ttl).unwrap();
+            // Read, so that eviction demotes it rather than dropping it.
+            for _ in 0..3 {
+                let _ = cache.get(key.as_bytes());
+            }
+        }
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut counted, mut on_disk) = ([0, 0], [0, 0]);
+            for i in 0..12_000 {
+                let key = format!("k:{i}");
+                let op = i % 2;
+                let (result, want) = if op == 0 {
+                    (
+                        Cache::increment(&cache, key.as_bytes(), 1, None, Some(ttl)),
+                        8,
+                    )
+                } else {
+                    (
+                        Cache::decrement(&cache, key.as_bytes(), 1, None, Some(ttl)),
+                        6,
+                    )
+                };
+                match result {
+                    Ok(n) => {
+                        assert_eq!(n, want, "{key}");
+                        counted[op] += 1;
+                    }
+                    Err(cache_core::CacheError::SegmentNotAccessible) => on_disk[op] += 1,
+                    Err(cache_core::CacheError::KeyNotFound) => {}
+                    Err(e) => panic!("{key}: {e:?}"),
+                }
+            }
+            let _ = done_tx.send((counted, on_disk));
+        });
+        let (counted, on_disk) = done_rx
+            .recv_timeout(Duration::from_secs(60))
+            .unwrap_or_else(|e| panic!("{tier}: a counter command did not return: {e}"));
+        eprintln!("{tier}: counted {counted:?}, on disk {on_disk:?}");
+        assert!(
+            counted.iter().all(|&n| n > 0),
+            "{tier}: {counted:?} counted"
+        );
+        assert!(
+            on_disk.iter().all(|&n| n > 0),
+            "{tier}: {on_disk:?} on disk"
+        );
+    }
+}

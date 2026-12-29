@@ -26,9 +26,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   segment expires, which is when the key stops being served, and never later. That can be much
   sooner than the TTL asked for, because a segment is filed under the shortest TTL of its bucket
   (1 s for TTLs under 8 s, a multiple of 8 s under 2048 s, of 128 s under 32768 s) and takes
-  writes until it expires; with `policy = "s3fifo"` a key in the small queue keeps its own TTL. A key on the disk tier answers as one in RAM. A key that holds a hash, list or set answers its time left.
+  writes until it expires; with `policy = "s3fifo"` a key in the small queue keeps its own TTL. A key on the disk tier answers as one in RAM. A key that holds a hash, list or set answers its time left: -1, a collection having no expiry, unless `EXPIRE` gave it a deadline.
   With this, `crucible-proxy`'s local cache keeps
   values from `crucible-server`
+- **RESP `EXPIRE key seconds` and `PEXPIRE key milliseconds` on `crucible-server`**, answered as
+  Redis does: `:1` with the key's time left set, `:0` for an absent key, and a time that has
+  already passed deletes the key and answers whether it existed. They run on a key of any kind —
+  a string on every backend, and a hash, list or set on the heap backend. The time is parsed as
+  Redis parses an integer, so `+5`, `05` and `-0` answer `-ERR value is not an integer or out of
+  range`, and a time whose deadline in milliseconds overflows a signed 64-bit integer answers
+  `-ERR invalid expire time in 'expire' command` (`'pexpire'` for PEXPIRE). A write, `DEL` or
+  flush of the key at the same time is never undone: the heap backend changes the deadline in
+  place, and the segment and slab backends write the value again only over the item they read.
+  Not as Redis:
+  - The `NX`, `XX`, `GT` and `LT` options are refused as a wrong number of arguments.
+  - Deadlines are whole seconds, rounded down: on slab and heap a `PEXPIRE` under 1000 ms expires
+    the key at once, and on segment the key takes the time left of the segment it is written
+    into, as for a SET, so a time under 8 s expires it within the second.
+  - A time beyond a backend's furthest deadline is cut to it: about 96 days from now on segment,
+    mid-2032 on slab, 2106 on heap.
+  - On the segment backend's disk tier, a key whose item is on disk answers `-ERR cache error`,
+    as `INCR` does, and keeps its TTL.
+  - On the segment backend, with the cache full, the write of the value can evict the key's own
+    segment; the key is then gone and EXPIRE answers `:0`
+- `cache-core` library: `Cache::expire`, a new TTL for a stored key, as Redis `EXPIRE` gives one,
+  and `TieredCache::expire_key`, which the segment backend's uses: the value is written again
+  with a compare-and-swap on the item read, retried as `increment` retries. The slab backend's
+  writes it again with the read-modify-write APPEND uses, and the heap backend's changes the
+  deadline in place (now atomic in the entry), for a key of any type. The trait's default
+  returns `CacheError::Unsupported`. A key the call cannot read, such as one on the segment
+  backend's disk tier, returns `CacheError::SegmentNotAccessible`. `SegCache` has an inherent
+  `expire(&self)`, which expires segments, so on a `SegCache` call `Cache::expire(&cache, key,
+  ttl)`
 - **RESP hash, list and set commands on the heap backend.** In v0.5.1 `crucible-server` answered
   every one of the 30 commands the README listed (`HSET`, `HGET`, `HMGET`, `HGETALL`, `HDEL`,
   `HEXISTS`, `HLEN`, `HKEYS`, `HVALS`, `HSETNX`, `HINCRBY`, `LPUSH`, `RPUSH`, `LPOP`, `RPOP`,
@@ -41,8 +70,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   key. `TYPE` answers `hash`, `list` or `set` for such a key, and `DEL` removes it. The option is
   off by default, and refused at startup with another backend, because the storage is allocated
   when the server starts: about 68 bytes per hashtable slot (`2^hashtable_power * 8` slots), so
-  about 570 MB at `hashtable_power = 20` and 9 GB at 24. A hash, list or set
-  expires after the default TTL of one hour, and there is no command to change it.
+  about 570 MB at `hashtable_power = 20` and 9 GB at 24. A hash, list or set never expires, as
+  Redis's do, and `TTL` answers -1 for it, until `EXPIRE` or `PEXPIRE` gives it a deadline. Under
+  `policy = "s3fifo"`, the heap backend's default, collections are not evicted to free memory
+  either, so one stays until `DEL`, and once the storage for a kind is full a new hash, list or set of that kind
+  is refused (CRUCIBLE-109).
   The string commands see a hash, list or set under their key, as Redis's do: `GET`, `APPEND`,
   `INCR`, `DECR`, `INCRBY` and `DECRBY` answer WRONGTYPE, `SET` (with or without `XX`) replaces it
   and frees its memory, `SET NX` does not store, `MGET` answers nil for it, and `TTL` and `PTTL`
@@ -75,6 +107,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   absent to all of them. `get`, `with_value`, `get_value_ref`, `get_with_cas` and `with_value_cas`
   still miss a collection. `crucible-server` v0.4.1 to v0.5.1 were not affected: they created no
   hash, list or set. Without `data_structures(true)` nothing changes
+- **`heap-cache` library: a hash, list or set created without a TTL never expires**, as Redis's
+  collections do: `hset`, `hmset`, `hsetnx`, `lpush`, `rpush` and `sadd` with `ttl: None`, and
+  `hincrby`, create a collection with no expiry, and `Cache::expiry` answers `KeyExpiry::Never`
+  for it. In v0.4.1 to v0.5.1 they created it with the cache's default TTL (one hour unless
+  `default_ttl` was set), so a collection expired when that passed. A zero TTL also
+  means no expiry, as it does for a string. A TTL asked for is honoured as before, and
+  `default_ttl` still applies to strings. `crucible-server` v0.4.1 to v0.5.1 were not affected:
+  they created no hash, list or set
 - RESP requests with the wrong number of arguments answer Redis's error, such as
   `-ERR wrong number of arguments for 'get' command`; before, `-ERR wrong number of arguments: GET
   requires exactly 1 argument`. An argument that must be an integer and is not (the increment of
@@ -207,6 +247,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   did not, and either answered `+OK`. The retry now keeps the condition and answers null when it is
   not met. Affects v0.4.0 to v0.5.1, which retry a refused SET; the memcache `add` and `replace`
   commands are not retried and were not affected
+- RESP `DEL` and memcache `delete` on the segment and slab backends no longer answer that a key
+  was absent, and leave it, when another write moved the key's entry between the delete's lookup
+  and its removal (an INCR, a CAS, a merge relink, or an EXPIRE); the delete looks the key up
+  again. In v0.4.1 to v0.5.1 such a delete answered `:0` (`NOT_FOUND`) for a key that stayed
+  readable
+- With the segment backend's disk tier, an `INCR`, `DECR`, `INCRBY` or `DECRBY`, or a memcache
+  `incr` or `decr`, of a key whose item was on the disk tier could stop the worker that ran it: on
+  the mmap tier for any such item, on the direct-I/O tier for one not yet written to disk. It now
+  answers an error, as it did for an item already written to disk. Affects v0.5.0 and v0.5.1
 - A RESP `SET` with both `NX` and `XX` ran as a plain SET. It now answers `-ERR syntax error` and
   stores nothing, as Redis does. In every release from v0.2.0 to v0.5.1
 - A RESP `SET` with a value under 64 KiB and an option the server does not accept, such as an

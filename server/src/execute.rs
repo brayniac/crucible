@@ -54,7 +54,7 @@ const MC_SERVER_ERROR_OOM: &[u8] = b"SERVER_ERROR out of memory\r\n";
 /// Write the RESP reply for a failed cache operation: the error's text for a
 /// client error, such as an item larger than a segment, and
 /// `-ERR cache error` for any other error.
-fn write_resp_cache_error(write_buf: &mut BytesMut, e: &cache_core::CacheError) {
+pub(crate) fn write_resp_cache_error(write_buf: &mut BytesMut, e: &cache_core::CacheError) {
     if matches!(e, cache_core::CacheError::WrongType) {
         write_buf.extend_from_slice(RESP_ERR_WRONGTYPE);
     } else if e.is_client_error() {

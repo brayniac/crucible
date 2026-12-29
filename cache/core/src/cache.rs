@@ -1647,20 +1647,20 @@ impl<H: Hashtable> TieredCache<H> {
         }
         let verifier = self.create_key_verifier();
 
-        // Lookup in hashtable
-        let Some((location, _freq)) = self.hashtable.lookup(key, &verifier) else {
-            return false;
-        };
+        // Loops while another write moves the entry between the lookup and
+        // the remove: EXPIRE, INCR or a merge relink can rewrite a key in
+        // place, and a DEL that then answered false would leave it.
+        loop {
+            let Some((location, _freq)) = self.hashtable.lookup(key, &verifier) else {
+                return false;
+            };
 
-        // Remove from hashtable
-        if !self.hashtable.remove(key, location) {
-            return false;
+            if self.hashtable.remove(key, location) {
+                // Mark as deleted in the layer and try to compact
+                self.mark_deleted_at_with_compact(location);
+                return true;
+            }
         }
-
-        // Mark as deleted in the layer and try to compact
-        self.mark_deleted_at_with_compact(location);
-
-        true
     }
 
     /// Check if a key exists in the cache.
@@ -1798,7 +1798,7 @@ impl<H: Hashtable> TieredCache<H> {
                     // with_value_cas returns None when the key is absent, and
                     // also for three states of a key the hashtable still
                     // indexes. Only a transient one is worth a retry.
-                    if self.retry_unreadable(key)? {
+                    if self.retry_cas_read(key)? {
                         continue;
                     }
                     match initial {
@@ -1816,6 +1816,67 @@ impl<H: Hashtable> TieredCache<H> {
                 }
             }
         }
+    }
+
+    /// Give `key` the TTL `ttl` from now, keeping its value, as Redis
+    /// `EXPIRE` does. An item's deadline cannot change in place, so the
+    /// value is written again under the new TTL.
+    ///
+    /// The rewrite is a [`Self::cas`] on the version read, retried as
+    /// [`Self::increment`] retries: a write of the key in between is kept,
+    /// and a key a DEL or flush removed in between stays removed.
+    ///
+    /// # Returns
+    /// * `Ok(true)` - The key's TTL was set
+    /// * `Ok(false)` - The key is absent or has expired, or this call's own
+    ///   write evicted it from a full cache
+    /// * `Err(CacheError::SegmentNotAccessible)` - The item is on a disk
+    ///   layer, whose items the compare-and-swap cannot read
+    pub fn expire_key(&self, key: &[u8], ttl: Duration) -> CacheResult<bool> {
+        loop {
+            match self.with_value_cas(key, <[u8]>::to_vec) {
+                Some((value, token)) => match self.cas(key, &value, &[], ttl, token) {
+                    Ok(true) => return Ok(true),
+                    // Another write changed or removed the key; read again.
+                    Ok(false) | Err(CacheError::KeyNotFound) => continue,
+                    Err(e) => return Err(e),
+                },
+                None => {
+                    if let Some(e) = crate::key_memo::refusal() {
+                        return Err(e);
+                    }
+                    if self.retry_cas_read(key)? {
+                        continue;
+                    }
+                    return Ok(false);
+                }
+            }
+        }
+    }
+
+    /// As [`Self::retry_unreadable`], for a loop that reads the key with
+    /// `with_value_cas`. That reads no disk layer's items, so a retry of a
+    /// key on one would spin; it is `SegmentNotAccessible` instead.
+    fn retry_cas_read(&self, key: &[u8]) -> CacheResult<bool> {
+        let retry = self.retry_unreadable(key)?;
+        if retry && self.indexed_on_disk(key) {
+            return Err(CacheError::SegmentNotAccessible);
+        }
+        Ok(retry)
+    }
+
+    /// Whether `key`'s hashtable entry points into a disk layer. Looking the
+    /// key up here does not count as a read.
+    fn indexed_on_disk(&self, key: &[u8]) -> bool {
+        let verifier = self.create_key_verifier();
+        let Some((_, packed)) = self.hashtable.lookup_for_tracking(key, &verifier) else {
+            return false;
+        };
+        let item_loc =
+            ItemLocation::from_location(crate::hashtable_impl::Hashbucket::location(packed));
+        self.layer_for_pool(item_loc.pool_id())
+            .and_then(|idx| self.layers.get(idx))
+            .is_some_and(CacheLayer::is_disk)
     }
 
     /// Retire `key`'s hashtable entry if the item it points at has expired,
@@ -1993,7 +2054,7 @@ impl<H: Hashtable> TieredCache<H> {
                     // with_value_cas returns None when the key is absent, and
                     // also for three states of a key the hashtable still
                     // indexes. Only a transient one is worth a retry.
-                    if self.retry_unreadable(key)? {
+                    if self.retry_cas_read(key)? {
                         continue;
                     }
                     match initial {

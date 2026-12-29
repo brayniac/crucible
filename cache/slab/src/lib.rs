@@ -979,19 +979,20 @@ impl SlabCache {
     pub fn delete_item(&self, key: &[u8]) -> bool {
         let verifier = self.write_verifier();
 
-        // Lookup to get location
-        let (location, _freq) = match self.hashtable.lookup(key, &verifier) {
-            Some(result) => result,
-            None => return false,
-        };
+        // Loops while another write moves the entry between the lookup and
+        // the remove: EXPIRE or INCR can rewrite a key, and a DELETE that
+        // then answered false would leave it.
+        loop {
+            let Some((location, _freq)) = self.hashtable.lookup(key, &verifier) else {
+                return false;
+            };
 
-        let superseded = self.pin_superseded(key, location);
-        if !self.hashtable.remove(key, location) {
-            return false;
+            let superseded = self.pin_superseded(key, location);
+            if self.hashtable.remove(key, location) {
+                self.retire_superseded(superseded);
+                return true;
+            }
         }
-        self.retire_superseded(superseded);
-
-        true
     }
 
     /// Check if a key exists.
@@ -1301,6 +1302,20 @@ impl Cache for SlabCache {
             let new_len = new_value.len();
             Ok((new_value, new_len))
         })
+    }
+
+    /// Writes the value again under the new TTL, as APPEND writes its
+    /// result: only over the item read, so a concurrent write is kept and a
+    /// key a concurrent DEL or flush removed stays removed.
+    fn expire(&self, key: &[u8], ttl: Duration) -> Result<bool, CacheError> {
+        let rewritten = self.read_modify_write(key, ttl, |current| {
+            Ok((current.ok_or(CacheError::KeyNotFound)?.to_vec(), ()))
+        });
+        match rewritten {
+            Ok(()) => Ok(true),
+            Err(CacheError::KeyNotFound) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     fn prepend(&self, key: &[u8], data: &[u8]) -> Result<usize, CacheError> {
