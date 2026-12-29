@@ -98,9 +98,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does not arrive in that time is answered `-ERR backend timed out`, and its connection to the
   backend is closed, since the reply may still arrive; the command is not sent again, since the
   backend may have applied it. A slow command, such as `FLUSHALL` on a large database, can now get
-  that error although the backend runs it. Set `read_timeout_ms = 0` for no limit, as before. In
-  v0.2.10 to v0.5.1 the key was read and never used, so a backend that stopped answering blocked
-  its client for ever
+  that error although the backend runs it, as can a command with a large reply, such as an `LRANGE`
+  or `HGETALL` of a big key, or any command while the backend stalls (on a fork for a snapshot, or a
+  slow command from another client). An `MGET` over several nodes waits up to the limit once per
+  node, and is answered with an error as a whole when one of its nodes cannot be reached. The limit
+  does not cover connecting (`connect_timeout_ms`), the `AUTH` on a new connection, or the `PTTL`
+  probe. When a write (`SET`, `DEL`, `INCR`, `DECR`, `INCRBY`, `DECRBY`, `APPEND`) or a flush times
+  out, the proxy waits up to 30 s more for its late reply before it removes the key from the local
+  cache (or empties it) and closes the connection; a write the backend applies later than that can
+  leave the old value in the local cache for up to `cache.ttl_ms`. Set `read_timeout_ms = 0` for no
+  limit, as before. In v0.2.10 to v0.5.1 the key was read and never used, so a backend that stopped
+  answering blocked its client for ever
+- The proxy answers a GET its local cache holds without connecting to the backend, so such a GET
+  is answered while the backend is down; one the cache does not hold is answered
+  `-ERR backend unavailable`, as before
 - **`heap-cache` library: with `data_structures(true)`, the `Cache` methods see a hash, list or set
   under their key.** In v0.4.1, v0.5.0 and v0.5.1 they looked in string storage only. `set` and
   `add` indexed a string as a second entry for the key, beside the collection, which kept its memory
@@ -381,8 +392,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Proxy: `DEL`, `INCR`, `DECR`, `INCRBY`, `DECRBY` and `APPEND` removed the key from the local
   cache only before they were sent, so a GET on another connection whose reply arrived while the
   write was in flight cached the old value again, and it was answered for up to `cache.ttl_ms`. They
-  now remove the key again after the reply, as SET does. Affects v0.4.0 to v0.5.1; v0.3.5 to v0.3.8
-  with `--async` had this for `DEL`
+  now remove the key again after the reply, as SET does. Affects v0.4.0 to v0.5.1; v0.2.10 to v0.3.8 had
+  this for `DEL`
 - Proxy: the example configuration `crucible-proxy --print-config` prints set `cache.max_items`,
   which is not a configuration key and was ignored, and said `ttl_ms = 0` means no expiry, which
   the proxy refuses at startup since v0.5.0. Both are gone. Affects v0.2.10 to v0.5.1
