@@ -257,8 +257,8 @@ fn a_write_before_the_unlink_keeps_the_collection() {
 }
 
 /// A collection found empty is dead until it is unlinked: a write creates
-/// a new collection, the unlink then leaves that one alone, and the slot is
-/// freed once.
+/// a new collection, the unlink of the dead one leaves that one alone, and
+/// each slot is freed once.
 #[test]
 fn a_write_after_the_emptiness_check_creates_a_new_collection() {
     for kind in ["hash", "list", "set"] {
@@ -309,8 +309,12 @@ fn a_write_after_the_emptiness_check_creates_a_new_collection() {
 
         write(&cache, b"b");
         assert_eq!(len(&cache), 1, "{kind}");
-        // The emptying command's unlink finds the entry changed.
-        assert!(!cache.hashtable.remove(b"k", loc.to_location()), "{kind}");
+        // The dead entry's key no longer verifies, so the write indexed a
+        // new collection beside it. The rest of `unlink_if_empty` unlinks
+        // the dead one by its location and frees its slot.
+        assert!(cache.hashtable.remove(b"k", loc.to_location()), "{kind}");
+        cache.deallocate_typed_slot(loc);
+        assert_eq!(len(&cache), 1, "{kind}");
 
         assert!(cache.delete_item(b"k"), "{kind}");
         assert_eq!(cache.len(), 0, "{kind}: slots left occupied");
@@ -334,6 +338,22 @@ fn del_of_an_emptied_collection_answers_absent() {
     assert!(!cache.delete_item(b"k"), "DEL of an empty hash answered 1");
     // The HDEL's unlink then finds nothing to free.
     cache.unlink_if_empty(b"k", loc);
+    assert_eq!(cache.len(), 0);
+    assert_eq!(cache.bytes_used(), 0);
+}
+
+/// LTRIM subtracts the bytes of the elements it removes, so a list trimmed
+/// to nothing leaves no byte accounted.
+#[test]
+fn ltrim_releases_the_bytes_it_trims() {
+    let cache = new_cache();
+    cache
+        .rpush(b"k", &[b"a", b"bb", b"ccc", b"dddd", b"eeeee"], None)
+        .unwrap();
+    cache.ltrim(b"k", 1, -2).unwrap();
+    assert_eq!(cache.lrange(b"k", 0, -1).unwrap().len(), 3);
+    cache.ltrim(b"k", 1, 0).unwrap();
+    assert_eq!(cache.collection_type(b"k"), None);
     assert_eq!(cache.len(), 0);
     assert_eq!(cache.bytes_used(), 0);
 }

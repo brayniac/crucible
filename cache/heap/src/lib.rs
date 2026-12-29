@@ -2313,7 +2313,9 @@ impl ListCache for HeapCache {
         }
         match self.lookup_typed(key, ValueType::List)? {
             Some((idx, generation)) => {
-                self.list_storage.ltrim(idx, generation, start, stop);
+                if let Some(freed) = self.list_storage.ltrim(idx, generation, start, stop) {
+                    self.bytes_used.fetch_sub(freed, Ordering::Relaxed);
+                }
                 // Unlinked if now empty.
                 self.unlink_if_empty(
                     key,

@@ -828,8 +828,9 @@ impl SetStorage {
     /// land between the check and the removal: both happen under the slot's
     /// lock. Its data is taken and the slot left "dead", allocated with the
     /// same generation but no data. Every write to a dead slot fails as for
-    /// a freed one, and [`Self::expired`] reports it expired, so a writer that
-    /// still finds its entry unlinks and frees it and creates a new set.
+    /// a freed one, and its key no longer verifies, so a lookup passes over
+    /// its entry and a write indexes a new set beside it. A caller that
+    /// found the entry before sees [`Self::expired`] report it expired.
     ///
     /// Returns the bytes the set was counted as holding, which the caller
     /// subtracts from `bytes_used`; [`Self::deallocate`] then frees none. The

@@ -693,7 +693,10 @@ impl ListStorage {
     }
 
     /// Trim a list to the specified range.
-    pub fn ltrim(&self, idx: u32, expected_gen: u16, start: i64, stop: i64) -> Option<()> {
+    ///
+    /// Returns the bytes the removed elements were counted as, as `lpop`
+    /// does, or `None` if the slot is invalid.
+    pub fn ltrim(&self, idx: u32, expected_gen: u16, start: i64, stop: i64) -> Option<usize> {
         let slot = self.get(idx)?;
         if slot.generation() != expected_gen {
             return None;
@@ -709,25 +712,26 @@ impl ListStorage {
 
         let len = data.items.len() as i64;
         if len == 0 {
-            return Some(());
+            return Some(0);
         }
 
         let start_idx = normalize_index(start, len);
         let stop_idx = normalize_index(stop, len);
 
         if start_idx > stop_idx || start_idx >= len as usize {
+            let freed = data.items.iter().map(|v| v.len() + 8).sum();
             data.items.clear();
-            return Some(());
+            return Some(freed);
         }
 
         let stop_idx = stop_idx.min(len as usize - 1);
 
-        // Remove from the end first
-        data.items.truncate(stop_idx + 1);
-        // Remove from the front
-        data.items.drain(..start_idx);
+        // Remove from the end first, then from the front.
+        let size = |v: Box<[u8]>| v.len() + 8;
+        let mut freed: usize = data.items.drain(stop_idx + 1..).map(size).sum();
+        freed += data.items.drain(..start_idx).map(size).sum::<usize>();
 
-        Some(())
+        Some(freed)
     }
 
     /// Whether the list at a slot has expired, or `None` if the slot no
@@ -820,8 +824,9 @@ impl ListStorage {
     /// land between the check and the removal: both happen under the slot's
     /// lock. Its data is taken and the slot left "dead", allocated with the
     /// same generation but no data. Every write to a dead slot fails as for
-    /// a freed one, and [`Self::expired`] reports it expired, so a writer that
-    /// still finds its entry unlinks and frees it and creates a new list.
+    /// a freed one, and its key no longer verifies, so a lookup passes over
+    /// its entry and a write indexes a new list beside it. A caller that
+    /// found the entry before sees [`Self::expired`] report it expired.
     ///
     /// Returns the bytes the list was counted as holding, which the caller
     /// subtracts from `bytes_used`; [`Self::deallocate`] then frees none. The
