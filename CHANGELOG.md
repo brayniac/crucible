@@ -183,6 +183,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `CacheError::Unsupported` when the small queue has too few segments left. The caller then
   receives the value into its own buffer and calls `set`. `FifoLayerBuilder` keeps no spare
   segments unless `spare_capacity` is called
+- `cache-core` library: `Segment` has a new required method, `settled_write_offset`, the offset a
+  scan may read items up to; `write_offset` moves at an append's reservation, before the bytes are
+  written. A pool of 2^24 or more segments is refused when it is built; before, segment ids past
+  24 bits were truncated in the segment chain. `SegmentIter::for_each_item` passes a deleted item
+  with an empty value, so `count_items` leaves the values out of its `deleted_bytes`; both, and the
+  `SegmentPrune` methods, now wait for appends that are still writing a header or key
 - Once the hashtable is full, each eviction from it lowers by one the frequency of the other
   entries in the key's candidate buckets, so keys that are no longer read give up their slots to
   new ones. Demotion and merge retention read the same frequency, so while
@@ -218,6 +224,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that memory and not the small queue's size limits what it holds. The default of 26 is unchanged
 
 ### Fixed
+- With the segment backend and several workers, evicting a segment could read an item that a SET
+  on another worker was still copying into it. The eviction could then misread that item's length,
+  and with it where every later item in the segment starts: an item it skipped or misread kept its
+  hashtable entry, naming freed memory.
+  Compaction, the `merge` policy and the disk tier's eviction and flush read segments the same way;
+  a flush could write a half-copied item to disk. Each now waits for the copies in progress in the
+  segment, which take no longer than copying the item; a large SET still being received is not
+  waited for. With `policy = "s3fifo"`, one older window stays open: a SET into the admission
+  queue that stalls between choosing a segment and copying into it can write into that segment
+  after it is freed and reused. Affects v0.2.0 to v0.5.1
+- With the segment backend and several workers, removing a segment could corrupt the segment lists
+  of two TTL ranges until restart. This happened when the segment was freed and reused for another
+  TTL range while the removal was waiting. The range it had moved to kept a count one too high, and
+  could keep a first segment it no longer held. Once no other range had two segments, SETs that
+  needed space stored nothing. From v0.3.8 `crucible-server` still answered `+OK` or `STORED` to
+  them and counted a SET error; earlier versions answered an error. All policies of the segment
+  backend are affected; with `s3fifo` the damage is in the main cache, so items promoted to it are
+  dropped instead. The local cache of `crucible-proxy` is affected too. Affects v0.2.13 to v0.5.1
+- A RESP `SET` with `NX` or `XX` that the server first refused for lack of memory and then retried
+  after an eviction lost its condition: `NX` replaced a key that existed and `XX` created one that
+  did not, and either answered `+OK`. The retry now keeps the condition and answers null when it is
+  not met. Affects v0.4.0 to v0.5.1, which retry a refused SET; the memcache `add` and `replace`
+  commands are not retried and were not affected
 - RESP `DEL` and memcache `delete` on the segment and slab backends no longer answer that a key
   was absent, and leave it, when another write moved the key's entry between the delete's lookup
   and its removal (an INCR, a CAS, a merge relink, or an EXPIRE); the delete looks the key up
@@ -227,11 +256,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `incr` or `decr`, of a key whose item was on the disk tier could stop the worker that ran it: on
   the mmap tier for any such item, on the direct-I/O tier for one not yet written to disk. It now
   answers an error, as it did for an item already written to disk. Affects v0.5.0 and v0.5.1
-- A RESP `SET` with `NX` or `XX` that the server first refused for lack of memory and then retried
-  after an eviction lost its condition: `NX` replaced a key that existed and `XX` created one that
-  did not, and either answered `+OK`. The retry now keeps the condition and answers null when it is
-  not met. Affects v0.4.0 to v0.5.1, which retry a refused SET; the memcache `add` and `replace`
-  commands are not retried and were not affected
 - A RESP `SET` with both `NX` and `XX` ran as a plain SET. It now answers `-ERR syntax error` and
   stores nothing, as Redis does. In every release from v0.2.0 to v0.5.1
 - A RESP `SET` with a value under 64 KiB and an option the server does not accept, such as an

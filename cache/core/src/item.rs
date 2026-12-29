@@ -18,9 +18,13 @@ use std::time::Duration;
 /// whatever the hardware happens to do, and one ThreadSanitizer reports on
 /// the first concurrent delete.
 ///
-/// `Relaxed` is sufficient. The byte carries no ordering dependency of its
-/// own: an item's contents are published before it becomes reachable, and
-/// this read establishes nothing beyond the flag bits themselves.
+/// The load is `Acquire`, to pair with the one writer of this byte that
+/// publishes other bytes: a streamed SET (`begin_append`) writes its item
+/// deleted, receives the value, and `finalize_append` clears the deleted bit
+/// with a `Release` RMW. A reader that sees the bit clear therefore also sees
+/// the whole value, without relying on having backed out on the segment's
+/// append pins first. On x86 an `Acquire` load of a byte is the same plain
+/// `mov` as a `Relaxed` one; on ARM64 it is an `ldarb`.
 ///
 /// # Safety
 ///
@@ -34,7 +38,7 @@ unsafe fn read_flags(ptr: *const u8) -> u8 {
         // this byte goes through the same atomic view.
         unsafe {
             (*(ptr as *const core::sync::atomic::AtomicU8))
-                .load(core::sync::atomic::Ordering::Relaxed)
+                .load(core::sync::atomic::Ordering::Acquire)
         }
     }
     #[cfg(feature = "loom")]

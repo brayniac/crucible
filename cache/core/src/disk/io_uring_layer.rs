@@ -662,7 +662,14 @@ impl IoUringDiskLayer {
         };
         {
             let buf_ptr = pin.into_raw() as *const u8;
-            let write_offset = segment.write_offset();
+            // Every item below this offset is whole, value included: this
+            // layer takes only one-shot appends, which hold the append gate
+            // until the value is copied. A streamed SET, which leaves the
+            // gate before its value arrives and so could be snapshotted
+            // half-received, never lands here -- `begin_write_item` refuses
+            // it, and `TieredCache::begin_segment_set` reserves in layer 0
+            // only.
+            let write_offset = segment.settled_write_offset();
             let block_size = self.pool.block_size() as u64;
 
             // Align the write length up to block boundary
@@ -790,7 +797,7 @@ impl IoUringDiskLayer {
         };
 
         let mut offset = 0u32;
-        let write_offset = segment.write_offset();
+        let write_offset = segment.settled_write_offset();
 
         while offset < write_offset {
             if let Some(data) = segment.header_ptr(offset, BasicHeader::SIZE) {
@@ -895,7 +902,7 @@ impl IoUringDiskLayer {
         // Process each item
         if let Some(_pin) = segment.pin_write_buffer() {
             let mut offset = 0u32;
-            let write_offset = segment.write_offset();
+            let write_offset = segment.settled_write_offset();
 
             while offset < write_offset {
                 if let Some(data) = segment.header_ptr(offset, BasicHeader::SIZE) {
@@ -1571,6 +1578,21 @@ mod tests {
                 "the flushed key lost its entry"
             );
         });
+    }
+
+    /// The flush hands `[0, settled_write_offset)` to the kernel, which is
+    /// whole only because every item in an io_uring segment was copied in
+    /// one shot, under the append gate. A streamed write, whose value is
+    /// received after it leaves the gate, would let a flush write a
+    /// half-received value to disk, so the layer must keep refusing one.
+    #[test]
+    fn the_layer_refuses_a_streamed_write_so_a_flush_sees_only_whole_items() {
+        let layer = test_layer();
+        let result = layer.begin_write_item(b"key", 4096, b"", Duration::from_secs(60));
+        assert!(
+            matches!(result, Err(CacheError::Unsupported)),
+            "a streamed write must not reach a segment the flush snapshots"
+        );
     }
 
     fn test_layer() -> IoUringDiskLayer {
@@ -2728,6 +2750,120 @@ mod tests {
                 buffers_free_before,
                 "one buffer out to the new owner, one back from the free"
             );
+        }
+
+        /// Park a writer between its reservation and its header write, in a
+        /// scoped thread. The hook is thread-local, so only the writer is
+        /// interposed. Runs `scan` on a second thread once the writer is
+        /// parked; it must not finish until the writer is released.
+        fn a_parked_append_must_block(
+            layer: &IoUringDiskLayer,
+            scan: impl FnOnce() + Send,
+            what: &str,
+        ) {
+            use std::sync::mpsc;
+            use std::time::Duration as StdDuration;
+
+            let (parked_tx, parked_rx) = mpsc::channel();
+            let (go_tx, go_rx) = mpsc::channel::<()>();
+            let (done_tx, done_rx) = mpsc::channel();
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    let hook = interpose::install(Box::new(move |phase| {
+                        if phase == interpose::APPEND_AFTER_RESERVE {
+                            parked_tx.send(()).unwrap();
+                            let _ = go_rx.recv();
+                        }
+                    }));
+                    layer
+                        .write_item_with_buffers(
+                            b"parked",
+                            b"value",
+                            b"",
+                            Duration::from_secs(3600),
+                        )
+                        .expect("write");
+                    drop(hook);
+                });
+                // Owned by this closure, so a failed assertion below drops it
+                // while unwinding and the parked writer finishes; otherwise
+                // the scope would wait on the writer forever.
+                let go_tx = go_tx;
+                parked_rx.recv().unwrap();
+
+                scope.spawn(move || {
+                    scan();
+                    done_tx.send(()).unwrap();
+                });
+                assert!(
+                    done_rx.recv_timeout(StdDuration::from_millis(200)).is_err(),
+                    "{what} must wait while the append is mid-copy"
+                );
+                go_tx.send(()).unwrap();
+                done_rx.recv().unwrap();
+            });
+        }
+
+        /// The flush snapshot waits for an append mid-copy: the kernel is
+        /// handed `[0, settled_write_offset)`, never a half-written item
+        /// (CRUCIBLE-80). The seal itself does not count append pins, so a
+        /// writer can be mid-copy when it lands.
+        ///
+        /// Red proof: snapshot `write_offset()` in `seal_and_queue_flush`:
+        /// the request is queued inside the timeout, covering the
+        /// reservation's unwritten bytes.
+        #[test]
+        fn the_flush_snapshot_waits_for_an_append_mid_copy() {
+            let layer = test_layer();
+            let hashtable = MultiChoiceHashtable::new(10);
+            let (_keys, _locations, segment_id) = fill_one_segment(&layer, &hashtable);
+            let segment = layer.pool.get(segment_id).expect("segment");
+
+            a_parked_append_must_block(
+                &layer,
+                || layer.seal_and_queue_flush(segment_id),
+                "the flush snapshot",
+            );
+
+            let queue = layer.flush_queue.lock().unwrap();
+            assert_eq!(queue.len(), 1, "the seal must have queued one flush");
+            assert_eq!(
+                queue[0].data_len,
+                segment.write_offset(),
+                "the snapshot covers the parked item once its append finished"
+            );
+        }
+
+        /// The eviction sweep of a segment holding a writer's reference takes
+        /// the drain path, and the drain's scan waits for the append mid-copy
+        /// (CRUCIBLE-80).
+        ///
+        /// Red proof: scan to `write_offset()` in
+        /// `drain_segment_from_hashtable`: the drain parses the reservation's
+        /// zeroed bytes instead of waiting, and returns inside the timeout.
+        #[test]
+        fn the_eviction_drain_waits_for_an_append_mid_copy() {
+            let layer = test_layer();
+            let hashtable = MultiChoiceHashtable::new(10);
+            let (keys, locations, segment_id) = fill_one_segment(&layer, &hashtable);
+            let segment = layer.pool.get(segment_id).expect("segment");
+
+            a_parked_append_must_block(
+                &layer,
+                || {
+                    // Eviction detaches and condemns without counting append
+                    // pins; `Draining` is the state it hands to
+                    // `process_evicted_segment`. The writer's reference keeps
+                    // `ref_count` nonzero, so the sweep drains rather than
+                    // walking item fates.
+                    let state = segment.state();
+                    assert!(segment.cas_metadata(state, State::Draining, None, None));
+                    layer.process_evicted_segment(segment_id, &hashtable);
+                },
+                "the eviction drain",
+            );
+
+            assert_none_indexed(&hashtable, &keys, &locations);
         }
     }
 }

@@ -473,6 +473,8 @@ impl MemoryPoolBuilder {
         }
 
         let layout = LocationLayout::new(self.segment_size, self.align_bytes)?;
+        // Also bounds the count by the 24-bit segment id; see
+        // `LocationLayout::max_pool_segments`.
         layout.validate_segment_count(num_segments)?;
 
         // Ensure spare_capacity doesn't consume all segments.
@@ -585,7 +587,34 @@ mod tests {
             .err()
             .expect("layout must reject a pool with more segments than it addresses");
         assert!(
-            err.to_string().contains("addresses at most"),
+            err.to_string().contains("holds at most"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_pool_rejects_more_segments_than_a_segment_id_names() {
+        // 4 KB segments leave 27 segment bits, so the layout alone would
+        // accept 2^24 segments; the segment chain's ids are 24 bits with
+        // `INVALID_SEGMENT_ID` as the end mark, so the pool must refuse one
+        // past `MAX_SEGMENT_COUNT` rather than issue the end mark as an id.
+        // The check runs before the heap is allocated.
+        let layout = LocationLayout::new(4096, 8).unwrap();
+        assert!(layout.max_segment_count() as usize > SliceSegment::MAX_SEGMENT_COUNT);
+        assert!(
+            layout
+                .validate_segment_count(SliceSegment::MAX_SEGMENT_COUNT)
+                .is_ok()
+        );
+        let count = SliceSegment::MAX_SEGMENT_COUNT + 1;
+        let err = MemoryPoolBuilder::new(0)
+            .heap_size(count * 4096)
+            .segment_size(4096)
+            .build()
+            .err()
+            .expect("a pool past the 24-bit segment id must be rejected");
+        assert!(
+            err.to_string().contains("holds at most 16777215"),
             "unexpected error: {err}"
         );
     }

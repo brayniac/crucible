@@ -1078,6 +1078,13 @@ mod tests {
     /// One slot, so every hash reuses it. Writers set a field with the
     /// generation of the hash before the current one; the owner checks the
     /// current hash for the field before it publishes the hash's generation.
+    ///
+    /// The generation has 9 bits, so the 513th hash in a slot has the 1st
+    /// one's generation again (see
+    /// `a_generation_512_hashes_old_names_the_slot_again`). A writer
+    /// preempted for 512 rounds would then set its field legitimately. Each
+    /// storage is therefore used for fewer than 512 hashes, so no two hashes
+    /// a writer can see share a generation.
     #[test]
     #[cfg_attr(
         miri,
@@ -1086,48 +1093,90 @@ mod tests {
     fn a_stale_generation_does_not_change_the_next_hash() {
         use std::sync::atomic::{AtomicBool, AtomicU32};
 
-        const ROUNDS: u32 = 20_000;
+        /// Stops the writers when the owner is done or panics. A scope joins
+        /// its threads before it passes a panic on, so writers left running
+        /// would hang the test.
+        struct StopWriters<'a>(&'a AtomicBool);
+        impl Drop for StopWriters<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        const STORAGES: u32 = 40;
+        // Below the 512 generations a slot has, so none repeats.
+        const ROUNDS_PER_STORAGE: u32 = 500;
         const NO_HASH: u32 = u32::MAX;
 
-        let storage = HashStorage::new(1);
-        // The generation writers use: of the current hash once published,
-        // until then of the one before it.
-        let published = AtomicU32::new(NO_HASH);
-        let done = AtomicBool::new(false);
         let stale_writes = AtomicU32::new(0);
 
-        std::thread::scope(|s| {
-            for _ in 0..3 {
-                s.spawn(|| {
-                    while !done.load(Ordering::Acquire) {
-                        let generation = published.load(Ordering::Acquire);
-                        if generation == NO_HASH {
-                            std::hint::spin_loop();
-                            continue;
-                        }
-                        let _ = storage.hset(0, generation as u16, b"stale", b"v", false);
-                    }
-                });
-            }
+        for _ in 0..STORAGES {
+            let storage = HashStorage::new(1);
+            // The generation writers use: of the current hash once
+            // published, until then of the one before it.
+            let published = AtomicU32::new(NO_HASH);
+            let done = AtomicBool::new(false);
 
-            for _ in 0..ROUNDS {
-                let (idx, _) = storage.allocate().expect("the one slot is free");
-                let generation = storage.init_slot(idx, b"k", None, 1).unwrap();
-                // Until it is published, no writer holds this hash's
-                // generation, so a field in it came from a stale one.
-                for _ in 0..16 {
-                    if storage.hget(idx, generation, b"stale").is_some() {
-                        stale_writes.fetch_add(1, Ordering::Relaxed);
-                        break;
-                    }
-                    std::hint::spin_loop();
+            std::thread::scope(|s| {
+                for _ in 0..3 {
+                    s.spawn(|| {
+                        while !done.load(Ordering::Acquire) {
+                            let generation = published.load(Ordering::Acquire);
+                            if generation == NO_HASH {
+                                std::hint::spin_loop();
+                                continue;
+                            }
+                            let _ = storage.hset(0, generation as u16, b"stale", b"v", false);
+                        }
+                    });
                 }
-                published.store(u32::from(generation), Ordering::Release);
-                storage.deallocate(idx);
-            }
-            done.store(true, Ordering::Release);
-        });
+
+                let _stop = StopWriters(&done);
+                let mut seen = std::collections::HashSet::new();
+                for _ in 0..ROUNDS_PER_STORAGE {
+                    let (idx, _) = storage.allocate().expect("the one slot is free");
+                    let generation = storage.init_slot(idx, b"k", None, 1).unwrap();
+                    assert!(seen.insert(generation), "generation {generation} repeated");
+                    // Until it is published, no writer holds this hash's
+                    // generation, so a field in it came from a stale one.
+                    for _ in 0..16 {
+                        if storage.hget(idx, generation, b"stale").is_some() {
+                            stale_writes.fetch_add(1, Ordering::Relaxed);
+                            break;
+                        }
+                        std::hint::spin_loop();
+                    }
+                    published.store(u32::from(generation), Ordering::Release);
+                    storage.deallocate(idx);
+                }
+            });
+        }
 
         assert_eq!(stale_writes.into_inner(), 0);
+    }
+
+    /// The limit `a_stale_generation_does_not_change_the_next_hash` stays
+    /// under: a slot's generation has 9 bits, so after 512 hashes in a slot a
+    /// generation read from the first one names the slot again and its write
+    /// lands.
+    #[test]
+    fn a_generation_512_hashes_old_names_the_slot_again() {
+        let storage = HashStorage::new(1);
+        let (idx, _) = storage.allocate().unwrap();
+        let old = storage.init_slot(idx, b"k", None, 1).unwrap();
+        storage.deallocate(idx);
+
+        for _ in 1..512 {
+            let (idx, _) = storage.allocate().unwrap();
+            let generation = storage.init_slot(idx, b"k", None, 1).unwrap();
+            assert_ne!(generation, old);
+            assert!(storage.hset(idx, old, b"stale", b"v", false).is_none());
+            storage.deallocate(idx);
+        }
+
+        let (idx, _) = storage.allocate().unwrap();
+        let generation = storage.init_slot(idx, b"k", None, 1).unwrap();
+        assert_eq!(generation, old);
+        assert!(storage.hset(idx, old, b"stale", b"v", false).is_some());
     }
 }
