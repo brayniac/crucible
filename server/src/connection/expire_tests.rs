@@ -139,10 +139,18 @@ fn expire_with_a_past_time_deletes_the_key() {
     fn check<C: Cache>(name: &str, cache: &C) {
         for time in ["0", "-1", "-9223372036854775808"] {
             assert_eq!(reply(cache, "SET k v"), "+OK\r\n", "{name}");
-            assert_eq!(reply(cache, &format!("EXPIRE k {time}")), ":1\r\n", "{name}");
+            assert_eq!(
+                reply(cache, &format!("EXPIRE k {time}")),
+                ":1\r\n",
+                "{name}"
+            );
             assert_eq!(reply(cache, "GET k"), "$-1\r\n", "{name}: EXPIRE {time}");
             assert_eq!(reply(cache, "TTL k"), ":-2\r\n", "{name}");
-            assert_eq!(reply(cache, &format!("PEXPIRE k {time}")), ":0\r\n", "{name}");
+            assert_eq!(
+                reply(cache, &format!("PEXPIRE k {time}")),
+                ":0\r\n",
+                "{name}"
+            );
         }
     }
     check("segment", &segment());
@@ -238,7 +246,10 @@ fn expire_after_hello_3() {
         run_parts(&mut conn, &cache, &[&req(&[b"EXPIRE", b"nope", b"1"])]),
         ":0\r\n"
     );
-    assert_eq!(run_parts(&mut conn, &cache, &[&req(&[b"SADD", b"k", b"a"])]), ":1\r\n");
+    assert_eq!(
+        run_parts(&mut conn, &cache, &[&req(&[b"SADD", b"k", b"a"])]),
+        ":1\r\n"
+    );
     assert_eq!(
         run_parts(&mut conn, &cache, &[&req(&[b"EXPIRE", b"k", b"50"])]),
         ":1\r\n"

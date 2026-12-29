@@ -26,9 +26,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   segment expires, which is when the key stops being served, and never later. That can be much
   sooner than the TTL asked for, because a segment is filed under the shortest TTL of its bucket
   (1 s for TTLs under 8 s, a multiple of 8 s under 2048 s, of 128 s under 32768 s) and takes
-  writes until it expires; with `policy = "s3fifo"` a key in the small queue keeps its own TTL. A key on the disk tier answers as one in RAM. A key that holds a hash, list or set answers its time left.
+  writes until it expires; with `policy = "s3fifo"` a key in the small queue keeps its own TTL. A key on the disk tier answers as one in RAM. A key that holds a hash, list or set answers its time left: -1, a collection having no expiry, unless `EXPIRE` gave it a deadline.
   With this, `crucible-proxy`'s local cache keeps
   values from `crucible-server`
+- **RESP `EXPIRE key seconds` and `PEXPIRE key milliseconds` on `crucible-server`**, answered as
+  Redis does: `:1` with the key's time left set, `:0` for an absent key, and a time that has
+  already passed deletes the key and answers whether it existed. They run on a key of any kind —
+  a string on every backend, and a hash, list or set on the heap backend. A time that is not an
+  integer answers `-ERR value is not an integer or out of range`. Not as Redis: the `NX`, `XX`,
+  `GT` and `LT` options are refused as a wrong number of arguments. On the heap backend the
+  deadline is changed in place; the segment and slab backends store the value again under the new
+  TTL, so on the segment backend the time left is the re-filed segment's, as for a SET, and a
+  write of the key concurrent with the EXPIRE can be lost to the rewrite
+- `cache-core` library: `Cache::expire`, a new TTL for a stored key, as Redis `EXPIRE` gives one.
+  The default implementation stores the key's value again under the new TTL; the heap backend
+  overrides it with an in-place update of the deadline (now atomic in the entry), for a key of
+  any type, which cannot lose a concurrent write
 - **RESP hash, list and set commands on the heap backend.** In v0.5.1 `crucible-server` answered
   every one of the 30 commands the README listed (`HSET`, `HGET`, `HMGET`, `HGETALL`, `HDEL`,
   `HEXISTS`, `HLEN`, `HKEYS`, `HVALS`, `HSETNX`, `HINCRBY`, `LPUSH`, `RPUSH`, `LPOP`, `RPOP`,
@@ -42,7 +55,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   off by default, and refused at startup with another backend, because the storage is allocated
   when the server starts: about 68 bytes per hashtable slot (`2^hashtable_power * 8` slots), so
   about 570 MB at `hashtable_power = 20` and 9 GB at 24 (`server/config/heap.toml`). A hash, list
-  or set expires after the default TTL of one hour, and there is no command to change it.
+  or set persists until `DEL` or eviction, as Redis's do — it never expires, and `TTL` answers -1,
+  unless `EXPIRE` or `PEXPIRE` gives it a deadline.
   The string commands see a hash, list or set under their key, as Redis's do: `GET`, `APPEND`,
   `INCR`, `DECR`, `INCRBY` and `DECRBY` answer WRONGTYPE, `SET` (with or without `XX`) replaces it
   and frees its memory, `SET NX` does not store, `MGET` answers nil for it, and `TTL` and `PTTL`
@@ -75,6 +89,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   absent to all of them. `get`, `with_value`, `get_value_ref`, `get_with_cas` and `with_value_cas`
   still miss a collection. `crucible-server` v0.4.1 to v0.5.1 were not affected: they created no
   hash, list or set. Without `data_structures(true)` nothing changes
+- **`heap-cache` library: a hash, list or set created without a TTL never expires**, as Redis's
+  collections do: `hset`, `hmset`, `hsetnx`, `lpush`, `rpush` and `sadd` with `ttl: None`, and
+  `hincrby`, create a collection with no expiry, and `Cache::expiry` answers `KeyExpiry::Never`
+  for it. In v0.4.1 to v0.5.1 they created it with the cache's default TTL (one hour unless
+  `default_ttl` was set), so a collection silently vanished when that passed. A zero TTL also
+  means no expiry, as it does for a string. A TTL asked for is honoured as before, and
+  `default_ttl` still applies to strings. `crucible-server` v0.4.1 to v0.5.1 were not affected:
+  they created no hash, list or set
 - RESP requests with the wrong number of arguments answer Redis's error, such as
   `-ERR wrong number of arguments for 'get' command`; before, `-ERR wrong number of arguments: GET
   requires exactly 1 argument`. An argument that must be an integer and is not (the increment of

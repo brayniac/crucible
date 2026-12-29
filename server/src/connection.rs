@@ -1512,35 +1512,36 @@ impl Connection {
         millis: bool,
     ) -> TtlRun {
         let checkpoint = self.checkpoint();
-        let consumed =
-            match scan_resp_args::<1>(buf.as_slice(), self.resp_parse_options.max_bulk_string_len)
-            {
-                ArgScan::Incomplete => return TtlRun::Incomplete,
-                ArgScan::Malformed => return TtlRun::Malformed,
-                ArgScan::Complete {
-                    args: Some([key]),
-                    consumed,
-                } => {
-                    write_ttl_reply(
-                        &mut self.write_buf,
-                        cache.expiry(key),
-                        millis,
-                        unix_now_us(),
-                    );
-                    consumed
-                }
-                ArgScan::Complete {
-                    args: None,
-                    consumed,
-                } => {
-                    self.write_buf.extend_from_slice(if millis {
-                        b"-ERR wrong number of arguments for 'pttl' command\r\n".as_slice()
-                    } else {
-                        b"-ERR wrong number of arguments for 'ttl' command\r\n".as_slice()
-                    });
-                    consumed
-                }
-            };
+        let consumed = match scan_resp_args::<1>(
+            buf.as_slice(),
+            self.resp_parse_options.max_bulk_string_len,
+        ) {
+            ArgScan::Incomplete => return TtlRun::Incomplete,
+            ArgScan::Malformed => return TtlRun::Malformed,
+            ArgScan::Complete {
+                args: Some([key]),
+                consumed,
+            } => {
+                write_ttl_reply(
+                    &mut self.write_buf,
+                    cache.expiry(key),
+                    millis,
+                    unix_now_us(),
+                );
+                consumed
+            }
+            ArgScan::Complete {
+                args: None,
+                consumed,
+            } => {
+                self.write_buf.extend_from_slice(if millis {
+                    b"-ERR wrong number of arguments for 'pttl' command\r\n".as_slice()
+                } else {
+                    b"-ERR wrong number of arguments for 'ttl' command\r\n".as_slice()
+                });
+                consumed
+            }
+        };
         TtlRun::Ran(self.finish_command(buf, consumed, checkpoint))
     }
 
@@ -1556,30 +1557,31 @@ impl Connection {
         millis: bool,
     ) -> TtlRun {
         let checkpoint = self.checkpoint();
-        let consumed =
-            match scan_resp_args::<2>(buf.as_slice(), self.resp_parse_options.max_bulk_string_len)
-            {
-                ArgScan::Incomplete => return TtlRun::Incomplete,
-                ArgScan::Malformed => return TtlRun::Malformed,
-                ArgScan::Complete {
-                    args: Some([key, time]),
-                    consumed,
-                } => {
-                    self.write_expire_reply(cache, key, time, millis);
-                    consumed
-                }
-                ArgScan::Complete {
-                    args: None,
-                    consumed,
-                } => {
-                    self.write_buf.extend_from_slice(if millis {
-                        b"-ERR wrong number of arguments for 'pexpire' command\r\n".as_slice()
-                    } else {
-                        b"-ERR wrong number of arguments for 'expire' command\r\n".as_slice()
-                    });
-                    consumed
-                }
-            };
+        let consumed = match scan_resp_args::<2>(
+            buf.as_slice(),
+            self.resp_parse_options.max_bulk_string_len,
+        ) {
+            ArgScan::Incomplete => return TtlRun::Incomplete,
+            ArgScan::Malformed => return TtlRun::Malformed,
+            ArgScan::Complete {
+                args: Some([key, time]),
+                consumed,
+            } => {
+                self.write_expire_reply(cache, key, time, millis);
+                consumed
+            }
+            ArgScan::Complete {
+                args: None,
+                consumed,
+            } => {
+                self.write_buf.extend_from_slice(if millis {
+                    b"-ERR wrong number of arguments for 'pexpire' command\r\n".as_slice()
+                } else {
+                    b"-ERR wrong number of arguments for 'expire' command\r\n".as_slice()
+                });
+                consumed
+            }
+        };
         TtlRun::Ran(self.finish_command(buf, consumed, checkpoint))
     }
 

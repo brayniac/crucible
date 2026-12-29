@@ -2084,7 +2084,8 @@ impl HashCache for HeapCache {
             return Err(CacheError::Unsupported);
         }
         loop {
-            let (idx, generation, created) = self.get_or_create_typed(key, ValueType::Hash, None)?;
+            let (idx, generation, created) =
+                self.get_or_create_typed(key, ValueType::Hash, None)?;
             // The read and the write of the field happen under one lock.
             // `None`: the hash expired, or was deleted or replaced, since the
             // lookup.
