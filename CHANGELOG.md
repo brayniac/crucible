@@ -312,7 +312,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of the item read, retried when the entry changed, as INCR does since v0.5.0. As before, the new
   value takes the time left of the item read. An item on the disk tier can still be appended to
   on the mmap tier, and on the direct-I/O or NVMe tier until it is written to disk; one already
-  written there answers an error, as before. Affects v0.2.0 to v0.5.1
+  written there answers an error, as before. With the cache full, the write of the new value can
+  evict the key's own item; the APPEND then finds the key absent, and a RESP APPEND creates it
+  with only the appended bytes. Affects v0.2.0 to v0.5.1
 - `heap-cache` library: `hincrby` of one field from several threads at once could lose increments.
   `hset`, `hmset`, `hsetnx`, `hincrby`, `lpush`, `rpush` and `sadd` on a key that did not exist
   could each create the key, and all but one lose what they wrote. Of several `hsetnx` of one
