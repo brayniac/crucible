@@ -480,22 +480,25 @@ pub trait Cache: Send + Sync + 'static {
     /// with a zero TTL does.
     ///
     /// Returns `Ok(true)` if the key was found and its expiry set, and
-    /// `Ok(false)` if the key is absent (or has expired).
+    /// `Ok(false)` if the key is absent (or has expired). A key whose item
+    /// is only on a committed io_uring disk segment, which a synchronous
+    /// call cannot read, returns `Err(CacheError::SegmentNotAccessible)`,
+    /// as `increment` and `append` do, and keeps its TTL.
     ///
-    /// The default implementation stores the key's value again with the new
-    /// TTL, so on a backend whose items carry their deadline immovably (the
-    /// segment backend files items in TTL buckets) the key is re-filed. A
-    /// write of the key concurrent with it can be overwritten by the
-    /// rewrite; the heap backend overrides this with an in-place update,
-    /// which cannot lose a concurrent write.
-    fn expire(&self, key: &[u8], ttl: Duration) -> Result<bool, CacheError> {
-        match self.get(key) {
-            Some(guard) => {
-                self.set(key, guard.value(), Some(ttl))?;
-                Ok(true)
-            }
-            None => Ok(false),
-        }
+    /// A write, DEL or flush of the key concurrent with `expire` is not
+    /// undone by it: the segment and slab backends, which cannot change an
+    /// item's deadline in place, write the value again only if the item
+    /// read is still the key's current one, and the heap backend changes
+    /// the deadline in place.
+    ///
+    /// # Default Implementation
+    ///
+    /// Returns `Err(CacheError::Unsupported)`. Storing the value read again
+    /// with `set` would overwrite a concurrent write of the key and bring
+    /// back a key a concurrent DEL or flush removed, so a backend must
+    /// supply its own.
+    fn expire(&self, _key: &[u8], _ttl: Duration) -> Result<bool, CacheError> {
+        Err(CacheError::Unsupported)
     }
 
     /// Remove every item: once this returns, no key written before the call

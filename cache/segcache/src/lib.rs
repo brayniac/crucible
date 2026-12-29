@@ -1173,6 +1173,12 @@ impl Cache for SegCache {
         self.inner.append(key, data)
     }
 
+    /// Writes the value again under the new TTL, only over the item read;
+    /// see [`TieredCache::expire_key`].
+    fn expire(&self, key: &[u8], ttl: Duration) -> Result<bool, CacheError> {
+        self.inner.expire_key(key, ttl)
+    }
+
     fn prepend(&self, key: &[u8], data: &[u8]) -> Result<usize, CacheError> {
         self.inner.prepend(key, data)
     }

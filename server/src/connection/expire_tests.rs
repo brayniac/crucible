@@ -273,3 +273,124 @@ fn a_write_between_expire_and_its_deadline_is_kept() {
     let ttl = int(&reply(&cache, "TTL k"));
     assert!((98..=100).contains(&ttl), "TTL {ttl}");
 }
+
+/// Two threads that meet at each round's start and end, spinning so that
+/// the operations between run as close together as the scheduler allows.
+#[derive(Default)]
+struct SpinBarrier {
+    arrived: std::sync::atomic::AtomicUsize,
+    round: std::sync::atomic::AtomicUsize,
+}
+
+impl SpinBarrier {
+    fn wait(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let round = self.round.load(SeqCst);
+        if self.arrived.fetch_add(1, SeqCst) == 1 {
+            self.arrived.store(0, SeqCst);
+            self.round.fetch_add(1, SeqCst);
+        } else {
+            while self.round.load(SeqCst) == round {
+                std::hint::spin_loop();
+            }
+        }
+    }
+}
+
+/// Run `Cache::expire` of `k` against `other` on another thread, `rounds`
+/// times, each round after `setup`, and return how many rounds ended in a
+/// state `holds` refuses.
+fn race_expire<C: Cache>(
+    cache: &C,
+    rounds: usize,
+    setup: impl Fn(&C),
+    other: impl Fn(&C),
+    holds: impl Fn(&C) -> bool,
+) -> usize {
+    let barrier = SpinBarrier::default();
+    let mut broken = 0;
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            for _ in 0..rounds {
+                barrier.wait();
+                cache.expire(b"k", Duration::from_secs(5000)).unwrap();
+                barrier.wait();
+            }
+        });
+        for _ in 0..rounds {
+            setup(cache);
+            barrier.wait();
+            other(cache);
+            barrier.wait();
+            if !holds(cache) {
+                broken += 1;
+            }
+        }
+    });
+    broken
+}
+
+fn value_of<C: Cache>(cache: &C) -> Option<Vec<u8>> {
+    cache.get(b"k").map(|guard| guard.value().to_vec())
+}
+
+fn set_old<C: Cache>(cache: &C) {
+    cache
+        .set(b"k", b"old", Some(Duration::from_secs(1000)))
+        .unwrap();
+}
+
+/// `expire` racing a DEL of the key never brings it back: whichever runs
+/// first, the key is absent once both have. Storing the value read again
+/// with `set` brought it back in most rounds (CRUCIBLE-77).
+#[test]
+fn expire_racing_delete_does_not_bring_the_key_back() {
+    fn check<C: Cache>(name: &str, cache: &C) {
+        let broken = race_expire(
+            cache,
+            20_000,
+            set_old,
+            |c| {
+                c.delete(b"k");
+            },
+            |c| value_of(c).is_none(),
+        );
+        assert_eq!(broken, 0, "{name}: rounds the deleted key came back");
+    }
+    check("segment", &segment());
+    check("slab", &slab());
+    check("heap", &heap());
+}
+
+/// `expire` racing a flush never brings the key back.
+#[test]
+fn expire_racing_flush_does_not_bring_the_key_back() {
+    fn check<C: Cache>(name: &str, cache: &C) {
+        let broken = race_expire(cache, 5_000, set_old, C::flush, |c| value_of(c).is_none());
+        assert_eq!(broken, 0, "{name}: rounds the flushed key came back");
+    }
+    check("segment", &segment());
+    check("slab", &slab());
+    check("heap", &heap());
+}
+
+/// `expire` racing a SET of the key never loses the SET's value.
+#[test]
+fn expire_racing_set_keeps_the_new_value() {
+    fn check<C: Cache>(name: &str, cache: &C) {
+        let broken = race_expire(
+            cache,
+            20_000,
+            set_old,
+            |c| {
+                c.set(b"k", b"new", Some(Duration::from_secs(1000)))
+                    .unwrap()
+            },
+            |c| value_of(c).as_deref() == Some(b"new".as_slice()),
+        );
+        assert_eq!(broken, 0, "{name}: rounds the SET was lost");
+    }
+    check("segment", &segment());
+    check("slab", &slab());
+    check("heap", &heap());
+}
