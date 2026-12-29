@@ -106,8 +106,16 @@ pub struct SliceSegment<'a> {
     /// append pin. Zero only when nothing is held.
     ref_count: AtomicU32,
 
-    /// Segment ID within its pool.
-    id: u32,
+    /// Segment ID within its pool in the low 24 bits (chain pointers are 24
+    /// bits and reserve `INVALID_SEGMENT_ID` as their end-of-chain mark, so
+    /// ids run `0..MAX_SEGMENT_COUNT`), and in the high byte the pool
+    /// flags: `[5 align_shift][1 is_per_item_ttl][2 pool_id]`.
+    ///
+    /// Packed so that `in_flight` fits the header's one cache line.
+    /// `align_shift` is the `log2` of the owning pool's offset alignment
+    /// factor: appends stride by `1 << align_shift`, because a `Location`
+    /// stores `offset / align_bytes` and cannot name a finer offset.
+    id_flags: u32,
 
     /// Total data capacity (in bytes).
     capacity: u32,
@@ -122,14 +130,12 @@ pub struct SliceSegment<'a> {
     /// TTL bucket ID (0xFFFF = not in bucket).
     bucket_id: AtomicU16,
 
-    /// Packed: [2 bits pool_id][1 bit is_per_item_ttl][5 bits reserved]
-    pool_flags: u8,
-
-    /// `log2` of the owning pool's offset alignment factor.
-    ///
-    /// Appends stride by `1 << align_shift`, because a `Location` stores
-    /// `offset / align_bytes` and cannot name a finer offset.
-    align_shift: u8,
+    /// Appends between `enter` and `leave` of the append gate: reserved,
+    /// and not yet done writing their header and key. A scan waits for it to
+    /// read zero; see [`crate::append_gate`]. Never reset: a write that holds
+    /// no pin can still be in progress when the segment is recycled, and its
+    /// `leave` balances its own `enter`.
+    in_flight: AtomicU16,
 
     /// Number of times this segment was a merge destination.
     merge_count: AtomicU16,
@@ -182,6 +188,19 @@ impl<'a> SliceSegment<'a> {
     const INVALID_BUCKET_ID: u16 = 0xFFFF;
     const POOL_ID_MASK: u8 = 0x03;
     const PER_ITEM_TTL_BIT: u8 = 0x04;
+    const ALIGN_SHIFT_SHIFT: u8 = 3;
+    const ID_MASK: u32 = 0x00FF_FFFF;
+    const FLAGS_SHIFT: u32 = 24;
+
+    /// How many segments a pool of `SliceSegment`s may hold, so ids run
+    /// `0..MAX_SEGMENT_COUNT`. The id is packed into 24 bits of `id_flags`,
+    /// and the chain pointers are 24 bits with `INVALID_SEGMENT_ID`
+    /// (`0xFF_FFFF`) as their end-of-chain mark, so that one id is never
+    /// issued: a segment carrying it would end every chain it joined. A
+    /// `LocationLayout` can address more (up to 2^31 - 1 for small
+    /// segments); `LocationLayout::validate_segment_count` enforces this
+    /// bound too, so every pool builder refuses a larger pool.
+    pub const MAX_SEGMENT_COUNT: usize = INVALID_SEGMENT_ID as usize;
 
     /// Create a new segment from a data pointer.
     ///
@@ -201,6 +220,13 @@ impl<'a> SliceSegment<'a> {
     /// - `align_bytes`: The owning pool's offset alignment factor. Items are
     ///   appended at multiples of it, so it must match the `LocationLayout`
     ///   the pool packs locations with. A power of two, at least 8.
+    ///
+    /// # Panics
+    ///
+    /// If `id` is not below `INVALID_SEGMENT_ID`, that is, not in
+    /// `0..MAX_SEGMENT_COUNT`. In release builds too: a truncated id would
+    /// alias another segment's, and the sentinel would end every chain the
+    /// segment joined.
     pub unsafe fn new(
         pool_id: u8,
         is_per_item_ttl: bool,
@@ -217,12 +243,21 @@ impl<'a> SliceSegment<'a> {
             "align_bytes {align_bytes} must be a power of two and at least 8"
         );
 
+        // A hard check, not a debug one: a truncated id would alias another
+        // segment's id in release builds, and the sentinel would end every
+        // chain the segment joined. Construction is not a hot path.
+        assert!(
+            id < INVALID_SEGMENT_ID,
+            "segment id {id} is not below INVALID_SEGMENT_ID ({INVALID_SEGMENT_ID})"
+        );
+
         let pool_flags = (pool_id & Self::POOL_ID_MASK)
             | if is_per_item_ttl {
                 Self::PER_ITEM_TTL_BIT
             } else {
                 0
-            };
+            }
+            | ((align_bytes.trailing_zeros() as u8) << Self::ALIGN_SHIFT_SHIFT);
 
         // A brand-new segment: this is the one site that legitimately starts
         // the incarnation counter at zero.
@@ -234,13 +269,12 @@ impl<'a> SliceSegment<'a> {
             live_items: AtomicU32::new(0),
             live_bytes: AtomicU32::new(0),
             ref_count: AtomicU32::new(0),
-            id,
+            id_flags: (id & Self::ID_MASK) | ((pool_flags as u32) << Self::FLAGS_SHIFT),
             capacity: len as u32,
             data: unsafe { NonNull::new_unchecked(data) },
             expire_at: AtomicU32::new(0),
             bucket_id: AtomicU16::new(Self::INVALID_BUCKET_ID),
-            pool_flags,
-            align_shift: align_bytes.trailing_zeros() as u8,
+            in_flight: AtomicU16::new(0),
             merge_count: AtomicU16::new(0),
             generation: AtomicU16::new(0),
             // Stamped for real by `try_reserve`; a segment that has never
@@ -276,7 +310,12 @@ impl<'a> SliceSegment<'a> {
     /// Check if this segment uses per-item TTL.
     #[inline]
     pub fn is_per_item_ttl(&self) -> bool {
-        self.pool_flags & Self::PER_ITEM_TTL_BIT != 0
+        self.pool_flags() & Self::PER_ITEM_TTL_BIT != 0
+    }
+
+    #[inline]
+    fn pool_flags(&self) -> u8 {
+        (self.id_flags >> Self::FLAGS_SHIFT) as u8
     }
 
     /// Get the raw data pointer.
@@ -343,7 +382,7 @@ impl<'a> SliceSegment<'a> {
                 len,
                 &self.metadata as *const AtomicU64,
                 self.free_queue,
-                self.id,
+                self.id(),
             )
             .with_release_hook(
                 release_append_pin,
@@ -433,7 +472,13 @@ impl<'a> SliceSegment<'a> {
         // quantity, and a `Location` cannot name a finer offset.
         let padded_size = self.item_stride(item_size) as usize;
 
-        let offset = self.reserve_space(padded_size as u32)?;
+        // Held from before the reservation until the item is written, so a
+        // scan never reads these bytes mid-copy (CRUCIBLE-80).
+        crate::append_gate::enter(&self.in_flight);
+        let Some(offset) = self.reserve_space(padded_size as u32) else {
+            crate::append_gate::leave(&self.in_flight);
+            return None;
+        };
 
         #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
         crate::segment::interpose::fire(crate::segment::interpose::APPEND_AFTER_RESERVE);
@@ -463,6 +508,7 @@ impl<'a> SliceSegment<'a> {
         }
 
         fence(Ordering::Release);
+        crate::append_gate::leave(&self.in_flight);
 
         // Update statistics
         self.live_items.fetch_add(1, Ordering::Relaxed);
@@ -554,7 +600,7 @@ impl<'a> SliceSegment<'a> {
             stored_optional,
             &self.metadata,
             self.free_queue,
-            self.id,
+            self.id(),
         ))
     }
 
@@ -639,7 +685,7 @@ impl<'a> SliceSegment<'a> {
             stored_optional,
             &self.metadata,
             self.free_queue,
-            self.id,
+            self.id(),
         ))
     }
 
@@ -752,7 +798,7 @@ impl<'a> SliceSegment<'a> {
             value_len,
             metadata_ptr,
             free_queue_ptr,
-            self.id,
+            self.id(),
         ))
     }
 
@@ -824,7 +870,7 @@ impl<'a> SliceSegment<'a> {
             value_len,
             metadata_ptr,
             free_queue_ptr,
-            self.id,
+            self.id(),
         ))
     }
 
@@ -1032,11 +1078,11 @@ impl SegmentKeyVerify for SliceSegment<'_> {
 // Implement Segment trait
 impl Segment for SliceSegment<'_> {
     fn id(&self) -> u32 {
-        self.id
+        self.id_flags & Self::ID_MASK
     }
 
     fn pool_id(&self) -> u8 {
-        self.pool_flags & Self::POOL_ID_MASK
+        self.pool_flags() & Self::POOL_ID_MASK
     }
 
     fn generation(&self) -> u16 {
@@ -1048,7 +1094,7 @@ impl Segment for SliceSegment<'_> {
     }
 
     fn align_bytes(&self) -> u32 {
-        1 << self.align_shift
+        1 << (self.pool_flags() >> Self::ALIGN_SHIFT_SHIFT)
     }
 
     fn capacity(&self) -> usize {
@@ -1057,6 +1103,10 @@ impl Segment for SliceSegment<'_> {
 
     fn write_offset(&self) -> u32 {
         self.write_offset.load(Ordering::Acquire)
+    }
+
+    fn settled_write_offset(&self) -> u32 {
+        crate::append_gate::settled_write_offset(&self.write_offset, &self.in_flight)
     }
 
     fn live_items(&self) -> u32 {
@@ -1135,7 +1185,8 @@ impl Segment for SliceSegment<'_> {
                 _ => {
                     panic!(
                         "Attempt to release segment {} in invalid state {:?}",
-                        self.id, current_meta.state
+                        self.id(),
+                        current_meta.state
                     );
                 }
             }
@@ -1457,7 +1508,15 @@ impl Segment for SliceSegment<'_> {
         }
         let padded_size = self.item_stride(item_size) as usize;
 
-        let offset = self.reserve_space(padded_size as u32)?;
+        // Held until the header and key are written, not across the value's
+        // receive: the item is deleted until `finalize_append`, so a scan
+        // never reads the value, and a stalled receive does not hold up a
+        // scan (CRUCIBLE-80).
+        crate::append_gate::enter(&self.in_flight);
+        let Some(offset) = self.reserve_space(padded_size as u32) else {
+            crate::append_gate::leave(&self.in_flight);
+            return None;
+        };
 
         // Write header + optional + key (but NOT value)
         unsafe {
@@ -1476,6 +1535,7 @@ impl Segment for SliceSegment<'_> {
             // Write key
             std::ptr::copy_nonoverlapping(key.as_ptr(), ptr, key.len());
             ptr = ptr.add(key.len());
+            crate::append_gate::leave(&self.in_flight);
 
             // Return (offset, item_size, value_ptr)
             Some((offset, padded_size as u32, ptr))
@@ -1511,7 +1571,15 @@ impl Segment for SliceSegment<'_> {
         }
         let padded_size = self.item_stride(item_size) as usize;
 
-        let offset = self.reserve_space(padded_size as u32)?;
+        // Held until the header and key are written, not across the value's
+        // receive: the item is deleted until `finalize_append`, so a scan
+        // never reads the value, and a stalled receive does not hold up a
+        // scan (CRUCIBLE-80).
+        crate::append_gate::enter(&self.in_flight);
+        let Some(offset) = self.reserve_space(padded_size as u32) else {
+            crate::append_gate::leave(&self.in_flight);
+            return None;
+        };
 
         // Write header + optional + key (but NOT value)
         unsafe {
@@ -1530,6 +1598,7 @@ impl Segment for SliceSegment<'_> {
             // Write key
             std::ptr::copy_nonoverlapping(key.as_ptr(), ptr, key.len());
             ptr = ptr.add(key.len());
+            crate::append_gate::leave(&self.in_flight);
 
             // Return (offset, item_size, value_ptr)
             Some((offset, padded_size as u32, ptr))
@@ -1752,7 +1821,7 @@ impl SliceSegment<'_> {
                 &self.ref_count,
                 &self.metadata,
                 self.free_queue,
-                self.id,
+                self.id(),
                 || self.merge_count.store(0, Ordering::Relaxed),
             )
         }
@@ -1859,7 +1928,7 @@ impl SegmentGuard for SliceSegment<'_> {
             stored_optional,
             &self.metadata,
             self.free_queue,
-            self.id,
+            self.id(),
         ))
     }
 }
@@ -1903,6 +1972,53 @@ mod tests {
             "a pre-wrap ticket is the older one"
         );
         assert!(!is_older(3, u32::MAX - 1));
+    }
+
+    /// The top 24-bit id is the chain's end mark: a segment carrying it would
+    /// read as the end of every chain it joined, so eviction from that chain
+    /// would find nothing. `new` refuses it in release builds too.
+    ///
+    /// The panic is caught rather than `#[should_panic]`, so the memory the
+    /// refused segment would have wrapped is freed and Miri's leak check
+    /// stays clean.
+    #[test]
+    fn new_refuses_the_end_of_chain_id() {
+        let layout = Layout::from_size_align(64 * 1024, 64).unwrap();
+        let ptr = unsafe { alloc(layout) };
+        assert!(!ptr.is_null());
+        let free_queue_ptr: *const crossbeam_deque::Injector<u32> = &*TEST_FREE_QUEUE;
+        let refused = std::panic::catch_unwind(|| {
+            let _ = unsafe {
+                SliceSegment::new(
+                    0,
+                    false,
+                    INVALID_SEGMENT_ID,
+                    ptr,
+                    64 * 1024,
+                    free_queue_ptr,
+                    8,
+                )
+            };
+        });
+        unsafe { free_test_segment(ptr, layout) };
+        let message = *refused
+            .expect_err("the end-of-chain id must be refused")
+            .downcast::<String>()
+            .expect("the assert's message");
+        assert!(
+            message.contains("is not below INVALID_SEGMENT_ID"),
+            "{message}"
+        );
+    }
+
+    /// The highest id a pool issues, `MAX_SEGMENT_COUNT - 1`, is accepted and
+    /// read back whole.
+    #[test]
+    fn new_accepts_the_highest_issuable_id() {
+        let top = SliceSegment::MAX_SEGMENT_COUNT as u32 - 1;
+        let (segment, ptr, layout) = create_test_segment(0, false, top, 64 * 1024);
+        assert_eq!(segment.id(), top);
+        unsafe { free_test_segment(ptr, layout) };
     }
 
     /// Dummy free queue for tests - segments won't actually be released back.
@@ -3482,6 +3598,221 @@ mod tests {
         }
     }
 
+    /// A scan's bound waits for an append that has reserved its bytes and
+    /// not yet written them (CRUCIBLE-80), and covers the item once it has.
+    ///
+    /// The writer is parked between `reserve_space` and its copy, where
+    /// `write_offset` already covers the item and its header is still zero.
+    #[test]
+    #[cfg(not(feature = "shuttle"))]
+    fn the_scan_bound_waits_for_an_append_between_reserve_and_copy() {
+        use crate::segment::interpose;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (segment, ptr, layout) = create_test_segment(0, false, 0, 4096);
+        assert!(segment.try_reserve());
+        let first = segment.append_item(b"first", b"1", b"").unwrap();
+        let settled_before = segment.settled_write_offset();
+        assert_eq!(settled_before, segment.write_offset());
+
+        let (parked_tx, parked_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let (bound_tx, bound_rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let writer = &segment;
+            scope.spawn(move || {
+                let hook = interpose::install(Box::new(move |phase| {
+                    if phase == interpose::APPEND_AFTER_RESERVE {
+                        parked_tx.send(()).unwrap();
+                        let _ = go_rx.recv();
+                    }
+                }));
+                writer.append_item(b"second", b"2", b"").unwrap();
+                drop(hook);
+            });
+            // Owned by this closure, so a failed assertion below drops it
+            // while unwinding and the parked writer finishes; otherwise the
+            // scope would wait on the writer forever.
+            let go_tx = go_tx;
+            parked_rx.recv().unwrap();
+            assert!(segment.write_offset() > settled_before, "reserved");
+
+            let scanner = &segment;
+            scope.spawn(move || bound_tx.send(scanner.settled_write_offset()).unwrap());
+            assert!(
+                bound_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+                "the bound must not be given while the append is mid-copy"
+            );
+            go_tx.send(()).unwrap();
+            let bound = bound_rx.recv().unwrap();
+            assert_eq!(bound, segment.write_offset());
+        });
+
+        // Both items are whole below the bound.
+        let mut offset = first;
+        let mut keys = Vec::new();
+        while offset < segment.settled_write_offset() {
+            let data = segment.header_ptr(offset, BasicHeader::SIZE).unwrap();
+            let header = unsafe { BasicHeader::try_from_ptr(data) }.unwrap();
+            let key_start = offset as usize + BasicHeader::SIZE + header.optional_len() as usize;
+            keys.push(
+                segment
+                    .data_slice(key_start as u32, header.key_len() as usize)
+                    .unwrap()
+                    .to_vec(),
+            );
+            offset += segment.item_stride(header.padded_size());
+        }
+        assert_eq!(keys, [b"first".to_vec(), b"second".to_vec()]);
+
+        unsafe { free_test_segment(ptr, layout) };
+    }
+
+    /// The public scans wait for an append that is mid-copy, as the bound does.
+    #[test]
+    #[cfg(not(feature = "shuttle"))]
+    fn the_public_scans_wait_for_an_append_between_reserve_and_copy() {
+        use crate::segment::interpose;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        type Scan = fn(&SliceSegment<'_>) -> u32;
+        let scans: [(&str, Scan); 3] = [
+            ("for_each_item", |s| s.count_items().0),
+            ("prune", |s| {
+                let seen = s.prune(0, |_| Some(5));
+                seen.0 + seen.1
+            }),
+            ("prune_collecting", |s| {
+                let seen = s.prune_collecting(0, |_| Some(5));
+                seen.0 + seen.1
+            }),
+        ];
+        for (name, scan) in scans {
+            let (segment, ptr, layout) = create_test_segment(0, false, 0, 4096);
+            assert!(segment.try_reserve());
+            segment.append_item(b"first", b"1", b"").unwrap();
+
+            let (parked_tx, parked_rx) = mpsc::channel();
+            let (go_tx, go_rx) = mpsc::channel::<()>();
+            let (seen_tx, seen_rx) = mpsc::channel();
+            std::thread::scope(|scope| {
+                let segment = &segment;
+                scope.spawn(move || {
+                    let _hook = interpose::install(Box::new(move |phase| {
+                        if phase == interpose::APPEND_AFTER_RESERVE {
+                            parked_tx.send(()).unwrap();
+                            let _ = go_rx.recv();
+                        }
+                    }));
+                    segment.append_item(b"second", b"2", b"").unwrap();
+                });
+                // Owned here, so a failed assertion releases the writer.
+                let go_tx = go_tx;
+                parked_rx.recv().unwrap();
+                scope.spawn(move || {
+                    let _ = seen_tx.send(scan(segment));
+                });
+                assert!(
+                    seen_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+                    "{name} must not finish while the append is mid-copy"
+                );
+                go_tx.send(()).unwrap();
+                assert_eq!(seen_rx.recv().unwrap(), 2, "{name}");
+            });
+            unsafe { free_test_segment(ptr, layout) };
+        }
+    }
+
+    /// `for_each_item` passes a deleted item with an empty value: a streamed
+    /// SET's item is written deleted, and its value can still be arriving.
+    #[test]
+    fn for_each_item_does_not_read_the_value_of_a_deleted_item() {
+        let (segment, ptr, layout) = create_test_segment(0, false, 0, 4096);
+        assert!(segment.try_reserve());
+        segment.append_item(b"whole", b"value", b"").unwrap();
+        segment.begin_append(b"streamed", 512, b"").unwrap();
+
+        let mut seen = Vec::new();
+        segment.for_each_item(|_, key, value, _, deleted| {
+            seen.push((key.to_vec(), value.len(), deleted));
+            true
+        });
+        assert_eq!(
+            seen,
+            [
+                (b"whole".to_vec(), 5, false),
+                (b"streamed".to_vec(), 0, true)
+            ]
+        );
+        unsafe { free_test_segment(ptr, layout) };
+    }
+
+    /// A streamed append whose value is never received (CRUCIBLE-28's
+    /// stalled SET) does not hold up a scan: it leaves the gate once its
+    /// header and key are written, and the scan sees the item as deleted.
+    ///
+    /// Called on the thread holding the reservation, so a gate held across
+    /// the receive would hang this test rather than fail it.
+    #[test]
+    fn a_stalled_streamed_append_does_not_hold_up_a_scan() {
+        for per_item_ttl in [false, true] {
+            let (segment, ptr, layout) = create_test_segment(0, per_item_ttl, 0, 4096);
+            assert!(segment.try_reserve());
+            let (offset, _, _value) = if per_item_ttl {
+                segment.begin_append_with_ttl(b"stalled", 512, b"", 0)
+            } else {
+                segment.begin_append(b"stalled", 512, b"")
+            }
+            .unwrap();
+
+            assert_eq!(segment.settled_write_offset(), segment.write_offset());
+            let header_size = if per_item_ttl {
+                TtlHeader::SIZE
+            } else {
+                BasicHeader::SIZE
+            };
+            let data = segment.header_ptr(offset, header_size).unwrap();
+            let deleted = if per_item_ttl {
+                unsafe { TtlHeader::try_from_ptr(data) }
+                    .unwrap()
+                    .is_deleted()
+            } else {
+                unsafe { BasicHeader::try_from_ptr(data) }
+                    .unwrap()
+                    .is_deleted()
+            };
+            assert!(deleted, "an unfinished streamed item is skipped by a scan");
+
+            unsafe { free_test_segment(ptr, layout) };
+        }
+    }
+
+    /// The pool flags share a word with the segment id; neither leaks into
+    /// the other.
+    #[test]
+    fn the_segment_id_and_pool_flags_round_trip() {
+        let layout = Layout::from_size_align(4096, 64).unwrap();
+        let ptr = unsafe { alloc(layout) };
+        let free_queue_ptr: *const crossbeam_deque::Injector<u32> = &*TEST_FREE_QUEUE;
+        for (pool_id, per_item_ttl, id, align) in [
+            (0u8, false, 0u32, 8usize),
+            (3, true, INVALID_SEGMENT_ID - 1, 1 << 31),
+            (2, false, 12345, 64),
+            (1, true, 0xAB_CDEF, 4096),
+        ] {
+            let segment = unsafe {
+                SliceSegment::new(pool_id, per_item_ttl, id, ptr, 4096, free_queue_ptr, align)
+            };
+            assert_eq!(segment.id(), id);
+            assert_eq!(segment.pool_id(), pool_id);
+            assert_eq!(segment.is_per_item_ttl(), per_item_ttl);
+            assert_eq!(segment.align_bytes() as usize, align);
+        }
+        unsafe { dealloc(ptr, layout) };
+    }
+
     #[test]
     fn test_capacity_exhausted() {
         let (segment, ptr, layout) = create_test_segment(0, false, 0, 64);
@@ -3521,7 +3852,7 @@ impl SegmentPrune for SliceSegment<'_> {
         };
 
         let mut offset = 0u32;
-        let write_offset = self.write_offset();
+        let write_offset = self.settled_write_offset();
 
         while offset < write_offset {
             // Check bounds for header
@@ -3604,7 +3935,7 @@ impl SegmentPrune for SliceSegment<'_> {
         let now = crate::clock::now_unix_secs();
 
         let mut offset = 0u32;
-        let write_offset = self.write_offset();
+        let write_offset = self.settled_write_offset();
 
         while offset < write_offset {
             // Check bounds for header
@@ -3727,7 +4058,7 @@ impl SegmentIter for SliceSegment<'_> {
         };
 
         let mut offset = 0u32;
-        let write_offset = self.write_offset();
+        let write_offset = self.settled_write_offset();
 
         while offset < write_offset {
             // Check bounds for header
@@ -3779,8 +4110,17 @@ impl SegmentIter for SliceSegment<'_> {
             let key = unsafe {
                 std::slice::from_raw_parts(self.data.as_ptr().add(key_start), key_len as usize)
             };
-            let value = unsafe {
-                std::slice::from_raw_parts(self.data.as_ptr().add(value_start), value_len as usize)
+            // A deleted item can be a streamed SET whose value is still being
+            // received (see `append_gate`), so its value is not read.
+            let value = if is_deleted {
+                &[]
+            } else {
+                unsafe {
+                    std::slice::from_raw_parts(
+                        self.data.as_ptr().add(value_start),
+                        value_len as usize,
+                    )
+                }
             };
 
             // Call callback

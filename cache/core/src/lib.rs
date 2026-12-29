@@ -116,6 +116,7 @@ pub use key_locks::KeyLocks;
 pub use key_memo::{KeyMemo, with_key_memo};
 
 // Phase 4 - Pools
+mod append_gate;
 mod hugepage;
 mod memory_pool;
 mod pool;

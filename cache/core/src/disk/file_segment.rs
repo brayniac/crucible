@@ -197,6 +197,11 @@ impl Segment for FileSegment<'_> {
     }
 
     #[inline]
+    fn settled_write_offset(&self) -> u32 {
+        self.inner.settled_write_offset()
+    }
+
+    #[inline]
     fn live_items(&self) -> u32 {
         self.inner.live_items()
     }

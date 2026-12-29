@@ -221,7 +221,7 @@ impl FifoLayer {
 
         let now = Self::now_secs();
         let mut offset = 0u32;
-        let write_offset = segment.write_offset();
+        let write_offset = segment.settled_write_offset();
 
         while offset < write_offset {
             let Some(data) = segment.header_ptr(offset, TtlHeader::SIZE) else {
