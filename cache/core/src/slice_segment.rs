@@ -1977,10 +1977,38 @@ mod tests {
     /// The top 24-bit id is the chain's end mark: a segment carrying it would
     /// read as the end of every chain it joined, so eviction from that chain
     /// would find nothing. `new` refuses it in release builds too.
+    ///
+    /// The panic is caught rather than `#[should_panic]`, so the memory the
+    /// refused segment would have wrapped is freed and Miri's leak check
+    /// stays clean.
     #[test]
-    #[should_panic(expected = "is not below INVALID_SEGMENT_ID")]
     fn new_refuses_the_end_of_chain_id() {
-        let _ = create_test_segment(0, false, INVALID_SEGMENT_ID, 64 * 1024);
+        let layout = Layout::from_size_align(64 * 1024, 64).unwrap();
+        let ptr = unsafe { alloc(layout) };
+        assert!(!ptr.is_null());
+        let free_queue_ptr: *const crossbeam_deque::Injector<u32> = &*TEST_FREE_QUEUE;
+        let refused = std::panic::catch_unwind(|| {
+            let _ = unsafe {
+                SliceSegment::new(
+                    0,
+                    false,
+                    INVALID_SEGMENT_ID,
+                    ptr,
+                    64 * 1024,
+                    free_queue_ptr,
+                    8,
+                )
+            };
+        });
+        unsafe { free_test_segment(ptr, layout) };
+        let message = *refused
+            .expect_err("the end-of-chain id must be refused")
+            .downcast::<String>()
+            .expect("the assert's message");
+        assert!(
+            message.contains("is not below INVALID_SEGMENT_ID"),
+            "{message}"
+        );
     }
 
     /// The highest id a pool issues, `MAX_SEGMENT_COUNT - 1`, is accepted and
