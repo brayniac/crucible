@@ -13,6 +13,7 @@ static ERROR: CounterGroup = CounterGroup::new();
 /// Counter slot indices for connection metrics.
 pub mod connection {
     pub const ACCEPTED: usize = 0;
+    pub const ZC_COPY_FALLBACKS: usize = 1;
 }
 
 /// Counter slot indices for request metrics.
@@ -41,6 +42,7 @@ pub mod error {
     pub const SET_ERRORS: usize = 0;
     pub const PROTOCOL_ERRORS: usize = 1;
     pub const SET_RETRIES: usize = 2;
+    pub const SEND_FAILURES: usize = 3;
 }
 
 // Connection metrics
@@ -134,6 +136,18 @@ pub static PROTOCOL_ERRORS: Counter = Counter::new(&ERROR, error::PROTOCOL_ERROR
     description = "Total SET retry attempts (async handler eviction retry)"
 )]
 pub static SET_RETRIES: Counter = Counter::new(&ERROR, error::SET_RETRIES);
+
+#[metric(
+    name = "send_failures",
+    description = "Connections closed because a reply send failed (e.g. ENOMEM at RLIMIT_MEMLOCK)"
+)]
+pub static SEND_FAILURES: Counter = Counter::new(&ERROR, error::SEND_FAILURES);
+
+#[metric(
+    name = "zero_copy_fallbacks",
+    description = "Replies sent by copy because the zero-copy memlock budget was spent"
+)]
+pub static ZC_COPY_FALLBACKS: Counter = Counter::new(&CONNECTION, connection::ZC_COPY_FALLBACKS);
 
 /// Reason for closing a connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

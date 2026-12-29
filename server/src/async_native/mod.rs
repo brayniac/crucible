@@ -92,6 +92,13 @@ mod server {
             None
         };
 
+        // Before the rings are created: they are charged to the same limit.
+        crate::memlock::configure(
+            num_workers,
+            config.uring.sq_depth,
+            u32::from(config.uring.buffer_count).next_power_of_two(),
+        );
+
         let send_copy_slot_size = 16384u32;
         let send_copy_count = 8192u16;
 

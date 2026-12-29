@@ -8,15 +8,19 @@
 use crate::connection::{Connection, PendingDiskReadInfo, SliceRecvBuf, Suspended};
 use crate::disk_io::DiskBackend;
 use crate::disk_io::DiskIoWorkerConfig;
+use crate::memlock::ZcCharge;
 use crate::metrics::{
     CONNECTIONS_ACCEPTED, CONNECTIONS_ACTIVE, DISK_FLUSH_ERRORS, DISK_FLUSHES, DISK_KEY_READS,
-    DISK_READ_ERRORS, DISK_READ_HITS, DISK_READ_MISSES, DISK_READS, HITS, MISSES,
+    DISK_READ_ERRORS, DISK_READ_HITS, DISK_READ_MISSES, DISK_READS, HITS, MISSES, SEND_FAILURES,
+    ZC_COPY_FALLBACKS,
 };
 use bytes::Bytes;
 use cache_core::Cache;
 use cache_core::disk::AlignedBufferPool;
 use parking_lot::Mutex;
-use ringline::{AsyncEventHandler, ConnCtx, DriverCtx, GuardBox, RegionId, SendGuard, SendPart};
+use ringline::{
+    AsyncEventHandler, ConnCtx, DriverCtx, GuardBox, RegionId, SendFuture, SendGuard, SendPart,
+};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -353,12 +357,13 @@ async fn handle_connection<C: Cache>(
     // Segment pins for the keys the current command has read; see
     // `resume_suspended`.
     let mut key_pins: Vec<DiskReadRef<'_, C>> = Vec::new();
+    let mut sender = ReplySender::new(cfg.slot_size);
 
     loop {
         // Backpressure: if write queue is full, drain pending writes first.
         if !connection.should_read() && connection.has_pending_write() {
             let pending_before = connection.pending_write_len();
-            if drain_pending(&conn, &mut connection, cfg.slot_size, true)
+            if drain_pending(&conn, &mut connection, &mut sender, true)
                 .await
                 .is_err()
             {
@@ -435,7 +440,7 @@ async fn handle_connection<C: Cache>(
                     &conn,
                     &mut connection,
                     pending_info,
-                    cfg.slot_size,
+                    &mut sender,
                     &mut key_pins,
                 )
                 .await
@@ -463,7 +468,7 @@ async fn handle_connection<C: Cache>(
 
         // Drain pending responses.
         if connection.has_pending_write()
-            && drain_pending(&conn, &mut connection, cfg.slot_size, false)
+            && drain_pending(&conn, &mut connection, &mut sender, false)
                 .await
                 .is_err()
         {
@@ -511,7 +516,7 @@ async fn handle_connection<C: Cache>(
             }
             // Drain the retry's response.
             if connection.has_pending_write()
-                && drain_pending(&conn, &mut connection, cfg.slot_size, false)
+                && drain_pending(&conn, &mut connection, &mut sender, false)
                     .await
                     .is_err()
             {
@@ -520,12 +525,12 @@ async fn handle_connection<C: Cache>(
         }
 
         if consumed == 0 {
-            drain_all_pending(&conn, &mut connection, cfg.slot_size).await;
+            drain_all_pending(&conn, &mut connection, &mut sender).await;
             break;
         }
 
         if connection.should_close() {
-            drain_all_pending(&conn, &mut connection, cfg.slot_size).await;
+            drain_all_pending(&conn, &mut connection, &mut sender).await;
             conn.close();
             break;
         }
@@ -729,7 +734,7 @@ async fn submit_and_await_disk_read<'c, C: Cache>(
     conn: &ConnCtx,
     connection: &mut Connection,
     pending_info: PendingDiskReadInfo,
-    slot_size: usize,
+    sender: &mut ReplySender,
     key_pins: &mut Vec<DiskReadRef<'c, C>>,
 ) -> Result<(), ()> {
     let segment_id = pending_info.params.segment_id;
@@ -875,7 +880,7 @@ async fn submit_and_await_disk_read<'c, C: Cache>(
 
     // 4. Drain the response.
     if connection.has_pending_write()
-        && drain_pending(conn, connection, slot_size, false)
+        && drain_pending(conn, connection, sender, false)
             .await
             .is_err()
     {
@@ -1009,50 +1014,195 @@ const MAX_IOVECS: usize = 32;
 const MAX_GUARDS: usize = 8;
 
 /// Zero-copy send guard backed by a `Bytes` handle.
-struct BytesGuard(Bytes);
+///
+/// The first guard of a batch carries the batch's share of the memlock
+/// budget; ringline drops every guard of a batch together, when the kernel
+/// has released its pages, which gives the share back.
+struct BytesGuard {
+    bytes: Bytes,
+    _charge: Option<ZcCharge>,
+}
 
 impl SendGuard for BytesGuard {
     fn as_ptr_len(&self) -> (*const u8, u32) {
-        (self.0.as_ptr(), self.0.len() as u32)
+        (self.bytes.as_ptr(), self.bytes.len() as u32)
     }
     fn region(&self) -> RegionId {
         RegionId::UNREGISTERED
     }
 }
 
+/// The reply sends of one connection, kept to one in flight.
+///
+/// ringline keeps one send waiter per connection and wakes it at the next
+/// send completion on the connection, whichever send that is. A send that
+/// fails, e.g. a zero-copy send with `ENOMEM` at `RLIMIT_MEMLOCK`, drops the
+/// sends queued behind it, tells only that waiter, and leaves the connection
+/// open. With several sends in flight a failure can go unseen, and the
+/// replies after it then answer the wrong requests. So every send is awaited
+/// before the next is submitted, and a failed one ends the connection.
+///
+/// The await is lazy: the future of the last send is kept here and awaited
+/// before the next send, or when the connection drains, so a reply does not
+/// wait for its own completion before the next request is read. This also
+/// bounds what a client that does not read can pin to the replies of about
+/// two sends.
+pub(crate) struct ReplySender {
+    slot_size: usize,
+    last: Option<SendFuture>,
+}
+
+impl ReplySender {
+    pub(crate) fn new(slot_size: usize) -> Self {
+        Self {
+            slot_size,
+            last: None,
+        }
+    }
+
+    /// Wait for the send in flight, if any. `Err` when it failed: the
+    /// stream has a hole, so nothing more may be sent on the connection.
+    async fn settle(&mut self) -> Result<(), ()> {
+        if let Some(fut) = self.last.take()
+            && fut.await.is_err()
+        {
+            SEND_FAILURES.increment();
+            return Err(());
+        }
+        Ok(())
+    }
+
+    fn in_flight(&mut self, fut: SendFuture) {
+        debug_assert!(self.last.is_none(), "two sends in flight");
+        self.last = Some(fut);
+    }
+}
+
+/// How a send submission went.
+enum Submit {
+    /// Submitted; its future is in the sender.
+    Sent,
+    /// The send pool or slab is exhausted: nothing was sent, try later.
+    Full,
+    /// The connection cannot send.
+    Failed,
+}
+
+fn submitted(r: io::Result<SendFuture>, sender: &mut ReplySender) -> Submit {
+    match r {
+        Ok(fut) => {
+            sender.in_flight(fut);
+            Submit::Sent
+        }
+        Err(e) if e.kind() == io::ErrorKind::Other => Submit::Full,
+        Err(_) => Submit::Failed,
+    }
+}
+
+/// Send `data` by copy, as one send when the pool can ever hold it and in
+/// slot-sized pieces when it cannot. Returns the bytes sent and how the
+/// last submission went.
+async fn send_copy(
+    conn: &ConnCtx,
+    sender: &mut ReplySender,
+    data: &[u8],
+    await_all: bool,
+) -> (usize, Result<Submit, ()>) {
+    let mut offset = 0;
+    let mut whole = true;
+    while offset < data.len() {
+        if sender.settle().await.is_err() {
+            return (offset, Err(()));
+        }
+        let end = if whole {
+            data.len()
+        } else {
+            (offset + sender.slot_size).min(data.len())
+        };
+        let r = conn.send(&data[offset..end]);
+        if whole
+            && end - offset > sender.slot_size
+            && matches!(&r, Err(e) if e.kind() == io::ErrorKind::InvalidInput)
+        {
+            // Wider than the whole pool.
+            whole = false;
+            continue;
+        }
+        match submitted(r, sender) {
+            Submit::Sent => offset = end,
+            other => return (offset, Ok(other)),
+        }
+        if await_all && sender.settle().await.is_err() {
+            return (offset, Err(()));
+        }
+    }
+    (offset, Ok(Submit::Sent))
+}
+
+/// Plan the next scatter-gather batch from `parts`: how many parts it takes,
+/// how many of them are zero-copy guards, and its bytes. A part goes as a
+/// guard when it is large and the batch has fewer than `max_guards`; else as
+/// a copy while the batch's copy budget lasts.
+fn plan_batch(parts: &[Bytes], slot_size: usize, max_guards: usize) -> (usize, usize, usize) {
+    let mut copy_budget = slot_size;
+    let mut count = 0usize;
+    let mut guards = 0usize;
+    let mut bytes = 0usize;
+    for part in parts {
+        if count >= MAX_IOVECS {
+            break;
+        }
+        if part.len() >= GUARD_MIN_SIZE && guards < max_guards {
+            guards += 1;
+        } else if part.len() <= copy_budget {
+            copy_budget -= part.len();
+        } else {
+            break;
+        }
+        count += 1;
+        bytes += part.len();
+    }
+    (count, guards, bytes)
+}
+
 /// Drain all pending response data for a connection.
 ///
 /// Batches consecutive parts into scatter-gather SQEs with mixed copy + guard
-/// parts, exactly matching the callback handler's `send_pending` path. Small
-/// parts (< 1KB) are copy iovecs; large parts (≥ 1KB) are zero-copy guards.
-/// Up to MAX_IOVECS parts and MAX_GUARDS guards per SQE.
+/// parts. Small parts (< 1KB) are copy iovecs; large parts (≥ 1KB) are
+/// zero-copy guards, while the process is within its memlock budget (see
+/// [`crate::memlock`]); past it the batch is sent by copy. Up to MAX_IOVECS
+/// parts and MAX_GUARDS guards per SQE.
 ///
-/// When `must_yield` is true (backpressure path), the first SQE is awaited to
-/// completion, so the connection paces itself against the wire instead of
-/// queueing responses as fast as it can build them. Awaiting also parks the
-/// task, which is what lets the worker's event loop block on a completion
-/// rather than spin.
+/// Every send is awaited before the next is submitted (see [`ReplySender`]).
+/// When `must_yield` is true (backpressure path), the last send is awaited
+/// too before returning, so the connection paces itself against the wire
+/// instead of queueing responses as fast as it can build them. Awaiting also
+/// parks the task, which is what lets the worker's event loop block on a
+/// completion rather than spin.
 ///
-/// On the mio backend every send is awaited. Closing a connection there
-/// discards the sends that have not completed, while the io_uring backend
-/// closes only after they have.
+/// On the mio backend every send is awaited at once. Closing a connection
+/// there discards the sends that have not completed, while the io_uring
+/// backend closes only after they have.
+///
+/// `Err` means a send failed or could not be made: the caller must end the
+/// connection and send nothing more on it.
 async fn drain_pending(
     conn: &ConnCtx,
     connection: &mut Connection,
-    slot_size: usize,
+    sender: &mut ReplySender,
     must_yield: bool,
 ) -> Result<(), ()> {
     let await_all = ringline::backend() == ringline::Backend::Mio;
-    let mut need_yield = must_yield || await_all;
+    let slot_size = sender.slot_size;
 
     loop {
         if !connection.has_pending_write() {
-            return Ok(());
+            break;
         }
 
         let parts = connection.collect_pending_writes();
         if parts.is_empty() {
-            return Ok(());
+            break;
         }
 
         let mut advanced = 0usize;
@@ -1061,128 +1211,82 @@ async fn drain_pending(
         while part_idx < parts.len() {
             // Fast path: single small part — simple copy send.
             if parts.len() - part_idx == 1 && parts[part_idx].len() <= slot_size {
-                let data = &parts[part_idx];
-                if need_yield {
-                    match conn.send(data) {
-                        Ok(fut) => {
-                            need_yield = await_all;
-                            if fut.await.is_err() {
-                                connection.advance_write(advanced);
-                                return Err(());
-                            }
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::Other => {
-                            connection.advance_write(advanced);
-                            return Ok(());
-                        }
-                        Err(_) => return Err(()),
+                let (n, r) = send_copy(conn, sender, &parts[part_idx], await_all).await;
+                advanced += n;
+                match r {
+                    Err(()) | Ok(Submit::Failed) => return Err(()),
+                    Ok(Submit::Full) => {
+                        connection.advance_write(advanced);
+                        return Ok(());
                     }
-                } else {
-                    match conn.send_nowait(data) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == io::ErrorKind::Other => {
-                            connection.advance_write(advanced);
-                            return Ok(());
-                        }
-                        Err(_) => return Err(()),
-                    }
+                    Ok(Submit::Sent) => {}
                 }
-                advanced += data.len();
                 part_idx += 1;
                 continue;
             }
 
             // Scatter-gather path: batch mixed copy + guard parts into one SQE.
-            let mut batch = Vec::with_capacity(MAX_IOVECS.min(parts.len() - part_idx));
-            let mut copy_budget = slot_size;
-            let mut guard_count = 0usize;
-            let mut batch_bytes = 0usize;
-
-            for part in &parts[part_idx..] {
-                if batch.len() >= MAX_IOVECS {
-                    break;
+            // Within the memlock budget, as many guards as fit; else one;
+            // else this reply goes by copy.
+            let mut plan = plan_batch(&parts[part_idx..], slot_size, MAX_GUARDS);
+            let mut charge = None;
+            if plan.1 > 0 {
+                charge = ZcCharge::try_take(plan.2);
+                if charge.is_none() && plan.1 > 1 {
+                    plan = plan_batch(&parts[part_idx..], slot_size, 1);
+                    charge = ZcCharge::try_take(plan.2);
                 }
-                if part.len() >= GUARD_MIN_SIZE && guard_count < MAX_GUARDS {
-                    batch.push(SendPart::Guard(GuardBox::new(BytesGuard(part.clone()))));
-                    guard_count += 1;
-                } else if part.len() <= copy_budget {
-                    batch.push(SendPart::Copy(part));
-                    copy_budget -= part.len();
-                } else {
-                    break;
+                if charge.is_none() {
+                    ZC_COPY_FALLBACKS.increment();
+                    plan = plan_batch(&parts[part_idx..], slot_size, 0);
                 }
-                batch_bytes += part.len();
             }
+            let (batch_count, guard_count, batch_bytes) = plan;
 
-            if batch.is_empty() {
-                // Can't fit anything (single part too large for copy, guard limit hit).
-                // Fall back to copy send with chunking.
-                let part = &parts[part_idx];
-                let mut offset = 0;
-                while offset < part.len() {
-                    let end = (offset + slot_size).min(part.len());
-                    if need_yield {
-                        match conn.send(&part[offset..end]) {
-                            Ok(fut) => {
-                                need_yield = await_all;
-                                if fut.await.is_err() {
-                                    connection.advance_write(advanced + offset);
-                                    return Err(());
-                                }
-                                offset = end;
-                            }
-                            Err(e) if e.kind() == io::ErrorKind::Other => {
-                                connection.advance_write(advanced + offset);
-                                return Ok(());
-                            }
-                            Err(_) => return Err(()),
-                        }
-                    } else {
-                        match conn.send_nowait(&part[offset..end]) {
-                            Ok(()) => offset = end,
-                            Err(e) if e.kind() == io::ErrorKind::Other => {
-                                connection.advance_write(advanced + offset);
-                                return Ok(());
-                            }
-                            Err(_) => return Err(()),
-                        }
+            if batch_count == 0 {
+                // Can't fit anything in a batch (a large part with no room
+                // for a guard): send it by copy on its own.
+                let (n, r) = send_copy(conn, sender, &parts[part_idx], await_all).await;
+                advanced += n;
+                match r {
+                    Err(()) | Ok(Submit::Failed) => return Err(()),
+                    Ok(Submit::Full) => {
+                        connection.advance_write(advanced);
+                        return Ok(());
                     }
+                    Ok(Submit::Sent) => {}
                 }
-                advanced += part.len();
                 part_idx += 1;
                 continue;
             }
 
-            let batch_count = batch.len();
-
-            let result = if need_yield {
-                match conn.send_parts().submit_batch_await(batch) {
-                    Ok((_, fut)) => {
-                        need_yield = await_all;
-                        if fut.await.is_err() {
-                            connection.advance_write(advanced);
-                            return Err(());
-                        }
-                        Ok(())
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::Other => {
-                        connection.advance_write(advanced);
-                        return Ok(());
-                    }
-                    Err(_) => Err(()),
+            let mut batch = Vec::with_capacity(batch_count);
+            let mut guards = 0usize;
+            for part in &parts[part_idx..part_idx + batch_count] {
+                if guards < guard_count && part.len() >= GUARD_MIN_SIZE {
+                    batch.push(SendPart::Guard(GuardBox::new(BytesGuard {
+                        bytes: part.clone(),
+                        _charge: charge.take(),
+                    })));
+                    guards += 1;
+                } else {
+                    batch.push(SendPart::Copy(part));
                 }
-            } else {
-                match conn.send_parts().submit_batch(batch) {
-                    Ok(_) => Ok(()),
-                    Err(e) if e.kind() == io::ErrorKind::Other => {
-                        connection.advance_write(advanced);
-                        return Ok(());
-                    }
-                    Err(_) => Err(()),
-                }
-            };
+            }
 
-            if result.is_err() {
+            if sender.settle().await.is_err() {
+                return Err(());
+            }
+            let r = conn.send_parts().submit_batch_await(batch).map(|(_, f)| f);
+            match submitted(r, sender) {
+                Submit::Sent => {}
+                Submit::Full => {
+                    connection.advance_write(advanced);
+                    return Ok(());
+                }
+                Submit::Failed => return Err(()),
+            }
+            if await_all && sender.settle().await.is_err() {
                 return Err(());
             }
 
@@ -1192,16 +1296,19 @@ async fn drain_pending(
 
         connection.advance_write(advanced);
     }
+
+    if must_yield {
+        sender.settle().await?;
+    }
+    Ok(())
 }
 
-/// Drain pending responses until none are left or the connection fails.
-async fn drain_all_pending(conn: &ConnCtx, connection: &mut Connection, slot_size: usize) {
+/// Drain pending responses until none are left and the last send has
+/// completed, or the connection fails.
+async fn drain_all_pending(conn: &ConnCtx, connection: &mut Connection, sender: &mut ReplySender) {
     while connection.has_pending_write() {
         let pending_before = connection.pending_write_len();
-        if drain_pending(conn, connection, slot_size, true)
-            .await
-            .is_err()
-        {
+        if drain_pending(conn, connection, sender, true).await.is_err() {
             return;
         }
         // No progress means that the send pool or send slab is exhausted: let
@@ -1210,6 +1317,7 @@ async fn drain_all_pending(conn: &ConnCtx, connection: &mut Connection, slot_siz
             yield_once().await;
         }
     }
+    let _ = sender.settle().await;
 }
 
 /// Yield once to the executor, allowing it to process pending CQEs.
