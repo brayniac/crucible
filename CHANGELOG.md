@@ -224,6 +224,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that memory and not the small queue's size limits what it holds. The default of 26 is unchanged
 
 ### Fixed
+- With the segment backend, `policy = "s3fifo"` and several workers, a SET into the admission
+  queue that stalled between choosing its segment and copying the item in could write into that
+  segment after eviction had freed it and another worker had reused it: the stalled copy landed
+  over items of the segment's new use, so a GET of one of those keys could answer the stalled
+  key's bytes or a torn mix, and the eviction that later scanned them could misread where each
+  item starts. The write now holds the segment, as a two-phase SET does, so eviction leaves a
+  segment a SET is copying into unreused until the copy ends, and a SET whose segment was freed
+  while it was choosing takes another. Affects v0.2.0 to v0.5.1
 - With the segment backend and several workers, evicting a segment could read an item that a SET
   on another worker was still copying into it. The eviction could then misread that item's length,
   and with it where every later item in the segment starts: an item it skipped or misread kept its
@@ -231,9 +239,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Compaction, the `merge` policy and the disk tier's eviction and flush read segments the same way;
   a flush could write a half-copied item to disk. Each now waits for the copies in progress in the
   segment, which take no longer than copying the item; a large SET still being received is not
-  waited for. With `policy = "s3fifo"`, one older window stays open: a SET into the admission
-  queue that stalls between choosing a segment and copying into it can write into that segment
-  after it is freed and reused. Affects v0.2.0 to v0.5.1
+  waited for. The older `s3fifo` window that stayed open -- a SET into the admission queue that
+  stalls between choosing a segment and copying into it -- is closed by the entry above.
+  Affects v0.2.0 to v0.5.1
 - With the segment backend and several workers, removing a segment could corrupt the segment lists
   of two TTL ranges until restart. This happened when the segment was freed and reused for another
   TTL range while the removal was waiting. The range it had moved to kept a count one too high, and
