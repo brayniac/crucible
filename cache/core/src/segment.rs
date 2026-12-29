@@ -306,7 +306,8 @@ pub(crate) mod interpose {
     /// `TtlLayer::try_compact_segment` and `try_merge_eviction`: after the
     /// sources were chosen, before the first is moved to `Relinking`.
     pub(crate) const RELOCATE_BEFORE_CLAIM: u8 = 11;
-    /// `SliceSegment::cas_metadata`: after the word was read, before the CAS.
+    /// `SliceSegment::cas_metadata` and `DiskSegmentMeta::cas_metadata`:
+    /// after the word was read, before the CAS.
     pub(crate) const CAS_AFTER_LOAD: u8 = 12;
     /// `TtlLayer::try_compact_segment`: after the claimed sources' append pins
     /// were read, before their live bytes are.
