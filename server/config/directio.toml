@@ -16,7 +16,10 @@ policy = "s3fifo"
 heap_size = "64MB"
 segment_size = "1MB"
 max_value_size = "512KB"
-hashtable_power = 16
+# 2^17 buckets of 8 slots (1M slots, 8 MiB table) index the 96MB of RAM
+# plus disk down to ~256-byte items (~390K, ~37% load). Disk items keep
+# their hashtable entries, so size for both tiers.
+hashtable_power = 17
 
 [cache.disk]
 enabled = true

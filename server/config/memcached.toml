@@ -48,15 +48,18 @@ heap_size = "4GB"
 # Increase if you have larger objects
 slab_size = "16MB"
 
-# Hashtable sizing
-# Memcached: check stats for curr_items
-# Use 2^N where N gives ~50% load factor
-hashtable_power = 21
+# Hashtable sizing: 2^power buckets of 8 slots, 64 bytes per bucket.
+# Memcached: check stats for curr_items, and size so curr_items is at
+# most 60% of the 2^power * 8 slots
+# (see docs/operations.md, "Hashtable Sizing").
+# 2^22 indexes this 4GB heap down to ~256-byte items (~16M items,
+# ~50% load, 256 MiB table).
+hashtable_power = 22
 
 # Hugepage support for better TLB performance (Linux only)
 # Covers the slabs and the hashtable (64 bytes x 2^hashtable_power).
-# Requires (4096MB heap + 128MB table) / 2MB pages:
-#   echo 2112 > /proc/sys/vm/nr_hugepages
+# Requires (4096MB heap + 256MB table) / 2MB pages:
+#   echo 2176 > /proc/sys/vm/nr_hugepages
 hugepage = "none"  # Options: "none", "2mb", "1gb"
 
 # NUMA binding (optional, Linux only): binds the slabs and the hashtable
