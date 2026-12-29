@@ -101,6 +101,7 @@ cat /proc/meminfo | grep Huge
 ```toml
 [cache]
 heap_size = "16GB"
+hashtable_power = 24
 hugepage = "2mb"
 ```
 
@@ -119,6 +120,7 @@ cat /proc/meminfo | grep Huge
 ```toml
 [cache]
 heap_size = "128GB"
+hashtable_power = 25
 hugepage = "1gb"
 ```
 
@@ -199,9 +201,10 @@ Examples:
 The 60% limit is for a cache in steady state, where inserts replace evicted,
 expired and deleted entries; it was measured in
 [docs/journal/2026-12-21-incremental-open-addressing.md](journal/2026-12-21-incremental-open-addressing.md).
-A table fills to about 70% before inserts start landing on full candidate
-buckets, but once entries are being replaced, about 0.2% of inserts hit full
-buckets at 70% load and about 4% at 80%.
+A table of 2^20 buckets fills to about 70% before inserts start landing on full
+candidate buckets (a larger table, to less), but once entries are being
+replaced, about 0.2% of inserts hit full buckets at 70% load and about 4% at
+80%.
 
 A key can be stored only in its candidate buckets, 2 buckets of 8 slots. When
 they are full, a write evicts the least-read entry in them, whatever the free
@@ -209,6 +212,12 @@ memory, so an undersized hashtable evicts live items earlier than the heap
 would and lowers the hit rate. With the segment backend,
 `cache_hashtable_evictions` counts these evictions. An oversized hashtable
 wastes memory.
+
+With `backend = "heap"` and `policy = "s3fifo"`, the table size also sets the
+small queue's size: `small_queue_percent` (default 10) of the slots. An item
+read at most once is evicted when that many newer inserts follow it, even with
+memory free. To let memory be the limit, make that share of the slots at least
+the number of items the heap holds, as `server/config/heap.toml` does.
 
 ## Monitoring
 

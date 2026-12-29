@@ -14,8 +14,8 @@ heap_size = "64MB"
 segment_size = "1MB"
 max_value_size = "64KB"
 # 2^17 buckets of 8 slots (1M slots, 8 MiB table) index this 64MB heap
-# down to ~128-byte items (~520K, ~50% load). The smoketest workload uses
-# 16-byte keys and 64-byte values.
+# down to ~128-byte items (~520K, ~50% load). The smoketest workload
+# (1M keys of 16 bytes, 64-byte values) stays under 50% load.
 hashtable_power = 17
 
 [[listener]]

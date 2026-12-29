@@ -15,20 +15,23 @@ threads = 4
 backend = "heap"
 policy = "s3fifo"  # or "lfu"
 
-# Total heap size - determines maximum number of items.
-# Capacity is calculated as: heap_size / estimated_average_item_size (256 bytes)
-# For example, 1GB allows ~4 million items
+# Limit on item memory. An item is charged (24 + key + value) bytes times a
+# fragmentation ratio (1.2 at startup), so 1GB holds ~3.5M items of 256 bytes
+# including the 24-byte header.
 heap_size = "1GB"
 
 # Hashtable power: 2^power buckets of 8 slots, 64 bytes per bucket.
 # Size so the expected item count is at most 60% of the 2^power * 8 slots
 # (see docs/operations.md, "Hashtable Sizing").
-# 2^20 indexes this 1GB heap at the backend's estimated 256 bytes per item
-# (~4M items, ~50% of 8.4M slots, 64 MiB table).
-# With policy = "s3fifo", the small queue holds small_queue_percent
-# (default 10) of the 2^power * 8 slots; an item not read while in it is
-# evicted once that many newer inserts follow it.
+# 2^20 buckets = 8.4M slots: ~42% load with 3.5M items, a 64 MiB table.
 hashtable_power = 20
+
+# With policy = "s3fifo", the small queue holds small_queue_percent (1 to 50,
+# default 10) of the 2^power * 8 slots. An item read at most once is evicted
+# when that many newer inserts follow it, even with memory free. 50% (4.2M) is
+# more than the 3.5M items above, so memory is the limit; the default would
+# evict at 839K items, a quarter of this heap.
+small_queue_percent = 50
 
 # Run the RESP hash, list and set commands (HSET, LPUSH, SADD and the rest).
 # Off by default: their storage is allocated at startup, about 68 bytes per

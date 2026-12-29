@@ -313,13 +313,14 @@ impl MultiChoiceHashtable {
     /// (removals and inserts at a constant live count, as in a running
     /// cache); replacement is the figure to size by:
     ///   - 1: 8.1% of inserts at 0.60 load replacing; filling, the first
-    ///     full pair of candidate buckets appears at 0.12-0.13 load
+    ///     insert to find its bucket full comes at 0.12-0.13 load
     ///     (2^20 buckets)
     ///   - 2 (the default): 0.0003-0.0008% at 0.60 load replacing, ~1% at
     ///     0.75, ~3.8% at 0.80; filling, none below ~0.70
-    ///   - 3: none at 0.60 load replacing, 0.002-0.003% at 0.75, ~0.12%
-    ///     at 0.80; each lookup probes one more cache line
-    ///   - 4+: lower rates still, one more probed cache line per choice
+    ///   - 3: none at 0.60 load replacing, 0.002-0.003% at 0.75,
+    ///     0.12-0.13% at 0.80; each lookup probes one more cache line
+    ///   - 4: none at 0.75 load replacing, 0.0006-0.0009% at 0.80
+    ///   - 5-8: not measured; one more probed cache line per choice
     pub fn with_choices(power: u8, num_choices: u8) -> Self {
         Self::build_table(
             power,
