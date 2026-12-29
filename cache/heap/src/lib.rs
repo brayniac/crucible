@@ -837,25 +837,38 @@ impl HeapCache {
     /// Returns `true` if this call removed an item that had not expired. An
     /// expired item is removed and freed too, but the call returns `false`.
     fn delete_item(&self, key: &[u8]) -> bool {
+        self.delete_item_with(key, || {})
+    }
+
+    /// [`Self::delete_item`], calling `before_remove` between each lookup
+    /// and its remove, so a test can move the entry there.
+    #[inline]
+    fn delete_item_with(&self, key: &[u8], mut before_remove: impl FnMut()) -> bool {
         let verifier = self.string_verifier();
 
-        let (location, _freq) = match self.hashtable.lookup(key, &verifier) {
-            Some(result) => result,
-            None => return false,
-        };
-        let typed_loc = TypedLocation::from_location(location);
-        let live = match typed_loc.value_type() {
-            ValueType::String => self.is_live(typed_loc),
-            _ => self.collection_expired(typed_loc) == Some(false),
-        };
+        // Loops while the entry changes between the lookup and the remove: a
+        // SET stores into a new slot and swaps the entry to it. The type and
+        // liveness are read again each pass, since a write can also change
+        // the key's type. The remove fails only if another thread replaced or
+        // removed the entry since the lookup, so each repeated pass follows
+        // another thread's completed operation. If the entry was removed, the
+        // next lookup misses and the loop ends.
+        loop {
+            let Some((location, _freq)) = self.hashtable.lookup(key, &verifier) else {
+                return false;
+            };
+            let typed_loc = TypedLocation::from_location(location);
+            let live = match typed_loc.value_type() {
+                ValueType::String => self.is_live(typed_loc),
+                _ => self.collection_expired(typed_loc) == Some(false),
+            };
 
-        if !self.hashtable.remove(key, location) {
-            return false;
+            before_remove();
+            if self.hashtable.remove(key, location) {
+                self.deallocate_typed_slot(typed_loc);
+                return live;
+            }
         }
-
-        self.deallocate_typed_slot(typed_loc);
-
-        live
     }
 
     /// Check if a key exists. An expired item is removed and reported absent.
@@ -1556,6 +1569,12 @@ impl HeapCache {
     /// Delete a typed key from the cache.
     ///
     /// Returns true if the key was deleted.
+    ///
+    /// Unlike [`HeapCache::delete_item`], a removal that finds the entry
+    /// moved is not retried: the entry then names a value another write
+    /// stored. The collection is not checked again for emptiness, so one
+    /// that a concurrent write added to after the caller saw it empty is
+    /// removed with that write.
     fn delete_typed(&self, key: &[u8], expected_type: ValueType) -> CacheResult<bool> {
         let verifier = self.multi_type_verifier();
         let (location, _freq) = match self.hashtable.lookup(key, &verifier) {
@@ -4396,6 +4415,43 @@ mod tests {
             }
             assert_eq!(cache.len(), 0, "{name}: slots leaked");
             assert_eq!(cache.bytes_used(), 0, "{name}: bytes leaked");
+        }
+    }
+
+    /// A write that moves a key's entry between DELETE's lookup and its
+    /// remove makes DELETE look the key up again and remove what that write
+    /// stored, whatever type each value has.
+    #[test]
+    fn delete_retries_when_a_write_moves_the_entry() {
+        type Write = fn(&HeapCache);
+        let writes: [Write; 4] = [
+            |c| c.set(b"k", b"v", None).expect("set"),
+            |c| assert_eq!(c.hset(b"k", b"f", b"v", None), Ok(1)),
+            |c| assert_eq!(c.rpush(b"k", &[b"v"], None), Ok(1)),
+            |c| assert_eq!(c.sadd(b"k", &[b"v"], None), Ok(1)),
+        ];
+        let cache = HeapCache::builder()
+            .memory_limit(64 * 1024 * 1024)
+            .data_structures(true)
+            .build()
+            .expect("cache");
+        for first in writes {
+            for second in writes {
+                first(&cache);
+                let mut passes = 0;
+                let deleted = cache.delete_item_with(b"k", || {
+                    passes += 1;
+                    if passes == 1 {
+                        assert!(cache.delete_item(b"k"));
+                        second(&cache);
+                    }
+                });
+                assert!(deleted, "DELETE answered that a present key was absent");
+                assert_eq!(passes, 2);
+                assert!(!cache.contains_key(b"k"));
+                assert_eq!(cache.len(), 0);
+                assert_eq!(cache.bytes_used(), 0);
+            }
         }
     }
 }

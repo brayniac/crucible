@@ -58,6 +58,27 @@ fn start_test_server(port: u16) -> thread::JoinHandle<()> {
     })
 }
 
+/// Wait until the server answers a PING, for up to `timeout`.
+fn wait_for_server(addr: SocketAddr, timeout: Duration) -> bool {
+    let start = std::time::Instant::now();
+    while start.elapsed() < timeout {
+        if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(100)) {
+            stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+            if stream.write_all(b"*1\r\n$4\r\nPING\r\n").is_ok() {
+                let mut buf = [0u8; 32];
+                if let Ok(n) = stream.read(&mut buf)
+                    && n >= 5
+                    && &buf[..5] == b"+PONG"
+                {
+                    return true;
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
 /// Send a RESP command and read the response.
 fn send_resp_command(stream: &mut TcpStream, cmd: &[u8]) -> Vec<u8> {
     stream.write_all(cmd).unwrap();
@@ -86,10 +107,11 @@ fn test_connection_id_tracking() {
     let port = get_available_port();
     let _server = start_test_server(port);
 
-    // Give the server time to start
-    thread::sleep(Duration::from_millis(200));
-
     let addr: SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
+    assert!(
+        wait_for_server(addr, Duration::from_secs(10)),
+        "server failed to start"
+    );
 
     // Phase 1: Open initial connections
     let mut conn1 = TcpStream::connect(addr).unwrap();
@@ -200,9 +222,11 @@ fn test_rapid_connection_cycles() {
     let port = get_available_port();
     let _server = start_test_server(port);
 
-    thread::sleep(Duration::from_millis(200));
-
     let addr: SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
+    assert!(
+        wait_for_server(addr, Duration::from_secs(10)),
+        "server failed to start"
+    );
     let ping_cmd = b"*1\r\n$4\r\nPING\r\n";
 
     // Rapidly open, use, and close connections

@@ -231,26 +231,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that memory and not the small queue's size limits what it holds. The default of 26 is unchanged
 
 ### Fixed
-- Proxy: `LPOP`, `RPOP` and `SPOP` with a count were sent without it, so they removed one element
-  and answered it as a bulk string instead of an array of up to that many. Affects v0.4.0 to
-  v0.5.1
-- Proxy: `SRANDMEMBER key` without a count was sent with count 1, so it answered an array instead
-  of a bulk string. Affects v0.4.0 to v0.5.1
-- Proxy: `LPUSHX` and `RPUSHX` with several elements pushed only the first, and answered the list's
-  length after that one. Affects v0.4.0 to v0.5.1
-- Proxy: with several backend nodes, `MGET` sent every key to the node of the first key, so keys
-  that other nodes hold were answered as missing. Each node is now sent an `MGET` of its own keys,
-  and the replies are merged in the order the client gave the keys. Affects v0.4.0 to v0.5.1
-- Proxy: `FLUSHALL` and `FLUSHDB` left the local cache as it was, so flushed keys were answered for
-  up to `cache.ttl_ms` (5 minutes by default). They now empty it. Affects v0.4.0 to v0.5.1
-- Proxy: `DEL`, `INCR`, `DECR`, `INCRBY`, `DECRBY` and `APPEND` removed the key from the local
-  cache only before they were sent, so a GET on another connection whose reply arrived while the
-  write was in flight cached the old value again, and it was answered for up to `cache.ttl_ms`. They
-  now remove the key again after the reply, as SET does. Affects v0.4.0 to v0.5.1; v0.3.5 to v0.3.8
-  with `--async` had this for `DEL`
-- Proxy: the example configuration `crucible-proxy --print-config` prints set `cache.max_items`,
-  which is not a configuration key and was ignored, and said `ttl_ms = 0` means no expiry, which
-  the proxy refuses at startup since v0.5.0. Both are gone. Affects v0.2.10 to v0.5.1
+- A RESP request the server refuses — the wrong number of arguments, an unknown command, or an
+  argument that does not parse — discarded the commands pipelined after it in the same read: only
+  the error was answered, the client got fewer replies than requests, and the bytes of the dropped
+  commands could be misread as new requests on the next read. The error is now answered and the
+  commands after it run, as Redis runs them, and the error is answered once even when the request
+  is split across reads. A request whose framing is broken is answered with an error and the
+  connection closes, as Redis does for a protocol error. So is one with more than 2^20 elements, or
+  with a key or argument longer than `max_value_size`. A SET whose value is longer than
+  `max_value_size` is still refused with the connection open, unless the framing of its options is
+  broken. Before, the connection stayed open with the rest of the read discarded, so later bytes of
+  the same request could run as commands. An empty array (`*0`) gets no reply, as in Redis; it was
+  answered with an error. Affects v0.2.0 to v0.5.1
 - With the segment backend and several workers, evicting a segment could read an item that a SET
   on another worker was still copying into it. The eviction could then misread that item's length,
   and with it where every later item in the segment starts: an item it skipped or misread kept its
@@ -279,6 +271,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and its removal (an INCR, a CAS, a merge relink, or an EXPIRE); the delete looks the key up
   again. In v0.4.1 to v0.5.1 such a delete answered `:0` (`NOT_FOUND`) for a key that stayed
   readable
+- RESP `DEL` and memcache `delete` on the heap backend no longer answer that a key was absent, and
+  leave it, when another write moved the key's entry between the delete's lookup and its removal,
+  the defect the entry above fixes for segment and slab. On the heap every SET of a stored key
+  moves its entry, storing into a new slot, so concurrent SETs alone could make a delete of a key
+  that was never absent answer `:0` (`NOT_FOUND`) while it stayed readable. The delete looks the
+  key up again; a key holding a hash, list or set takes the same path. In every release from
+  v0.2.0 to v0.5.1
 - With the segment backend's disk tier, an `INCR`, `DECR`, `INCRBY` or `DECRBY`, or a memcache
   `incr` or `decr`, of a key whose item was on the disk tier could stop the worker that ran it: on
   the mmap tier for any such item, on the direct-I/O tier for one not yet written to disk. It now
@@ -353,8 +352,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gives up on it, and then acts on the old item or finds the key absent. A GET does not wait: it
   answers that the key is absent while its slab is evicted. Affects v0.2.5 to v0.5.1
 - `slab-cache` library: each `SlabCache::begin_slab_set` that added a slab to a class left one slot
-  unused, and that slab could not be evicted. With one slot per slab, almost every call
-  returned `OutOfMemory`. Affects v0.2.0 to v0.5.1
+  unused and kept a reference on the slab, so the slab could never be evicted, and once every slab
+  had been added this way each call returned `OutOfMemory`: streaming 1,000 distinct 100,000-byte
+  values into an 8 MiB heap of 1 MiB slabs failed 944 of them, the first at key 56. With one slot
+  per slab, almost every call failed. `crucible-server` does not use this path — with
+  `backend = "slab"` it receives each value into a buffer and stores it as an ordinary SET, which
+  was not affected. Affects v0.2.0 to v0.5.1
 - A RESP SET with a value of 64 KiB or more ignored its `EX`, `PX`, `NX` and `XX` options: it stored
   the value with the default TTL, replaced a key that `NX` should have kept, answered the options
   as a separate command with `-ERR Protocol error: expected Redis RESP protocol`, and discarded any
@@ -363,6 +366,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   them as a separate command. With the segment backend, a large SET with options is received into a
   buffer of the value's size and costs one copy of the value more than one without options. Affects
   v0.2.0 to v0.5.1
+- Proxy: `LPOP`, `RPOP` and `SPOP` with a count were sent without it, so they removed one element
+  and answered it as a bulk string instead of an array of up to that many. Affects v0.4.0 to
+  v0.5.1
+- Proxy: `SRANDMEMBER key` without a count was sent with count 1, so it answered an array instead
+  of a bulk string. Affects v0.4.0 to v0.5.1
+- Proxy: `LPUSHX` and `RPUSHX` with several elements pushed only the first, and answered the list's
+  length after that one. Affects v0.4.0 to v0.5.1
+- Proxy: with several backend nodes, `MGET` sent every key to the node of the first key, so keys
+  that other nodes hold were answered as missing. Each node is now sent an `MGET` of its own keys,
+  and the replies are merged in the order the client gave the keys. Affects v0.4.0 to v0.5.1
+- Proxy: `FLUSHALL` and `FLUSHDB` left the local cache as it was, so flushed keys were answered for
+  up to `cache.ttl_ms` (5 minutes by default). They now empty it. Affects v0.4.0 to v0.5.1
+- Proxy: `DEL`, `INCR`, `DECR`, `INCRBY`, `DECRBY` and `APPEND` removed the key from the local
+  cache only before they were sent, so a GET on another connection whose reply arrived while the
+  write was in flight cached the old value again, and it was answered for up to `cache.ttl_ms`. They
+  now remove the key again after the reply, as SET does. Affects v0.4.0 to v0.5.1; v0.3.5 to v0.3.8
+  with `--async` had this for `DEL`
+- Proxy: the example configuration `crucible-proxy --print-config` prints set `cache.max_items`,
+  which is not a configuration key and was ignored, and said `ttl_ms = 0` means no expiry, which
+  the proxy refuses at startup since v0.5.0. Both are gone. Affects v0.2.10 to v0.5.1
 - Proxy: a SET with `NX` was sent to the backend as `SET key value NX`, without its `EX`, `PX` or
   `XX`, so a key set with `NX EX n` or `NX PX n`, such as a lock, did not expire. A SET with both
   `EX` and `PX` was sent with `EX` only and answered `OK`. The proxy now sends every option the
