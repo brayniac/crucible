@@ -315,6 +315,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   written there answers an error, as before. Unlike before, with the cache full, the write of the
   new value can evict the key's own item; the APPEND then finds the key absent, and a RESP APPEND
   creates it with only the appended bytes. Affects v0.2.0 to v0.5.1
+- With the segment backend's disk tier, a memcache `gets` of a key whose item was on the mmap
+  tier, or on the direct-I/O or NVMe tier but not yet written to disk, answered as for an absent
+  key, and a `cas` of such a key answered `NOT_FOUND`. They now find the item, with a token that
+  changes when its disk segment is reused. Affects v0.2.0 to v0.5.1
 - `heap-cache` library: `hincrby` of one field from several threads at once could lose increments.
   `hset`, `hmset`, `hsetnx`, `hincrby`, `lpush`, `rpush` and `sadd` on a key that did not exist
   could each create the key, and all but one lose what they wrote. Of several `hsetnx` of one

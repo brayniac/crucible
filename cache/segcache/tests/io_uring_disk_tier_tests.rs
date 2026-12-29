@@ -1251,3 +1251,67 @@ fn concurrent_appends_to_keys_on_the_mmap_tier_each_land_once() {
     }
     assert!(checked > 0, "no key was left to check");
 }
+
+/// A memcache `gets` of a key whose item is on the mmap tier finds it, with
+/// a token that a `cas` can then store against, once: the second `cas` with
+/// the same token does not store. Before every tier had a segment
+/// generation, the `gets` answered a miss.
+#[test]
+fn gets_and_cas_of_a_key_on_the_mmap_tier() {
+    let ttl = Duration::from_secs(3600);
+    let dir = tempfile::TempDir::new().unwrap();
+    let cache = SegCacheBuilder::new()
+        .heap_size(8 * 1024 * 1024)
+        .segment_size(1024 * 1024)
+        .hashtable_power(14)
+        .eviction_policy(segcache::EvictionPolicy::S3Fifo {
+            small_queue_percent: 25,
+            demotion_threshold: 1,
+        })
+        .disk_tier(segcache::DiskTierConfig::new(
+            dir.path().join("disk.dat"),
+            8 * 1024 * 1024,
+        ))
+        .build()
+        .unwrap();
+    let value = vec![b'v'; 1000];
+    for i in 0..12_000 {
+        let key = format!("k:{i}");
+        cache.set(key.as_bytes(), &value, ttl).unwrap();
+        for _ in 0..3 {
+            let _ = cache.get(key.as_bytes());
+        }
+    }
+
+    let mut from_disk = 0;
+    for i in 0..12_000 {
+        let key = format!("k:{i}");
+        let before = cache.internal_stats().unwrap().disk_hits;
+        let Some((got, token)) = Cache::with_value_cas(&cache, key.as_bytes(), <[u8]>::to_vec)
+        else {
+            continue;
+        };
+        if cache.internal_stats().unwrap().disk_hits == before {
+            continue;
+        }
+        assert_eq!(got, value, "{key}");
+        match Cache::cas(&cache, key.as_bytes(), b"new", Some(ttl), token) {
+            Ok(true) => {}
+            // The write can evict the key's own item from a full cache.
+            Err(cache_core::CacheError::KeyNotFound) => continue,
+            other => panic!("{key}: {other:?}"),
+        }
+        assert!(
+            !matches!(
+                Cache::cas(&cache, key.as_bytes(), b"again", Some(ttl), token),
+                Ok(true)
+            ),
+            "{key}: a stale token stored"
+        );
+        if let Some(now) = cache.get(key.as_bytes()) {
+            assert_eq!(now, b"new", "{key}");
+        }
+        from_disk += 1;
+    }
+    assert!(from_disk > 0, "no gets found a key on disk");
+}
