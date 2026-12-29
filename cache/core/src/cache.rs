@@ -641,6 +641,10 @@ pub struct TieredCache<H: Hashtable> {
     /// What an overwrite does with the superseded copy's bytes.
     overwrite_reclaim: crate::config::OverwriteReclaim,
 
+    /// Serialises ADDs of one key around their hashtable insert; see
+    /// [`crate::KeyLocks`].
+    add_locks: crate::KeyLocks,
+
     /// Atomic counters for demotion and eviction events.
     stats: CacheStats,
 }
@@ -1190,12 +1194,21 @@ impl<H: Hashtable> TieredCache<H> {
         #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
         crate::segment::interpose::fire(crate::segment::interpose::SET_BEFORE_PUBLISH);
 
+        // Taken only around the insert, so that the presence check above and
+        // the item write run without it: the insert checks for the key
+        // again. Two unserialised ADDs can both return Ok with one value
+        // kept; see `KeyLocks`. Dropped before any call that can return
+        // `KeyUnresolved` to the caller, so a suspended ADD holds no lock
+        // while its key is read from disk.
+        let add_lock = self.add_locks.lock(key);
+
         // Insert into hashtable (ADD semantics). Every entry the ADD
         // unlinked to make room is released here whatever its result. `pin`
         // is held until the entry is published; see `set`.
         let (result, displaced) =
             self.hashtable
                 .insert_if_absent_pinned(key, location.to_location(), &verifier, |_| Some(()));
+        drop(add_lock);
         // The ADD stored the key; if its segment was taken before the
         // publish, it is written again as a SET, which keeps that outcome.
         let condemned = result.is_ok() && self.unpublish_if_condemned(layer, key, location);
@@ -1912,43 +1925,41 @@ impl<H: Hashtable> TieredCache<H> {
         true
     }
 
-    /// The value and remaining TTL of `key`'s item, for a read-modify-write.
+    /// The value, remaining TTL and CAS token of `key`'s item, read under
+    /// one guard, for a read-modify-write that publishes with [`Self::cas`].
     ///
-    /// Returns `KeyNotFound` if the key is absent, and `SegmentNotAccessible`
-    /// if the item is only on a committed io_uring disk segment, which this
-    /// synchronous read cannot reach. A caller that treated the second case
-    /// as absent would overwrite the item.
-    fn read_for_update(&self, key: &[u8]) -> CacheResult<(Vec<u8>, Duration)> {
-        loop {
-            if let Some(e) = crate::key_memo::refusal() {
-                return Err(e);
-            }
-            let verifier = self.create_key_verifier();
-            let Some((location, _freq)) = self.hashtable.lookup(key, &verifier) else {
-                return Err(self
-                    .unresolved(&verifier)
-                    .unwrap_or(CacheError::KeyNotFound));
-            };
-            let item_loc = ItemLocation::from_location(location);
-            let layer = self
-                .layer_for_pool(item_loc.pool_id())
-                .and_then(|idx| self.layers.get(idx))
-                .ok_or(CacheError::KeyNotFound)?;
-
-            let read = layer.with_item(item_loc, key, |guard| {
-                let value = guard.value().to_vec();
-                let remaining_ttl = layer
-                    .item_ttl(item_loc)
-                    .unwrap_or(Duration::from_secs(3600));
-                (value, remaining_ttl)
-            });
-            if let Some(read) = read {
-                return Ok(read);
-            }
-            if !self.retry_unreadable(key)? {
-                return Err(CacheError::KeyNotFound);
-            }
+    /// Returns `None` when the key is absent — and in the indexed states a
+    /// caller tells apart with [`Self::retry_cas_read`], as for
+    /// [`Self::with_value_cas`], which this is with the remaining TTL added.
+    fn read_for_cas_update(&self, key: &[u8]) -> Option<(Vec<u8>, Duration, CasToken)> {
+        if crate::key_memo::unresolved_location().is_some() {
+            return None;
         }
+        let verifier = self.create_key_verifier();
+
+        let (location, _freq) = self.hashtable.lookup(key, &verifier)?;
+        let item_loc = ItemLocation::from_location(location);
+
+        let layer_idx = self.layer_for_pool(item_loc.pool_id())?;
+        let layer = self.read_layer(layer_idx)?;
+
+        // The generation is read before the value, as `with_value_cas`
+        // reads it: a reuse of the segment between the two changes the
+        // generation, so the stale token fails the compare-and-swap.
+        let segment = layer.get_segment(item_loc.segment_id(layer.layout()))?;
+        let generation = segment.generation();
+
+        // The TTL is read inside the guard so it is the read item's own.
+        let read = layer.with_item(item_loc, key, |guard| {
+            let value = guard.value().to_vec();
+            let remaining_ttl = layer
+                .item_ttl(item_loc)
+                .unwrap_or(Duration::from_secs(3600));
+            (value, remaining_ttl)
+        })?;
+
+        let (value, ttl) = read;
+        Some((value, ttl, CasToken::new(location, generation)))
     }
 
     /// Decide what a read-modify-write loop does about a key it could not
@@ -2076,50 +2087,78 @@ impl<H: Hashtable> TieredCache<H> {
 
     /// Append data to an existing value.
     ///
-    /// Concatenates `data` to the end of the existing value for `key`.
-    /// If the key doesn't exist, returns `Err(CacheError::KeyNotFound)`.
+    /// Concatenates `data` to the end of the existing value for `key`,
+    /// keeping the remaining TTL. If the key doesn't exist, returns
+    /// `Err(CacheError::KeyNotFound)`.
+    ///
+    /// Reads the current value with its CAS token and publishes the new
+    /// value via [`Self::cas`], retrying if a concurrent write lands in
+    /// between, as [`Self::increment`] does — concurrent appends cannot
+    /// lose updates.
     ///
     /// # Returns
     /// * `Ok(new_length)` - The length of the value after appending
     /// * `Err(CacheError::KeyNotFound)` - Key doesn't exist
-    /// * `Err(CacheError::SegmentNotAccessible)` - The item is only on a
-    ///   committed io_uring disk segment, which this call cannot read
+    /// * `Err(CacheError::SegmentNotAccessible)` - The item is on a disk
+    ///   layer, whose items the compare-and-swap cannot read
     pub fn append(&self, key: &[u8], data: &[u8]) -> CacheResult<usize> {
-        let (current_value, ttl) = self.read_for_update(key)?;
-
-        // Create new value with appended data
-        let mut new_value = current_value;
-        new_value.extend_from_slice(data);
-        let new_len = new_value.len();
-
-        // Store the new value, preserving TTL
-        self.set(key, &new_value, &[], ttl)?;
-
-        Ok(new_len)
+        self.concat(key, data, false)
     }
 
     /// Prepend data to an existing value.
     ///
-    /// Concatenates `data` to the beginning of the existing value for `key`.
-    /// If the key doesn't exist, returns `Err(CacheError::KeyNotFound)`.
+    /// Concatenates `data` to the beginning of the existing value for
+    /// `key`, keeping the remaining TTL. If the key doesn't exist, returns
+    /// `Err(CacheError::KeyNotFound)`.
     ///
-    /// # Returns
-    /// * `Ok(new_length)` - The length of the value after prepending
-    /// * `Err(CacheError::KeyNotFound)` - Key doesn't exist
-    /// * `Err(CacheError::SegmentNotAccessible)` - The item is only on a
-    ///   committed io_uring disk segment, which this call cannot read
+    /// Publishes with a retried compare-and-swap exactly as
+    /// [`Self::append`] does; see there for the error cases.
     pub fn prepend(&self, key: &[u8], data: &[u8]) -> CacheResult<usize> {
-        let (current_value, ttl) = self.read_for_update(key)?;
+        self.concat(key, data, true)
+    }
 
-        // Create new value with prepended data
-        let mut new_value = data.to_vec();
-        new_value.extend_from_slice(&current_value);
-        let new_len = new_value.len();
-
-        // Store the new value, preserving TTL
-        self.set(key, &new_value, &[], ttl)?;
-
-        Ok(new_len)
+    /// Concatenate `data` onto `key`'s value — before it when `prepend`,
+    /// after it otherwise — and publish the result with [`Self::cas`],
+    /// retrying when another write changes the key in between.
+    ///
+    /// `KeyUnresolved` can only surface before anything is published, so a
+    /// caller that reruns the command after a key read never applies the
+    /// concatenation twice.
+    fn concat(&self, key: &[u8], data: &[u8], prepend: bool) -> CacheResult<usize> {
+        loop {
+            match self.read_for_cas_update(key) {
+                Some((current, ttl, token)) => {
+                    let mut new_value = Vec::with_capacity(current.len() + data.len());
+                    let (first, second) = if prepend {
+                        (data, current.as_slice())
+                    } else {
+                        (current.as_slice(), data)
+                    };
+                    new_value.extend_from_slice(first);
+                    new_value.extend_from_slice(second);
+                    let new_len = new_value.len();
+                    match self.cas(key, &new_value, &[], ttl, token) {
+                        Ok(true) => return Ok(new_len),
+                        // Another write changed or removed the key; read
+                        // again.
+                        Ok(false) | Err(CacheError::KeyNotFound) => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+                None => {
+                    if let Some(e) = crate::key_memo::refusal() {
+                        return Err(e);
+                    }
+                    // The key is absent, or the hashtable still indexes it
+                    // in a state the read cannot reach; only a transient
+                    // one is worth a retry.
+                    if self.retry_cas_read(key)? {
+                        continue;
+                    }
+                    return Err(CacheError::KeyNotFound);
+                }
+            }
+        }
     }
 
     /// Background upkeep: expire what has expired, then evict until layer 0
@@ -3020,6 +3059,7 @@ impl<H: Hashtable> TieredCacheBuilder<H> {
             eviction_threshold: self.eviction_threshold,
             max_eviction_attempts: self.max_eviction_attempts,
             overwrite_reclaim: self.overwrite_reclaim,
+            add_locks: crate::KeyLocks::new(),
             stats: CacheStats::new(),
         }
     }

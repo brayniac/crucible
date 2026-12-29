@@ -584,6 +584,54 @@ fn append_on_committed_disk_does_not_replace_the_value() {
     }
 }
 
+/// An APPEND of a key whose item is only on a committed disk segment,
+/// rerun after each key read as the server reruns a suspended command, is
+/// applied at most once — and exactly once when it answers Ok.
+///
+/// The first run stops with `KeyUnresolved` before anything is published.
+/// The rerun finds the key's entry but cannot read the value, which is only
+/// on disk: it answers `SegmentNotAccessible` and stores nothing, so the
+/// reruns never concatenate twice. Once the value is back in RAM, the same
+/// replayed APPEND stores exactly one copy of the suffix.
+#[test]
+fn append_on_a_disk_only_key_is_applied_once() {
+    let (cache, disk_data) = committed_to_disk();
+    let key = a_key_only_on_disk(&cache, &disk_data);
+    let memo = cache_core::KeyMemo::new();
+
+    // The server's replay loop: run, read the key it waits on, run again.
+    let (r, reads) = with_key_reads(&cache, &disk_data, &memo, || {
+        cache.append(key.as_bytes(), b"-tail")
+    });
+    assert!(reads > 0, "the APPEND never asked for the disk entry's key");
+    assert_eq!(r, Err(cache_core::CacheError::SegmentNotAccessible));
+    // Nothing was published: the entry still points at the disk item.
+    let (on_disk, _) = with_key_reads(&cache, &disk_data, &memo, || {
+        is_disk_read(&cache, key.as_bytes())
+    });
+    assert!(
+        on_disk,
+        "the failed APPEND replaced or removed the disk entry"
+    );
+
+    // With the value back in RAM, the same replay applies the suffix once.
+    let (stored, _) = with_key_reads(&cache, &disk_data, &memo, || {
+        Cache::set(
+            &cache,
+            key.as_bytes(),
+            b"ram",
+            Some(Duration::from_secs(60)),
+        )
+    });
+    assert_eq!(stored, Ok(()));
+    let (len, _) = with_key_reads(&cache, &disk_data, &memo, || {
+        cache.append(key.as_bytes(), b"-tail")
+    });
+    assert_eq!(len, Ok(b"ram-tail".len()));
+    let (value, _) = with_key_reads(&cache, &disk_data, &memo, || cache.get(key.as_bytes()));
+    assert_eq!(value.as_deref(), Some(&b"ram-tail"[..]));
+}
+
 /// A cache whose demoted items sit on committed disk segments, so every key
 /// check on them must read the key, and the bytes each flush would have
 /// written to disk.
