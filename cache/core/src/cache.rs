@@ -216,6 +216,22 @@ impl CacheLayer {
         dispatch!(self, evict(hashtable))
     }
 
+    /// Whether an eviction pass on this layer could detach a segment right
+    /// now. Advisory: a concurrent push or pop can change the answer before
+    /// the pass runs, so a `true` is a hint, not a promise.
+    ///
+    /// A FIFO layer answers from its chain: with one segment or none, `pop`
+    /// refuses (the tail stays Live), and held segments it already condemned
+    /// are gone from the chain, so nothing an evictor does here can free
+    /// more. Every other layer answers `true`; their eviction strategies
+    /// weigh candidates themselves.
+    pub fn can_evict(&self) -> bool {
+        match self {
+            CacheLayer::Fifo(layer) => layer.chain().segment_count() > 1,
+            _ => true,
+        }
+    }
+
     /// Try to evict a segment with a demotion callback.
     ///
     /// For items that should be demoted, the callback is called with the item data
@@ -935,6 +951,15 @@ impl<H: Hashtable> TieredCache<H> {
     /// `ensure_space` freed before this write reserves it. A write that then
     /// fails with `OutOfMemory` makes space again and retries, at most
     /// `WRITE_RETRIES` times.
+    ///
+    /// When layer 0 cannot make space at all, the item is written to layer 1
+    /// instead ([`Self::write_layer1_pinned`]): held segments (a reader
+    /// mid-send, a streamed SET mid-receive) are condemned by eviction but
+    /// not freed, and enough of them leave the admission queue with nothing
+    /// to free for as long as they are held. The rule keeps every SET
+    /// working however layer 0's segments are held; its cost is that such
+    /// items skip admission filtering and age by the main cache's strategy,
+    /// only while layer 0 is wedged.
     fn write_layer0_pinned(
         &self,
         key: &[u8],
@@ -946,14 +971,57 @@ impl<H: Hashtable> TieredCache<H> {
         ItemLocation,
         Option<crate::cache_trait::ValueRef>,
     )> {
-        self.ensure_space_for(key.len(), value.len(), optional.len(), ttl)?;
         let layer = self.layers.first().ok_or(CacheError::OutOfMemory)?;
+        let result = (|| {
+            self.ensure_space_for(key.len(), value.len(), optional.len(), ttl)?;
+            let mut retries = 0;
+            loop {
+                match layer.write_item_pinned(key, value, optional, ttl) {
+                    Err(CacheError::OutOfMemory) if retries < WRITE_RETRIES => {
+                        retries += 1;
+                        self.ensure_space(None)?;
+                    }
+                    result => return result,
+                }
+            }
+        })();
+        match result {
+            Ok((location, pin)) => Ok((layer, location, pin)),
+            Err(CacheError::OutOfMemory) => self.write_layer1_pinned(key, value, optional, ttl),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Write the item to layer 1, evicting there by its own strategy when it
+    /// is full. The fallback for a layer 0 that cannot make space; see
+    /// [`Self::write_layer0_pinned`]. Only a RAM layer takes such writes: a
+    /// disk layer 1 (a single RAM layer with a disk tier) stays
+    /// demotion-only, and the write fails as it used to.
+    fn write_layer1_pinned(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        optional: &[u8],
+        ttl: Duration,
+    ) -> CacheResult<(
+        &CacheLayer,
+        ItemLocation,
+        Option<crate::cache_trait::ValueRef>,
+    )> {
+        let layer = self
+            .layers
+            .get(1)
+            .filter(|layer| !layer.is_disk())
+            .ok_or(CacheError::OutOfMemory)?;
+        layer.check_item_fits(key.len(), value.len(), optional.len())?;
         let mut retries = 0;
         loop {
             match layer.write_item_pinned(key, value, optional, ttl) {
                 Err(CacheError::OutOfMemory) if retries < WRITE_RETRIES => {
                     retries += 1;
-                    self.ensure_space(None)?;
+                    if !self.evict_from_layer(1) {
+                        return Err(CacheError::OutOfMemory);
+                    }
                 }
                 result => return result.map(|(location, pin)| (layer, location, pin)),
             }
@@ -1012,26 +1080,40 @@ impl<H: Hashtable> TieredCache<H> {
     ///
     /// Returns `Unsupported` when a Layer 0 that cannot reuse a reserved
     /// segment until the reservation ends has too few segments left to keep
-    /// evicting; receive the value into a buffer and call [`Self::set`].
+    /// evicting, and when Layer 0 cannot make space for the reservation at
+    /// all; receive the value into a buffer and call [`Self::set`].
     pub fn begin_segment_set(
         &self,
         key: &[u8],
         value_len: usize,
         ttl: Duration,
     ) -> CacheResult<crate::SegmentReservation> {
+        // A layer 0 that cannot make space now -- held segments (a reader
+        // mid-send, a streamed SET mid-receive) are condemned by eviction
+        // but not freed -- answers as `begin_write_item` answers a pin it
+        // must refuse: `Unsupported`, so the caller receives the value into
+        // its own buffer and calls `set`, which a wedged layer 0 sends to
+        // layer 1. A reservation is layer 0's alone, so there is nothing
+        // better a two-phase write could do here.
+        let wedged = |e| match e {
+            CacheError::OutOfMemory => CacheError::Unsupported,
+            e => e,
+        };
+
         // Ensure we have space in Layer 0
-        self.ensure_space_for(key.len(), value_len, 0, ttl)?;
+        self.ensure_space_for(key.len(), value_len, 0, ttl)
+            .map_err(wedged)?;
 
         // Reserve space in Layer 0, retrying as `write_layer0_pinned` does.
-        let layer = self.layers.first().ok_or(CacheError::OutOfMemory)?;
+        let layer = self.layers.first().ok_or(CacheError::Unsupported)?;
         let mut retries = 0;
         let (location, value_ptr, item_size, pin) = loop {
             match layer.begin_write_item(key, value_len, &[], ttl) {
                 Err(CacheError::OutOfMemory) if retries < WRITE_RETRIES => {
                     retries += 1;
-                    self.ensure_space(None)?;
+                    self.ensure_space(None).map_err(wedged)?;
                 }
-                result => break result?,
+                result => break result.map_err(wedged)?,
             }
         };
 
@@ -2242,6 +2324,25 @@ impl<H: Hashtable> TieredCache<H> {
         let disk_layer_idx = self.layers.iter().position(|l| l.is_disk());
 
         for _ in 0..self.max_eviction_attempts {
+            // Downstream evictions exist to make room for this round's
+            // demotions. Each layer has its own pool, so they free no
+            // layer-0 segment themselves; when layer 0 has nothing to evict
+            // they are skipped, and the round can change nothing. An earlier
+            // round's "Layer 0 eviction failed, try Layer 1 directly"
+            // fallback ran unconditionally, so a target that held segments
+            // (readers mid-send, streamed SETs mid-receive) left out of
+            // layer 0's reach -- `maintain`'s default of 4 needs 5 free of
+            // the small queue's 6 -- drained the main cache a segment per
+            // round, every pass, and raised layer 0's free count by nothing.
+            if !layer.can_evict() {
+                // A concurrent release (a reader dropping the last reference
+                // to a condemned segment) can still get layer 0 there.
+                if layer.free_segment_count() > target {
+                    return true;
+                }
+                continue;
+            }
+
             // Cascading: ensure downstream layers have space (bottom-up)
             // 1. Evict from disk if full (frees disk segments)
             if let Some(disk_idx) = disk_layer_idx
@@ -2275,14 +2376,7 @@ impl<H: Hashtable> TieredCache<H> {
             }
 
             // 3. Evict from Layer 0 (demotes to Layer 1)
-            let evicted = self.evict_from_layer(0);
-
-            if !evicted {
-                // Layer 0 eviction failed, try Layer 1 directly
-                if self.layers.len() > 1 {
-                    self.evict_from_layer(1);
-                }
-            }
+            self.evict_from_layer(0);
 
             if layer.free_segment_count() > target {
                 return true;

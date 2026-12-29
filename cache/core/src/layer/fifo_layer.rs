@@ -42,7 +42,10 @@ use std::time::Duration;
 ///
 /// The count has limits:
 ///
-/// - Readers that hold a segment are not counted.
+/// - Readers that hold a segment are not counted. They are not admission
+///   bound, so no count of them could refuse anything; instead, a layer 0
+///   that cannot make space sends ordinary writes to layer 1
+///   (`TieredCache::write_layer1_pinned`).
 /// - Concurrent writers that fill the tail together can still briefly find
 ///   no free segment.
 /// - A higher `TieredCacheBuilder::eviction_threshold`, or
