@@ -837,6 +837,13 @@ impl HeapCache {
     /// Returns `true` if this call removed an item that had not expired. An
     /// expired item is removed and freed too, but the call returns `false`.
     fn delete_item(&self, key: &[u8]) -> bool {
+        self.delete_item_with(key, || {})
+    }
+
+    /// [`Self::delete_item`], calling `before_remove` between each lookup
+    /// and its remove, so a test can move the entry there.
+    #[inline]
+    fn delete_item_with(&self, key: &[u8], mut before_remove: impl FnMut()) -> bool {
         let verifier = self.string_verifier();
 
         // Loops while the entry changes between the lookup and the remove: a
@@ -856,6 +863,7 @@ impl HeapCache {
                 _ => self.collection_expired(typed_loc) == Some(false),
             };
 
+            before_remove();
             if self.hashtable.remove(key, location) {
                 self.deallocate_typed_slot(typed_loc);
                 return live;
@@ -4410,59 +4418,40 @@ mod tests {
         }
     }
 
-    /// A SET that moves a key's entry between DELETE's lookup and its remove
-    /// makes DELETE look the key up again, not answer that the key is absent.
-    /// Without that retry at least a hundred of these DELETEs answer false.
-    ///
-    /// The bound is not zero. A lookup reads the key's slots one by one, so it
-    /// can miss a key that two threads store at the same time: they can each
-    /// add an entry, and the lookup can pass the slot of one before it is
-    /// written and reach the slot of the other after it is removed.
-    ///
-    /// The policy is LFU, which evicts nothing below the memory limit.
-    /// S3-FIFO can unlink the key here: its queue fills with entries of
-    /// overwritten items, and one whose slot generation has wrapped matches
-    /// the live item. So only the deleting thread removes the key, and it
-    /// stores the key again before its next DELETE.
-    ///
-    /// Every eighth round recreates the key as a hash, so a DELETE also
-    /// meets a change of value type. The recreate can lose to a writer's SET
-    /// and answer `WrongType`; the key is then a string, still present.
+    /// A write that moves a key's entry between DELETE's lookup and its
+    /// remove makes DELETE look the key up again and remove what that write
+    /// stored, whatever type each value has.
     #[test]
-    fn delete_racing_sets_of_a_present_key_retries_a_moved_entry() {
+    fn delete_retries_when_a_write_moves_the_entry() {
+        type Write = fn(&HeapCache);
+        let writes: [Write; 4] = [
+            |c| c.set(b"k", b"v", None).expect("set"),
+            |c| assert_eq!(c.hset(b"k", b"f", b"v", None), Ok(1)),
+            |c| assert_eq!(c.rpush(b"k", &[b"v"], None), Ok(1)),
+            |c| assert_eq!(c.sadd(b"k", &[b"v"], None), Ok(1)),
+        ];
         let cache = HeapCache::builder()
             .memory_limit(64 * 1024 * 1024)
-            .eviction_policy(EvictionPolicy::Lfu)
             .data_structures(true)
             .build()
             .expect("cache");
-        let ttl = Some(Duration::from_secs(1000));
-        cache.set(b"k", b"v", ttl).expect("set");
-        let stop = std::sync::atomic::AtomicBool::new(false);
-        std::thread::scope(|s| {
-            for _ in 0..4 {
-                s.spawn(|| {
-                    while !stop.load(Ordering::Relaxed) {
-                        cache.set(b"k", b"v", ttl).expect("set");
+        for first in writes {
+            for second in writes {
+                first(&cache);
+                let mut passes = 0;
+                let deleted = cache.delete_item_with(b"k", || {
+                    passes += 1;
+                    if passes == 1 {
+                        assert!(cache.delete_item(b"k"));
+                        second(&cache);
                     }
                 });
+                assert!(deleted, "DELETE answered that a present key was absent");
+                assert_eq!(passes, 2);
+                assert!(!cache.contains_key(b"k"));
+                assert_eq!(cache.len(), 0);
+                assert_eq!(cache.bytes_used(), 0);
             }
-            let mut answered_false = 0;
-            for i in 0..20_000u32 {
-                if !cache.delete_item(b"k") {
-                    answered_false += 1;
-                }
-                if i % 8 == 7 {
-                    let _ = cache.hset(b"k", b"f", b"v", None);
-                } else {
-                    cache.set(b"k", b"v", ttl).expect("set");
-                }
-            }
-            stop.store(true, Ordering::Relaxed);
-            assert!(
-                answered_false < 20,
-                "{answered_false} of 20,000 DELETEs of a present key answered false"
-            );
-        });
+        }
     }
 }
