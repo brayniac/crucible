@@ -80,9 +80,39 @@ fn read_timeout(backends: &Backends) -> Option<Duration> {
     (backends.read_timeout_ms > 0).then(|| Duration::from_millis(backends.read_timeout_ms))
 }
 
+/// Connection slots per worker. This is ringline's default; it is set here
+/// because [`TIMER_SLOTS`] and [`TASK_SLOTS`] follow from it.
+const MAX_CONNECTIONS: u32 = 16_000;
+
+/// Timer slots per worker: one per connection slot.
+///
+/// A timer from this pool is held only while waiting, and each holder holds a
+/// connection of its own while it waits: a client task waiting on a reply in
+/// [`bounded`] holds its client connection, a task waiting on a late reply in
+/// [`await_late_reply`] and a PTTL probe in [`probe_pttl`] hold their backend
+/// connection, and none of them holds two timers at once. So the timers in use
+/// never outnumber the connections, and every waiter gets one. (A connect
+/// timeout uses a timespec of the connection's own, not this pool.) A slot
+/// costs 27 bytes (a 16-byte timespec, a waker id, a generation, a flag and a
+/// free-list entry): 432 KB per worker. ringline's default of 256 left
+/// commands past the 256th waiting on a worker without a limit.
+const TIMER_SLOTS: u32 = MAX_CONNECTIONS;
+
+/// Standalone task slots per worker: one per connection slot. A task waiting
+/// on a late reply ([`abandon`]) holds a backend connection, so these never
+/// outnumber the connections either; PTTL probes, at most one per node at a
+/// time, use them too. A slot is an empty task entry (a boxed future when in
+/// use), a free-list entry and a flag, about 30 bytes: under 0.5 MB per worker.
+const TASK_SLOTS: u32 = MAX_CONNECTIONS;
+
+/// How long a write or a flush that timed out is waited on for its late
+/// reply, before the local cache is cleared of its key (or emptied) and its
+/// connection closed. See [`abandon`].
+const LATE_REPLY_CAP: Duration = Duration::from_secs(30);
+
 /// Await `fut`, bounded by `limit` when one is set: `None` when the limit
 /// passed first, with `fut` dropped. When the timer pool is exhausted, `fut`
-/// runs without a limit.
+/// runs without a limit; [`TIMER_SLOTS`] is sized so that it is not.
 async fn bounded<F: Future>(limit: Option<Duration>, fut: F) -> Option<F::Output> {
     let Some(limit) = limit else {
         return Some(fut.await);
@@ -251,15 +281,16 @@ async fn handle_client(
 /// which is a read.
 ///
 /// A command whose reply does not arrive within `read_timeout_ms` is answered
-/// with an error. Its connection is discarded, because the reply may still
-/// arrive, and the command is not resent, because the backend may have
-/// applied it.
+/// with an error. Its connection is taken out of use, because the reply may
+/// still arrive, and the command is not resent, because the backend may have
+/// applied it. For a write or a flush, the connection is handed to a task that
+/// waits for the late reply and then clears the local cache: see [`abandon`].
 async fn run_command(
     cmd: &Command<'_>,
     client: &ConnCtx,
     conns: &mut BackendConns,
     node: Node<'_>,
-    cache: &SharedCache,
+    cache: &Arc<SharedCache>,
 ) -> bool {
     let idx = node.idx;
     let mut resent = false;
@@ -279,7 +310,7 @@ async fn run_command(
         )
         .await;
         let Some(result) = timed else {
-            conns.discard(idx);
+            abandon(conns, idx, cmd, cache);
             let _ = client.send(b"-ERR backend timed out\r\n");
             return true;
         };
@@ -399,6 +430,91 @@ async fn run_mget(
     true
 }
 
+/// What a write or a flush leaves stale in the local cache.
+enum Stale {
+    /// The key a string write changed or removed.
+    Key(Vec<u8>),
+    /// Every key: a flush.
+    All,
+}
+
+impl Stale {
+    /// What `cmd` leaves stale, or `None` if it changes no value a GET can
+    /// have cached. These are the commands that remove the key (or empty the
+    /// cache) both before the send and after the reply.
+    fn of(cmd: &Command<'_>) -> Option<Self> {
+        match cmd {
+            Command::Set { key, .. }
+            | Command::Del { key }
+            | Command::Incr { key }
+            | Command::Decr { key }
+            | Command::IncrBy { key, .. }
+            | Command::DecrBy { key, .. }
+            | Command::Append { key, .. } => Some(Stale::Key(key.to_vec())),
+            Command::FlushAll | Command::FlushDb => Some(Stale::All),
+            _ => None,
+        }
+    }
+
+    fn clear(&self, cache: &SharedCache) {
+        match self {
+            Stale::Key(key) => cache.delete(key),
+            Stale::All => cache.clear(),
+        }
+    }
+}
+
+/// Take node `idx`'s connection out of use after `cmd` timed out on it. It
+/// never carries another command, since the late reply would be read as the
+/// next command's.
+///
+/// The timeout dropped `cmd`'s future, so the key was removed from the local
+/// cache (or the cache emptied) at the timeout, not at the reply. If the
+/// backend applies the write later, a GET in between can cache the old value
+/// again. So for a write or a flush, the connection is handed to a task of its
+/// own, which waits for the first byte of the late reply, or for the close, up
+/// to [`LATE_REPLY_CAP`]; then removes the key or empties the cache, and closes
+/// the connection.
+///
+/// What remains: if the backend applies the write after the cap, a GET between
+/// the cap and the write can keep the old value for up to `cache.ttl_ms`. The
+/// same holds if no task or timer can be had, when the cache is cleared and the
+/// connection closed at once.
+fn abandon(conns: &mut BackendConns, idx: usize, cmd: &Command<'_>, cache: &Arc<SharedCache>) {
+    let Some(backend) = conns.take(idx) else {
+        return;
+    };
+    let Some(stale) = Stale::of(cmd) else {
+        close_backend(&backend);
+        return;
+    };
+    let conn = backend.conn();
+    let task_cache = Arc::clone(cache);
+    let task = ringline::spawn(async move {
+        await_late_reply(conn).await;
+        stale.clear(&task_cache);
+        if conn.is_alive() {
+            conn.close();
+        }
+    });
+    if task.is_err() {
+        if let Some(stale) = Stale::of(cmd) {
+            stale.clear(cache);
+        }
+        close_backend(&backend);
+    }
+}
+
+/// Wait until `conn` receives data or closes, for up to [`LATE_REPLY_CAP`].
+/// The backend replies to a write once it has applied it, so the first byte of
+/// the reply is enough. Returns at once if no timer can be had.
+async fn await_late_reply(conn: ConnCtx) {
+    let reply = conn.with_data(|data| ringline::ParseResult::Consumed(data.len()));
+    if let Ok(capped) = ringline::try_timeout(LATE_REPLY_CAP, reply) {
+        let _ = capped.await;
+    }
+}
+
 /// The keys of an MGET grouped by node: element `idx` holds the positions in
 /// `keys` of the keys node `idx` serves, in the order the client gave them.
 fn mget_groups(keys: &[&[u8]], ring: &ketama::Ring, num_backends: usize) -> Vec<Vec<usize>> {
@@ -515,6 +631,11 @@ impl BackendConns {
             e.insert(backend);
         }
         self.0.get_mut(&idx)
+    }
+
+    /// Remove the connection to node `idx` and give it to the caller.
+    fn take(&mut self, idx: usize) -> Option<Client> {
+        self.0.remove(&idx)
     }
 
     /// Remove and close the connection to node `idx`, which is unusable.
@@ -1093,7 +1214,9 @@ async fn process_command(
         }
 
         // ── Server commands ─────────────────────────────────────────
-        // A flush empties the backend, so the local cache is emptied too:
+        // A flush is sent to the first node only, as every command without a
+        // key is, so with several nodes it empties that node and not the
+        // others; the local cache is emptied whole all the same:
         // before the send, because the backend may apply the flush and never
         // reply, and again after the reply, because a GET on another
         // connection may have cached a flushed value meanwhile.
@@ -1472,6 +1595,9 @@ pub fn run_async(
         .core_offset(0)
         .sq_entries(config.uring.sq_depth)
         .tcp_nodelay(true)
+        .max_connections(MAX_CONNECTIONS)
+        .timer_slots(TIMER_SLOTS)
+        .standalone_task_capacity(TASK_SLOTS)
         .build()?;
 
     // Launch ringline with async event handler.

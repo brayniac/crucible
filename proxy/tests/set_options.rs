@@ -305,13 +305,11 @@ fn wait_for_server(addr: &str) {
 
 /// Wait until the proxy started in `proxy` listens on `addr`.
 ///
-/// A debug build of the proxy takes from a fraction of a second to several
-/// seconds to start on a loaded machine (0.4 s to 1.4 s measured on its own
-/// at a load average of 200 on 32 cores, more with other test binaries
-/// running), so there is no fixed window for it: the wait ends when the
-/// proxy listens, or fails when its thread has exited, as one that could not
-/// bind its port does. The limit only keeps a proxy that hangs from hanging
-/// the test.
+/// A debug build of the proxy can take several seconds to start on a loaded
+/// machine, so there is no fixed window for it: the wait ends when the proxy
+/// listens, or fails when its thread has exited, as one that could not bind
+/// its port does. The limit only keeps a proxy that hangs from hanging the
+/// test.
 fn wait_for_proxy(addr: &str, proxy: &std::thread::JoinHandle<()>) {
     let start = Instant::now();
     while TcpStream::connect(addr).is_err() {
