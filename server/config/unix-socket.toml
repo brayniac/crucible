@@ -15,6 +15,9 @@ policy = "s3fifo"
 heap_size = "4GB"
 segment_size = "8MB"
 max_value_size = "1MB"
+# 2^21 buckets of 8 slots (16.8M slots, 128 MiB table) index this 4GB heap
+# down to ~512-byte items (~8M, ~50% load); see docs/operations.md,
+# "Hashtable Sizing".
 hashtable_power = 21
 
 # Unix domain socket listener

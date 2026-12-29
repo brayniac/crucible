@@ -25,7 +25,13 @@ policy = "s3fifo"
 heap_size = "4GB"
 segment_size = "1MB"
 max_value_size = "512KB"
-hashtable_power = 26
+# Hashtable: 2^power buckets of 8 slots, 64 bytes per bucket. Disk items
+# keep their hashtable entries, so size for the RAM and disk tiers
+# together, at most 60% of the 2^power * 8 slots
+# (see docs/operations.md, "Hashtable Sizing").
+# 2^25 indexes the 104GB of RAM plus disk down to ~1KB items
+# (~109M, ~41% of 268M slots, 2 GiB table).
+hashtable_power = 25
 hugepage = "none"
 
 # SET eviction retry timeout in microseconds (async server only).

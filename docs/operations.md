@@ -88,11 +88,11 @@ includes the hashtable at `hashtable_power` 23 or less.
 
 ```bash
 # Calculate pages needed: (heap_size + 64 x 2^hashtable_power) / 2MB
-# For a 16GB heap at the default hashtable_power = 26 (4GB table):
-# (16384 + 4096) / 2 = 10240 pages
+# For a 16GB heap of ~256-byte items (~67M): hashtable_power = 24
+# (134M slots, ~50% load, 1GB table), so (16384 + 1024) / 2 = 8704 pages
 
 # Allocate pages (requires root)
-echo 10240 > /proc/sys/vm/nr_hugepages
+echo 8704 > /proc/sys/vm/nr_hugepages
 
 # Verify
 cat /proc/meminfo | grep Huge
@@ -108,8 +108,9 @@ hugepage = "2mb"
 
 ```bash
 # Add to kernel boot parameters
-# 128GB heap + 4GB hashtable (default hashtable_power = 26) = 132 pages
-# hugepagesz=1G hugepages=132
+# For a 128GB heap of ~1KB items (~134M): hashtable_power = 25
+# (268M slots, ~50% load, 2GB table), so 128GB heap + 2GB table = 130 pages
+# hugepagesz=1G hugepages=130
 
 # After reboot, verify
 cat /proc/meminfo | grep Huge
@@ -181,21 +182,31 @@ sqpoll = false
 
 ### Hashtable Sizing
 
-Size the hashtable for ~50% load factor:
+The table has 2^`hashtable_power` buckets of 8 slots each, and each bucket is
+64 bytes. Size it so live items fill at most 60% of the slots:
 
 ```
-buckets = 2^hashtable_power
-target_items = buckets * 0.5
+slots        = 2^hashtable_power * 8
+table memory = 2^hashtable_power * 64 bytes
+target: expected items ≤ slots * 0.6
 ```
 
 Examples:
-- 1M items → `hashtable_power = 21` (2M buckets)
-- 10M items → `hashtable_power = 24` (16M buckets)
-- 100M items → `hashtable_power = 28` (256M buckets)
+- 1M items → `hashtable_power = 18` (2M slots, ~48% load, 16 MiB table)
+- 10M items → `hashtable_power = 21` (16.8M slots, ~60% load, 128 MiB table)
+- 100M items → `hashtable_power = 25` (268M slots, ~37% load, 2 GiB table)
 
-A key can be stored only in its candidate buckets, 8 slots each. When they are
-full, a write evicts the least-read entry in them, whatever the free memory, so
-an undersized hashtable lowers the hit rate. With the segment backend,
+The 60% limit is for a cache in steady state, where inserts replace evicted,
+expired and deleted entries; it was measured in
+[docs/journal/2026-12-21-incremental-open-addressing.md](journal/2026-12-21-incremental-open-addressing.md).
+A table fills to about 70% before inserts start landing on full candidate
+buckets, but once entries are being replaced, about 0.2% of inserts hit full
+buckets at 70% load and about 4% at 80%.
+
+A key can be stored only in its candidate buckets, 2 buckets of 8 slots. When
+they are full, a write evicts the least-read entry in them, whatever the free
+memory, so an undersized hashtable evicts live items earlier than the heap
+would and lowers the hit rate. With the segment backend,
 `cache_hashtable_evictions` counts these evictions. An oversized hashtable
 wastes memory.
 
@@ -374,7 +385,7 @@ spec:
       limits:
         memory: "16Gi"
         cpu: "8"
-        hugepages-2Mi: "20Gi"  # 16Gi heap + 4Gi hashtable (hashtable_power = 26)
+        hugepages-2Mi: "17Gi"  # 16Gi heap + 1Gi hashtable (hashtable_power = 24)
     securityContext:
       capabilities:
         add: ["SYS_NICE"]  # For SQPOLL

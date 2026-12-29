@@ -20,17 +20,20 @@ policy = "s3fifo"  # or "lfu"
 # For example, 1GB allows ~4 million items
 heap_size = "1GB"
 
-# Hashtable power (2^power buckets)
-# Should be sized for expected item count (aim for <50% load factor)
+# Hashtable power: 2^power buckets of 8 slots, 64 bytes per bucket.
+# Size so the expected item count is at most 60% of the 2^power * 8 slots
+# (see docs/operations.md, "Hashtable Sizing").
+# 2^20 indexes this 1GB heap at the backend's estimated 256 bytes per item
+# (~4M items, ~50% of 8.4M slots, 64 MiB table).
 # With policy = "s3fifo", the small queue holds small_queue_percent
 # (default 10) of the 2^power * 8 slots; an item not read while in it is
 # evicted once that many newer inserts follow it.
-hashtable_power = 24
+hashtable_power = 20
 
 # Run the RESP hash, list and set commands (HSET, LPUSH, SADD and the rest).
 # Off by default: their storage is allocated at startup, about 68 bytes per
 # hashtable slot (2^power * 8 slots) on top of the 16 bytes per slot that
-# string items take. With hashtable_power = 24 that is about 9 GB more;
+# string items take. With hashtable_power = 20 that is about 570 MB more;
 # lower hashtable_power to enable them on a smaller host. When off, these
 # commands answer an error.
 # data_structures = false
