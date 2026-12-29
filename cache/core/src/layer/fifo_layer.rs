@@ -1516,7 +1516,7 @@ mod tests {
                     // SAFETY: `layer` and `hashtable` outlive the hook guard.
                     let layer = unsafe { &*layer_ptr };
                     let hashtable = unsafe { &*hashtable_ptr };
-                    let mut record = |key: &[u8], value: &[u8]| {
+                    let record = |key: &[u8], value: &[u8]| {
                         let location = layer.write_item(key, value, b"", ttl).expect("hook write");
                         written
                             .borrow_mut()
@@ -2404,6 +2404,291 @@ mod tests {
             );
             for (location, _) in open {
                 layer.cancel_write_item(location);
+            }
+        }
+    }
+
+    /// The hazards of CRUCIBLE-105 across real threads, for CI's TSan job.
+    ///
+    /// The interpose tests above drive both sides of each race from one
+    /// thread, which proves the logic but gives ThreadSanitizer nothing to
+    /// see: a data race is a pair of unordered accesses from two threads.
+    /// These tests put the racing accesses on two threads.
+    #[cfg(all(not(feature = "loom"), not(feature = "shuttle")))]
+    mod cross_thread_races {
+        use super::*;
+        use crate::hashtable_impl::MultiChoiceHashtable;
+        use crate::segment::interpose;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        /// A writer stalled between choosing its segment and copying, with the
+        /// segment's eviction and reuse run by another thread meanwhile.
+        ///
+        /// The same staging as
+        /// `a_stalled_write_does_not_overwrite_a_reused_segments_items`, split
+        /// so the stalled copy and the reuse's copies come from different
+        /// threads. The `reserved`/`reused` handshake is `Relaxed` on
+        /// purpose: in production nothing orders a stalled writer's copy
+        /// against the segment's reuse, and an acquire/release pair here
+        /// would order the accesses for TSan and hide the race it exists to
+        /// show. Unpinned (main's `write_item`), the stalled copy and the
+        /// reuse's copies write the same bytes with nothing between them:
+        /// TSan reports the pair, and the readback sees the overwrite.
+        /// Pinned, the eviction makes `try_pin_for_append` refuse the freed
+        /// segment and the two threads never share item bytes.
+        #[test]
+        #[cfg_attr(miri, ignore = "Miri rejects parking_lot's futex call on Linux")]
+        fn a_stalled_writers_copy_shares_no_bytes_with_the_segments_reuse() {
+            const SEGMENT: usize = 64 * 1024;
+            let ttl = Duration::from_secs(3600);
+            let layer = FifoLayerBuilder::new()
+                .layer_id(0)
+                .pool_id(0)
+                .segment_size(SEGMENT)
+                .heap_size(3 * SEGMENT)
+                .spare_capacity(0)
+                .build()
+                .expect("layer");
+            let hashtable = MultiChoiceHashtable::new(10);
+
+            // Segment A, filled exactly; segment B, the tail the stalled
+            // writer will choose, holding two items so its offset is not 0.
+            let full_len = SEGMENT - TtlHeader::SIZE - 8;
+            layer
+                .write_item(b"fill-a..", &vec![b'a'; full_len], b"", ttl)
+                .expect("fill A");
+            let small = vec![b's'; 1016];
+            let first = layer
+                .write_item(b"presmal0", &small, b"", ttl)
+                .expect("presmal0");
+            let second = layer
+                .write_item(b"presmal1", &small, b"", ttl)
+                .expect("presmal1");
+            let layout = layer.pool().layout();
+            let stride = (second.unpack(layout).3 - first.unpack(layout).3) as usize;
+            let seal_len = SEGMENT - TtlHeader::SIZE - 8 - stride;
+
+            let chosen = AtomicBool::new(false);
+            let evicted = AtomicBool::new(false);
+            let reserved = AtomicBool::new(false);
+            let reused = AtomicBool::new(false);
+
+            std::thread::scope(|s| {
+                let victim = s.spawn(|| {
+                    let chosen_ptr: *const AtomicBool = &chosen;
+                    let evicted_ptr: *const AtomicBool = &evicted;
+                    let reserved_ptr: *const AtomicBool = &reserved;
+                    let reused_ptr: *const AtomicBool = &reused;
+                    let _hook = interpose::install(Box::new(move |phase| {
+                        // SAFETY: the flags outlive the scope this thread
+                        // runs in, and the hook guard drops before it ends.
+                        let (chosen, evicted, reserved, reused) =
+                            unsafe { (&*chosen_ptr, &*evicted_ptr, &*reserved_ptr, &*reused_ptr) };
+                        if phase == interpose::WRITE_BEFORE_APPEND
+                            && !chosen.swap(true, Ordering::Release)
+                        {
+                            // Stalled with the segment chosen: the other
+                            // thread evicts it. Acquire/Release here only
+                            // sequences the staging; the racing accesses
+                            // come later.
+                            while !evicted.load(Ordering::Acquire) {
+                                std::hint::spin_loop();
+                            }
+                        }
+                        if phase == interpose::APPEND_AFTER_RESERVE
+                            && !reserved.swap(true, Ordering::Relaxed)
+                        {
+                            // Stalled with space reserved: the other thread
+                            // reuses the segment. Relaxed, as production
+                            // orders nothing here.
+                            while !reused.load(Ordering::Relaxed) {
+                                std::hint::spin_loop();
+                            }
+                        }
+                    }));
+                    layer
+                        .write_item(b"stalled.", &vec![b'X'; 512], b"", ttl)
+                        .expect("the stalled write itself succeeds")
+                });
+
+                while !chosen.load(Ordering::Acquire) {
+                    std::hint::spin_loop();
+                }
+                // Seal B by writing an item too large for what is left of it
+                // (which pushes a new tail C), then evict A and B.
+                let mut written = Vec::new();
+                let mut record = |key: &[u8], value: Vec<u8>| {
+                    let location = layer.write_item(key, &value, b"", ttl).expect("write");
+                    written.push((key.to_vec(), value, location));
+                };
+                record(b"seal-b..", vec![b'c'; seal_len]);
+                assert_eq!(
+                    layer.evict_nonblocking(&hashtable),
+                    EvictResult::Freed,
+                    "A must be freed"
+                );
+                assert_eq!(
+                    layer.evict_nonblocking(&hashtable),
+                    EvictResult::Freed,
+                    "B, the stalled writer's segment, must be freed"
+                );
+                evicted.store(true, Ordering::Release);
+
+                while !reserved.load(Ordering::Relaxed) {
+                    std::hint::spin_loop();
+                }
+                // Reuse both freed segments: the large item takes the first,
+                // the small ones then fill the second -- B -- from offset 0
+                // past where the stalled writer reserved.
+                record(b"reuse-b.", vec![b'r'; seal_len]);
+                for i in 0..6u8 {
+                    record(format!("reuse-s{i}").as_bytes(), vec![b'0' + i; 1016]);
+                }
+                reused.store(true, Ordering::Relaxed);
+
+                victim.join().expect("victim thread");
+
+                for (key, value, location) in &written {
+                    let guard = layer.get_item(*location, key).unwrap_or_else(|| {
+                        panic!(
+                            "item {:?} of the reused segment was overwritten \
+                             by the stalled SET (#105)",
+                            String::from_utf8_lossy(key)
+                        )
+                    });
+                    assert_eq!(guard.value(), &value[..], "value of {key:?}");
+                }
+            });
+        }
+
+        /// Concurrent SETs while the small queue seals, sweeps and reuses its
+        /// segments: after the writers join, no surviving key may answer
+        /// another item's bytes.
+        ///
+        /// The deterministic tests pin single interleavings; this one's value
+        /// is the interleavings CI's TSan job explores. The eviction sweep in
+        /// `evict_segment` reads items of a segment other writers were
+        /// appending to when it was sealed, so a sweep bounded by a plain
+        /// `write_offset` load instead of `settled_write_offset` reads bytes
+        /// an append is still copying -- revert that bound and this test is
+        /// where TSan reports it (CRUCIBLE-80's gate, on this layer's sweep).
+        ///
+        /// The keys are verified after the join, not with a GET racing the
+        /// writers: the read path verifies the key before pinning the
+        /// segment, so a GET concurrent with the segment's recycling can
+        /// answer the new incarnation's bytes -- a separate defect this test
+        /// must not fail on (found working CRUCIBLE-105; see that task's
+        /// handoff).
+        #[test]
+        #[cfg_attr(miri, ignore = "a stress test, too slow under Miri")]
+        fn concurrent_sets_while_the_small_queue_evicts_corrupt_no_value() {
+            use crate::cache::{TieredCache, TieredCacheBuilder};
+            use crate::layer::TtlLayerBuilder;
+            use std::sync::Arc;
+
+            const SEGMENT: usize = 64 * 1024;
+            const THREADS: usize = 8;
+            const SETS: usize = 8_000;
+            let ttl = Duration::from_secs(3600);
+
+            // segcache's `s3fifo` shape in miniature: a FIFO small queue that
+            // demotes hot items to a TTL-organized main cache. Four small
+            // segments make the small queue seal, sweep and reuse constantly.
+            let fifo = FifoLayerBuilder::new()
+                .layer_id(0)
+                .pool_id(0)
+                .segment_size(SEGMENT)
+                .heap_size(4 * SEGMENT)
+                .config(
+                    LayerConfig::new()
+                        .with_ghosts(true)
+                        .with_next_layer(1)
+                        .with_demotion_threshold(1),
+                )
+                .spare_capacity(0)
+                .build()
+                .expect("fifo layer");
+            let main = TtlLayerBuilder::new()
+                .layer_id(1)
+                .pool_id(1)
+                .segment_size(SEGMENT)
+                .heap_size(16 * SEGMENT)
+                .spare_capacity(2)
+                .config(LayerConfig::new().with_ghosts(true))
+                .build()
+                .expect("ttl layer");
+            let cache: Arc<TieredCache<MultiChoiceHashtable>> = Arc::new(
+                TieredCacheBuilder::new(Arc::new(MultiChoiceHashtable::new(18)))
+                    .with_fifo_layer(fifo)
+                    .with_ttl_layer(main)
+                    .build(),
+            );
+
+            // A key's value is derived from its id alone, so every write of a
+            // shared key stores the same bytes and any key is checkable
+            // afterwards. The value starts with the id, so a wrong answer
+            // names what it holds. Every fourth set is of a key shared by all
+            // threads, so overwrites, concurrent writes of one key, and the
+            // ghost second chance all run alongside the evictions.
+            let key_of = |t: usize, i: usize| {
+                let id = if i % 4 == 0 { i } else { t * SETS * 8 + i };
+                (format!("k{id}"), id as u64)
+            };
+            let value_of = |id: u64| {
+                let mut value = vec![(id % 251) as u8; 1000];
+                value[..8].copy_from_slice(&id.to_le_bytes());
+                value
+            };
+
+            let refused = Arc::new(AtomicU64::new(0));
+            let handles: Vec<_> = (0..THREADS)
+                .map(|t| {
+                    let cache = Arc::clone(&cache);
+                    let refused = Arc::clone(&refused);
+                    std::thread::spawn(move || {
+                        for i in 0..SETS {
+                            let (key, id) = key_of(t, i);
+                            match cache.set(key.as_bytes(), &value_of(id), b"", ttl) {
+                                Ok(()) => {}
+                                // A SET can be refused while other writers
+                                // hold the last segments; the key is then a
+                                // miss, which the sweep below skips.
+                                Err(CacheError::OutOfMemory) => {
+                                    refused.fetch_add(1, Ordering::Relaxed);
+                                }
+                                Err(e) => panic!("set {key}: {e:?}"),
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle.join().unwrap();
+            }
+            // The writes are ~50 times the whole heap, so the run holds its
+            // refusal count low only by evicting the small queue's segments
+            // over and over. (`stats().evictions` counts only layers with no
+            // demotion target, so it cannot witness this layer's turnover;
+            // with no GETs no frequency accrues, so neither can demotions.)
+            assert!(
+                refused.load(Ordering::Relaxed) < (THREADS * SETS / 2) as u64,
+                "most sets were refused, so the small queue stopped evicting"
+            );
+            // Keys answer only their own bytes once the writers joined: a hit
+            // may come from either layer, and a stalled write that landed in
+            // a reused segment leaves bytes this sweep sees.
+            for t in 0..THREADS {
+                for i in 0..SETS {
+                    let (key, id) = key_of(t, i);
+                    let Some(read) = cache.get(key.as_bytes()) else {
+                        continue;
+                    };
+                    assert_eq!(
+                        read,
+                        value_of(id),
+                        "{key} answered another item's bytes (#105)"
+                    );
+                }
             }
         }
     }
