@@ -1414,8 +1414,9 @@ impl HeapCache {
     }
 
     /// Whether the item at `typed_loc` has expired. A hash, list or set that
-    /// a command emptied counts as expired, so a writer unlinks it and
-    /// creates a new one rather than waiting for that command. One whose
+    /// a command emptied after the caller's lookup found it counts as
+    /// expired, so the writer unlinks it and creates a new one rather than
+    /// waiting for that command. One whose
     /// slot no longer holds that generation counts as not expired: the
     /// caller's write to it fails on the generation and is retried. A string
     /// counts as expired once it is no longer live, as in
@@ -1582,11 +1583,13 @@ impl HeapCache {
     /// The check and the removal are one step under the slot's lock
     /// (`kill_if_empty`), so a write that lands first keeps the collection,
     /// with its element, and one that lands after finds the slot dead and
-    /// creates a new collection. The entry is then unlinked by `typed_loc`
-    /// itself, so an entry that names a collection created since under the
-    /// same key is left alone. Of this call and any other that unlinks the
-    /// entry (a writer that found the slot dead, a DEL, eviction), only the
-    /// one whose remove succeeds frees the slot.
+    /// creates a new collection. A dead slot's key no longer verifies, so
+    /// from then on lookups pass over its entry, and a new collection can be
+    /// indexed beside it until it is unlinked here. The entry is unlinked by
+    /// `typed_loc` itself, so an entry that names a collection created
+    /// since under the same key is left alone. Of this call and any other
+    /// that unlinks the entry (a writer whose lookup found it before it
+    /// died, eviction), only the one whose remove succeeds frees the slot.
     fn unlink_if_empty(&self, key: &[u8], typed_loc: TypedLocation) {
         let (idx, generation) = (typed_loc.slot_index(), typed_loc.generation());
         let bytes = match typed_loc.value_type() {
