@@ -363,17 +363,26 @@ impl SetStorage {
     /// counts them: the sum of what the writes to it added less what the
     /// removals took. It is read under the lock that clears the data, so a
     /// write that lands before the clear is counted, and one after it fails.
-    pub fn deallocate(&self, idx: u32) -> usize {
+    ///
+    /// The second value is whether the slot held a live set: one with
+    /// at least one element that has not expired. A DEL answers by it, so
+    /// one that frees an empty set another command has not yet
+    /// unlinked answers that the key was absent.
+    pub fn deallocate(&self, idx: u32) -> (usize, bool) {
         if idx as usize >= self.slots.len() {
-            return 0;
+            return (0, false);
         }
 
         let slot = &self.slots[idx as usize];
 
         // Clear the data
-        let freed = {
+        let (freed, live) = {
             let mut guard = slot.data.write();
-            guard.take().map_or(0, |data| data.size())
+            guard.take().map_or((0, false), |data| {
+                let live = !data.members.is_empty()
+                    && !(data.expire_at != 0 && is_expired(data.expire_at));
+                (data.size(), live)
+            })
         };
 
         // Increment generation for ABA protection
@@ -399,7 +408,7 @@ impl SetStorage {
                 Err(_) => spin_loop(),
             }
         }
-        freed
+        (freed, live)
     }
 
     /// Get a slot by index.
@@ -742,7 +751,11 @@ impl SetStorage {
         if slot.generation() != expected_gen {
             return None;
         }
-        let data = guard.as_ref()?;
+        // A dead slot, emptied by `kill_if_empty`, is absent as an expired
+        // set is.
+        let Some(data) = guard.as_ref() else {
+            return Some(true);
+        };
         Some(data.expire_at != 0 && is_expired(data.expire_at))
     }
 
@@ -761,7 +774,10 @@ impl SetStorage {
         if slot.generation() != expected_gen {
             return None;
         }
-        let data = guard.as_mut()?;
+        // A dead slot, emptied by `kill_if_empty`, is absent too.
+        let Some(data) = guard.as_mut() else {
+            return Some(false);
+        };
         // An expired set is absent: it cannot be revived.
         if data.expire_at != 0 && is_expired(data.expire_at) {
             return Some(false);
@@ -808,21 +824,34 @@ impl SetStorage {
         }
     }
 
-    /// Check if the set is empty.
-    pub fn is_empty(&self, idx: u32, expected_gen: u16) -> Option<bool> {
+    /// Remove the set at a slot if it is empty, so that no write can
+    /// land between the check and the removal: both happen under the slot's
+    /// lock. Its data is taken and the slot left "dead", allocated with the
+    /// same generation but no data. Every write to a dead slot fails as for
+    /// a freed one, and [`Self::expired`] reports it expired, so a writer that
+    /// still finds its entry unlinks and frees it and creates a new set.
+    ///
+    /// Returns the bytes the set was counted as holding, which the caller
+    /// subtracts from `bytes_used`; [`Self::deallocate`] then frees none. The
+    /// caller unlinks the entry next, by its exact location, and frees the
+    /// slot only if that remove succeeds. `None` if the set is not empty,
+    /// is already dead, or the slot no longer holds `expected_gen`.
+    pub fn kill_if_empty(&self, idx: u32, expected_gen: u16) -> Option<usize> {
         let slot = self.get(idx)?;
         if slot.generation() != expected_gen {
             return None;
         }
 
-        let guard = slot.data.read();
+        let mut guard = slot.data.write();
         // Checked again under the lock: the slot may have been freed and
         // reused for another key since the check above.
         if slot.generation() != expected_gen {
             return None;
         }
-        let data = guard.as_ref()?;
-        Some(data.members.is_empty())
+        if !guard.as_ref()?.members.is_empty() {
+            return None;
+        }
+        guard.take().map(|data| data.size())
     }
 }
 
