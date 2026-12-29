@@ -25,6 +25,8 @@
 
 use std::fmt;
 
+use crate::state::INVALID_SEGMENT_ID;
+
 /// Bits available below `pool_id`.
 const PAYLOAD_BITS: u32 = 42;
 
@@ -75,11 +77,13 @@ pub enum LayoutError {
         /// Segment-id bits the split would have left.
         seg_bits: u32,
     },
-    /// The pool has more segments than the layout can address.
+    /// The pool has more segments than the layout can address, or than a
+    /// 24-bit segment chain pointer can name.
     TooManySegments {
         /// The number of segments the pool needs.
         requested: usize,
-        /// The most segments this layout can address.
+        /// The most segments a pool on this layout may hold
+        /// (`LocationLayout::max_pool_segments`).
         max: u32,
     },
 }
@@ -125,8 +129,10 @@ impl fmt::Display for LayoutError {
             ),
             Self::TooManySegments { requested, max } => write!(
                 f,
-                "pool needs {requested} segments but the layout addresses at most \
-                 {max}; reduce heap_size, raise segment_size, or raise align_bytes"
+                "pool needs {requested} segments but a pool on this layout holds at \
+                 most {max} (the fewer of what the layout addresses and the ids a \
+                 24-bit segment chain pointer names); reduce heap_size or raise \
+                 segment_size"
             ),
         }
     }
@@ -238,12 +244,25 @@ impl LocationLayout {
         (1u32 << self.seg_bits()) - 1
     }
 
-    /// Reject a pool that has more segments than this layout can address.
+    /// How many segments a pool built on this layout may hold: the fewer of
+    /// `max_segment_count()` and `INVALID_SEGMENT_ID`. Segment chain pointers
+    /// (`SliceSegment`'s id and `DiskSegmentMeta`'s prev and next) are 24
+    /// bits, and `INVALID_SEGMENT_ID` (`0xFF_FFFF`) is their end-of-chain
+    /// mark, so ids run `0..INVALID_SEGMENT_ID` whatever the layout allows.
+    #[inline]
+    pub fn max_pool_segments(&self) -> u32 {
+        self.max_segment_count().min(INVALID_SEGMENT_ID)
+    }
+
+    /// Reject a pool that has more segments than `max_pool_segments()`: more
+    /// than this layout can address, or more than a 24-bit segment chain
+    /// pointer can name without reaching its end-of-chain mark.
     pub fn validate_segment_count(&self, count: usize) -> Result<(), LayoutError> {
-        if count > self.max_segment_count() as usize {
+        let max = self.max_pool_segments();
+        if count > max as usize {
             return Err(LayoutError::TooManySegments {
                 requested: count,
-                max: self.max_segment_count(),
+                max,
             });
         }
         Ok(())
@@ -592,6 +611,23 @@ mod tests {
                 .validate_segment_count(layout.max_segment_count() as usize + 1)
                 .is_err()
         );
+    }
+
+    /// A layout that addresses more than 2^24 - 1 segments still holds only
+    /// `INVALID_SEGMENT_ID` of them: segment chain pointers are 24 bits and
+    /// the top value is their end mark.
+    #[test]
+    fn pool_count_is_bounded_by_the_chain_id() {
+        let layout = LocationLayout::new(4096, 8).unwrap();
+        assert!(layout.max_segment_count() > INVALID_SEGMENT_ID);
+        assert_eq!(layout.max_pool_segments(), INVALID_SEGMENT_ID);
+        let max = INVALID_SEGMENT_ID as usize;
+        assert!(layout.validate_segment_count(max).is_ok());
+        assert!(layout.validate_segment_count(max + 1).is_err());
+
+        // A layout narrower than the chain is its own bound.
+        let narrow = LocationLayout::new(128 * 1024 * 1024, 8).unwrap();
+        assert_eq!(narrow.max_pool_segments(), narrow.max_segment_count());
     }
 
     #[test]

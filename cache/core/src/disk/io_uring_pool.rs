@@ -105,8 +105,8 @@ impl IoUringPool {
             .unwrap_or_else(|e| panic!("invalid location layout for this pool: {e}"));
         assert!(
             layout.validate_segment_count(segment_count).is_ok(),
-            "segment_count {segment_count} exceeds the {} the layout addresses",
-            layout.max_segment_count()
+            "segment_count {segment_count} exceeds the {} a pool on this layout holds",
+            layout.max_pool_segments()
         );
         // Aligning coarser than the I/O block buys nothing on the read path:
         // `item_disk_range` already rounds reads down to a block boundary.
@@ -434,6 +434,23 @@ mod tests {
         assert_eq!(offset, (2 * segment_size - 4096) as u64);
         assert_eq!(within, 4096 - 512);
         assert_eq!(len, 4096, "the read ran past the segment");
+    }
+
+    /// `DiskSegmentMeta`'s chain pointers are 24 bits with
+    /// `INVALID_SEGMENT_ID` as the end mark, so a pool of more than
+    /// `MAX_SEGMENT_COUNT` segments must be refused even where the layout
+    /// addresses more. The check runs before any segment is allocated, so
+    /// the refused pool costs nothing; the accepted boundary is checked on
+    /// the same layout rather than by allocating 2^24 - 1 segments.
+    #[test]
+    #[should_panic(expected = "a pool on this layout holds")]
+    fn test_new_refuses_more_segments_than_a_chain_names() {
+        let max = crate::slice_segment::SliceSegment::MAX_SEGMENT_COUNT;
+        let layout = LocationLayout::new(64 * 1024, DEFAULT_ALIGN_BYTES).unwrap();
+        assert!(layout.max_segment_count() as usize > max);
+        assert!(layout.validate_segment_count(max).is_ok());
+        assert!(layout.validate_segment_count(max + 1).is_err());
+        let _ = IoUringPool::new(0, max + 1, 64 * 1024, 4096);
     }
 
     #[test]

@@ -447,16 +447,9 @@ impl FilePoolBuilder {
         }
 
         let layout = LocationLayout::new(self.segment_size, self.align_bytes)?;
+        // Also bounds the count by the 24-bit segment id; see
+        // `LocationLayout::max_pool_segments`.
         layout.validate_segment_count(num_segments)?;
-        if num_segments > crate::slice_segment::SliceSegment::MAX_SEGMENT_COUNT {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!(
-                    "{num_segments} segments exceed the {} a segment id can name",
-                    crate::slice_segment::SliceSegment::MAX_SEGMENT_COUNT
-                ),
-            ));
-        }
 
         let total_file_size = HEADER_SIZE + num_segments * self.segment_size;
 
@@ -695,6 +688,31 @@ mod tests {
             assert_eq!(header.segment_count, 2);
             assert_eq!(pool.free_count(), 2);
         }
+    }
+
+    /// A file pool's segments carry 24-bit chain ids too, so one past
+    /// `MAX_SEGMENT_COUNT` is refused before the file is created, even where
+    /// the layout addresses more. The accepted boundary is checked on the
+    /// same layout rather than by creating a terabyte file.
+    #[test]
+    fn test_build_refuses_more_segments_than_a_chain_names() {
+        let max = crate::slice_segment::SliceSegment::MAX_SEGMENT_COUNT;
+        let segment_size = 64 * 1024;
+        let layout = LocationLayout::new(segment_size, DEFAULT_ALIGN_BYTES).unwrap();
+        assert!(layout.max_segment_count() as usize > max);
+        assert!(layout.validate_segment_count(max).is_ok());
+
+        let dir = tempdir().expect("Failed to create temp dir");
+        let path = dir.path().join("too_many.dat");
+        let err = FilePoolBuilder::new(2)
+            .segment_size(segment_size)
+            .path(&path)
+            .size((max + 1) * segment_size)
+            .build()
+            .err()
+            .expect("a pool past the 24-bit chain id must be refused");
+        assert!(err.to_string().contains("holds at most 16777215"), "{err}");
+        assert!(!path.exists(), "the refused pool created its file");
     }
 
     #[test]
