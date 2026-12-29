@@ -1798,7 +1798,7 @@ impl<H: Hashtable> TieredCache<H> {
                     // with_value_cas returns None when the key is absent, and
                     // also for three states of a key the hashtable still
                     // indexes. Only a transient one is worth a retry.
-                    if self.retry_unreadable(key)? {
+                    if self.retry_cas_read(key)? {
                         continue;
                     }
                     match initial {
@@ -1828,7 +1828,8 @@ impl<H: Hashtable> TieredCache<H> {
     ///
     /// # Returns
     /// * `Ok(true)` - The key's TTL was set
-    /// * `Ok(false)` - The key is absent or has expired
+    /// * `Ok(false)` - The key is absent or has expired, or this call's own
+    ///   write evicted it from a full cache
     /// * `Err(CacheError::SegmentNotAccessible)` - The item is on a disk
     ///   layer, whose items the compare-and-swap cannot read
     pub fn expire_key(&self, key: &[u8], ttl: Duration) -> CacheResult<bool> {
@@ -1844,18 +1845,24 @@ impl<H: Hashtable> TieredCache<H> {
                     if let Some(e) = crate::key_memo::refusal() {
                         return Err(e);
                     }
-                    if self.retry_unreadable(key)? {
-                        // `with_value_cas` reads no disk layer's items, so
-                        // retrying one would spin.
-                        if self.indexed_on_disk(key) {
-                            return Err(CacheError::SegmentNotAccessible);
-                        }
+                    if self.retry_cas_read(key)? {
                         continue;
                     }
                     return Ok(false);
                 }
             }
         }
+    }
+
+    /// As [`Self::retry_unreadable`], for a loop that reads the key with
+    /// `with_value_cas`. That reads no disk layer's items, so a retry of a
+    /// key on one would spin; it is `SegmentNotAccessible` instead.
+    fn retry_cas_read(&self, key: &[u8]) -> CacheResult<bool> {
+        let retry = self.retry_unreadable(key)?;
+        if retry && self.indexed_on_disk(key) {
+            return Err(CacheError::SegmentNotAccessible);
+        }
+        Ok(retry)
     }
 
     /// Whether `key`'s hashtable entry points into a disk layer. Looking the
@@ -2047,7 +2054,7 @@ impl<H: Hashtable> TieredCache<H> {
                     // with_value_cas returns None when the key is absent, and
                     // also for three states of a key the hashtable still
                     // indexes. Only a transient one is worth a retry.
-                    if self.retry_unreadable(key)? {
+                    if self.retry_cas_read(key)? {
                         continue;
                     }
                     match initial {

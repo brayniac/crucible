@@ -72,8 +72,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   when the server starts: about 68 bytes per hashtable slot (`2^hashtable_power * 8` slots), so
   about 570 MB at `hashtable_power = 20` and 9 GB at 24. A hash, list or set never expires, as
   Redis's do, and `TTL` answers -1 for it, until `EXPIRE` or `PEXPIRE` gives it a deadline. Under
-  `policy = "s3fifo"`, the heap backend's default, collections are not evicted either, so one
-  stays until `DEL`, and once the storage for a kind is full a new hash, list or set of that kind
+  `policy = "s3fifo"`, the heap backend's default, collections are not evicted to free memory
+  either, so one stays until `DEL`, and once the storage for a kind is full a new hash, list or set of that kind
   is refused (CRUCIBLE-109).
   The string commands see a hash, list or set under their key, as Redis's do: `GET`, `APPEND`,
   `INCR`, `DECR`, `INCRBY` and `DECRBY` answer WRONGTYPE, `SET` (with or without `XX`) replaces it
@@ -221,7 +221,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - RESP `DEL` and memcache `delete` on the segment and slab backends no longer answer that a key
   was absent, and leave it, when another write moved the key's entry between the delete's lookup
   and its removal (an INCR, a CAS, a merge relink, or an EXPIRE); the delete looks the key up
-  again. In v0.5.1 such a delete answered `:0` (`NOT_FOUND`) for a key that stayed readable
+  again. In v0.4.1 to v0.5.1 such a delete answered `:0` (`NOT_FOUND`) for a key that stayed
+  readable
+- With the segment backend's disk tier, an `INCR`, `DECR`, `INCRBY` or `DECRBY`, or a memcache
+  `incr` or `decr`, of a key whose item was on the disk tier could stop the worker that ran it: on
+  the mmap tier for any such item, on the direct-I/O tier for one not yet written to disk. It now
+  answers an error, as it did for an item already written to disk. Affects v0.5.0 and v0.5.1
 - A RESP `SET` with `NX` or `XX` that the server first refused for lack of memory and then retried
   after an eviction lost its condition: `NX` replaced a key that existed and `XX` created one that
   did not, and either answered `+OK`. The retry now keeps the condition and answers null when it is
