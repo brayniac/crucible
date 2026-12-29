@@ -68,6 +68,8 @@ fn limit_bytes(v: libc::rlim_t) -> Option<u64> {
     if v == libc::RLIM_INFINITY {
         None
     } else {
+        // rlim_t is u64 on the targets we build, not on every target.
+        #[allow(clippy::unnecessary_cast)]
         Some(v as u64)
     }
 }

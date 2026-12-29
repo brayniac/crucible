@@ -11,6 +11,7 @@
 //! passes; a process with `CAP_IPC_LOCK` is not charged at all, and the
 //! tests skip themselves there.
 
+use serial_test::serial;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::process::CommandExt;
@@ -244,7 +245,9 @@ fn pipelined_gets(addr: SocketAddr) -> (TcpStream, Vec<u8>, Vec<u8>, End) {
 
 /// Every reply arrives, in order and with the right bytes, though the
 /// replies in flight are far past the limit.
+/// Serial: the servers of both tests would share the user's one allowance.
 #[test]
+#[serial]
 fn pipelined_large_replies_all_arrive_under_a_low_memlock_limit() {
     if skip() {
         return;
@@ -274,6 +277,7 @@ fn pipelined_large_replies_all_arrive_under_a_low_memlock_limit() {
 /// replies, and nothing comes after the failure, not even for a request
 /// sent later on the same connection.
 #[test]
+#[serial]
 fn a_failed_send_closes_the_connection_and_nothing_follows_it() {
     if skip() {
         return;
