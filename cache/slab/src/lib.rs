@@ -3323,4 +3323,53 @@ mod concurrent_slab_allocation_tests {
             assert_eq!(held, (i + 1).min(4), "after write {i}");
         }
     }
+
+    /// Streamed SETs of distinct keys keep succeeding past the heap size,
+    /// and once every key is deleted no slab holds a reference.
+    ///
+    /// `begin_slab_set` used to discard the slot and keep the write
+    /// reference of each slab it added, so no slab could ever be drained
+    /// for eviction and, once the heap was full, streamed SETs returned
+    /// `OutOfMemory`: of these 1,000 writes, 944 failed (CRUCIBLE-46).
+    #[test]
+    fn streamed_sets_past_the_heap_size_succeed_and_leave_no_slab_reference() {
+        let cache = SlabCacheBuilder::new()
+            .heap_size(8 * 1024 * 1024)
+            .slab_size(1024 * 1024)
+            .hashtable_power(8)
+            .build()
+            .expect("cache");
+        let value = vec![0x5Au8; 100_000];
+        let keys = 1_000u32;
+        for i in 0..keys {
+            let key = format!("k{i:06}");
+            let mut reservation = cache
+                .begin_slab_set(key.as_bytes(), value.len(), Duration::from_secs(3600))
+                .unwrap_or_else(|e| panic!("streamed set of key {i} refused: {e:?}"));
+            reservation.value_mut().copy_from_slice(&value);
+            cache
+                .commit_slab_set(reservation)
+                .unwrap_or_else(|e| panic!("commit of key {i} refused: {e:?}"));
+        }
+
+        // Most keys were evicted along the way; delete those still stored.
+        for i in 0..keys {
+            let key = format!("k{i:06}");
+            if cache.contains_key(key.as_bytes()) {
+                assert!(cache.delete_item(key.as_bytes()), "delete of key {i}");
+            }
+        }
+
+        for class_id in 0..cache.allocator.num_classes() {
+            let class = cache.allocator.class(class_id as u8).expect("class");
+            for (slab_id, _, _) in class.slab_timestamps() {
+                assert_eq!(
+                    crate::class::packed_state::ref_count(class.state_word(slab_id)),
+                    0,
+                    "class {class_id} slab {slab_id} still holds a reference \
+                     after every key was deleted"
+                );
+            }
+        }
+    }
 }
