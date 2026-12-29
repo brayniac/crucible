@@ -137,7 +137,13 @@ fn an_expired_collection_is_gone() {
 #[test]
 fn expire_with_a_past_time_deletes_the_key() {
     fn check<C: Cache>(name: &str, cache: &C) {
-        for time in ["0", "-1", "-9223372036854775808"] {
+        // The most negative times each command takes: EXPIRE's time in
+        // milliseconds must fit an i64.
+        for (time, ptime) in [
+            ("0", "0"),
+            ("-1", "-1"),
+            ("-9223372036854775", "-9223372036854775808"),
+        ] {
             assert_eq!(reply(cache, "SET k v"), "+OK\r\n", "{name}");
             assert_eq!(
                 reply(cache, &format!("EXPIRE k {time}")),
@@ -147,10 +153,17 @@ fn expire_with_a_past_time_deletes_the_key() {
             assert_eq!(reply(cache, "GET k"), "$-1\r\n", "{name}: EXPIRE {time}");
             assert_eq!(reply(cache, "TTL k"), ":-2\r\n", "{name}");
             assert_eq!(
-                reply(cache, &format!("PEXPIRE k {time}")),
+                reply(cache, &format!("PEXPIRE k {ptime}")),
                 ":0\r\n",
                 "{name}"
             );
+            assert_eq!(reply(cache, "SET k v"), "+OK\r\n", "{name}");
+            assert_eq!(
+                reply(cache, &format!("PEXPIRE k {ptime}")),
+                ":1\r\n",
+                "{name}"
+            );
+            assert_eq!(reply(cache, "GET k"), "$-1\r\n", "{name}: PEXPIRE {ptime}");
         }
     }
     check("segment", &segment());
@@ -188,13 +201,68 @@ fn expire_argument_errors() {
     }
 
     reply(&cache, "SET k v");
-    for time in ["x", "1.5", "", "99999999999999999999999999"] {
+    // Redis's integer rules: no sign but `-`, no leading zero, no spaces.
+    for time in [
+        "x",
+        "1.5",
+        "",
+        "99999999999999999999999999",
+        "+5",
+        "05",
+        "-0",
+        " 5",
+        "5 ",
+        "-",
+    ] {
         let mut request = req(&[b"EXPIRE", b"k", time.as_bytes()]);
         request.extend_from_slice(&req(&[b"PING"]));
         assert_eq!(
             run(&cache, &request),
             "-ERR value is not an integer or out of range\r\n+PONG\r\n",
             "EXPIRE k {time:?}"
+        );
+    }
+}
+
+/// A time whose deadline in milliseconds overflows an i64 gets Redis's
+/// error, whether or not the key exists, and the key keeps its TTL.
+#[test]
+fn expire_with_an_overflowing_time_is_refused() {
+    let cache = heap();
+    assert_eq!(reply(&cache, "SET k v EX 100"), "+OK\r\n");
+    for (request, cmd) in [
+        ("EXPIRE k 9223372036854775807", "expire"),
+        ("EXPIRE k 9223372036854776", "expire"),
+        ("EXPIRE k -9223372036854776", "expire"),
+        ("EXPIRE absent 9223372036854775807", "expire"),
+        ("PEXPIRE k 9223372036854775807", "pexpire"),
+        ("PEXPIRE absent 9223372036854775807", "pexpire"),
+    ] {
+        assert_eq!(
+            reply(&cache, request),
+            format!("-ERR invalid expire time in '{cmd}' command\r\n"),
+            "{request}"
+        );
+    }
+    let ttl = int(&reply(&cache, "TTL k"));
+    assert!((98..=100).contains(&ttl), "TTL {ttl}");
+}
+
+/// A time too far off for a backend to store is accepted and its deadline
+/// clamped to the backend's furthest: on heap, `u32::MAX` unix seconds.
+#[test]
+fn a_time_beyond_u32_seconds_is_clamped_on_heap() {
+    let cache = heap();
+    for create in ["SET k v", "HSET k f v"] {
+        reply(&cache, "DEL k");
+        reply(&cache, create);
+        assert_eq!(reply(&cache, "EXPIRE k 9000000000"), ":1\r\n", "{create}");
+        let now = (unix_now_us() / 1_000_000) as i64;
+        let ttl = int(&reply(&cache, "TTL k"));
+        let furthest = i64::from(u32::MAX) - now;
+        assert!(
+            (furthest - 2..=furthest).contains(&ttl),
+            "{create}: TTL {ttl}, furthest {furthest}"
         );
     }
 }

@@ -402,6 +402,30 @@ fn expire_command(name: &str) -> Option<bool> {
     }
 }
 
+/// Parse `bytes` as Redis parses an integer argument: optional `-`, then
+/// decimal digits with no leading zero (`0` alone excepted), nothing else,
+/// within an i64. So `+5`, `05`, `-0` and ` 5` are refused, as Redis
+/// refuses them.
+fn parse_resp_integer(bytes: &[u8]) -> Option<i64> {
+    if bytes == b"0" {
+        return Some(0);
+    }
+    let (negative, digits) = match bytes.split_first() {
+        Some((b'-', rest)) => (true, rest),
+        _ => (false, bytes),
+    };
+    if !matches!(digits.first(), Some(b'1'..=b'9')) || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    // Accumulated negative, so that i64::MIN parses.
+    digits
+        .iter()
+        .try_fold(0i64, |n, &d| {
+            n.checked_mul(10)?.checked_sub(i64::from(d - b'0'))
+        })
+        .and_then(|n| if negative { Some(n) } else { n.checked_neg() })
+}
+
 /// Read the RESP request at the start of `data`, an array of bulk strings,
 /// as a command name and its `N` arguments, each bulk string no longer than
 /// `max_len`. `Command::parse` has already read its array header and command
@@ -1587,27 +1611,36 @@ impl Connection {
 
     /// Run `EXPIRE key time` (`PEXPIRE` with `millis`) and write its reply.
     fn write_expire_reply<C: Cache>(&mut self, cache: &C, key: &[u8], time: &[u8], millis: bool) {
-        let Some(time) = std::str::from_utf8(time)
-            .ok()
-            .and_then(|t| t.parse::<i64>().ok())
-        else {
+        let Some(time) = parse_resp_integer(time) else {
             self.write_buf
                 .extend_from_slice(crate::execute::RESP_ERR_NOT_INTEGER);
             return;
         };
+        // A time whose deadline in unix milliseconds overflows an i64 is
+        // refused, as Redis refuses it, before the key is looked up.
+        let now_ms = (unix_now_us() / 1000) as i64;
+        let ms = if millis {
+            Some(time)
+        } else {
+            time.checked_mul(1000)
+        };
+        let Some(ms) = ms.filter(|&ms| ms <= i64::MAX - now_ms) else {
+            self.write_buf.extend_from_slice(if millis {
+                b"-ERR invalid expire time in 'pexpire' command\r\n".as_slice()
+            } else {
+                b"-ERR invalid expire time in 'expire' command\r\n".as_slice()
+            });
+            return;
+        };
         // A time that has passed deletes the key, as Redis does. The reply
         // says whether the key existed.
-        if time <= 0 {
+        if ms <= 0 {
             let deleted = cache.delete(key);
             self.write_buf
                 .extend_from_slice(if deleted { b":1\r\n" } else { b":0\r\n" });
             return;
         }
-        let ttl = if millis {
-            Duration::from_millis(time as u64)
-        } else {
-            Duration::from_secs(time as u64)
-        };
+        let ttl = Duration::from_millis(ms as u64);
         match cache.expire(key, ttl) {
             Ok(set) => {
                 self.write_buf
