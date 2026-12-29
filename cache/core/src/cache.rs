@@ -251,9 +251,10 @@ impl CacheLayer {
         }
     }
 
-    /// Whether an item with `ttl` and these lengths fits in the Live tail of
-    /// its TTL bucket. Only a TTL layer has buckets; every other layer
-    /// returns `false`. See [`TtlLayer::write_segment_has_room`].
+    /// Whether an item with these lengths fits in the `Live` tail it would be
+    /// written to: its TTL bucket's in a TTL layer, the chain's in a FIFO
+    /// layer. A disk layer returns `false`. See
+    /// [`TtlLayer::write_segment_has_room`].
     pub fn write_segment_has_room(
         &self,
         ttl: Duration,
@@ -264,6 +265,9 @@ impl CacheLayer {
         match self {
             CacheLayer::Ttl(layer) => {
                 layer.write_segment_has_room(ttl, key_len, value_len, optional_len)
+            }
+            CacheLayer::Fifo(layer) => {
+                layer.write_segment_has_room(key_len, value_len, optional_len)
             }
             _ => false,
         }
@@ -6436,6 +6440,114 @@ mod tests {
             assert_eq!(cache.get(b"pad"), None, "the head was evicted");
             assert_eq!(cache.get(b"key").as_deref(), Some(&b"v1"[..]));
             assert_ne!(segment_of(&cache, b"key"), Some(first));
+        }
+
+        /// An `s3fifo` cache: a small queue of 4 segments and a main cache of 8.
+        fn s3fifo_cache() -> TieredCache<MultiChoiceHashtable> {
+            let fifo = FifoLayerBuilder::new()
+                .layer_id(0)
+                .pool_id(0)
+                .segment_size(SEGMENT)
+                .heap_size(4 * SEGMENT)
+                .config(LayerConfig::new().with_ghosts(true))
+                .build()
+                .expect("fifo layer");
+            let main = TtlLayerBuilder::new()
+                .layer_id(1)
+                .pool_id(1)
+                .segment_size(SEGMENT)
+                .heap_size(8 * SEGMENT)
+                .spare_capacity(2)
+                .config(LayerConfig::new())
+                .build()
+                .expect("ttl layer");
+            TieredCacheBuilder::new(Arc::new(MultiChoiceHashtable::new(12)))
+                .with_fifo_layer(fifo)
+                .with_ttl_layer(main)
+                .build()
+        }
+
+        /// Under `s3fifo`, the small-queue segment a SET appended to is
+        /// evicted between the append and the publish, and then reused 0, 1
+        /// or 64 times. The SET is still readable: its append pin is held
+        /// until the publish, so the eviction condemns the segment and the
+        /// SET writes again. Without the pin held that long, the segment is
+        /// freed and reused, and after 64 reuses its 6-bit incarnation is the
+        /// one the location names again, so the publish names a slot of the
+        /// new incarnation and the item is lost.
+        #[test]
+        fn an_s3fifo_set_is_readable_when_its_segment_is_evicted_before_its_publish() {
+            for reuses in [0usize, 1, 64] {
+                let cache = s3fifo_cache();
+                cache.set(b"pad", &[b'p'; 4096], b"", TTL).expect("pad");
+                let first = segment_of(&cache, b"pad").expect("pad's segment");
+                let cache_ptr: *const TieredCache<MultiChoiceHashtable> = &cache;
+                let ran = Rc::new(Cell::new(false));
+                let r = Rc::clone(&ran);
+                let hook = interpose::install(Box::new(move |phase| {
+                    if phase != interpose::SET_BEFORE_PUBLISH || r.replace(true) {
+                        return;
+                    }
+                    // SAFETY: `cache` outlives `hook`, which uninstalls this.
+                    let cache = unsafe { &*cache_ptr };
+                    let segment = cache.layer(0).unwrap().get_segment(first).unwrap();
+                    let incarnation = segment.incarnation();
+                    // Each SET fills a segment, so every 4 cycle the queue.
+                    for i in 0..(4 + 4 * reuses) {
+                        let _ = cache.set(
+                            format!("big{i}").as_bytes(),
+                            &[b'b'; SEGMENT - 1024],
+                            b"",
+                            TTL,
+                        );
+                        if reuses == 64
+                            && i > 8
+                            && segment.incarnation() == incarnation
+                            && segment.state() == State::Live
+                        {
+                            break;
+                        }
+                    }
+                }));
+                let result = cache.set(b"key", b"v1", b"", TTL);
+                drop(hook);
+                assert!(ran.get(), "the hook must have run");
+                assert!(result.is_ok(), "reuses {reuses}: {result:?}");
+                assert_eq!(
+                    cache.get(b"key").as_deref(),
+                    Some(&b"v1"[..]),
+                    "reuses {reuses}"
+                );
+            }
+        }
+
+        /// Under `s3fifo`, a SET that fits the small queue's tail is stored
+        /// while every sealed segment of the queue is held: the write needs no
+        /// new segment.
+        #[test]
+        fn a_set_that_fits_the_small_queues_tail_needs_no_eviction() {
+            let cache = s3fifo_cache();
+            let layer = cache.layer(0).expect("layer 0");
+
+            // Hold a reference on each segment as it fills, until the queue
+            // is down to its last free segment.
+            let mut held = Vec::new();
+            for i in 0..3 {
+                let key = format!("fill{i}");
+                layer
+                    .write_item_pinned(key.as_bytes(), &[b'f'; SEGMENT - 8192], b"", TTL)
+                    .map(|(_, pin)| held.push(pin))
+                    .expect("fill");
+            }
+            assert_eq!(layer.free_segment_count(), 1);
+
+            for i in 0..8 {
+                let key = format!("small{i}");
+                cache
+                    .set(key.as_bytes(), b"value", b"", TTL)
+                    .unwrap_or_else(|e| panic!("{key} fits the tail: {e:?}"));
+                assert_eq!(cache.get(key.as_bytes()).as_deref(), Some(&b"value"[..]));
+            }
         }
 
         /// Several writers on one TTL bucket that keeps evicting: no SET

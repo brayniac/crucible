@@ -155,6 +155,27 @@ impl FifoLayer {
         self.allocate_segment()
     }
 
+    /// Whether an item with these lengths fits in the `Live` tail, so writing
+    /// it needs no new segment.
+    ///
+    /// Read without a pin or the chain mutex, so a concurrent writer can fill
+    /// or seal the tail before the item is written; the write then reserves
+    /// a segment as it would have otherwise.
+    pub fn write_segment_has_room(
+        &self,
+        key_len: usize,
+        value_len: usize,
+        optional_len: usize,
+    ) -> bool {
+        let size = TtlHeader::SIZE + key_len + value_len + optional_len;
+        let Some(segment) = self.chain.tail().and_then(|id| self.pool.get(id)) else {
+            return false;
+        };
+        segment.state() == State::Live
+            && segment.write_offset() as usize + segment.item_stride(size) as usize
+                <= segment.capacity()
+    }
+
     /// Whether at least `n` of this layer's segments hold no append pin, i.e.
     /// are not being received into by a two-phase write.
     ///
