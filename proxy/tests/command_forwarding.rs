@@ -253,10 +253,17 @@ fn respond(store: &mut Store, name: &[u8], args: &[Vec<u8>]) -> Vec<u8> {
             (Some(set), _) => {
                 let count = int_arg(args, 2);
                 let members: Vec<&[u8]> = if count >= 0 {
-                    set.iter().take(count as usize).map(|m| m.as_slice()).collect()
+                    set.iter()
+                        .take(count as usize)
+                        .map(|m| m.as_slice())
+                        .collect()
                 } else {
                     let first = set.first().map(|m| m.as_slice());
-                    first.into_iter().cycle().take(count.unsigned_abs() as usize).collect()
+                    first
+                        .into_iter()
+                        .cycle()
+                        .take(count.unsigned_abs() as usize)
+                        .collect()
                 };
                 array(&members)
             }
@@ -530,7 +537,10 @@ fn reply_len(data: &[u8]) -> Option<usize> {
         b'+' | b'-' | b':' => line_end(data),
         b'$' => {
             let header = line_end(data)?;
-            let len: i64 = std::str::from_utf8(&data[1..header - 2]).ok()?.parse().ok()?;
+            let len: i64 = std::str::from_utf8(&data[1..header - 2])
+                .ok()?
+                .parse()
+                .ok()?;
             if len < 0 {
                 return Some(header);
             }
@@ -539,7 +549,10 @@ fn reply_len(data: &[u8]) -> Option<usize> {
         }
         b'*' => {
             let header = line_end(data)?;
-            let n: i64 = std::str::from_utf8(&data[1..header - 2]).ok()?.parse().ok()?;
+            let n: i64 = std::str::from_utf8(&data[1..header - 2])
+                .ok()?
+                .parse()
+                .ok()?;
             let mut pos = header;
             for _ in 0..n.max(0) {
                 pos += reply_len(&data[pos..])?;
@@ -609,7 +622,10 @@ fn got(setup: &Setup, idx: usize, name: &[u8]) -> Vec<Vec<String>> {
 #[test]
 fn lpop_and_rpop_keep_their_count() {
     let mut setup = Setup::new(false, 1);
-    assert_eq!(setup.send(&[b"RPUSH", b"list", b"a", b"b", b"c", b"d"]), ":4\r\n");
+    assert_eq!(
+        setup.send(&[b"RPUSH", b"list", b"a", b"b", b"c", b"d"]),
+        ":4\r\n"
+    );
 
     assert_eq!(
         setup.send(&[b"LPOP", b"list", b"2"]),
@@ -617,7 +633,10 @@ fn lpop_and_rpop_keep_their_count() {
     );
     assert_eq!(got(&setup, 0, b"LPOP"), [["LPOP", "list", "2"]]);
 
-    assert_eq!(setup.send(&[b"RPOP", b"list", b"2"]), "*2\r\n$1\r\nd\r\n$1\r\nc\r\n");
+    assert_eq!(
+        setup.send(&[b"RPOP", b"list", b"2"]),
+        "*2\r\n$1\r\nd\r\n$1\r\nc\r\n"
+    );
     assert_eq!(got(&setup, 0, b"RPOP"), [["RPOP", "list", "2"]]);
 
     // Without a count: a bulk string, and no count argument.

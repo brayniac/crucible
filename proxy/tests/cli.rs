@@ -38,10 +38,11 @@ fn example_config_parses_and_validates() {
         let keys = keys.as_table().expect("every top-level key is a section");
         for key in keys.keys() {
             let mut changed = table.clone();
-            changed[section].as_table_mut().unwrap()[key] =
-                toml::Value::Table(toml::Table::new());
+            changed[section].as_table_mut().unwrap()[key] = toml::Value::Table(toml::Table::new());
             assert!(
-                toml::Value::Table(changed).try_into::<proxy::Config>().is_err(),
+                toml::Value::Table(changed)
+                    .try_into::<proxy::Config>()
+                    .is_err(),
                 "the printed example config sets `{section}.{key}`, which is not a config key"
             );
         }

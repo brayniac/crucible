@@ -384,10 +384,7 @@ async fn run_mget(
                     return true;
                 }
                 Err(e) => {
-                    if matches!(
-                        send_result(client, Err(e)),
-                        CommandResult::ConnectionBroken
-                    ) {
+                    if matches!(send_result(client, Err(e)), CommandResult::ConnectionBroken) {
                         conns.discard(idx);
                     }
                     return true;
@@ -407,7 +404,11 @@ async fn run_mget(
 fn mget_groups(keys: &[&[u8]], ring: &ketama::Ring, num_backends: usize) -> Vec<Vec<usize>> {
     let mut groups = vec![Vec::new(); num_backends];
     for (pos, key) in keys.iter().enumerate() {
-        let idx = if num_backends == 1 { 0 } else { ring.route(key) };
+        let idx = if num_backends == 1 {
+            0
+        } else {
+            ring.route(key)
+        };
         groups[idx].push(pos);
     }
     groups
@@ -1329,7 +1330,9 @@ fn count_request<'a>(
     key: &'a [u8],
     count: &'a str,
 ) -> resp_proto::Request<'a> {
-    resp_proto::Request::cmd(name).arg(key).arg(count.as_bytes())
+    resp_proto::Request::cmd(name)
+        .arg(key)
+        .arg(count.as_bytes())
 }
 
 /// Forward a command to the backend using raw `cmd()` and return the raw Value.

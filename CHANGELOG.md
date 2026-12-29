@@ -94,6 +94,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the cache was built
 
 ### Changed
+- **The proxy's `backend.read_timeout_ms` (default 500) now takes effect.** A command whose reply
+  does not arrive in that time is answered `-ERR backend timed out`, and its connection to the
+  backend is closed, since the reply may still arrive; the command is not sent again, since the
+  backend may have applied it. A slow command, such as `FLUSHALL` on a large database, can now get
+  that error although the backend runs it. Set `read_timeout_ms = 0` for no limit, as before. In
+  v0.2.10 to v0.5.1 the key was read and never used, so a backend that stopped answering blocked
+  its client for ever
 - **`heap-cache` library: with `data_structures(true)`, the `Cache` methods see a hash, list or set
   under their key.** In v0.4.1, v0.5.0 and v0.5.1 they looked in string storage only. `set` and
   `add` indexed a string as a second entry for the key, beside the collection, which kept its memory
@@ -224,6 +231,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that memory and not the small queue's size limits what it holds. The default of 26 is unchanged
 
 ### Fixed
+- Proxy: `LPOP`, `RPOP` and `SPOP` with a count were sent without it, so they removed one element
+  and answered it as a bulk string instead of an array of up to that many. Affects v0.4.0 to
+  v0.5.1
+- Proxy: `SRANDMEMBER key` without a count was sent with count 1, so it answered an array instead
+  of a bulk string. Affects v0.4.0 to v0.5.1
+- Proxy: `LPUSHX` and `RPUSHX` with several elements pushed only the first, and answered the list's
+  length after that one. Affects v0.4.0 to v0.5.1
+- Proxy: with several backend nodes, `MGET` sent every key to the node of the first key, so keys
+  that other nodes hold were answered as missing. Each node is now sent an `MGET` of its own keys,
+  and the replies are merged in the order the client gave the keys. Affects v0.4.0 to v0.5.1
+- Proxy: `FLUSHALL` and `FLUSHDB` left the local cache as it was, so flushed keys were answered for
+  up to `cache.ttl_ms` (5 minutes by default). They now empty it. Affects v0.4.0 to v0.5.1
+- Proxy: `DEL`, `INCR`, `DECR`, `INCRBY`, `DECRBY` and `APPEND` removed the key from the local
+  cache only before they were sent, so a GET on another connection whose reply arrived while the
+  write was in flight cached the old value again, and it was answered for up to `cache.ttl_ms`. They
+  now remove the key again after the reply, as SET does. Affects v0.4.0 to v0.5.1; v0.3.5 to v0.3.8
+  with `--async` had this for `DEL`
+- Proxy: the example configuration `crucible-proxy --print-config` prints set `cache.max_items`,
+  which is not a configuration key and was ignored, and said `ttl_ms = 0` means no expiry, which
+  the proxy refuses at startup since v0.5.0. Both are gone. Affects v0.2.10 to v0.5.1
 - With the segment backend and several workers, evicting a segment could read an item that a SET
   on another worker was still copying into it. The eviction could then misread that item's length,
   and with it where every later item in the segment starts: an item it skipped or misread kept its
