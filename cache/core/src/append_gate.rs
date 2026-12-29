@@ -29,7 +29,8 @@
 //!
 //! # Why the wait is bounded
 //!
-//! An append holds the gate only across its own copies, which wait on nothing.
+//! An append holds the gate only across its own copies, which wait on nothing
+//! (on the file tier, a copy can also wait for a page fault).
 //! A streamed SET (`begin_append`) leaves the gate once its header and key are
 //! written, before any of the value is received: the item is written deleted
 //! and stays deleted until `finalize_append`, so a scan skips it without
@@ -60,13 +61,14 @@
 //! resets are plain `Relaxed` stores (`try_reserve` on the Free -> Reserved
 //! transition, `reset`, `force_free`), and a plain store ends a release
 //! sequence, so an `enter` from before a reset would not be ordered by a CAS
-//! after it. The appends that hold the segment have no such `enter`:
-//! `TtlLayer::write_item_pinned` and the `begin_write_item`s of `TtlLayer`,
-//! `DiskLayer` and `FifoLayer` pin with `try_pin_for_append`, which succeeds
-//! only on a Live segment, and `IoUringDiskLayer::write_item_with_buffers`
-//! holds a segment reference via `pin_for_read`; a pinned or referenced
-//! segment is not freed, so those appends' `enter` and `leave` fall within
-//! one incarnation, after the reset that began it. A merge destination is
+//! after it. The appends that hold the segment have no such `enter`.
+//! `TtlLayer::write_item_pinned`, `DiskLayer::write_item` and the
+//! `begin_write_item`s of `TtlLayer`, `DiskLayer` and `FifoLayer` pin with
+//! `try_pin_for_append`, which succeeds only on a Live segment.
+//! `IoUringDiskLayer::write_item_with_buffers` holds a segment reference via
+//! `pin_for_read`. A pinned or referenced segment is not freed, so those
+//! appends' `enter` and `leave` fall within one incarnation, after the reset
+//! that began it. A merge destination is
 //! written by its one owner. `FifoLayer::write_item` holds nothing: a writer
 //! that stalls after choosing a segment can reserve in it after it is freed
 //! and copy after it is reused, and the gate neither orders that copy before
@@ -211,9 +213,8 @@ mod loom_tests {
         });
     }
 
-    /// The control: a scan bounded by `write_offset` alone, as the sweep was
-    /// before the gate, reads an item while its append writes it. Loom
-    /// reports the race as a panic.
+    /// The control: a scan bounded by `write_offset` alone reads an item
+    /// while its append writes it. Loom reports the race as a panic.
     #[test]
     #[should_panic(expected = "Causality violation")]
     fn a_scan_to_the_reserved_offset_races_the_append() {
@@ -313,8 +314,7 @@ mod loom_tests {
         });
     }
 
-    /// The control: with a `Relaxed` flags load, as `read_flags` was, a scan
-    /// that sees the deleted bit clear is not ordered after the value's
+    /// The control: with a `Relaxed` flags load, a scan that sees the deleted bit clear is not ordered after the value's
     /// receive, and loom reports the read of it.
     #[test]
     #[should_panic(expected = "Causality violation")]

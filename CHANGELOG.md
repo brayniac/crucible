@@ -146,7 +146,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cache-core` library: `Segment` has a new required method, `settled_write_offset`, the offset a
   scan may read items up to; `write_offset` moves at an append's reservation, before the bytes are
   written. A pool of 2^24 or more segments is refused when it is built; before, segment ids past
-  24 bits were truncated in the segment chain
+  24 bits were truncated in the segment chain. `SegmentIter::for_each_item` passes a deleted item
+  with an empty value, so `count_items` leaves the values out of its `deleted_bytes`; both, and the
+  `SegmentPrune` methods, now wait for appends that are still writing a header or key
 - Once the hashtable is full, each eviction from it lowers by one the frequency of the other
   entries in the key's candidate buckets, so keys that are no longer read give up their slots to
   new ones. Demotion and merge retention read the same frequency, so while

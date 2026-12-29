@@ -1097,7 +1097,11 @@ pub trait SegmentIter: Segment {
     /// Iterate over all items in the segment.
     ///
     /// The callback receives `(offset, key, value, optional, is_deleted)` for each item.
-    /// Returns early if the callback returns `false`.
+    /// Returns early if the callback returns `false`. The value of a deleted
+    /// item is passed as empty: it can still be being received.
+    ///
+    /// Waits as [`Segment::settled_write_offset`] does, and like it must not
+    /// be called by a thread with an append in progress on this segment.
     ///
     /// # Type Parameters
     /// - `F`: Callback function returning `true` to continue, `false` to stop
@@ -1111,7 +1115,8 @@ pub trait SegmentIter: Segment {
     /// Count items by their properties.
     ///
     /// # Returns
-    /// `(total_items, deleted_items, total_bytes, deleted_bytes)`
+    /// `(total_items, deleted_items, total_bytes, deleted_bytes)`. The bytes
+    /// of a deleted item are its key and optional data, without its value.
     fn count_items(&self) -> (u32, u32, u32, u32) {
         let mut total_items = 0u32;
         let mut deleted_items = 0u32;

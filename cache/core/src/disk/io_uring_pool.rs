@@ -105,7 +105,8 @@ impl IoUringPool {
             .unwrap_or_else(|e| panic!("invalid location layout for this pool: {e}"));
         assert!(
             layout.validate_segment_count(segment_count).is_ok(),
-            "segment_count {segment_count} exceeds the {} a pool on this layout holds",
+            "segment_count {segment_count} exceeds the {} a pool on this layout holds; \
+             reduce the disk tier's size or raise segment_size",
             layout.max_pool_segments()
         );
         // Aligning coarser than the I/O block buys nothing on the read path:

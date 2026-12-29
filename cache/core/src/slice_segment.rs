@@ -2018,7 +2018,6 @@ mod tests {
         let top = SliceSegment::MAX_SEGMENT_COUNT as u32 - 1;
         let (segment, ptr, layout) = create_test_segment(0, false, top, 64 * 1024);
         assert_eq!(segment.id(), top);
-        drop(segment);
         unsafe { free_test_segment(ptr, layout) };
     }
 
@@ -3670,6 +3669,86 @@ mod tests {
         unsafe { free_test_segment(ptr, layout) };
     }
 
+    /// The public scans wait for an append that is mid-copy, as the bound does.
+    #[test]
+    #[cfg(not(feature = "shuttle"))]
+    fn the_public_scans_wait_for_an_append_between_reserve_and_copy() {
+        use crate::segment::interpose;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        type Scan = fn(&SliceSegment<'_>) -> u32;
+        let scans: [(&str, Scan); 3] = [
+            ("for_each_item", |s| s.count_items().0),
+            ("prune", |s| {
+                let seen = s.prune(0, |_| Some(5));
+                seen.0 + seen.1
+            }),
+            ("prune_collecting", |s| {
+                let seen = s.prune_collecting(0, |_| Some(5));
+                seen.0 + seen.1
+            }),
+        ];
+        for (name, scan) in scans {
+            let (segment, ptr, layout) = create_test_segment(0, false, 0, 4096);
+            assert!(segment.try_reserve());
+            segment.append_item(b"first", b"1", b"").unwrap();
+
+            let (parked_tx, parked_rx) = mpsc::channel();
+            let (go_tx, go_rx) = mpsc::channel::<()>();
+            let (seen_tx, seen_rx) = mpsc::channel();
+            std::thread::scope(|scope| {
+                let segment = &segment;
+                scope.spawn(move || {
+                    let _hook = interpose::install(Box::new(move |phase| {
+                        if phase == interpose::APPEND_AFTER_RESERVE {
+                            parked_tx.send(()).unwrap();
+                            let _ = go_rx.recv();
+                        }
+                    }));
+                    segment.append_item(b"second", b"2", b"").unwrap();
+                });
+                // Owned here, so a failed assertion releases the writer.
+                let go_tx = go_tx;
+                parked_rx.recv().unwrap();
+                scope.spawn(move || {
+                    let _ = seen_tx.send(scan(segment));
+                });
+                assert!(
+                    seen_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+                    "{name} must not finish while the append is mid-copy"
+                );
+                go_tx.send(()).unwrap();
+                assert_eq!(seen_rx.recv().unwrap(), 2, "{name}");
+            });
+            unsafe { free_test_segment(ptr, layout) };
+        }
+    }
+
+    /// `for_each_item` passes a deleted item with an empty value: a streamed
+    /// SET's item is written deleted, and its value can still be arriving.
+    #[test]
+    fn for_each_item_does_not_read_the_value_of_a_deleted_item() {
+        let (segment, ptr, layout) = create_test_segment(0, false, 0, 4096);
+        assert!(segment.try_reserve());
+        segment.append_item(b"whole", b"value", b"").unwrap();
+        segment.begin_append(b"streamed", 512, b"").unwrap();
+
+        let mut seen = Vec::new();
+        segment.for_each_item(|_, key, value, _, deleted| {
+            seen.push((key.to_vec(), value.len(), deleted));
+            true
+        });
+        assert_eq!(
+            seen,
+            [
+                (b"whole".to_vec(), 5, false),
+                (b"streamed".to_vec(), 0, true)
+            ]
+        );
+        unsafe { free_test_segment(ptr, layout) };
+    }
+
     /// A streamed append whose value is never received (CRUCIBLE-28's
     /// stalled SET) does not hold up a scan: it leaves the gate once its
     /// header and key are written, and the scan sees the item as deleted.
@@ -3773,7 +3852,7 @@ impl SegmentPrune for SliceSegment<'_> {
         };
 
         let mut offset = 0u32;
-        let write_offset = self.write_offset();
+        let write_offset = self.settled_write_offset();
 
         while offset < write_offset {
             // Check bounds for header
@@ -3856,7 +3935,7 @@ impl SegmentPrune for SliceSegment<'_> {
         let now = crate::clock::now_unix_secs();
 
         let mut offset = 0u32;
-        let write_offset = self.write_offset();
+        let write_offset = self.settled_write_offset();
 
         while offset < write_offset {
             // Check bounds for header
@@ -3979,7 +4058,7 @@ impl SegmentIter for SliceSegment<'_> {
         };
 
         let mut offset = 0u32;
-        let write_offset = self.write_offset();
+        let write_offset = self.settled_write_offset();
 
         while offset < write_offset {
             // Check bounds for header
@@ -4031,8 +4110,17 @@ impl SegmentIter for SliceSegment<'_> {
             let key = unsafe {
                 std::slice::from_raw_parts(self.data.as_ptr().add(key_start), key_len as usize)
             };
-            let value = unsafe {
-                std::slice::from_raw_parts(self.data.as_ptr().add(value_start), value_len as usize)
+            // A deleted item can be a streamed SET whose value is still being
+            // received (see `append_gate`), so its value is not read.
+            let value = if is_deleted {
+                &[]
+            } else {
+                unsafe {
+                    std::slice::from_raw_parts(
+                        self.data.as_ptr().add(value_start),
+                        value_len as usize,
+                    )
+                }
             };
 
             // Call callback

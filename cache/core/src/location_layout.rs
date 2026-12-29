@@ -131,8 +131,9 @@ impl fmt::Display for LayoutError {
                 f,
                 "pool needs {requested} segments but a pool on this layout holds at \
                  most {max} (the fewer of what the layout addresses and the ids a \
-                 24-bit segment chain pointer names); reduce heap_size or raise \
-                 segment_size"
+                 24-bit segment chain pointer names); reduce the pool's size \
+                 (heap_size, or the disk tier's size) or raise segment_size, or \
+                 raise align_bytes if the layout is the smaller limit"
             ),
         }
     }
@@ -235,7 +236,9 @@ impl LocationLayout {
         1 << self.align_shift
     }
 
-    /// How many segments a pool may hold, so ids run `0..max_segment_count()`.
+    /// How many segment ids a location on this layout can address:
+    /// `0..max_segment_count()`. A pool may hold fewer; see
+    /// `max_pool_segments`.
     ///
     /// One below the field's capacity: leaving the top id unissuable is what
     /// keeps `Location::GHOST` (all 44 bits set) unaliasable by construction.

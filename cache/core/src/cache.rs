@@ -6491,21 +6491,39 @@ mod tests {
                     .with_ttl_layer(ttl)
                     .build(),
             );
+            let merges = Arc::new(AtomicU64::new(0));
+            let refused = Arc::new(AtomicU64::new(0));
             let handles: Vec<_> = (0..THREADS)
                 .map(|t| {
                     let cache = Arc::clone(&cache);
+                    let merges = Arc::clone(&merges);
+                    let refused = Arc::clone(&refused);
                     std::thread::spawn(move || {
+                        // Compaction reaches this phase too, but only from a
+                        // DELETE: no key is written twice.
+                        let in_set = Rc::new(Cell::new(false));
+                        let flag = Rc::clone(&in_set);
+                        let _hook = interpose::install(Box::new(move |phase| {
+                            if phase == interpose::RELOCATE_BEFORE_SPLICE && flag.get() {
+                                merges.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }));
                         let value = [b'v'; 1000];
                         for i in 0..sets {
                             let key = format!("t{t}k{i}");
                             let ttl = TTL * (1 + (i % BUCKETS) as u32);
-                            match cache.set(key.as_bytes(), &value, b"", ttl) {
+                            in_set.set(true);
+                            let set = cache.set(key.as_bytes(), &value, b"", ttl);
+                            in_set.set(false);
+                            match set {
                                 Ok(_) => {}
-                                // A merge pass another writer is running can
-                                // hold the spare this SET's eviction wants
-                                // (CRUCIBLE-103). The key is then simply not
-                                // stored, which the check below skips.
-                                Err(CacheError::OutOfMemory) => {}
+                                // A SET can be refused while other writers
+                                // run. The key is then not stored, which the
+                                // check below skips; the count is bounded
+                                // after the join.
+                                Err(CacheError::OutOfMemory) => {
+                                    refused.fetch_add(1, Ordering::Relaxed);
+                                }
                                 Err(e) => panic!("set: {e:?}"),
                             }
                             // A key 16 sets back on this thread is about two
@@ -6562,12 +6580,31 @@ mod tests {
                 cache.stats().compactions.load(Ordering::Relaxed) > 0,
                 "no compaction ran, so this run cannot say anything about its scans"
             );
+            assert!(
+                merges.load(Ordering::Relaxed) > 0,
+                "no merge pass ran, so this run cannot say anything about its scans"
+            );
             assert_eq!(
                 lost,
                 0,
                 "{lost} of {} SETs left a dangling entry",
                 THREADS * sets
             );
+            let refused = refused.load(Ordering::Relaxed);
+            assert!(
+                refused < (THREADS * sets / 10) as u64,
+                "{refused} of {} SETs refused",
+                THREADS * sets
+            );
+            // With the other writers gone nothing may refuse a SET. A
+            // corrupted segment chain keeps refusing them (CRUCIBLE-103).
+            // Twice the heap, so that these SETs evict.
+            for i in 0..2 * 16 * SEGMENT / 1000 {
+                let key = format!("after{i}");
+                cache
+                    .set(key.as_bytes(), &[b'v'; 1000], b"", TTL)
+                    .expect("a SET with no other writer running");
+            }
         }
 
         #[test]
