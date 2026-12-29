@@ -244,6 +244,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   item starts. The write now holds the segment, as a two-phase SET does, so eviction leaves a
   segment a SET is copying into unreused until the copy ends, and a SET whose segment was freed
   while it was choosing takes another. Affects v0.2.0 to v0.5.1
+- With the segment backend and `policy = "s3fifo"`, a SET was refused with an out-of-memory error
+  when eviction could free no segment of the admission queue, even though the item fit in the
+  queue's current segment and needed none. Such a SET is now stored. Affects v0.2.0 to v0.5.1
 - With the segment backend and several workers, evicting a segment could read an item that a SET
   on another worker was still copying into it. The eviction could then misread that item's length,
   and with it where every later item in the segment starts: an item it skipped or misread kept its
