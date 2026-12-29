@@ -1322,6 +1322,35 @@ mod tests {
         assert_eq!(bucket.tail(), Some(third));
     }
 
+    /// The reporting append names the tail it moved from `Live` to `Sealed`,
+    /// and only that: not for an empty bucket, and not for a tail its writer
+    /// already sealed.
+    #[test]
+    fn append_segment_after_reporting_names_a_live_tail_it_sealed() {
+        let pool = create_test_pool();
+        let bucket = TtlBucket::new(Duration::from_secs(8), 0);
+        let never = |_: &crate::slice_segment::SliceSegment<'static>| false;
+        let append = |id| bucket.append_segment_after_reporting(id, None, &pool, never);
+
+        let first = pool.reserve().unwrap();
+        assert_eq!(append(first), Ok(Appended::Linked { sealed_tail: None }));
+        let second = pool.reserve().unwrap();
+        assert_eq!(
+            append(second),
+            Ok(Appended::Linked {
+                sealed_tail: Some(first)
+            })
+        );
+        assert_eq!(pool.get(first).unwrap().state(), State::Sealed);
+
+        // Sealed by its writer before the append: the append seals nothing.
+        let s = pool.get(second).unwrap();
+        assert!(s.cas_metadata(State::Live, State::Sealed, None, None));
+        let third = pool.reserve().unwrap();
+        assert_eq!(append(third), Ok(Appended::Linked { sealed_tail: None }));
+        assert_eq!(s.next(), Some(third));
+    }
+
     #[test]
     fn test_ttl_buckets_creation() {
         let buckets = TtlBuckets::new();
