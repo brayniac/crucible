@@ -72,17 +72,29 @@ fn limit_bytes(v: libc::rlim_t) -> Option<u64> {
     }
 }
 
-/// `CAP_IPC_LOCK` in the effective set, read from `/proc/self/status`.
+/// `CAP_IPC_LOCK` in the effective set, read from `/proc/self/status`, and
+/// held in the initial user namespace: the kernel exempts only that one
+/// (`capable()`), so root in a user namespace is still charged.
 fn has_cap_ipc_lock() -> bool {
-    const CAP_IPC_LOCK: u32 = 14;
     let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
         return false;
     };
-    status
-        .lines()
-        .find_map(|l| l.strip_prefix("CapEff:"))
-        .and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok())
-        .is_some_and(|caps| caps & (1 << CAP_IPC_LOCK) != 0)
+    let Ok(uid_map) = std::fs::read_to_string("/proc/self/uid_map") else {
+        return false;
+    };
+    caps_exempt(&status, &uid_map)
+}
+
+fn caps_exempt(status: &str, uid_map: &str) -> bool {
+    const CAP_IPC_LOCK: u32 = 14;
+    // The initial user namespace maps every id to itself.
+    let initial_ns = uid_map.split_whitespace().collect::<Vec<_>>() == ["0", "0", "4294967295"];
+    initial_ns
+        && status
+            .lines()
+            .find_map(|l| l.strip_prefix("CapEff:"))
+            .and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok())
+            .is_some_and(|caps| caps & (1 << CAP_IPC_LOCK) != 0)
 }
 
 /// What the rings charge to the same allowance: their SQ, CQ and
@@ -275,6 +287,17 @@ impl Drop for ZcCharge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_cap_ipc_lock_in_the_initial_namespace_is_exempt() {
+        let all = "Name:\tx\nCapEff:\t000001ffffffffff\n";
+        let none = "Name:\tx\nCapEff:\t0000000000000000\n";
+        let init = "         0          0 4294967295\n";
+        let userns = "         0       1000          1\n";
+        assert!(caps_exempt(all, init));
+        assert!(!caps_exempt(none, init));
+        assert!(!caps_exempt(all, userns));
+    }
 
     #[test]
     fn a_charge_covers_the_pages_the_kernel_charges() {

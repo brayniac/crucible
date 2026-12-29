@@ -379,17 +379,21 @@ async fn handle_connection<C: Cache>(
         }
 
         let key_memo = connection.key_memo.clone();
-        let consumed = conn
-            .with_data(|data| {
-                if data.is_empty() {
-                    return ringline::ParseResult::Consumed(0); // EOF
-                }
+        let recv = conn.with_data(|data| {
+            if data.is_empty() {
+                return ringline::ParseResult::Consumed(0); // EOF
+            }
 
-                let mut buf = SliceRecvBuf::new(data);
-                cache_core::with_key_memo(&key_memo, || connection.process_from(&mut buf, &*cache));
-                ringline::ParseResult::Consumed(buf.consumed())
-            })
-            .await;
+            let mut buf = SliceRecvBuf::new(data);
+            cache_core::with_key_memo(&key_memo, || connection.process_from(&mut buf, &*cache));
+            ringline::ParseResult::Consumed(buf.consumed())
+        });
+        // A client waits for the reply in flight before it sends more, so
+        // watch that send while waiting: if it fails, the client would
+        // otherwise wait for ever.
+        let Ok(consumed) = sender.while_waiting(recv).await else {
+            break;
+        };
 
         // Streaming recv sink loop: if process_from entered a streaming state
         // (large SET), bypass the accumulator by writing CQE data directly into
@@ -1070,6 +1074,27 @@ impl ReplySender {
             return Err(());
         }
         Ok(())
+    }
+
+    /// Run `fut` while watching the send in flight. `Err` when that send
+    /// fails first; nothing more may then be sent on the connection.
+    async fn while_waiting<F: Future>(&mut self, fut: F) -> Result<F::Output, ()> {
+        let mut fut = std::pin::pin!(fut);
+        std::future::poll_fn(|cx| {
+            if let Some(send) = self.last.as_mut() {
+                match Pin::new(send).poll(cx) {
+                    Poll::Ready(Ok(_)) => self.last = None,
+                    Poll::Ready(Err(_)) => {
+                        self.last = None;
+                        SEND_FAILURES.increment();
+                        return Poll::Ready(Err(()));
+                    }
+                    Poll::Pending => {}
+                }
+            }
+            fut.as_mut().poll(cx).map(Ok)
+        })
+        .await
     }
 
     fn in_flight(&mut self, fut: SendFuture) {

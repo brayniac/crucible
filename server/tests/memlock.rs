@@ -24,15 +24,20 @@ const MEMLOCK: u64 = 4 << 20;
 const VALUE: usize = 900 * 1024;
 const KEYS: usize = 12;
 
+/// `CAP_IPC_LOCK` in the initial user namespace, the only one the kernel
+/// exempts from the charge.
 fn has_cap_ipc_lock() -> bool {
-    std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find_map(|l| l.strip_prefix("CapEff:"))
-                .and_then(|h| u64::from_str_radix(h.trim(), 16).ok())
-        })
-        .is_some_and(|caps| caps & (1 << 14) != 0)
+    let initial_ns = std::fs::read_to_string("/proc/self/uid_map")
+        .is_ok_and(|m| m.split_whitespace().collect::<Vec<_>>() == ["0", "0", "4294967295"]);
+    initial_ns
+        && std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find_map(|l| l.strip_prefix("CapEff:"))
+                    .and_then(|h| u64::from_str_radix(h.trim(), 16).ok())
+            })
+            .is_some_and(|caps| caps & (1 << 14) != 0)
 }
 
 /// Skip, and say so, when the limit cannot bite.
