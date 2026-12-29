@@ -1037,8 +1037,8 @@ mod tests {
     ///
     /// The generation has 9 bits, so the 513th hash in a slot has the 1st
     /// one's generation again (see
-    /// `a_generation_512_hashes_old_names_the_slot_again`), and a writer
-    /// preempted for 512 rounds would set its field legitimately. Each
+    /// `a_generation_512_hashes_old_names_the_slot_again`). A writer
+    /// preempted for 512 rounds would then set its field legitimately. Each
     /// storage is therefore used for fewer than 512 hashes, so no two hashes
     /// a writer can see share a generation.
     #[test]
@@ -1048,6 +1048,16 @@ mod tests {
     )]
     fn a_stale_generation_does_not_change_the_next_hash() {
         use std::sync::atomic::{AtomicBool, AtomicU32};
+
+        /// Stops the writers when the owner is done or panics. A scope joins
+        /// its threads before it passes a panic on, so writers left running
+        /// would hang the test.
+        struct StopWriters<'a>(&'a AtomicBool);
+        impl Drop for StopWriters<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
 
         const STORAGES: u32 = 40;
         // Below the 512 generations a slot has, so none repeats.
@@ -1077,6 +1087,7 @@ mod tests {
                     });
                 }
 
+                let _stop = StopWriters(&done);
                 let mut seen = std::collections::HashSet::new();
                 for _ in 0..ROUNDS_PER_STORAGE {
                     let (idx, _) = storage.allocate().expect("the one slot is free");
@@ -1094,16 +1105,16 @@ mod tests {
                     published.store(u32::from(generation), Ordering::Release);
                     storage.deallocate(idx);
                 }
-                done.store(true, Ordering::Release);
             });
         }
 
         assert_eq!(stale_writes.into_inner(), 0);
     }
 
-    /// The limit the test above stays under: a slot's generation has 9 bits,
-    /// so after 512 hashes in a slot a generation read from the first one
-    /// names the slot again and its write lands.
+    /// The limit `a_stale_generation_does_not_change_the_next_hash` stays
+    /// under: a slot's generation has 9 bits, so after 512 hashes in a slot a
+    /// generation read from the first one names the slot again and its write
+    /// lands.
     #[test]
     fn a_generation_512_hashes_old_names_the_slot_again() {
         let storage = HashStorage::new(1);
