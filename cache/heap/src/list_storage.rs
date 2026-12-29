@@ -813,19 +813,22 @@ impl ListStorage {
         }
     }
 
-    /// Remove the list at a slot if it is empty, so that no write can
-    /// land between the check and the removal: both happen under the slot's
-    /// lock. Its data is taken and the slot left "dead", allocated with the
-    /// same generation but no data. Every write to a dead slot fails as for
-    /// a freed one, and its key no longer verifies, so a lookup passes over
-    /// its entry and a write indexes a new list beside it. A caller that
-    /// found the entry before sees [`Self::expired`] report it expired.
+    /// Remove the list at a slot if it is empty, with the check and the
+    /// unlinking of its entry both under the slot's lock, so that no write
+    /// can land between them. `unlink` removes the slot's hashtable entry by
+    /// its exact location. It runs under the lock, so it must not take it;
+    /// the hashtable's remove is a compare-and-swap and takes no lock. If it
+    /// succeeds the data is taken: the slot keeps its generation, with no
+    /// data and no entry, until the caller frees it with [`Self::deallocate`],
+    /// which then finds no bytes to free. A write whose lookup found the
+    /// entry before fails on the missing data, as for a freed slot, and looks
+    /// the key up again.
     ///
     /// Returns the bytes the list was counted as holding, which the caller
-    /// subtracts from `bytes_used`; [`Self::deallocate`] then frees none. The
-    /// caller unlinks the entry next, by its exact location, and frees the
-    /// slot only if that remove succeeds. `None` if the list is not empty,
-    /// is already dead, or the slot no longer holds `expected_gen`.
+    /// subtracts from `bytes_used` before freeing the slot. `None`, with
+    /// nothing changed, if the list is not empty, the slot no longer holds
+    /// `expected_gen` or any data, or `unlink` fails: another caller has
+    /// unlinked the entry and frees the slot itself.
     pub fn remove_if_empty(
         &self,
         idx: u32,

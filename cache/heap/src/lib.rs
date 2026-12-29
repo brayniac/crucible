@@ -1574,16 +1574,14 @@ impl HeapCache {
     /// Remove the hash, list or set at `typed_loc`, which a command has
     /// just removed elements from, if it is now empty.
     ///
-    /// The check and the removal are one step under the slot's lock
-    /// (`kill_if_empty`), so a write that lands first keeps the collection,
-    /// with its element, and one that lands after finds the slot dead and
-    /// creates a new collection. A dead slot's key no longer verifies, so
-    /// from then on lookups pass over its entry, and a new collection can be
-    /// indexed beside it until it is unlinked here. The entry is unlinked by
-    /// `typed_loc` itself, so an entry that names a collection created
-    /// since under the same key is left alone. Of this call and any other
-    /// that unlinks the entry (a writer whose lookup found it before it
-    /// died, eviction), only the one whose remove succeeds frees the slot.
+    /// The emptiness check and the unlinking of the entry are one step
+    /// under the slot's lock (`remove_if_empty`), so a write that lands first
+    /// keeps the collection, with its element, and one that lands after
+    /// finds the entry gone and creates a new collection. The entry is
+    /// unlinked by `typed_loc` itself, so an entry that names a collection
+    /// created since under the same key is left alone. Of this call and any
+    /// other that unlinks the entry (a DEL, a SET over the key, eviction),
+    /// only the one whose remove succeeds frees the slot.
     fn unlink_if_empty(&self, key: &[u8], typed_loc: TypedLocation) {
         let (idx, generation) = (typed_loc.slot_index(), typed_loc.generation());
         let bytes = match typed_loc.value_type() {

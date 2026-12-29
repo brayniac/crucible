@@ -320,15 +320,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   could read or change another key that had just been created. Affects v0.2.7 to v0.5.1
 - `heap-cache` library: `hdel`, `lpop`, `rpop`, `lpop_count`, `rpop_count`, `ltrim`, `srem`, `spop`
   and `spop_count` that emptied a hash, list or set could delete a field, element or member another
-  thread had just written to it: the write was acknowledged and then freed with the collection.
-  With one thread running `hset` and `hdel` of one field and another writing a second field, 2,296
-  of 1,000,000 acknowledged `hset`s were lost. A collection created again under the key in between
-  could be removed instead. The emptiness check and the removal are now one step, and a write that
-  arrives after it creates a new collection. A `delete` that frees a collection emptied but not yet
-  removed now returns `false`, as `collection_type` reports it absent. `ltrim` now releases the
-  bytes of the elements it removes; `bytes_used` kept counting them. Affects v0.2.7 to v0.5.1. The
-  server's RESP hash, list and set commands on the heap backend, which run this code, are
-  unreleased
+  thread had just written to it: the write was acknowledged and then freed with the collection. A
+  collection created again under the key in between could be removed instead. Affects v0.2.7 to
+  v0.5.1. The server's RESP hash, list and set commands on the heap backend, which run this code,
+  are unreleased
+- `heap-cache` library: `ltrim` did not subtract the bytes of the elements it removed, so
+  `bytes_used` kept counting them after the list was trimmed or deleted. Affects v0.2.7 to v0.5.1
 - With the slab and heap backends, RESP APPEND to a key that did not exist, from several
   connections at once, could keep only some of the appended values. Affects v0.2.0 to v0.5.1
 - With `backend = "slab"` and more than one worker, concurrent SETs could evict a whole slab of live

@@ -233,13 +233,22 @@ fn spop_emptying_a_set_keeps_a_concurrent_sadd() {
     assert_eq!(lost, 0, "spop: {lost} of {added} acknowledged members lost");
 }
 
+/// Hashes the EXPIRE race test creates, over all rounds. Its window, while
+/// the SET frees the hash, is narrow: a debug build seldom hits it, and a
+/// release build hits it about once in 20,000 hashes.
+const EXPIRE_HASHES: u64 = if cfg!(debug_assertions) {
+    200_000
+} else {
+    500_000
+};
+
 /// An EXPIRE of a key whose hash a SET is replacing finds the key present,
 /// as the hash or as the string: the hash's slot, which the SET frees after
 /// indexing the string, is not taken for the key's.
 #[test]
 fn expire_against_a_set_over_a_hash_finds_the_key() {
     let mut absent = 0;
-    for _ in 0..ITERATIONS / ROUND {
+    for _ in 0..EXPIRE_HASHES / ROUND {
         let cache = Arc::new(new_cache());
         // The hash the main thread has created, 0 for none yet and
         // `u64::MAX` when the round is over; and the last one the EXPIRE
