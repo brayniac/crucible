@@ -224,6 +224,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that memory and not the small queue's size limits what it holds. The default of 26 is unchanged
 
 ### Fixed
+- With the segment backend, APPEND and PREPEND of one key from several connections at once could
+  lose updates: each read the value and stored the result as two steps, so of two APPENDs that
+  read the same value only one's bytes survived, and an APPEND could put back a value computed
+  before a SET or INCR that ran in between, undoing it. In a 4-thread test, hundreds to thousands
+  of 20,000 rounds lost an APPEND. They now publish with a compare-and-swap of the item read,
+  retried when the entry changed and keeping the remaining TTL, as INCR does since v0.5.0. An
+  APPEND or PREPEND of a key whose item is on the disk tier now answers an error, as INCR and
+  DECR do, instead of reading the value there and storing the result without the compare-and-swap.
+  Affects v0.2.0 to v0.5.1
+- With the segment backend, two memcache `add`s of one key could both answer `STORED` when a third
+  write of the key ran between them, keeping only one of the two values, and an INCR, DECR or RESP
+  APPEND creating an absent key could lose an update the same way, in about 1 round of 20,000 in a
+  4-thread test. ADDs of one key now take a `cache_core::KeyLocks` stripe around their hashtable
+  insert, as the slab and heap backends' do. The race came in with the hashtable entry resolution
+  rework after v0.5.1 (the exception noted in `Hashtable::insert_pinned`'s docs); it affects no
+  released version
 - With the segment backend and several workers, evicting a segment could read an item that a SET
   on another worker was still copying into it. The eviction could then misread that item's length,
   and with it where every later item in the segment starts: an item it skipped or misread kept its
