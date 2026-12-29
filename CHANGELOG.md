@@ -273,10 +273,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   v0.2.0 to v0.5.1
 - With the segment backend's disk tier (io_uring), a full segment could be left in RAM and never
   written to disk: its seal failed when another thread changed the segment's chain link at the
-  same moment (the bucket's head being evicted, for one), and the next write then sealed the
-  segment without queueing its flush. Its items stayed served from the write buffer, never reached
-  the disk, and kept a write buffer from the pool until the segment was evicted. The seal now
-  retries while the segment is still live. Affects v0.3.6 to v0.5.1
+  same moment (the bucket's head being evicted, for one), and the write then sealed the segment, on
+  appending a new one, without queueing its flush. Its items stayed served from the write buffer,
+  never reached the disk, and kept a write buffer from the pool until the segment was evicted. The
+  seal now retries while the segment is still live. Affects v0.4.0 to v0.5.1
 - With the segment backend's disk tier, an `INCR`, `DECR`, `INCRBY` or `DECRBY`, or a memcache
   `incr` or `decr`, of a key whose item was on the disk tier could stop the worker that ran it: on
   the mmap tier for any such item, on the direct-I/O tier for one not yet written to disk. It now

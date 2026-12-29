@@ -1797,10 +1797,10 @@ mod tests {
 
     /// A full segment whose `prev` link is rewritten between the seal's read
     /// of its metadata and its CAS -- the bucket's head being evicted under
-    /// the chain mutex, say -- is still sealed and queued for flush. The seal
-    /// used to fail on the changed word and return, and the next append then
-    /// sealed the segment without queueing it, so its items never reached
-    /// the disk.
+    /// the chain mutex, say -- is still sealed and queued for flush. A seal
+    /// that gave up on the changed word would leave the segment to be sealed
+    /// by the next append, which queues no flush, so its items would never
+    /// reach the disk.
     #[test]
     #[cfg(not(feature = "shuttle"))]
     fn a_seal_racing_a_chain_pointer_rewrite_still_queues_the_flush() {
