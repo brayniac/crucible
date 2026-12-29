@@ -326,8 +326,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gives up on it, and then acts on the old item or finds the key absent. A GET does not wait: it
   answers that the key is absent while its slab is evicted. Affects v0.2.5 to v0.5.1
 - `slab-cache` library: each `SlabCache::begin_slab_set` that added a slab to a class left one slot
-  unused, and that slab could not be evicted. With one slot per slab, almost every call
-  returned `OutOfMemory`. Affects v0.2.0 to v0.5.1
+  unused and kept a reference on the slab, so the slab could never be evicted, and once every slab
+  had been added this way each call returned `OutOfMemory`: streaming 1,000 distinct 100,000-byte
+  values into an 8 MiB heap of 1 MiB slabs failed 944 of them, the first at key 56. With one slot
+  per slab, almost every call failed. `crucible-server` does not use this path — with
+  `backend = "slab"` it receives each value into a buffer and stores it as an ordinary SET, which
+  was not affected. Affects v0.2.0 to v0.5.1
 - A RESP SET with a value of 64 KiB or more ignored its `EX`, `PX`, `NX` and `XX` options: it stored
   the value with the default TTL, replaced a key that `NX` should have kept, answered the options
   as a separate command with `-ERR Protocol error: expected Redis RESP protocol`, and discarded any
