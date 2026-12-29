@@ -707,3 +707,68 @@ fn test_disk_tier_pipelined_overwrites_stay_in_order() {
         "no pipelined overwrite read a key from disk"
     );
 }
+
+/// Send one RESP command and return its one-line reply.
+fn send_line(stream: &mut TcpStream, args: &[&str]) -> String {
+    let mut cmd = format!("*{}\r\n", args.len());
+    for arg in args {
+        cmd.push_str(&format!("${}\r\n{arg}\r\n", arg.len()));
+    }
+    stream.write_all(cmd.as_bytes()).unwrap();
+    String::from_utf8(read_until(stream, b"\r\n")).unwrap()
+}
+
+/// EXPIRE of a live key never answers `:0`, as for an absent key. A key on
+/// the disk tier, which EXPIRE cannot write again under a compare-and-swap,
+/// answers the error INCR answers for a key it cannot read, and keeps its
+/// value; any other key answers `:1` and takes the new TTL. Before
+/// CRUCIBLE-77's fix most keys only on disk answered `:0` and kept their old
+/// TTL.
+#[test]
+#[serial]
+fn test_disk_tier_expire_never_answers_zero_for_a_live_key() {
+    let name = "expire";
+    let (value_size, num_keys) = (2 * 1024, 3000);
+    let port = get_available_port();
+    let addr: SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
+    let disk_file = TempDiskFile::new(name);
+    let _server_handle = start_disk_test_server_async(port, &disk_file.path);
+    let mut stream = connect(addr);
+    fill_to_disk(&mut stream, name, value_size, num_keys);
+
+    let key = |i: usize| format!("{name}:{i}");
+    // The live keys, as EXPIRE answers them.
+    let live: Vec<usize> = (0..num_keys)
+        .filter(|&i| send_line(&mut stream, &["TTL", &key(i)]) != ":-2\r\n")
+        .collect();
+    let (mut set, mut on_disk, mut key_reads) = (0, 0, 0);
+    for &i in &live {
+        let key_reads_before = server::metrics::DISK_KEY_READS.value();
+        let reply = send_line(&mut stream, &["EXPIRE", &key(i), "50000"]);
+        key_reads += server::metrics::DISK_KEY_READS.value() - key_reads_before;
+        match reply.as_str() {
+            ":1\r\n" => {
+                set += 1;
+                let ttl = send_line(&mut stream, &["TTL", &key(i)]);
+                let ttl: i64 = ttl.trim_start_matches(':').trim_end().parse().unwrap();
+                assert!((40_000..=50_000).contains(&ttl), "key {i}: TTL {ttl}");
+            }
+            "-ERR cache error\r\n" => on_disk += 1,
+            other => panic!("EXPIRE of live key {i} answered {other:?}"),
+        }
+        assert_eq!(
+            send_get(&mut stream, &key(i)),
+            Some(make_value(i, value_size)),
+            "key {i} lost its value"
+        );
+    }
+    eprintln!(
+        "{name}: {} live keys, {set} took the TTL, {on_disk} on the disk tier",
+        live.len()
+    );
+    assert!(set > 0, "no EXPIRE took effect");
+    assert!(on_disk > 0, "no key was on the disk tier");
+    // EXPIRE of a key whose key bytes are only on disk suspended until the
+    // key was read, as other commands do.
+    assert!(key_reads > 0, "no EXPIRE read a key from disk");
+}

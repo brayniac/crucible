@@ -1829,8 +1829,8 @@ impl<H: Hashtable> TieredCache<H> {
     /// # Returns
     /// * `Ok(true)` - The key's TTL was set
     /// * `Ok(false)` - The key is absent or has expired
-    /// * `Err(CacheError::SegmentNotAccessible)` - The item is only on a
-    ///   committed io_uring disk segment, which this call cannot read
+    /// * `Err(CacheError::SegmentNotAccessible)` - The item is on a disk
+    ///   layer, whose items the compare-and-swap cannot read
     pub fn expire_key(&self, key: &[u8], ttl: Duration) -> CacheResult<bool> {
         loop {
             match self.with_value_cas(key, <[u8]>::to_vec) {
@@ -1845,12 +1845,31 @@ impl<H: Hashtable> TieredCache<H> {
                         return Err(e);
                     }
                     if self.retry_unreadable(key)? {
+                        // `with_value_cas` reads no disk layer's items, so
+                        // retrying one would spin.
+                        if self.indexed_on_disk(key) {
+                            return Err(CacheError::SegmentNotAccessible);
+                        }
                         continue;
                     }
                     return Ok(false);
                 }
             }
         }
+    }
+
+    /// Whether `key`'s hashtable entry points into a disk layer. Looking the
+    /// key up here does not count as a read.
+    fn indexed_on_disk(&self, key: &[u8]) -> bool {
+        let verifier = self.create_key_verifier();
+        let Some((_, packed)) = self.hashtable.lookup_for_tracking(key, &verifier) else {
+            return false;
+        };
+        let item_loc =
+            ItemLocation::from_location(crate::hashtable_impl::Hashbucket::location(packed));
+        self.layer_for_pool(item_loc.pool_id())
+            .and_then(|idx| self.layers.get(idx))
+            .is_some_and(CacheLayer::is_disk)
     }
 
     /// Retire `key`'s hashtable entry if the item it points at has expired,
