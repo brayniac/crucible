@@ -309,6 +309,9 @@ pub(crate) mod interpose {
     /// `TtlLayer::try_compact_segment`: after the claimed sources' append pins
     /// were read, before their live bytes are.
     pub(crate) const COMPACT_AFTER_PINS: u8 = 13;
+    /// `TtlBucket::remove_locked`: between the check of the segment's state
+    /// and the check of its bucket id.
+    pub(crate) const REMOVE_BETWEEN_CHECKS: u8 = 14;
 
     /// What a test installs: called with the phase.
     pub(crate) type Hook = Box<dyn FnMut(u8)>;

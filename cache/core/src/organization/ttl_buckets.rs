@@ -673,8 +673,9 @@ impl TtlBucket {
         let segment = pool
             .get(segment_id)
             .ok_or(TtlBucketError::InvalidSegmentId)?;
-        if segment.bucket_id() != Some(self.index)
-            || segment.state() != State::Sealed
+        // The state before the bucket id, as in `remove_locked`.
+        if segment.state() != State::Sealed
+            || segment.bucket_id() != Some(self.index)
             || segment.ref_count_seqcst() > 0
             || segment.live_items() > 0
         {
@@ -858,21 +859,18 @@ impl TtlBucket {
             .get(segment_id)
             .ok_or(TtlBucketError::InvalidSegmentId)?;
 
-        // Still this bucket's, checked under the chain mutex. The caller
-        // resolved the bucket from `bucket_id()` outside it, and the segment
-        // can have been evicted, freed and reused into another bucket since:
-        // removing it then splices the *other* bucket's chain while the
-        // count, and on a tail removal the tail pointer, of *this* one are
-        // updated. The donor bucket is left with a head it no longer holds
-        // and a count one high, which eviction selects forever and can never
-        // detach -- every SET at the eviction threshold then fails
-        // (CRUCIBLE-103). `detach_empty_segment` makes the same re-check.
-        if segment.bucket_id() != Some(self.index) {
+        // Must be Sealed. Read before the bucket id: a segment on the free
+        // queue keeps the id of its last bucket, so an id read first can be
+        // out of date by the time the state is read.
+        if segment.state() != State::Sealed {
             return Err(TtlBucketError::InvalidState);
         }
-
-        // Must be Sealed
-        if segment.state() != State::Sealed {
+        #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+        crate::segment::interpose::fire(crate::segment::interpose::REMOVE_BETWEEN_CHECKS);
+        // The caller read `bucket_id()` without the mutex, so the segment can
+        // be in another bucket now. Removing it here would change that
+        // bucket's chain and this bucket's count (CRUCIBLE-103).
+        if segment.bucket_id() != Some(self.index) {
             return Err(TtlBucketError::InvalidState);
         }
 
@@ -1952,11 +1950,10 @@ mod tests {
     /// another bucket since the caller resolved its bucket (CRUCIBLE-103).
     ///
     /// `TtlLayer::detach` reads `bucket_id()` outside the chain mutex. If
-    /// the segment moves buckets in that window, removing it here would
-    /// splice the new bucket's chain while updating this bucket's count --
-    /// leaving this bucket with a head it no longer holds and a count one
-    /// high, which eviction then selects forever and can never detach:
-    /// every SET at the eviction threshold fails with `OutOfMemory`.
+    /// the segment moves to another bucket before the removal, removing it
+    /// here would unlink it from the new bucket's chain and lower this
+    /// bucket's count. The new bucket would keep a head it no longer holds
+    /// and a count one too high.
     #[test]
     fn remove_segment_refuses_a_segment_reused_into_another_bucket() {
         let pool = create_test_pool();
@@ -1988,12 +1985,52 @@ mod tests {
             Err(TtlBucketError::InvalidState),
             "a segment of another bucket must be refused"
         );
-        // Nothing was spliced or counted anywhere.
+        // Both buckets are unchanged.
         assert_eq!(stale.segment_count(), 2);
         assert_eq!(owner.segment_count(), 3);
         assert_eq!(owner.head(), Some(moved));
         assert_eq!(pool.get(moved).unwrap().state(), State::Sealed);
         assert_eq!(pool.get(segs[1]).unwrap().prev(), Some(moved));
+    }
+
+    /// `remove_segment` refuses a segment that is free, still naming this
+    /// bucket, when the removal starts, and is sealed in another bucket
+    /// between the removal's two checks.
+    #[cfg(not(any(feature = "loom", feature = "shuttle")))]
+    #[test]
+    fn remove_segment_refuses_a_segment_reused_between_its_checks() {
+        use crate::segment::interpose;
+
+        let pool = std::rc::Rc::new(create_test_pool());
+        let stale = TtlBucket::new(Duration::from_secs(100), 12);
+        let owner = std::rc::Rc::new(TtlBucket::new(Duration::from_secs(200), 13));
+        for _ in 0..2 {
+            let id = pool.reserve().unwrap();
+            pool.get(id).unwrap().set_bucket_id(12);
+            stale.append_segment(id, &*pool).unwrap();
+        }
+        let moved = pool.reserve().unwrap();
+        pool.get(moved).unwrap().set_bucket_id(12);
+
+        let reuse = {
+            let (pool, owner) = (pool.clone(), owner.clone());
+            move || {
+                for id in [moved, pool.reserve().unwrap(), pool.reserve().unwrap()] {
+                    pool.get(id).unwrap().set_bucket_id(13);
+                    owner.append_segment(id, &*pool).unwrap();
+                }
+            }
+        };
+        let hook = interpose::install(Box::new(move |phase| {
+            if phase == interpose::REMOVE_BETWEEN_CHECKS {
+                reuse();
+            }
+        }));
+        let removed = stale.remove_segment(moved, &*pool);
+        drop(hook);
+
+        assert_eq!(removed, Err(TtlBucketError::InvalidState));
+        assert_eq!(stale.segment_count(), 2);
     }
 
     #[test]
