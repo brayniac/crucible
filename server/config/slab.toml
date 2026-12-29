@@ -22,7 +22,11 @@ heap_size = "4GB"
 # leave fewer slabs for the different size classes.
 slab_size = "16MB"
 
-# Hashtable power (2^power buckets)
+# Hashtable power: 2^power buckets of 8 slots, 64 bytes per bucket.
+# Size so the expected item count is at most 60% of the 2^power * 8 slots
+# (see docs/operations.md, "Hashtable Sizing").
+# 2^20 indexes this 4GB heap down to ~1KB items (~4M, ~50% of 8.4M slots,
+# 64 MiB table); smaller items need a higher power.
 hashtable_power = 20
 
 # Hugepage support for better TLB performance (Linux only)

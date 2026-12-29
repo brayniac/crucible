@@ -241,8 +241,10 @@ pub trait KeyVerifier: Send + Sync {
 ///
 /// # Thread Safety
 ///
-/// Implementations must be thread-safe (`Send + Sync`). The cuckoo hashtable
-/// implementation uses lock-free CAS operations for all mutations.
+/// Implementations must be thread-safe (`Send + Sync`). The multi-choice
+/// hashtable implementation uses lock-free CAS operations for all mutations.
+/// An entry stays in the bucket it was inserted into; nothing is moved to
+/// make room.
 pub trait Hashtable: Send + Sync {
     /// Look up a key and return its location and frequency.
     ///
