@@ -1081,9 +1081,15 @@ fn every_waiting_client_of_a_worker_times_out() {
     // a loaded machine too.
     const TIMEOUT: Duration = Duration::from_secs(10);
     let setup = Setup::with_read_timeout(false, 1, TIMEOUT.as_millis() as u64);
-    *setup.nodes[0].never_answer.lock().unwrap() = Some(b"GET".to_vec());
 
+    // Each client's connection to the backend is made first, one at a time,
+    // so that the GETs below arrive together: 300 connects at once can
+    // overflow the node's listen backlog and arrive seconds apart.
     let mut clients: Vec<TcpStream> = (0..CLIENTS).map(|_| setup.connect()).collect();
+    for client in &mut clients {
+        assert_eq!(send(client, &[b"SET", b"k", b"v"]), "+OK\r\n");
+    }
+    *setup.nodes[0].never_answer.lock().unwrap() = Some(b"GET".to_vec());
     let sent = Instant::now();
     for client in &mut clients {
         client
@@ -1112,7 +1118,7 @@ fn every_waiting_client_of_a_worker_times_out() {
 /// connection reaches the backend instead of the local cache.
 #[test]
 fn writes_clear_the_local_cache_before_the_send() {
-    let writes: [&[&[u8]]; 8] = [
+    let writes: [&[&[u8]]; 9] = [
         &[b"SET", b"key", b"new"],
         &[b"DEL", b"key"],
         &[b"INCR", b"key"],
@@ -1121,6 +1127,7 @@ fn writes_clear_the_local_cache_before_the_send() {
         &[b"DECRBY", b"key", b"2"],
         &[b"APPEND", b"key", b"x"],
         &[b"FLUSHALL"],
+        &[b"FLUSHDB"],
     ];
     let mut setup = Setup::new(true, 1);
     for (gate, write) in (1..).zip(writes) {
