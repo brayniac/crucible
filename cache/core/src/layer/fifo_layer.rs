@@ -176,8 +176,7 @@ impl FifoLayer {
                 <= segment.capacity()
     }
 
-    /// Whether at least `n` of this layer's segments hold no append pin, i.e.
-    /// are not being received into by a two-phase write.
+    /// Whether at least `n` of this layer's segments hold no append pin.
     ///
     /// Scans the pool and stops at the `n`th, so it costs about `n` loads
     /// unless most segments are pinned.
@@ -452,7 +451,7 @@ impl Layer for FifoLayer {
                 // Pinned, then appended. Without the pin, a writer stalled
                 // here can reserve space in a segment eviction has freed and
                 // copy its item in after the segment is reused, overwriting
-                // the new incarnation's items (CRUCIBLE-105).
+                // the new incarnation's items.
                 // `try_pin_for_append` admits only a `Live` segment, and
                 // eviction condemns a pinned segment instead of freeing it,
                 // so the append's bytes stay this incarnation's.
@@ -472,10 +471,12 @@ impl Layer for FifoLayer {
                             offset,
                         );
                         // Kept, not released: until the caller publishes the
-                        // location, an eviction that took this segment would
-                        // free it with the entry still to come, and the item
-                        // would be lost with the write answered OK. The pin
-                        // makes such an eviction condemn instead.
+                        // location, an eviction of this segment condemns it
+                        // instead of freeing it. The caller then sees the
+                        // state change and writes the item again. Without the
+                        // pin the segment could be reused, and after 64 reuses
+                        // its 6-bit incarnation matches again and the item is
+                        // lost.
                         // SAFETY: `append_item_with_ttl` returned `offset`,
                         // so it lies in this segment; the pin taken above is
                         // handed over.
@@ -1468,16 +1469,15 @@ mod tests {
         ///    of small ones, whose offsets in the reused segment cover the
         ///    stalled reservation.
         ///
-        /// Unpinned (main's `write_item`), the stall reserves space in the
+        /// Without the pin, the stall reserves space in the
         /// freed segment at its stale `write_offset` and the copy then lands
         /// in the middle of the new incarnation's items. Pinned, the
         /// `WRITE_BEFORE_APPEND` eviction makes `try_pin_for_append` refuse
         /// the freed segment, the writer re-chooses, and its reservation and
         /// copy stay in a segment that is still its own.
         ///
-        /// Red proof: replace `write_item_pinned`'s pin with main's unpinned
-        /// append (append without `try_pin_for_append`, return no pin) and
-        /// one of the small items of the reused segment reads back as the
+        /// Red proof: append without `try_pin_for_append` and return no pin,
+        /// and one of the small items of the reused segment reads back as the
         /// stalled key's bytes.
         #[test]
         fn a_stalled_write_does_not_overwrite_a_reused_segments_items() {
@@ -1525,8 +1525,9 @@ mod tests {
 
             let evicted = Rc::new(Cell::new(false));
             let reused = Rc::new(Cell::new(false));
-            let written: Rc<RefCell<Vec<(Vec<u8>, Vec<u8>, ItemLocation)>>> =
-                Rc::new(RefCell::new(Vec::new()));
+            /// Each item written to the reused segments: key, value, location.
+            type Written = Vec<(Vec<u8>, Vec<u8>, ItemLocation)>;
+            let written: Rc<RefCell<Written>> = Rc::new(RefCell::new(Vec::new()));
             {
                 let evicted = Rc::clone(&evicted);
                 let reused = Rc::clone(&reused);
@@ -2429,7 +2430,8 @@ mod tests {
         }
     }
 
-    /// The hazards of CRUCIBLE-105 across real threads, for CI's TSan job.
+    /// A stalled append and the small queue's sweep across real threads, for
+    /// CI's TSan job.
     ///
     /// The interpose tests above drive both sides of each race from one
     /// thread, which proves the logic but gives ThreadSanitizer nothing to
@@ -2452,7 +2454,7 @@ mod tests {
         /// purpose: in production nothing orders a stalled writer's copy
         /// against the segment's reuse, and an acquire/release pair here
         /// would order the accesses for TSan and hide the race it exists to
-        /// show. Unpinned (main's `write_item`), the stalled copy and the
+        /// show. Without the pin, the stalled copy and the
         /// reuse's copies write the same bytes with nothing between them:
         /// TSan reports the pair, and the readback sees the overwrite.
         /// Pinned, the eviction makes `try_pin_for_append` refuse the freed
@@ -2532,7 +2534,20 @@ mod tests {
                         .expect("the stalled write itself succeeds")
                 });
 
+                // If this thread panics before it releases the victim, the
+                // scope would wait on the victim's spin forever; release it
+                // on the way out so the test fails instead.
+                struct Release<'a>(&'a AtomicBool, &'a AtomicBool);
+                impl Drop for Release<'_> {
+                    fn drop(&mut self) {
+                        self.0.store(true, Ordering::Release);
+                        self.1.store(true, Ordering::Relaxed);
+                    }
+                }
+                let _release = Release(&evicted, &reused);
+
                 while !chosen.load(Ordering::Acquire) {
+                    assert!(!victim.is_finished(), "the victim ended before it chose");
                     std::hint::spin_loop();
                 }
                 // Seal B by writing an item too large for what is left of it
@@ -2556,6 +2571,7 @@ mod tests {
                 evicted.store(true, Ordering::Release);
 
                 while !reserved.load(Ordering::Relaxed) {
+                    assert!(!victim.is_finished(), "the victim ended before it reserved");
                     std::hint::spin_loop();
                 }
                 // Reuse both freed segments: the large item takes the first,
@@ -2573,7 +2589,7 @@ mod tests {
                     let guard = layer.get_item(*location, key).unwrap_or_else(|| {
                         panic!(
                             "item {:?} of the reused segment was overwritten \
-                             by the stalled SET (#105)",
+                             by the stalled write",
                             String::from_utf8_lossy(key)
                         )
                     });
@@ -2592,14 +2608,13 @@ mod tests {
         /// appending to when it was sealed, so a sweep bounded by a plain
         /// `write_offset` load instead of `settled_write_offset` reads bytes
         /// an append is still copying -- revert that bound and this test is
-        /// where TSan reports it (CRUCIBLE-80's gate, on this layer's sweep).
+        /// where TSan reports it.
         ///
         /// The keys are verified after the join, not with a GET racing the
         /// writers: the read path verifies the key before pinning the
         /// segment, so a GET concurrent with the segment's recycling can
-        /// answer the new incarnation's bytes -- a separate defect this test
-        /// must not fail on (found working CRUCIBLE-105; see that task's
-        /// handoff).
+        /// answer the new incarnation's bytes, a separate defect this test
+        /// must not fail on.
         #[test]
         #[cfg_attr(miri, ignore = "a stress test, too slow under Miri")]
         fn concurrent_sets_while_the_small_queue_evicts_corrupt_no_value() {

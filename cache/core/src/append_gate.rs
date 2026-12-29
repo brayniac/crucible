@@ -69,13 +69,11 @@
 //! `IoUringDiskLayer::write_item_with_buffers` holds a segment reference via
 //! `pin_for_read`. A pinned or referenced segment is not freed, so those
 //! appends' `enter` and `leave` fall within one incarnation, after the reset
-//! that began it. A merge destination is written by its one owner. Until
-//! CRUCIBLE-105 `FifoLayer::write_item` held nothing, and a writer that
-//! stalled after choosing a segment could reserve in it after it was freed
-//! and copy after it was reused -- the gate neither orders such a copy
-//! before a scan of the new incarnation nor stops it overwriting that
-//! incarnation's items. Any append path without the pin would reopen that
-//! gap.
+//! that began it. A merge destination is written by its one owner. Without
+//! the pin, a writer that stalls after choosing a segment can reserve in it
+//! after it is freed and copy after it is reused. The gate neither orders
+//! such a copy before a scan of the new incarnation nor stops it overwriting
+//! that incarnation's items, so every append path must pin.
 //!
 //! # What the gate does not cover: value bytes of a streamed SET
 //!

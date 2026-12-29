@@ -75,10 +75,12 @@ pub trait Layer: Send + Sync {
     /// A caller that publishes the location in the hashtable holds the
     /// reference until it has. A pass that relocates a segment's items
     /// (compaction, merge eviction) backs out of a segment with an append
-    /// pin, so it cannot scan the item before its entry exists and drop it.
+    /// pin, so it cannot scan the item before its entry exists and drop it,
+    /// and an eviction condemns a pinned segment instead of freeing it.
     ///
-    /// The default takes no reference: only layers that relocate items need
-    /// one.
+    /// The default takes no reference. A layer whose segments can be freed
+    /// and reused while a write is in progress must return one, and so must
+    /// a layer that relocates items.
     fn write_item_pinned(
         &self,
         key: &[u8],
