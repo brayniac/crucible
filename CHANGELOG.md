@@ -224,12 +224,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that memory and not the small queue's size limits what it holds. The default of 26 is unchanged
 
 ### Fixed
-- With the segment backend's disk tier (io_uring), a full segment could be left in RAM and never
-  written to disk: its seal failed when another thread changed the segment's chain link at the
-  same moment (the bucket's head being evicted, for one), and the next write then sealed the
-  segment without queueing its flush. Its items stayed served from the write buffer, never reached
-  the disk, and kept a write buffer from the pool until the segment was evicted. The seal now
-  retries while the segment is still live
 - A RESP request the server refuses — the wrong number of arguments, an unknown command, or an
   argument that does not parse — discarded the commands pipelined after it in the same read: only
   the error was answered, the client got fewer replies than requests, and the bytes of the dropped
@@ -277,6 +271,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that was never absent answer `:0` (`NOT_FOUND`) while it stayed readable. The delete looks the
   key up again; a key holding a hash, list or set takes the same path. In every release from
   v0.2.0 to v0.5.1
+- With the segment backend's disk tier (io_uring), a full segment could be left in RAM and never
+  written to disk: its seal failed when another thread changed the segment's chain link at the
+  same moment (the bucket's head being evicted, for one), and the next write then sealed the
+  segment without queueing its flush. Its items stayed served from the write buffer, never reached
+  the disk, and kept a write buffer from the pool until the segment was evicted. The seal now
+  retries while the segment is still live. Affects v0.3.6 to v0.5.1
 - With the segment backend's disk tier, an `INCR`, `DECR`, `INCRBY` or `DECRBY`, or a memcache
   `incr` or `decr`, of a key whose item was on the disk tier could stop the worker that ran it: on
   the mmap tier for any such item, on the direct-I/O tier for one not yet written to disk. It now
