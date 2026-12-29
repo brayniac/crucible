@@ -6,7 +6,6 @@ use std::path::Path;
 
 /// Main proxy configuration.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Config {
     /// Proxy listener configuration.
     #[serde(default)]
@@ -116,7 +115,6 @@ impl Config {
 
 /// Proxy listener configuration.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ProxyConfig {
     /// Address to listen on for client connections.
     #[serde(default = "ProxyConfig::default_listen")]
@@ -139,7 +137,6 @@ impl ProxyConfig {
 
 /// Worker thread configuration.
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct WorkersConfig {
     /// Number of worker threads. Defaults to number of CPUs.
     pub threads: Option<usize>,
@@ -150,7 +147,6 @@ pub struct WorkersConfig {
 
 /// Backend cluster configuration.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct BackendConfig {
     /// Backend node addresses (seed nodes for cluster discovery).
     pub nodes: Vec<SocketAddr>,
@@ -198,7 +194,6 @@ impl BackendConfig {
 
 /// Local cache configuration.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CacheConfig {
     /// Enable local caching of GET responses. Values from a backend that does
     /// not answer `PTTL`, such as crucible-server up to 0.5.1, are not kept even
@@ -282,7 +277,6 @@ impl CacheConfig {
 
 /// io_uring configuration.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct UringConfig {
     /// Buffer size for recv operations.
     #[serde(default = "UringConfig::default_buffer_size")]
@@ -328,7 +322,6 @@ impl UringConfig {
 
 /// Metrics server configuration.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct MetricsConfig {
     /// Address for the admin/metrics server.
     #[serde(default = "MetricsConfig::default_address")]
@@ -351,7 +344,6 @@ impl MetricsConfig {
 
 /// Logging configuration.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct LoggingConfig {
     /// Log level.
     #[serde(default = "LoggingConfig::default_level")]
@@ -383,7 +375,6 @@ impl LoggingConfig {
 
 /// Shutdown configuration.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ShutdownConfig {
     /// Drain timeout in seconds.
     #[serde(default = "ShutdownConfig::default_drain_timeout_secs")]

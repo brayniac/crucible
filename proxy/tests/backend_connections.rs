@@ -138,11 +138,14 @@ fn execute(args: Vec<Vec<u8>>) -> Reply {
 /// Connections to the fake backend that are open.
 static OPEN_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
 
+/// Connections the fake backend has accepted since `Setup::new` began.
+static ACCEPTED_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
+
 struct OpenConnection;
 
 impl OpenConnection {
     fn new() -> Self {
-        eprintln!("[diag {:?}] Setup::new waiting for lock", std::time::SystemTime::now());
+        ACCEPTED_CONNECTIONS.fetch_add(1, Ordering::SeqCst);
         OPEN_CONNECTIONS.fetch_add(1, Ordering::SeqCst);
         OpenConnection
     }
@@ -236,7 +239,6 @@ struct Setup {
 impl Setup {
     fn new() -> Self {
         let lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        eprintln!("[diag {:?}] lock acquired", std::time::SystemTime::now());
         {
             let mut b = backend();
             b.store.clear();
@@ -260,12 +262,15 @@ impl Setup {
             .bind(backend_addr.parse().unwrap())
             .launch::<FakeRedis>()
             .unwrap();
-        eprintln!("[diag {:?}] backend launched, waiting {backend_addr}", std::time::SystemTime::now());
+        ACCEPTED_CONNECTIONS.store(0, Ordering::SeqCst);
         wait_for_server(&backend_addr);
-        // The connections wait_for_server made were closed at once; wait
-        // until the backend has seen them go.
-        wait_until("the backend to see its probe connections close", || {
-            OPEN_CONNECTIONS.load(Ordering::SeqCst) == 0
+        // wait_for_server returns once one connection succeeds, and closes
+        // it at once; wait until the backend has seen it come and go. The
+        // connection is complete before the backend accepts it, so an open
+        // count of zero alone can be read before the accept.
+        wait_until("the backend to see its probe connection close", || {
+            ACCEPTED_CONNECTIONS.load(Ordering::SeqCst) == 1
+                && OPEN_CONNECTIONS.load(Ordering::SeqCst) == 0
         });
 
         let proxy_port = free_port();
@@ -302,8 +307,11 @@ level = "warn"
             run_async(&proxy_config, flag).unwrap();
         });
         let proxy_addr = format!("127.0.0.1:{proxy_port}");
-        eprintln!("[diag {:?}] proxy launched, waiting {proxy_addr}", std::time::SystemTime::now());
         wait_for_server(&proxy_addr);
+        // A proxy that could not start, such as one whose port another
+        // process took after `free_port` gave it, panics in its thread; the
+        // server found at its address is then someone else's.
+        assert!(!proxy.is_finished(), "the proxy exited at startup");
 
         let stream = connect(&proxy_addr);
         Setup {
@@ -330,10 +338,6 @@ level = "warn"
 
 impl Drop for Setup {
     fn drop(&mut self) {
-        eprintln!("[diag {:?}] Setup::drop begin", std::time::SystemTime::now());
-        struct End;
-        impl Drop for End { fn drop(&mut self) { eprintln!("[diag {:?}] Setup::drop end", std::time::SystemTime::now()); } }
-        let _end = End;
         backend().never_answer = None;
         let _ = self.stream.shutdown(std::net::Shutdown::Both);
         self.proxy_shutdown.store(true, Ordering::SeqCst);
