@@ -839,23 +839,30 @@ impl HeapCache {
     fn delete_item(&self, key: &[u8]) -> bool {
         let verifier = self.string_verifier();
 
-        let (location, _freq) = match self.hashtable.lookup(key, &verifier) {
-            Some(result) => result,
-            None => return false,
-        };
-        let typed_loc = TypedLocation::from_location(location);
-        let live = match typed_loc.value_type() {
-            ValueType::String => self.is_live(typed_loc),
-            _ => self.collection_expired(typed_loc) == Some(false),
-        };
+        // Loops while another write moves the entry between the lookup and
+        // the remove: a SET stores into a new slot and swaps the entry to
+        // it, so a DELETE that then answered false would leave the key. The
+        // key's type and liveness are read again each pass, since a write
+        // can also replace a string with a hash, list or set, or the
+        // reverse. The loop ends because the remove fails only when another
+        // thread's write to this key landed in between: each pass either
+        // finishes or is preceded by someone else's completed operation, so
+        // the delete finishes once no new write interposes.
+        loop {
+            let Some((location, _freq)) = self.hashtable.lookup(key, &verifier) else {
+                return false;
+            };
+            let typed_loc = TypedLocation::from_location(location);
+            let live = match typed_loc.value_type() {
+                ValueType::String => self.is_live(typed_loc),
+                _ => self.collection_expired(typed_loc) == Some(false),
+            };
 
-        if !self.hashtable.remove(key, location) {
-            return false;
+            if self.hashtable.remove(key, location) {
+                self.deallocate_typed_slot(typed_loc);
+                return live;
+            }
         }
-
-        self.deallocate_typed_slot(typed_loc);
-
-        live
     }
 
     /// Check if a key exists. An expired item is removed and reported absent.
@@ -1556,6 +1563,11 @@ impl HeapCache {
     /// Delete a typed key from the cache.
     ///
     /// Returns true if the key was deleted.
+    ///
+    /// Unlike [`HeapCache::delete_item`], a removal that finds the entry
+    /// moved is not retried: the callers unlink a collection they just saw
+    /// empty, and if the entry changed it names a value some other write
+    /// created, which must stay.
     fn delete_typed(&self, key: &[u8], expected_type: ValueType) -> CacheResult<bool> {
         let verifier = self.multi_type_verifier();
         let (location, _freq) = match self.hashtable.lookup(key, &verifier) {
@@ -4397,5 +4409,53 @@ mod tests {
             assert_eq!(cache.len(), 0, "{name}: slots leaked");
             assert_eq!(cache.bytes_used(), 0, "{name}: bytes leaked");
         }
+    }
+
+    /// A DELETE of a key that concurrent SETs keep present always answers
+    /// true. A SET stores into a new slot and swaps the key's entry to it,
+    /// so one landing between DELETE's lookup and its remove failed the
+    /// remove, and DELETE answered false with the key still there
+    /// (CRUCIBLE-114).
+    ///
+    /// Only the deleting thread removes the key, and it stores the key
+    /// again before its next DELETE, so the key is present at every DELETE.
+    /// Every eighth round recreates it as a hash, so the retry also crosses
+    /// a change of value type. The recreate can lose to a writer's SET and
+    /// answer `WrongType`; the key is then a string, still present.
+    #[test]
+    fn delete_racing_sets_of_a_present_key_never_answers_false() {
+        let cache = HeapCache::builder()
+            .memory_limit(64 * 1024 * 1024)
+            .data_structures(true)
+            .build()
+            .expect("cache");
+        let ttl = Some(Duration::from_secs(1000));
+        cache.set(b"k", b"v", ttl).expect("set");
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    while !stop.load(Ordering::Relaxed) {
+                        cache.set(b"k", b"v", ttl).expect("set");
+                    }
+                });
+            }
+            let mut answered_false = 0;
+            for i in 0..20_000u32 {
+                if !cache.delete_item(b"k") {
+                    answered_false += 1;
+                }
+                if i % 8 == 7 {
+                    let _ = cache.hset(b"k", b"f", b"v", None);
+                } else {
+                    cache.set(b"k", b"v", ttl).expect("set");
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+            assert_eq!(
+                answered_false, 0,
+                "DELETEs of a present key that answered false"
+            );
+        });
     }
 }

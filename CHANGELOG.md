@@ -252,6 +252,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and its removal (an INCR, a CAS, a merge relink, or an EXPIRE); the delete looks the key up
   again. In v0.4.1 to v0.5.1 such a delete answered `:0` (`NOT_FOUND`) for a key that stayed
   readable
+- RESP `DEL` and memcache `delete` on the heap backend no longer answer that a key was absent, and
+  leave it, when another write moved the key's entry between the delete's lookup and its removal,
+  the defect the entry above fixes for segment and slab. On the heap every SET of a stored key
+  moves its entry, storing into a new slot, so concurrent SETs alone made about a quarter of the
+  deletes of a key that was never absent answer `:0` (`NOT_FOUND`) while it stayed readable. The
+  delete looks the key up again; a key holding a hash, list or set takes the same path. In every
+  release from v0.2.0 to v0.5.1
 - With the segment backend's disk tier, an `INCR`, `DECR`, `INCRBY` or `DECRBY`, or a memcache
   `incr` or `decr`, of a key whose item was on the disk tier could stop the worker that ran it: on
   the mmap tier for any such item, on the direct-I/O tier for one not yet written to disk. It now
