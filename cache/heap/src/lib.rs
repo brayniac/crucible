@@ -1299,17 +1299,10 @@ impl HeapCache {
 
     /// Whether the hash, list or set at `typed_loc` has expired: `None` if
     /// its slot no longer holds that generation, as when it has been freed
-    /// since the lookup that found it, or `typed_loc` is a string. One that a
-    /// command emptied and has not yet unlinked counts as expired; see
-    /// [`Self::unlink_if_empty`].
+    /// since the lookup that found it.
     fn collection_expired(&self, typed_loc: TypedLocation) -> Option<bool> {
-        let (idx, generation) = (typed_loc.slot_index(), typed_loc.generation());
-        match typed_loc.value_type() {
-            ValueType::String => None,
-            ValueType::Hash => self.hash_storage.expired(idx, generation),
-            ValueType::List => self.list_storage.expired(idx, generation),
-            ValueType::Set => self.set_storage.expired(idx, generation),
-        }
+        let expire_at = self.collection_expire_at(typed_loc)?;
+        Some(expire_at != 0 && entry::current_time_secs() >= expire_at)
     }
 
     /// The expiry deadline of the hash, list or set at `typed_loc`, 0 for
@@ -1413,19 +1406,20 @@ impl HeapCache {
         }
     }
 
-    /// Whether the item at `typed_loc` has expired. A hash, list or set that
-    /// a command emptied after the caller's lookup found it counts as
-    /// expired, so the writer unlinks it and creates a new one rather than
-    /// waiting for that command. One whose
+    /// Whether the item at `typed_loc` has expired. A hash, list or set whose
     /// slot no longer holds that generation counts as not expired: the
     /// caller's write to it fails on the generation and is retried. A string
     /// counts as expired once it is no longer live, as in
     /// [`Self::lookup_live`].
     fn typed_expired(&self, typed_loc: TypedLocation) -> bool {
+        let (idx, generation) = (typed_loc.slot_index(), typed_loc.generation());
         match typed_loc.value_type() {
-            ValueType::String => !self.is_live(typed_loc),
-            _ => self.collection_expired(typed_loc).unwrap_or(false),
+            ValueType::String => Some(!self.is_live(SlotLocation::new(idx, generation))),
+            ValueType::Hash => self.hash_storage.expired(idx, generation),
+            ValueType::List => self.list_storage.expired(idx, generation),
+            ValueType::Set => self.set_storage.expired(idx, generation),
         }
+        .unwrap_or(false)
     }
 
     /// Create or get a typed slot for a key.
@@ -1594,17 +1588,21 @@ impl HeapCache {
         let (idx, generation) = (typed_loc.slot_index(), typed_loc.generation());
         let bytes = match typed_loc.value_type() {
             ValueType::String => None,
-            ValueType::Hash => self.hash_storage.kill_if_empty(idx, generation),
-            ValueType::List => self.list_storage.kill_if_empty(idx, generation),
-            ValueType::Set => self.set_storage.kill_if_empty(idx, generation),
+            ValueType::Hash => self.hash_storage.remove_if_empty(idx, generation, || {
+                self.hashtable.remove(key, typed_loc.to_location())
+            }),
+            ValueType::List => self.list_storage.remove_if_empty(idx, generation, || {
+                self.hashtable.remove(key, typed_loc.to_location())
+            }),
+            ValueType::Set => self.set_storage.remove_if_empty(idx, generation, || {
+                self.hashtable.remove(key, typed_loc.to_location())
+            }),
         };
         let Some(bytes) = bytes else {
             return;
         };
         self.bytes_used.fetch_sub(bytes, Ordering::Relaxed);
-        if self.hashtable.remove(key, typed_loc.to_location()) {
-            self.deallocate_typed_slot(typed_loc);
-        }
+        self.deallocate_typed_slot(typed_loc);
     }
 }
 

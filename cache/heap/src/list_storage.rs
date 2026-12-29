@@ -747,11 +747,7 @@ impl ListStorage {
         if slot.generation() != expected_gen {
             return None;
         }
-        // A dead slot, emptied by `kill_if_empty`, is absent as an expired
-        // list is.
-        let Some(data) = guard.as_ref() else {
-            return Some(true);
-        };
+        let data = guard.as_ref()?;
         Some(data.expire_at != 0 && is_expired(data.expire_at))
     }
 
@@ -770,10 +766,7 @@ impl ListStorage {
         if slot.generation() != expected_gen {
             return None;
         }
-        // A dead slot, emptied by `kill_if_empty`, is absent too.
-        let Some(data) = guard.as_mut() else {
-            return Some(false);
-        };
+        let data = guard.as_mut()?;
         // An expired list is absent: it cannot be revived.
         if data.expire_at != 0 && is_expired(data.expire_at) {
             return Some(false);
@@ -833,7 +826,12 @@ impl ListStorage {
     /// caller unlinks the entry next, by its exact location, and frees the
     /// slot only if that remove succeeds. `None` if the list is not empty,
     /// is already dead, or the slot no longer holds `expected_gen`.
-    pub fn kill_if_empty(&self, idx: u32, expected_gen: u16) -> Option<usize> {
+    pub fn remove_if_empty(
+        &self,
+        idx: u32,
+        expected_gen: u16,
+        unlink: impl FnOnce() -> bool,
+    ) -> Option<usize> {
         let slot = self.get(idx)?;
         if slot.generation() != expected_gen {
             return None;
@@ -846,6 +844,9 @@ impl ListStorage {
             return None;
         }
         if !guard.as_ref()?.items.is_empty() {
+            return None;
+        }
+        if !unlink() {
             return None;
         }
         guard.take().map(|data| data.size())
