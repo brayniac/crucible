@@ -20,8 +20,9 @@
 //! appends can finish its copy first. A committed *offset* that a scan can
 //! stop at has to be a contiguous prefix, so each append would wait for every
 //! earlier one to commit before publishing its own -- a wait on every SET,
-//! behind whichever writer is slowest. The count costs an append two
-//! uncontended atomic operations on a line its reservation already owns, and
+//! behind whichever writer is slowest. The count costs an append two more
+//! atomic read-modify-writes on the line its reservation already writes,
+//! which writers to the same segment contend on, and
 //! puts the wait on the scan, which is the rare path. It also fits:
 //! `SliceSegment`'s header is one 64-byte line with no room for another
 //! 32-bit field.
@@ -59,12 +60,19 @@
 //! resets are plain `Relaxed` stores (`try_reserve` on the Free -> Reserved
 //! transition, `reset`, `force_free`), and a plain store ends a release
 //! sequence, so an `enter` from before a reset would not be ordered by a CAS
-//! after it. None exists: a layer appends to a pool segment only under
-//! `try_pin_for_append`, which succeeds only on a Live segment, and a pinned
-//! segment is not freed, so every `enter` and its `leave` fall within one
-//! incarnation, after the reset that began it. A merge destination is
-//! written by its one owner. A future append path without the pin would
-//! reopen this gap.
+//! after it. The appends that hold the segment have no such `enter`:
+//! `TtlLayer::write_item_pinned` and the `begin_write_item`s of `TtlLayer`,
+//! `DiskLayer` and `FifoLayer` pin with `try_pin_for_append`, which succeeds
+//! only on a Live segment, and `IoUringDiskLayer::write_item_with_buffers`
+//! holds a segment reference via `pin_for_read`; a pinned or referenced
+//! segment is not freed, so those appends' `enter` and `leave` fall within
+//! one incarnation, after the reset that began it. A merge destination is
+//! written by its one owner. `FifoLayer::write_item` holds nothing: a writer
+//! that stalls after choosing a segment can reserve in it after it is freed
+//! and copy after it is reused, and the gate neither orders that copy before
+//! a scan of the new incarnation nor stops it overwriting that incarnation's
+//! items (CRUCIBLE-105). Any other append path without the pin would reopen
+//! the same gap.
 //!
 //! # What the gate does not cover: value bytes of a streamed SET
 //!
@@ -283,6 +291,11 @@ mod loom_tests {
     /// the scan does not wait for the receive; the flags byte, `Acquire` as
     /// `read_flags` loads it, is what orders the value before a scan that
     /// reads it.
+    ///
+    /// The model's flags byte is its own atomic: `read_flags` itself does
+    /// not run under loom here, so this test does not fail if `read_flags`
+    /// reverts to `Relaxed`. It models the protocol; the control below shows
+    /// the `Relaxed` load is what breaks it.
     #[test]
     fn a_scan_reads_a_streamed_value_only_once_finalize_published_it() {
         bounded().check(|| {
