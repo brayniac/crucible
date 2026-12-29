@@ -375,16 +375,6 @@ fn free_port() -> u16 {
     listener.local_addr().unwrap().port()
 }
 
-fn wait_for_server(addr: &str) {
-    for _ in 0..200 {
-        if TcpStream::connect(addr).is_ok() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    panic!("server did not start on {addr}");
-}
-
 /// Wait until the proxy started in `proxy` listens on `addr`.
 ///
 /// A debug build of the proxy takes from a fraction of a second to several
