@@ -62,6 +62,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the cache was built
 
 ### Changed
+- `cache-core` library: `TieredCache::begin_segment_set` answers `Unsupported` instead of
+  `OutOfMemory` when layer 0 cannot make space for the reservation. `Unsupported` is the
+  established answer for a reservation layer 0 must refuse: receive the value into a buffer and
+  `set` it, which a wedged layer 0 now sends to layer 1
 - **`heap-cache` library: with `data_structures(true)`, the `Cache` methods see a hash, list or set
   under their key.** In v0.4.1, v0.5.0 and v0.5.1 they looked in string storage only. `set` and
   `add` indexed a string as a second entry for the key, beside the collection, which kept its memory
@@ -172,6 +176,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   first
 
 ### Fixed
+- With `policy = "s3fifo"`, SETs could fail with out-of-memory while enough small-queue segments
+  were held — by values still being sent to clients as well as by large values still being
+  received — because eviction condemns a held segment without being able to free it. At 64
+  segments of 1 MB (a small queue of 6), four held segments were enough, and every SET failed
+  until a hold ended. Each failed SET also evicted main-cache segments without gaining any space,
+  and from v0.5.0 so did each `maintain` pass whose free-segment target the small queue could not
+  reach — with the default target of 4, a single held segment was enough — which could drain the
+  main cache of its resident items (100 passes took one from ~15,900 to ~700). A SET the small
+  queue cannot take is now written to the main cache directly, aging by the main cache's strategy
+  and skipping admission filtering, only while the small queue has nothing to free; and eviction
+  no longer takes main-cache segments when that cannot help the small queue, whose segments come
+  from its own pool. SETs failed this way in v0.3.0 to v0.5.1; in v0.2.0 to v0.2.18 the SET doing
+  the eviction instead waited for the reader to finish, stalling its worker. `maintain` drained
+  the main cache in v0.5.0 and v0.5.1, and only when maintenance was enabled; it is off by default
 - A RESP `SET` with `NX` or `XX` that the server first refused for lack of memory and then retried
   after an eviction lost its condition: `NX` replaced a key that existed and `XX` created one that
   did not, and either answered `+OK`. The retry now keeps the condition and answers null when it is
