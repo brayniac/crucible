@@ -1039,11 +1039,14 @@ fn a_stored_replace_beside_an_unread_entry_is_not_run_again() {
     panic!("no key met an unread entry with its tag");
 }
 
-/// INCR and DECR of a key whose item is in a disk tier answer
-/// `SegmentNotAccessible`: their compare-and-swap reads only items in RAM.
-/// They run on their own thread, so one that never returns fails the test.
+/// INCR, DECR, APPEND and PREPEND of a key whose item is in a disk tier
+/// are applied there, once, with the compare-and-swap they use in RAM: on
+/// the mmap tier for every item, on the io_uring tier for one still in a
+/// write buffer. Only an item already written to an io_uring segment, which
+/// a synchronous call cannot read, answers `SegmentNotAccessible`. They run
+/// on their own thread, so one that never returns fails the test.
 #[test]
-fn incr_and_decr_of_a_key_in_a_disk_tier_return() {
+fn updates_of_a_key_in_a_disk_tier_return() {
     let ttl = Duration::from_secs(3600);
     let builder = || {
         SegCacheBuilder::new()
@@ -1064,6 +1067,7 @@ fn incr_and_decr_of_a_key_in_a_disk_tier_return() {
         write_buffer_count: 4,
         demotion_threshold: 0,
     };
+    const OPS: [&str; 4] = ["incr", "decr", "append", "prepend"];
     for (tier, builder) in [
         ("mmap", builder().disk_tier(mmap)),
         ("io_uring", builder().io_uring_disk_tier(io_uring)),
@@ -1082,44 +1086,165 @@ fn incr_and_decr_of_a_key_in_a_disk_tier_return() {
 
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let (mut counted, mut on_disk) = ([0, 0], [0, 0]);
+            // Per op: applied to an item read from disk, refused.
+            let (mut from_disk, mut refused) = ([0; 4], [0; 4]);
             for i in 0..12_000 {
                 let key = format!("k:{i}");
-                let op = i % 2;
-                let (result, want) = if op == 0 {
-                    (
-                        Cache::increment(&cache, key.as_bytes(), 1, None, Some(ttl)),
-                        8,
-                    )
-                } else {
-                    (
-                        Cache::decrement(&cache, key.as_bytes(), 1, None, Some(ttl)),
-                        6,
-                    )
+                let op = i % 4;
+                let disk_hits = || cache.internal_stats().unwrap().disk_hits;
+                let before = disk_hits();
+                let result = match op {
+                    0 => Cache::increment(&cache, key.as_bytes(), 1, None, Some(ttl))
+                        .map(|n| n.to_string().into_bytes()),
+                    1 => Cache::decrement(&cache, key.as_bytes(), 1, None, Some(ttl))
+                        .map(|n| n.to_string().into_bytes()),
+                    2 => cache.append(key.as_bytes(), b"+").map(|n| {
+                        assert_eq!(n, value.len() + 1, "{key}");
+                        format!("{value}+").into_bytes()
+                    }),
+                    _ => cache.prepend(key.as_bytes(), b"+").map(|n| {
+                        assert_eq!(n, value.len() + 1, "{key}");
+                        format!("+{value}").into_bytes()
+                    }),
                 };
+                let read_disk = disk_hits() > before;
                 match result {
-                    Ok(n) => {
-                        assert_eq!(n, want, "{key}");
-                        counted[op] += 1;
+                    Ok(want) => {
+                        if op < 2 {
+                            let n = if op == 0 { b"8" } else { b"6" };
+                            assert_eq!(want, n, "{key}");
+                        }
+                        // What was stored is what the call answered: the
+                        // update was applied once. The write can evict it.
+                        if let Some(got) = cache.get(key.as_bytes()) {
+                            assert_eq!(got, want, "{key}");
+                        }
+                        from_disk[op] += read_disk as u32;
                     }
-                    Err(cache_core::CacheError::SegmentNotAccessible) => on_disk[op] += 1,
+                    Err(cache_core::CacheError::SegmentNotAccessible) => refused[op] += 1,
                     Err(cache_core::CacheError::KeyNotFound) => {}
                     Err(e) => panic!("{key}: {e:?}"),
                 }
             }
-            let _ = done_tx.send((counted, on_disk));
+            let _ = done_tx.send((from_disk, refused));
         });
-        let (counted, on_disk) = done_rx
+        let (from_disk, refused) = done_rx
             .recv_timeout(Duration::from_secs(60))
-            .unwrap_or_else(|e| panic!("{tier}: a counter command did not return: {e}"));
-        eprintln!("{tier}: counted {counted:?}, on disk {on_disk:?}");
+            .unwrap_or_else(|e| panic!("{tier}: an update did not return: {e}"));
+        eprintln!("{tier}: {OPS:?} applied from disk {from_disk:?}, refused {refused:?}");
         assert!(
-            counted.iter().all(|&n| n > 0),
-            "{tier}: {counted:?} counted"
+            from_disk.iter().all(|&n| n > 0),
+            "{tier}: {OPS:?} applied from disk {from_disk:?}"
         );
-        assert!(
-            on_disk.iter().all(|&n| n > 0),
-            "{tier}: {on_disk:?} on disk"
-        );
+        if tier == "mmap" {
+            assert_eq!(refused, [0; 4], "{tier}: {OPS:?} refused");
+        }
     }
+}
+
+/// Four threads that APPEND to the same keys at once, the keys' items on the
+/// mmap disk tier, each land once: the compare-and-swap of an item read from
+/// disk fails for all but one of the threads that read it, and those read the
+/// key again. Whatever eviction does meanwhile, a key still present holds
+/// the byte of every thread whose APPEND answered `Ok`, and no other.
+#[test]
+fn concurrent_appends_to_keys_on_the_mmap_tier_each_land_once() {
+    const THREADS: usize = 4;
+    const KEYS: usize = 12_000;
+    let ttl = Duration::from_secs(3600);
+    let dir = tempfile::TempDir::new().unwrap();
+    let cache = SegCacheBuilder::new()
+        .heap_size(8 * 1024 * 1024)
+        .segment_size(1024 * 1024)
+        .hashtable_power(14)
+        .eviction_policy(segcache::EvictionPolicy::S3Fifo {
+            small_queue_percent: 25,
+            demotion_threshold: 1,
+        })
+        .disk_tier(segcache::DiskTierConfig::new(
+            dir.path().join("disk.dat"),
+            8 * 1024 * 1024,
+        ))
+        .build()
+        .unwrap();
+    let value = vec![b'x'; 1000];
+    for i in 0..KEYS {
+        let key = format!("k:{i}");
+        cache.set(key.as_bytes(), &value, ttl).unwrap();
+        for _ in 0..3 {
+            let _ = cache.get(key.as_bytes());
+        }
+    }
+    let disk_hits = cache.internal_stats().unwrap().disk_hits;
+
+    let barrier = std::sync::Barrier::new(THREADS);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let cache = std::sync::Arc::new(cache);
+    {
+        let cache = cache.clone();
+        std::thread::spawn(move || {
+            // Per thread, the keys its APPEND was applied to.
+            let landed: Result<Vec<Vec<bool>>, String> = std::thread::scope(|s| {
+                let handles: Vec<_> = (0..THREADS)
+                    .map(|t| {
+                        let (cache, barrier) = (&cache, &barrier);
+                        s.spawn(move || {
+                            (0..KEYS)
+                                .map(|i| {
+                                    barrier.wait();
+                                    let key = format!("k:{i}");
+                                    // A full cache with four writers can
+                                    // fail a write; that APPEND publishes
+                                    // nothing. Any other error is recorded,
+                                    // not raised, so no thread is left at
+                                    // the barrier.
+                                    match cache.append(key.as_bytes(), &[b'a' + t as u8]) {
+                                        Ok(_) => Ok(true),
+                                        Err(
+                                            cache_core::CacheError::KeyNotFound
+                                            | cache_core::CacheError::OutOfMemory,
+                                        ) => Ok(false),
+                                        Err(e) => Err(format!("{key}: {e:?}")),
+                                    }
+                                })
+                                // Every round runs, so that no thread
+                                // waits at the barrier for one that stopped.
+                                .collect::<Vec<Result<bool, String>>>()
+                                .into_iter()
+                                .collect::<Result<Vec<bool>, String>>()
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let _ = done_tx.send(landed);
+        });
+    }
+    let landed = done_rx
+        .recv_timeout(Duration::from_secs(120))
+        .unwrap_or_else(|e| panic!("an APPEND did not return: {e}"))
+        .unwrap_or_else(|e| panic!("an APPEND failed: {e}"));
+    assert!(
+        cache.internal_stats().unwrap().disk_hits > disk_hits,
+        "precondition: no APPEND read its key from disk"
+    );
+
+    let mut checked = 0;
+    for i in 0..KEYS {
+        let key = format!("k:{i}");
+        let Some(got) = cache.get(key.as_bytes()) else {
+            continue;
+        };
+        let (head, tail) = got.split_at(value.len());
+        assert_eq!(head, value.as_slice(), "{key}");
+        let mut tail = tail.to_vec();
+        tail.sort();
+        let want: Vec<u8> = (0..THREADS)
+            .filter(|&t| landed[t][i])
+            .map(|t| b'a' + t as u8)
+            .collect();
+        assert_eq!(tail, want, "{key}");
+        checked += 1;
+    }
+    assert!(checked > 0, "no key was left to check");
 }

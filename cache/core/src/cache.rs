@@ -360,6 +360,19 @@ impl CacheLayer {
         }
     }
 
+    /// The generation of segment `segment_id` in this layer's pool, for a
+    /// CAS token. Every tier's segments bump it each time they are reserved
+    /// again, so a token taken before a segment was evicted and reused does
+    /// not match an item written after.
+    pub fn segment_generation(&self, segment_id: u32) -> Option<u16> {
+        match self {
+            CacheLayer::Fifo(layer) => layer.pool().get(segment_id).map(|s| s.generation()),
+            CacheLayer::Ttl(layer) => layer.pool().get(segment_id).map(|s| s.generation()),
+            CacheLayer::Disk(layer) => layer.pool().get(segment_id).map(|s| s.generation()),
+            CacheLayer::IoUringDisk(layer) => layer.pool().get(segment_id).map(|s| s.generation()),
+        }
+    }
+
     /// Get the memory pool for this layer (RAM layers only).
     ///
     /// # Panics
@@ -1496,9 +1509,8 @@ impl<H: Hashtable> TieredCache<H> {
         let layer_idx = self.layer_for_pool(item_loc.pool_id())?;
         let layer = self.read_layer(layer_idx)?;
 
-        // Get the segment to retrieve its generation
-        let segment = layer.get_segment(item_loc.segment_id(layer.layout()))?;
-        let generation = segment.generation();
+        // The generation of the item's segment, on any tier
+        let generation = layer.segment_generation(item_loc.segment_id(layer.layout()))?;
 
         // Get value from layer
         let value = layer.get_value(item_loc, key)?;
@@ -1533,9 +1545,8 @@ impl<H: Hashtable> TieredCache<H> {
         let layer_idx = self.layer_for_pool(item_loc.pool_id())?;
         let layer = self.read_layer(layer_idx)?;
 
-        // Get the segment to retrieve its generation
-        let segment = layer.get_segment(item_loc.segment_id(layer.layout()))?;
-        let generation = segment.generation();
+        // The generation of the item's segment, on any tier
+        let generation = layer.segment_generation(item_loc.segment_id(layer.layout()))?;
 
         // Call function with value
         let result = layer.with_item(item_loc, key, |guard| f(guard.value()))?;
@@ -1594,11 +1605,10 @@ impl<H: Hashtable> TieredCache<H> {
             .ok_or(CacheError::KeyNotFound)?;
         let layer = self.layers.get(layer_idx).ok_or(CacheError::KeyNotFound)?;
 
-        // Get the segment to check generation
-        let segment = layer
-            .get_segment(item_loc.segment_id(layer.layout()))
+        // The generation of the item's segment, on any tier
+        let current_generation = layer
+            .segment_generation(item_loc.segment_id(layer.layout()))
             .ok_or(CacheError::KeyNotFound)?;
-        let current_generation = segment.generation();
 
         // Build current CAS token and compare
         let current_cas = CasToken::new(current_location, current_generation);
@@ -1811,7 +1821,7 @@ impl<H: Hashtable> TieredCache<H> {
                     // with_value_cas returns None when the key is absent, and
                     // also for three states of a key the hashtable still
                     // indexes. Only a transient one is worth a retry.
-                    if self.retry_cas_read(key)? {
+                    if self.retry_unreadable(key)? {
                         continue;
                     }
                     match initial {
@@ -1843,8 +1853,8 @@ impl<H: Hashtable> TieredCache<H> {
     /// * `Ok(true)` - The key's TTL was set
     /// * `Ok(false)` - The key is absent or has expired, or this call's own
     ///   write evicted it from a full cache
-    /// * `Err(CacheError::SegmentNotAccessible)` - The item is on a disk
-    ///   layer, whose items the compare-and-swap cannot read
+    /// * `Err(CacheError::SegmentNotAccessible)` - The item is only on a
+    ///   committed io_uring disk segment, which this call cannot read
     pub fn expire_key(&self, key: &[u8], ttl: Duration) -> CacheResult<bool> {
         loop {
             match self.with_value_cas(key, <[u8]>::to_vec) {
@@ -1858,38 +1868,13 @@ impl<H: Hashtable> TieredCache<H> {
                     if let Some(e) = crate::key_memo::refusal() {
                         return Err(e);
                     }
-                    if self.retry_cas_read(key)? {
+                    if self.retry_unreadable(key)? {
                         continue;
                     }
                     return Ok(false);
                 }
             }
         }
-    }
-
-    /// As [`Self::retry_unreadable`], for a loop that reads the key with
-    /// `with_value_cas`. That reads no disk layer's items, so a retry of a
-    /// key on one would spin; it is `SegmentNotAccessible` instead.
-    fn retry_cas_read(&self, key: &[u8]) -> CacheResult<bool> {
-        let retry = self.retry_unreadable(key)?;
-        if retry && self.indexed_on_disk(key) {
-            return Err(CacheError::SegmentNotAccessible);
-        }
-        Ok(retry)
-    }
-
-    /// Whether `key`'s hashtable entry points into a disk layer. Looking the
-    /// key up here does not count as a read.
-    fn indexed_on_disk(&self, key: &[u8]) -> bool {
-        let verifier = self.create_key_verifier();
-        let Some((_, packed)) = self.hashtable.lookup_for_tracking(key, &verifier) else {
-            return false;
-        };
-        let item_loc =
-            ItemLocation::from_location(crate::hashtable_impl::Hashbucket::location(packed));
-        self.layer_for_pool(item_loc.pool_id())
-            .and_then(|idx| self.layers.get(idx))
-            .is_some_and(CacheLayer::is_disk)
     }
 
     /// Retire `key`'s hashtable entry if the item it points at has expired,
@@ -1929,7 +1914,7 @@ impl<H: Hashtable> TieredCache<H> {
     /// one guard, for a read-modify-write that publishes with [`Self::cas`].
     ///
     /// Returns `None` when the key is absent — and in the indexed states a
-    /// caller tells apart with [`Self::retry_cas_read`], as for
+    /// caller tells apart with [`Self::retry_unreadable`], as for
     /// [`Self::with_value_cas`], which this is with the remaining TTL added.
     fn read_for_cas_update(&self, key: &[u8]) -> Option<(Vec<u8>, Duration, CasToken)> {
         if crate::key_memo::unresolved_location().is_some() {
@@ -1946,8 +1931,7 @@ impl<H: Hashtable> TieredCache<H> {
         // The generation is read before the value, as `with_value_cas`
         // reads it: a reuse of the segment between the two changes the
         // generation, so the stale token fails the compare-and-swap.
-        let segment = layer.get_segment(item_loc.segment_id(layer.layout()))?;
-        let generation = segment.generation();
+        let generation = layer.segment_generation(item_loc.segment_id(layer.layout()))?;
 
         // The TTL is read inside the guard so it is the read item's own.
         let read = layer.with_item(item_loc, key, |guard| {
@@ -2065,7 +2049,7 @@ impl<H: Hashtable> TieredCache<H> {
                     // with_value_cas returns None when the key is absent, and
                     // also for three states of a key the hashtable still
                     // indexes. Only a transient one is worth a retry.
-                    if self.retry_cas_read(key)? {
+                    if self.retry_unreadable(key)? {
                         continue;
                     }
                     match initial {
@@ -2087,20 +2071,23 @@ impl<H: Hashtable> TieredCache<H> {
 
     /// Append data to an existing value.
     ///
-    /// Concatenates `data` to the end of the existing value for `key`,
-    /// keeping the remaining TTL. If the key doesn't exist, returns
-    /// `Err(CacheError::KeyNotFound)`.
+    /// Concatenates `data` to the end of the existing value for `key`.
+    /// The new item takes the time left of the item read; it is filed under
+    /// a TTL bucket no later than that, so it can expire somewhat sooner. If
+    /// the key doesn't exist, returns `Err(CacheError::KeyNotFound)`.
     ///
     /// Reads the current value with its CAS token and publishes the new
     /// value via [`Self::cas`], retrying if a concurrent write lands in
     /// between, as [`Self::increment`] does — concurrent appends cannot
-    /// lose updates.
+    /// lose updates. An item on a disk tier is read there and replaced in
+    /// RAM, as by a SET.
     ///
     /// # Returns
     /// * `Ok(new_length)` - The length of the value after appending
-    /// * `Err(CacheError::KeyNotFound)` - Key doesn't exist
-    /// * `Err(CacheError::SegmentNotAccessible)` - The item is on a disk
-    ///   layer, whose items the compare-and-swap cannot read
+    /// * `Err(CacheError::KeyNotFound)` - The key is absent or has expired,
+    ///   or this call's own write evicted it from a full cache
+    /// * `Err(CacheError::SegmentNotAccessible)` - The item is only on a
+    ///   committed io_uring disk segment, which this call cannot read
     pub fn append(&self, key: &[u8], data: &[u8]) -> CacheResult<usize> {
         self.concat(key, data, false)
     }
@@ -2108,7 +2095,8 @@ impl<H: Hashtable> TieredCache<H> {
     /// Prepend data to an existing value.
     ///
     /// Concatenates `data` to the beginning of the existing value for
-    /// `key`, keeping the remaining TTL. If the key doesn't exist, returns
+    /// `key`. The new item takes the time left of the item read, as for
+    /// [`Self::append`]. If the key doesn't exist, returns
     /// `Err(CacheError::KeyNotFound)`.
     ///
     /// Publishes with a retried compare-and-swap exactly as
@@ -2121,9 +2109,12 @@ impl<H: Hashtable> TieredCache<H> {
     /// after it otherwise — and publish the result with [`Self::cas`],
     /// retrying when another write changes the key in between.
     ///
-    /// `KeyUnresolved` can only surface before anything is published, so a
-    /// caller that reruns the command after a key read never applies the
-    /// concatenation twice.
+    /// A caller that reruns the command after `KeyUnresolved` never applies
+    /// the concatenation twice. Before the swap, nothing is published. After
+    /// it, `KeyUnresolved` can come only from the SET that [`Self::cas`]
+    /// writes again when its segment was condemned before the publish; the
+    /// swap's entry was withdrawn then, so the rerun finds the key absent
+    /// and the APPEND is lost rather than doubled.
     fn concat(&self, key: &[u8], data: &[u8], prepend: bool) -> CacheResult<usize> {
         loop {
             match self.read_for_cas_update(key) {
@@ -2152,7 +2143,7 @@ impl<H: Hashtable> TieredCache<H> {
                     // The key is absent, or the hashtable still indexes it
                     // in a state the read cannot reach; only a transient
                     // one is worth a retry.
-                    if self.retry_cas_read(key)? {
+                    if self.retry_unreadable(key)? {
                         continue;
                     }
                     return Err(CacheError::KeyNotFound);

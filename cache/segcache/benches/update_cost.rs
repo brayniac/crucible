@@ -4,8 +4,7 @@
 //! Run with: cargo bench -p segcache --bench update_cost
 //!
 //! Not criterion: one run prints one line per operation, so runs of two
-//! builds can be interleaved and compared, as the read-modify-write fix
-//! (CRUCIBLE-52) was measured.
+//! builds can be interleaved and compared.
 
 use cache_core::Cache;
 use segcache::SegCache;

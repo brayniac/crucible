@@ -194,3 +194,30 @@ fn an_increment_racing_a_set_never_undoes_it() {
     );
     assert_eq!(wrong, 0, "{wrong} of {ROUNDS} rounds undid the SET");
 }
+
+/// An APPEND or PREPEND keeps the time left of the item it read: of a key
+/// stored for 100 s, at most 100 s remain after it, and not much less.
+/// Each is filed under a TTL bucket no later than the item's deadline, so a
+/// little is lost per update; ten updates stay well within the bound.
+#[test]
+fn an_append_keeps_the_time_left() {
+    let cache = cache();
+    let ttl = Duration::from_secs(100);
+    for prepend in [false, true] {
+        let key: &[u8] = if prepend { b"prepended" } else { b"appended" };
+        Cache::set(&cache, key, b"x", Some(ttl)).unwrap();
+        for _ in 0..10 {
+            if prepend {
+                cache.prepend(key, b"+").unwrap();
+            } else {
+                cache.append(key, b"+").unwrap();
+            }
+        }
+        let left = cache.ttl(key).expect("the key has a TTL");
+        assert!(left <= ttl, "{left:?} left after updates of a {ttl:?} key");
+        assert!(
+            left >= Duration::from_secs(80),
+            "{left:?} left after updates of a {ttl:?} key"
+        );
+    }
+}
