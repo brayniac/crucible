@@ -172,6 +172,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   first
 
 ### Fixed
+- With the segment backend and several workers, an eviction could corrupt two TTL buckets' chains
+  for the rest of the process: eviction resolves the victim's bucket from the segment, and when the
+  segment was evicted, freed and reused into another TTL range in that moment -- seen under CPU
+  oversubscription -- the removal spliced the new bucket's chain while updating the old bucket's
+  count. The old bucket then claimed a head segment it no longer held, eviction selected it forever
+  and could never take that head, and once it was the only bucket claiming two segments, every SET
+  that needed space failed with out-of-memory; the server answered SERVER_ERROR/OOM until restart.
+  The removal now re-checks, under the chain lock, that the segment still belongs to the bucket.
+  Affects v0.3.0 to v0.5.1
 - A RESP `SET` with `NX` or `XX` that the server first refused for lack of memory and then retried
   after an eviction lost its condition: `NX` replaced a key that existed and `XX` created one that
   did not, and either answered `+OK`. The retry now keeps the condition and answers null when it is
