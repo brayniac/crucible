@@ -221,9 +221,11 @@ heap_size = "1GB"
 segment_size = "8MB"      # segment/slab only
 max_value_size = "1MB"    # all backends
 
-# Hashtable sizing: 2^power buckets
-# Size for ~50% load factor of expected item count
-hashtable_power = 20
+# Hashtable sizing: 2^power buckets of 8 slots, 64 bytes per bucket.
+# Size so expected items fill at most 60% of the 2^power * 8 slots.
+# This 1GB heap of ~128-byte items (~8M) → 16.8M slots, ~50% load,
+# 128 MiB table. See docs/operations.md, "Hashtable Sizing".
+hashtable_power = 21
 
 # Hugepage support (Linux only): "none", "2mb", "1gb"
 # hugepage = "2mb"
@@ -314,9 +316,10 @@ For best performance on Linux:
 
 1. **Enable hugepages**: Configure 2MB or 1GB hugepages and set `hugepage = "2mb"` in config.
    Reserve (heap_size + 64 bytes x 2^hashtable_power) / 2MB pages; for the
-   example above (1GB heap, `hashtable_power = 20`) that is (1024 + 64) / 2 = 544:
+   example above (1GB heap, `hashtable_power = 21`, a 128 MiB table) that is
+   (1024 + 128) / 2 = 576:
    ```bash
-   echo 544 > /proc/sys/vm/nr_hugepages
+   echo 576 > /proc/sys/vm/nr_hugepages
    ```
 2. **CPU pinning**: Use `cpu_affinity` to pin workers to specific cores
 3. **NUMA awareness**: Set `numa_node` to bind cache memory to the local NUMA node; `hashtable_numa_node`, `layer0_numa_node` and `layer1_numa_node` place components on separate nodes (see [docs/configuration.md](docs/configuration.md))

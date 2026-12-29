@@ -61,9 +61,12 @@ segment_size = "8MB"
 # must not exceed 16 MiB - 1; the server refuses to start otherwise.
 max_value_size = "1MB"
 
-# Hashtable size: 2^power buckets
-# Size for ~50% load factor of expected item count
-# Example: 1M items → power=21 (2M buckets)
+# Hashtable size: 2^power buckets of 8 slots, 64 bytes per bucket.
+# Size so expected items fill at most 60% of the 2^power * 8 slots
+# (see docs/operations.md, "Hashtable Sizing").
+# Example: 1M items → power=18 (2M slots, ~48% load, 16 MiB table)
+# Here: 4GB heap of ~1KB items (~4M) → power=20 (8.4M slots, ~50% load,
+# 64 MiB table)
 hashtable_power = 20
 
 # Hugepage support (Linux only): "none", "2mb", "1gb"
@@ -193,6 +196,7 @@ policy = "s3fifo"
 heap_size = "16GB"
 segment_size = "8MB"
 max_value_size = "1MB"
+# 16GB heap of ~256-byte items (~67M): 134M slots, ~50% load, 1GB table
 hashtable_power = 24
 hugepage = "2mb"
 numa_node = 0
