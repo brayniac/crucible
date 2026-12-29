@@ -161,7 +161,13 @@ pub struct BackendConfig {
 
     /// How long a command may wait for its reply, in milliseconds; 0 sets no
     /// limit. A command that outlives it is answered `-ERR backend timed
-    /// out`, and its connection closed, since the reply may still arrive.
+    /// out`, and its connection is no longer used, since the reply may still
+    /// arrive. A read's connection is closed at once. A write's or a flush's is
+    /// kept until the late reply arrives, for up to 30 s, and the key is then
+    /// removed from the local cache (or the cache emptied) and the connection
+    /// closed; only 256 such late replies are waited for at the same time per
+    /// worker, and beyond them the key is removed and the connection closed at
+    /// once.
     ///
     /// The limit covers the wait for one reply from one node: an MGET over
     /// several nodes can wait up to one limit per node. It does not cover

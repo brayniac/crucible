@@ -83,7 +83,9 @@ pool_size = 2
 connect_timeout_ms = 1000
 
 # How long a command may wait for its reply, in milliseconds (0 = no limit).
-# A command that outlives it is answered an error and its connection closed.
+# A command that outlives it is answered an error, and its connection is not
+# used again: closed at once for a read, and for a write or a flush when its
+# late reply arrives (up to 30 s later; at most 256 waited for per worker).
 read_timeout_ms = 500
 
 [cache]

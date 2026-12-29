@@ -81,7 +81,7 @@ fn read_timeout(backends: &Backends) -> Option<Duration> {
 }
 
 /// Connection slots per worker. This is ringline's default; it is set here
-/// because [`TIMER_SLOTS`] and [`TASK_SLOTS`] follow from it.
+/// because [`TIMER_SLOTS`] follows from it.
 const MAX_CONNECTIONS: u32 = 16_000;
 
 /// Timer slots per worker: one per connection slot.
@@ -94,16 +94,54 @@ const MAX_CONNECTIONS: u32 = 16_000;
 /// never outnumber the connections, and every waiter gets one. (A connect
 /// timeout uses a timespec of the connection's own, not this pool.) A slot
 /// costs 27 bytes (a 16-byte timespec, a waker id, a generation, a flag and a
-/// free-list entry): 432 KB per worker. ringline's default of 256 left
-/// commands past the 256th waiting on a worker without a limit.
+/// free-list entry): 432 KB per worker. With fewer slots, commands beyond them
+/// would wait without a limit.
 const TIMER_SLOTS: u32 = MAX_CONNECTIONS;
 
-/// Standalone task slots per worker: one per connection slot. A task waiting
-/// on a late reply ([`abandon`]) holds a backend connection, so these never
-/// outnumber the connections either; PTTL probes, at most one per node at a
-/// time, use them too. A slot is an empty task entry (a boxed future when in
-/// use), a free-list entry and a flag, about 30 bytes: under 0.5 MB per worker.
-const TASK_SLOTS: u32 = MAX_CONNECTIONS;
+/// Late replies waited for at the same time on one worker: see [`abandon`].
+/// Each holds a backend connection for up to [`LATE_REPLY_CAP`], so without a
+/// bound, clients retrying writes to a node that accepts and never answers
+/// would use up the worker's connections, and the node's.
+const LATE_REPLY_LIMIT: usize = 256;
+
+/// Standalone task slots per worker, for `nodes` backend nodes: one per late
+/// reply waited for ([`LATE_REPLY_LIMIT`]) and one per node for PTTL probes, of
+/// which at most one per node runs at a time. Late replies are counted apart
+/// ([`LATE_REPLIES`]), so they cannot take the probes' slots. A slot is an
+/// empty task entry (a boxed future when in use), a free-list entry and a
+/// flag, about 30 bytes.
+fn task_slots(nodes: usize) -> u32 {
+    (LATE_REPLY_LIMIT + nodes) as u32
+}
+
+thread_local! {
+    /// Late replies this worker waits for now; at most [`LATE_REPLY_LIMIT`].
+    static LATE_REPLIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// One of a worker's [`LATE_REPLIES`], given back when dropped: when the late
+/// reply has been waited for, or when its task is dropped at shutdown.
+struct LateReplySlot(());
+
+impl LateReplySlot {
+    /// A slot, or `None` if [`LATE_REPLY_LIMIT`] are in use.
+    fn take() -> Option<Self> {
+        LATE_REPLIES.with(|n| {
+            if n.get() >= LATE_REPLY_LIMIT {
+                return None;
+            }
+            n.set(n.get() + 1);
+            Some(LateReplySlot(()))
+        })
+    }
+}
+
+impl Drop for LateReplySlot {
+    fn drop(&mut self) {
+        // `try_with`: the thread may be exiting.
+        let _ = LATE_REPLIES.try_with(|n| n.set(n.get() - 1));
+    }
+}
 
 /// How long a write or a flush that timed out is waited on for its late
 /// reply, before the local cache is cleared of its key (or emptied) and its
@@ -476,10 +514,22 @@ impl Stale {
 /// to [`LATE_REPLY_CAP`]; then removes the key or empties the cache, and closes
 /// the connection.
 ///
-/// What remains: if the backend applies the write after the cap, a GET between
-/// the cap and the write can keep the old value for up to `cache.ttl_ms`. The
-/// same holds if no task or timer can be had, when the cache is cleared and the
+/// Only [`LATE_REPLY_LIMIT`] late replies are waited for at the same time on a
+/// worker, since each holds a backend connection. Beyond them, and if no task
+/// or timer can be had, the key is removed (or the cache emptied) and the
 /// connection closed at once.
+///
+/// What remains: a GET can keep the old value for up to `cache.ttl_ms` if it
+/// caches it after the key was removed and before the backend applies the
+/// write, in these cases:
+/// - the backend applies the write after [`LATE_REPLY_CAP`];
+/// - the late reply is not waited for: beyond [`LATE_REPLY_LIMIT`], or with
+///   no task or timer;
+/// - the client disconnects before the timeout: the key is removed at the
+///   disconnect, when the command's future is dropped, and no late reply is
+///   waited for;
+/// - a GET whose reply was received before the write's, but not yet processed,
+///   caches the old value after the late reply was seen.
 fn abandon(conns: &mut BackendConns, idx: usize, cmd: &Command<'_>, cache: &Arc<SharedCache>) {
     let Some(backend) = conns.take(idx) else {
         return;
@@ -488,9 +538,15 @@ fn abandon(conns: &mut BackendConns, idx: usize, cmd: &Command<'_>, cache: &Arc<
         close_backend(&backend);
         return;
     };
+    let Some(slot) = LateReplySlot::take() else {
+        stale.clear(cache);
+        close_backend(&backend);
+        return;
+    };
     let conn = backend.conn();
     let task_cache = Arc::clone(cache);
     let task = ringline::spawn(async move {
+        let _slot = slot;
         await_late_reply(conn).await;
         stale.clear(&task_cache);
         if conn.is_alive() {
@@ -498,6 +554,7 @@ fn abandon(conns: &mut BackendConns, idx: usize, cmd: &Command<'_>, cache: &Arc<
         }
     });
     if task.is_err() {
+        // The task, and the slot with it, were dropped.
         if let Some(stale) = Stale::of(cmd) {
             stale.clear(cache);
         }
@@ -1597,7 +1654,7 @@ pub fn run_async(
         .tcp_nodelay(true)
         .max_connections(MAX_CONNECTIONS)
         .timer_slots(TIMER_SLOTS)
-        .standalone_task_capacity(TASK_SLOTS)
+        .standalone_task_capacity(task_slots(config.backend.nodes.len()))
         .build()?;
 
     // Launch ringline with async event handler.

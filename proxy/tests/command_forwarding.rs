@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -52,6 +52,10 @@ struct NodeState {
     down: AtomicBool,
     /// Set when a test ends, to release every held reply.
     release_all: AtomicBool,
+    /// Connections open now.
+    open: AtomicUsize,
+    /// Set to answer each MGET with one value fewer than it has keys.
+    short_mget: AtomicBool,
 }
 
 impl NodeState {
@@ -327,7 +331,13 @@ fn execute(node: &NodeState, args: Vec<Vec<u8>>) -> Reply {
         node.arrived.lock().unwrap().insert(gate);
         return Reply::Deferred(gate, args);
     }
-    let reply = respond(&mut node.store.lock().unwrap(), &name, &args);
+    let short = name == b"MGET" && node.short_mget.load(Ordering::SeqCst);
+    let used = if short {
+        &args[..args.len() - 1]
+    } else {
+        &args[..]
+    };
+    let reply = respond(&mut node.store.lock().unwrap(), &name, used);
     match take_gate(&node.hold_next, &name) {
         Some(gate) => {
             node.arrived.lock().unwrap().insert(gate);
@@ -337,7 +347,24 @@ fn execute(node: &NodeState, args: Vec<Vec<u8>>) -> Reply {
     }
 }
 
+/// Counts a connection in [`NodeState::open`] while it is served.
+struct OpenConn(Arc<NodeState>);
+
+impl OpenConn {
+    fn new(node: Arc<NodeState>) -> Self {
+        node.open.fetch_add(1, Ordering::SeqCst);
+        OpenConn(node)
+    }
+}
+
+impl Drop for OpenConn {
+    fn drop(&mut self) {
+        self.0.open.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 fn serve(mut stream: TcpStream, node: Arc<NodeState>) {
+    let _open = OpenConn::new(Arc::clone(&node));
     let mut buf = Vec::new();
     let mut chunk = [0u8; 16384];
     loop {
@@ -857,6 +884,22 @@ fn mget_reads_each_key_from_its_node() {
     }
 }
 
+/// A node whose MGET reply holds fewer values than it was sent keys is
+/// answered with an error, not with an array that leaves keys out.
+#[test]
+fn an_mget_reply_of_the_wrong_length_is_an_error() {
+    let mut setup = Setup::new(false, 1);
+    assert_eq!(setup.send(&[b"SET", b"a", b"1"]), "+OK\r\n");
+    setup.nodes[0].short_mget.store(true, Ordering::SeqCst);
+    let reply = setup.send(&[b"MGET", b"a", b"b"]);
+    assert!(reply.starts_with("-ERR"), "{reply:?}");
+    setup.nodes[0].short_mget.store(false, Ordering::SeqCst);
+    assert_eq!(
+        setup.send(&[b"MGET", b"a", b"b"]),
+        "*2\r\n$1\r\n1\r\n$-1\r\n"
+    );
+}
+
 /// With one node, an MGET is sent as one MGET with every key.
 #[test]
 fn mget_with_one_node_sends_one_command() {
@@ -975,7 +1018,7 @@ fn flushdb_leaves_no_value_cached_while_it_was_in_flight() {
 /// commands go over a new connection.
 #[test]
 fn a_backend_that_stops_answering_times_out() {
-    let mut setup = Setup::with_read_timeout(false, 1, 300);
+    let mut setup = Setup::with_read_timeout(false, 1, 1_000);
     assert_eq!(setup.send(&[b"SET", b"k", b"v"]), "+OK\r\n");
 
     *setup.nodes[0].never_answer.lock().unwrap() = Some(b"GET".to_vec());
@@ -991,7 +1034,7 @@ fn a_backend_that_stops_answering_times_out() {
 /// An MGET to a backend that stops answering times out too.
 #[test]
 fn an_mget_to_a_backend_that_stops_answering_times_out() {
-    let mut setup = Setup::with_read_timeout(false, 1, 300);
+    let mut setup = Setup::with_read_timeout(false, 1, 1_000);
     assert_eq!(setup.send(&[b"SET", b"k", b"v"]), "+OK\r\n");
 
     *setup.nodes[0].never_answer.lock().unwrap() = Some(b"MGET".to_vec());
@@ -1011,7 +1054,7 @@ fn an_mget_to_a_backend_that_stops_answering_times_out() {
 /// next command: the connection it was sent on carries no other command.
 #[test]
 fn a_late_get_reply_does_not_answer_the_next_command() {
-    let mut setup = Setup::with_read_timeout(false, 1, 300);
+    let mut setup = Setup::with_read_timeout(false, 1, 1_000);
     assert_eq!(setup.send(&[b"SET", b"first", b"one"]), "+OK\r\n");
     assert_eq!(setup.send(&[b"SET", b"second", b"two"]), "+OK\r\n");
 
@@ -1025,7 +1068,7 @@ fn a_late_get_reply_does_not_answer_the_next_command() {
 /// The same for an MGET whose reply arrives after the timeout.
 #[test]
 fn a_late_mget_reply_does_not_answer_the_next_command() {
-    let mut setup = Setup::with_read_timeout(false, 1, 300);
+    let mut setup = Setup::with_read_timeout(false, 1, 1_000);
     assert_eq!(setup.send(&[b"SET", b"first", b"one"]), "+OK\r\n");
     assert_eq!(setup.send(&[b"SET", b"second", b"two"]), "+OK\r\n");
 
@@ -1041,12 +1084,13 @@ fn a_late_mget_reply_does_not_answer_the_next_command() {
 
 /// A write that times out, and that the backend applies after that, leaves
 /// no old value in the local cache: a GET between the timeout and the write
-/// caches the old value, and the write's late reply removes it.
-fn late_write_leaves_no_old_value(write: &[&[u8]], after: &str) {
-    let mut setup = Setup::with_read_timeout(true, 1, 300);
+/// caches the old value, and the write's late reply removes it. The write's
+/// connection is closed then.
+fn late_write_leaves_no_old_value(write: &[&[u8]], seed: &[u8], after: &str) {
+    let mut setup = Setup::with_read_timeout(true, 1, 1_000);
     assert_eq!(setup.send(&[b"SET", b"warm", b"x"]), "+OK\r\n");
     get_until_kept(&mut setup, "warm", "$1\r\nx\r\n");
-    assert_eq!(setup.send(&[b"SET", b"key", b"old"]), "+OK\r\n");
+    assert_eq!(setup.send(&[b"SET", b"key", seed]), "+OK\r\n");
 
     // The backend applies the write only when gate 1 is released.
     setup.defer_next(write[0], 1);
@@ -1054,22 +1098,135 @@ fn late_write_leaves_no_old_value(write: &[&[u8]], after: &str) {
 
     // A GET reads the old value, and the local cache keeps it.
     let mut reader = setup.connect();
-    assert_eq!(send(&mut reader, &[b"GET", b"key"]), "$3\r\nold\r\n");
+    let old = String::from_utf8(bulk(seed)).unwrap();
+    assert_eq!(send(&mut reader, &[b"GET", b"key"]), old);
+    let gets = setup.commands_named(b"GET").len();
+    assert_eq!(send(&mut reader, &[b"GET", b"key"]), old);
+    assert_eq!(
+        setup.commands_named(b"GET").len(),
+        gets,
+        "the local cache did not keep the old value, so the test proves nothing"
+    );
 
     setup.release(1);
     wait_until("the late write to clear the local cache", || {
         send(&mut reader, &[b"GET", b"key"]) == after
     });
+    // The reader's connection is the only one left: the write's was closed
+    // at its late reply.
+    wait_until("the timed out write's connection to close", || {
+        setup.nodes[0].open.load(Ordering::SeqCst) == 1
+    });
 }
 
 #[test]
 fn a_set_applied_after_its_timeout_leaves_no_old_value() {
-    late_write_leaves_no_old_value(&[b"SET", b"key", b"new"], "$3\r\nnew\r\n");
+    late_write_leaves_no_old_value(&[b"SET", b"key", b"new"], b"old", "$3\r\nnew\r\n");
+}
+
+#[test]
+fn a_del_applied_after_its_timeout_leaves_no_old_value() {
+    late_write_leaves_no_old_value(&[b"DEL", b"key"], b"old", "$-1\r\n");
+}
+
+#[test]
+fn an_incr_applied_after_its_timeout_leaves_no_old_value() {
+    late_write_leaves_no_old_value(&[b"INCR", b"key"], b"5", "$1\r\n6\r\n");
+}
+
+#[test]
+fn a_decr_applied_after_its_timeout_leaves_no_old_value() {
+    late_write_leaves_no_old_value(&[b"DECR", b"key"], b"5", "$1\r\n4\r\n");
+}
+
+#[test]
+fn an_incrby_applied_after_its_timeout_leaves_no_old_value() {
+    late_write_leaves_no_old_value(&[b"INCRBY", b"key", b"10"], b"5", "$2\r\n15\r\n");
+}
+
+#[test]
+fn a_decrby_applied_after_its_timeout_leaves_no_old_value() {
+    late_write_leaves_no_old_value(&[b"DECRBY", b"key", b"2"], b"5", "$1\r\n3\r\n");
+}
+
+#[test]
+fn an_append_applied_after_its_timeout_leaves_no_old_value() {
+    late_write_leaves_no_old_value(&[b"APPEND", b"key", b"x"], b"old", "$4\r\noldx\r\n");
 }
 
 #[test]
 fn a_flushall_applied_after_its_timeout_leaves_no_old_value() {
-    late_write_leaves_no_old_value(&[b"FLUSHALL"], "$-1\r\n");
+    late_write_leaves_no_old_value(&[b"FLUSHALL"], b"old", "$-1\r\n");
+}
+
+#[test]
+fn a_flushdb_applied_after_its_timeout_leaves_no_old_value() {
+    late_write_leaves_no_old_value(&[b"FLUSHDB"], b"old", "$-1\r\n");
+}
+
+/// The late replies waited for are bounded per worker: more writes than the
+/// bound time out on a node that accepts and never answers, and the
+/// connections beyond the bound are closed at once, not kept for the late
+/// reply. A command to the healthy node is still answered.
+#[test]
+fn late_replies_waited_for_are_bounded() {
+    // The proxy's bound, `LATE_REPLY_LIMIT`.
+    const LIMIT: usize = 256;
+    const CLIENTS: usize = LIMIT + 64;
+    // Long enough that every SET is sent before the first one times out, on
+    // a loaded machine too.
+    const TIMEOUT: Duration = Duration::from_secs(10);
+    let mut setup = Setup::with_read_timeout(true, 2, TIMEOUT.as_millis() as u64);
+
+    let ids: Vec<String> = setup.node_addrs.iter().map(|a| a.to_string()).collect();
+    let ring = ketama::Ring::build(&ids.iter().map(|s| s.as_str()).collect::<Vec<_>>());
+    let key_on = |node: usize| {
+        (0..)
+            .map(|i| format!("key:{i}"))
+            .find(|key| ring.route(key.as_bytes()) == node)
+            .unwrap()
+    };
+    let (healthy, hung) = (key_on(0), key_on(1));
+
+    // Each client's connection to the hung node is made first, as in
+    // `every_waiting_client_of_a_worker_times_out`.
+    let mut clients: Vec<TcpStream> = (0..CLIENTS).map(|_| setup.connect()).collect();
+    for client in &mut clients {
+        assert_eq!(send(client, &[b"SET", hung.as_bytes(), b"v"]), "+OK\r\n");
+    }
+    assert_eq!(setup.nodes[1].open.load(Ordering::SeqCst), CLIENTS);
+    *setup.nodes[1].never_answer.lock().unwrap() = Some(b"SET".to_vec());
+    let sets = setup.nodes[1].commands_named(b"SET").len();
+    let sent = Instant::now();
+    for client in &mut clients {
+        client
+            .set_read_timeout(Some(TIMEOUT + Duration::from_secs(20)))
+            .unwrap();
+        write_command(client, &[b"SET", hung.as_bytes(), b"w"]);
+    }
+    while setup.nodes[1].commands_named(b"SET").len() < sets + CLIENTS {
+        assert!(
+            sent.elapsed() < TIMEOUT,
+            "the SETs took longer than the timeout to arrive, so the test proves nothing"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    for (i, client) in clients.iter_mut().enumerate() {
+        assert_eq!(
+            read_reply(client),
+            "-ERR backend timed out\r\n",
+            "client {i}"
+        );
+    }
+
+    // The late replies are waited for up to 30 s; the connections beyond the
+    // bound are closed well before that.
+    wait_until("the connections beyond the bound to close", || {
+        setup.nodes[1].open.load(Ordering::SeqCst) <= LIMIT
+    });
+    assert_eq!(setup.send(&[b"PING"]), "+PONG\r\n");
+    assert_eq!(setup.send(&[b"SET", healthy.as_bytes(), b"ok"]), "+OK\r\n");
+    assert_eq!(setup.get(&healthy), "$2\r\nok\r\n");
 }
 
 /// More clients than ringline's default of 256 timers per worker, each
@@ -1190,7 +1347,7 @@ fn an_mget_lost_to_a_close_is_sent_again() {
 /// is bounded by the read timeout too.
 #[test]
 fn a_get_sent_again_times_out() {
-    let mut setup = Setup::with_read_timeout(true, 1, 300);
+    let mut setup = Setup::with_read_timeout(true, 1, 1_000);
     assert_eq!(setup.send(&[b"SET", b"warm", b"x"]), "+OK\r\n");
     get_until_kept(&mut setup, "warm", "$1\r\nx\r\n");
     assert_eq!(setup.send(&[b"SET", b"key", b"v"]), "+OK\r\n");

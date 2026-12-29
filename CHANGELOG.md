@@ -94,21 +94,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the cache was built
 
 ### Changed
-- **The proxy's `backend.read_timeout_ms` (default 500) now takes effect.** A command whose reply
-  does not arrive in that time is answered `-ERR backend timed out`, and its connection to the
-  backend is closed, since the reply may still arrive; the command is not sent again, since the
-  backend may have applied it. A slow command, such as `FLUSHALL` on a large database, can now get
-  that error although the backend runs it, as can a command with a large reply, such as an `LRANGE`
-  or `HGETALL` of a big key, or any command while the backend stalls (on a fork for a snapshot, or a
-  slow command from another client). An `MGET` over several nodes waits up to the limit once per
-  node, and is answered with an error as a whole when one of its nodes cannot be reached. The limit
-  does not cover connecting (`connect_timeout_ms`), the `AUTH` on a new connection, or the `PTTL`
-  probe. When a write (`SET`, `DEL`, `INCR`, `DECR`, `INCRBY`, `DECRBY`, `APPEND`) or a flush times
-  out, the proxy waits up to 30 s more for its late reply before it removes the key from the local
-  cache (or empties it) and closes the connection; a write the backend applies later than that can
-  leave the old value in the local cache for up to `cache.ttl_ms`. Set `read_timeout_ms = 0` for no
-  limit, as before. In v0.2.10 to v0.5.1 the key was read and never used, so a backend that stopped
-  answering blocked its client for ever
+- **The proxy's `backend.read_timeout_ms` (default 500) now takes effect.** In v0.2.10 to v0.5.1
+  it was read and never used, so a backend that stopped answering blocked its client for ever. A
+  command whose reply does not arrive in that time is now answered `-ERR backend timed out` and not
+  sent again, since the backend may have applied it. So a command can now get that error although
+  the backend runs it: a slow one, such as `FLUSHALL` on a large database, one with a large reply,
+  such as an `LRANGE` or `HGETALL` of a big key, or any command while the backend stalls (on a fork
+  for a snapshot, or a slow command from another client). When a write or a flush times out, the
+  proxy waits up to 30 s for its late reply before it removes the key from the local cache (or
+  empties it) and closes the connection. Only 256 late replies are waited for at the same time per
+  worker; beyond them, the key is removed and the connection closed at once. A write the backend
+  applies after the proxy stopped waiting can leave the old value in the local cache for up to
+  `cache.ttl_ms`. Set `read_timeout_ms = 0` for no limit, as before
 - The proxy answers a GET its local cache holds without connecting to the backend, so such a GET
   is answered while the backend is down; one the cache does not hold is answered
   `-ERR backend unavailable`, as before
@@ -386,7 +383,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   length after that one. Affects v0.4.0 to v0.5.1
 - Proxy: with several backend nodes, `MGET` sent every key to the node of the first key, so keys
   that other nodes hold were answered as missing. Each node is now sent an `MGET` of its own keys,
-  and the replies are merged in the order the client gave the keys. Affects v0.4.0 to v0.5.1
+  and the replies are merged in the order the client gave the keys. An `MGET` one of whose nodes
+  cannot be reached is answered `-ERR backend unavailable`, and the client's connection closed, as
+  for any command whose node cannot be reached. Affects v0.4.0 to v0.5.1
 - Proxy: `FLUSHALL` and `FLUSHDB` left the local cache as it was, so flushed keys were answered for
   up to `cache.ttl_ms` (5 minutes by default). They now empty it. Affects v0.4.0 to v0.5.1
 - Proxy: `DEL`, `INCR`, `DECR`, `INCRBY`, `DECRBY` and `APPEND` removed the key from the local
