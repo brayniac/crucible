@@ -1428,6 +1428,149 @@ mod tests {
             assert_eq!(seg.state(), State::Free);
         }
 
+        // ---- a SET stalled between choosing its segment and copying (#105) --
+
+        /// A writer stalled after choosing its write segment must not damage
+        /// the items a reuse of that segment wrote.
+        ///
+        /// The hook plays the rest of the system against the stalled writer,
+        /// in the order the reviewer of #94 reproduced:
+        ///
+        /// 1. at `WRITE_BEFORE_APPEND`, with the writer's segment chosen but
+        ///    nothing pinned or reserved yet: seal that segment (by writing an
+        ///    item too large for it, which pushes a new tail), then evict the
+        ///    chain's two sealed segments, so the chosen segment is `Free` --
+        ///    its `write_offset` keeps the old incarnation's value until
+        ///    `try_reserve` resets it;
+        /// 2. at `APPEND_AFTER_RESERVE`, with the stalled writer's space
+        ///    reserved: reuse the freed segments -- one large item and a run
+        ///    of small ones, whose offsets in the reused segment cover the
+        ///    stalled reservation.
+        ///
+        /// Unpinned (main's `write_item`), the stall reserves space in the
+        /// freed segment at its stale `write_offset` and the copy then lands
+        /// in the middle of the new incarnation's items. Pinned, the
+        /// `WRITE_BEFORE_APPEND` eviction makes `try_pin_for_append` refuse
+        /// the freed segment, the writer re-chooses, and its reservation and
+        /// copy stay in a segment that is still its own.
+        ///
+        /// Red proof: replace `write_item_pinned`'s pin with main's unpinned
+        /// append (append without `try_pin_for_append`, return no pin) and
+        /// one of the small items of the reused segment reads back as the
+        /// stalled key's bytes.
+        #[test]
+        fn a_stalled_write_does_not_overwrite_a_reused_segments_items() {
+            use std::cell::Cell;
+            use std::cell::RefCell;
+            use std::rc::Rc;
+
+            const SEGMENT: usize = 64 * 1024;
+            let ttl = Duration::from_secs(3600);
+            let layer = FifoLayerBuilder::new()
+                .layer_id(0)
+                .pool_id(0)
+                .segment_size(SEGMENT)
+                .heap_size(3 * SEGMENT)
+                .spare_capacity(0)
+                .build()
+                .expect("layer");
+            let hashtable = MultiChoiceHashtable::new(10);
+
+            // Segment A, filled exactly. Keys are 8 bytes and `TtlHeader::SIZE`
+            // is a multiple of 8, so the item meets the capacity with no pad.
+            let full_len = SEGMENT - TtlHeader::SIZE - 8;
+            layer
+                .write_item(b"fill-a..", &vec![b'a'; full_len], b"", ttl)
+                .expect("fill A");
+
+            // Segment B, the chain's tail and the stalled writer's choice,
+            // with two items already in it so the stale offset is not zero.
+            let small = vec![b's'; 1016];
+            let first = layer
+                .write_item(b"presmal0", &small, b"", ttl)
+                .expect("presmal0");
+            let second = layer
+                .write_item(b"presmal1", &small, b"", ttl)
+                .expect("presmal1");
+            let layout = layer.pool().layout();
+            assert_ne!(first.segment_id(layout), 0, "B is a second segment");
+            assert_eq!(first.segment_id(layout), second.segment_id(layout));
+            let stride = (second.unpack(layout).3 - first.unpack(layout).3) as usize;
+            // Too large for what is left of B, so writing it pushes a new
+            // tail C and seals B; small enough that one small item still fits
+            // after it, so the fixed path's re-chosen writes have somewhere
+            // to go without another allocation.
+            let seal_len = SEGMENT - TtlHeader::SIZE - 8 - stride;
+
+            let evicted = Rc::new(Cell::new(false));
+            let reused = Rc::new(Cell::new(false));
+            let written: Rc<RefCell<Vec<(Vec<u8>, Vec<u8>, ItemLocation)>>> =
+                Rc::new(RefCell::new(Vec::new()));
+            {
+                let evicted = Rc::clone(&evicted);
+                let reused = Rc::clone(&reused);
+                let written = Rc::clone(&written);
+                let layer_ptr: *const FifoLayer = &layer;
+                let hashtable_ptr: *const MultiChoiceHashtable = &hashtable;
+                let _hook = interpose::install(Box::new(move |phase| {
+                    // SAFETY: `layer` and `hashtable` outlive the hook guard.
+                    let layer = unsafe { &*layer_ptr };
+                    let hashtable = unsafe { &*hashtable_ptr };
+                    let mut record = |key: &[u8], value: &[u8]| {
+                        let location = layer.write_item(key, value, b"", ttl).expect("hook write");
+                        written
+                            .borrow_mut()
+                            .push((key.to_vec(), value.to_vec(), location));
+                    };
+                    if phase == interpose::WRITE_BEFORE_APPEND && !evicted.get() {
+                        evicted.set(true);
+                        record(b"seal-b..", &vec![b'c'; seal_len]);
+                        assert_eq!(
+                            layer.evict_nonblocking(hashtable),
+                            EvictResult::Freed,
+                            "A must be freed"
+                        );
+                        assert_eq!(
+                            layer.evict_nonblocking(hashtable),
+                            EvictResult::Freed,
+                            "B, the stalled writer's segment, must be freed"
+                        );
+                    }
+                    if phase == interpose::APPEND_AFTER_RESERVE && !reused.get() {
+                        assert!(evicted.get(), "the reserve comes after the choice");
+                        reused.set(true);
+                        // Reuse both freed segments: the large item takes the
+                        // first, the small ones then fill the second -- B --
+                        // from offset 0 past the stalled reservation.
+                        record(b"reuse-b.", &vec![b'r'; seal_len]);
+                        for i in 0..6u8 {
+                            record(format!("reuse-s{i}").as_bytes(), &vec![b'0' + i; 1016]);
+                        }
+                    }
+                }));
+
+                layer
+                    .write_item(b"stalled.", &vec![b'X'; 512], b"", ttl)
+                    .expect("the stalled write itself succeeds");
+            }
+
+            assert!(evicted.get(), "the eviction half of the hook must run");
+            assert!(reused.get(), "the reuse half of the hook must run");
+
+            // Every item of the reused incarnations must read back as
+            // written: the stalled copy must not have landed among them.
+            for (key, value, location) in written.borrow().iter() {
+                let guard = layer.get_item(*location, key).unwrap_or_else(|| {
+                    panic!(
+                        "item {:?} of the reused segment was overwritten by \
+                         the stalled SET (#105)",
+                        String::from_utf8_lossy(key)
+                    )
+                });
+                assert_eq!(guard.value(), &value[..], "value of {key:?}");
+            }
+        }
+
         /// The exclusive claim must refuse every class of fresh reader.
         ///
         /// This is what makes a post-claim count read final: `Draining` admits
