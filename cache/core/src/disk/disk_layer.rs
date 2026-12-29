@@ -1163,6 +1163,74 @@ mod tests {
                  that left during the condemn window stranded the segment"
             );
         }
+
+        /// The eviction sweep of a segment holding a writer's append pin
+        /// takes the drain path, and the drain's scan waits for the append
+        /// mid-copy (CRUCIBLE-80).
+        ///
+        /// The writer is parked between `reserve_space` and its header write,
+        /// and the segment is moved to `Draining` under it, as eviction
+        /// leaves its victim. The writer's pin keeps `ref_count` nonzero, so
+        /// `process_evicted_segment` drains rather than walking item fates.
+        ///
+        /// Red proof: scan to `write_offset()` in
+        /// `drain_segment_from_hashtable`: the drain parses the reservation's
+        /// zeroed bytes instead of waiting, and returns inside the timeout.
+        #[test]
+        fn the_eviction_drain_waits_for_an_append_mid_copy() {
+            use std::sync::mpsc;
+            use std::time::Duration as StdDuration;
+
+            let (_dir, layer) = create_test_layer();
+            let hashtable = MultiChoiceHashtable::new(10);
+            let (keys, segment_id) = fill_one_segment(&layer, &hashtable);
+            let segment = layer.pool.get(segment_id).expect("segment");
+
+            let (parked_tx, parked_rx) = mpsc::channel();
+            let (go_tx, go_rx) = mpsc::channel::<()>();
+            let (done_tx, done_rx) = mpsc::channel();
+            std::thread::scope(|scope| {
+                let writer = &layer;
+                scope.spawn(move || {
+                    let hook = interpose::install(Box::new(move |phase| {
+                        if phase == interpose::APPEND_AFTER_RESERVE {
+                            parked_tx.send(()).unwrap();
+                            let _ = go_rx.recv();
+                        }
+                    }));
+                    writer
+                        .write_item(b"parked", b"value", b"", Duration::from_secs(3600))
+                        .expect("write");
+                    drop(hook);
+                });
+                // Owned by this closure, so a failed assertion below drops it
+                // while unwinding and the parked writer finishes; otherwise
+                // the scope would wait on the writer forever.
+                let go_tx = go_tx;
+                parked_rx.recv().unwrap();
+
+                // Eviction detaches and condemns without counting append
+                // pins; `Draining` is the state it hands to
+                // `process_evicted_segment`.
+                let state = segment.state();
+                assert!(segment.cas_metadata(state, State::Draining, None, None));
+
+                let drainer = &layer;
+                let drain_hashtable = &hashtable;
+                scope.spawn(move || {
+                    drainer.process_evicted_segment(segment_id, drain_hashtable);
+                    done_tx.send(()).unwrap();
+                });
+                assert!(
+                    done_rx.recv_timeout(StdDuration::from_millis(200)).is_err(),
+                    "the drain must wait while the append is mid-copy"
+                );
+                go_tx.send(()).unwrap();
+                done_rx.recv().unwrap();
+            });
+
+            assert_all_removed(&layer, &hashtable, &keys);
+        }
     }
 
     /// A layer must accept writes again after `reset()`.

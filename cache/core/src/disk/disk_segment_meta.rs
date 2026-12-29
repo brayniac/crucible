@@ -909,6 +909,8 @@ impl Segment for DiskSegmentMeta {
             crate::append_gate::leave(&self.in_flight);
             return None;
         };
+        #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+        crate::segment::interpose::fire(crate::segment::interpose::APPEND_AFTER_RESERVE);
 
         // Write the item to the write buffer
         unsafe {

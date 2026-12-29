@@ -6454,6 +6454,122 @@ mod tests {
             assert_eq!(lost, 0, "{lost} of {} SETs lost", THREADS * sets);
         }
 
+        /// The same writers under the `merge` policy, with DELETEs driving
+        /// compaction: merge passes, compaction and the fallback sweep all
+        /// scan sealed segments while appends run, where the sweep-only test
+        /// above never leaves whole-segment eviction. The deterministic
+        /// tests in this module pin the back-outs one interleaving at a
+        /// time; this one's value is the interleavings CI's TSan job
+        /// explores. No SET answered OK may leave an entry naming a segment
+        /// that was merged, compacted or evicted away.
+        #[test]
+        #[cfg_attr(
+            miri,
+            ignore = "a stress test, too slow under Miri; the interpose tests in this module cover the back-outs"
+        )]
+        fn concurrent_sets_and_deletes_under_merge_leave_no_dangling_entry() {
+            const THREADS: usize = 8;
+            // Few TTL buckets, so each holds a chain long enough to offer
+            // merge candidates.
+            const BUCKETS: usize = 3;
+            let sets: usize = 20_000;
+            let ttl = TtlLayerBuilder::new()
+                .layer_id(0)
+                .pool_id(0)
+                .segment_size(SEGMENT)
+                .heap_size(16 * SEGMENT)
+                .spare_capacity(2)
+                .config(
+                    LayerConfig::new()
+                        .with_ghosts(true)
+                        .with_eviction_strategy(EvictionStrategy::Merge(MergeConfig::default())),
+                )
+                .build()
+                .expect("ttl layer");
+            let cache = Arc::new(
+                TieredCacheBuilder::new(Arc::new(MultiChoiceHashtable::new(18)))
+                    .with_ttl_layer(ttl)
+                    .build(),
+            );
+            let handles: Vec<_> = (0..THREADS)
+                .map(|t| {
+                    let cache = Arc::clone(&cache);
+                    std::thread::spawn(move || {
+                        let value = [b'v'; 1000];
+                        for i in 0..sets {
+                            let key = format!("t{t}k{i}");
+                            let ttl = TTL * (1 + (i % BUCKETS) as u32);
+                            match cache.set(key.as_bytes(), &value, b"", ttl) {
+                                Ok(_) => {}
+                                // A merge pass another writer is running can
+                                // hold the spare this SET's eviction wants
+                                // (CRUCIBLE-103). The key is then simply not
+                                // stored, which the check below skips.
+                                Err(CacheError::OutOfMemory) => {}
+                                Err(e) => panic!("set: {e:?}"),
+                            }
+                            // A key 16 sets back on this thread is about two
+                            // segments back across all eight, so it sits in a
+                            // sealed segment with a sealed predecessor --
+                            // what `mark_deleted_and_compact` needs. Three
+                            // deletes per four sets empty those segments to
+                            // where the pair fits compaction's combined-live
+                            // bound.
+                            if i % 4 == 0 && i >= 64 {
+                                for d in 16..19 {
+                                    let old = format!("t{t}k{}", i - d);
+                                    cache.delete(old.as_bytes());
+                                }
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle.join().unwrap();
+            }
+            // See `concurrent_sets_leave_no_entry_in_an_evicted_segment` on
+            // taking the tag's word for the key.
+            struct AnyKey;
+            impl KeyVerifier for AnyKey {
+                fn verify(&self, _: &[u8], _: Location, _: bool) -> bool {
+                    true
+                }
+            }
+            let layer = &cache.layers[0];
+            let mut lost = 0;
+            for t in 0..THREADS {
+                for i in 0..sets {
+                    let key = format!("t{t}k{i}");
+                    let Some((location, _)) = cache.hashtable.lookup(key.as_bytes(), &AnyKey)
+                    else {
+                        continue;
+                    };
+                    let location = ItemLocation::from_location(location);
+                    let (_, segment_id, incarnation, _) = location.unpack(layer.layout());
+                    let held = layer.get_segment(segment_id).is_some_and(|segment| {
+                        segment.incarnation() == incarnation
+                            && matches!(segment.state(), State::Live | State::Sealed)
+                    });
+                    if !held {
+                        lost += 1;
+                    }
+                }
+            }
+            // About 1200 per run at this tuning, so a zero is a broken
+            // workload, not an unlucky one.
+            assert!(
+                cache.stats().compactions.load(Ordering::Relaxed) > 0,
+                "no compaction ran, so this run cannot say anything about its scans"
+            );
+            assert_eq!(
+                lost,
+                0,
+                "{lost} of {} SETs left a dangling entry",
+                THREADS * sets
+            );
+        }
+
         #[test]
         fn a_deleted_key_stays_deleted_when_sole_segments_are_reused() {
             let cache = single_ttl_layer_cache();

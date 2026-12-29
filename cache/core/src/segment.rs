@@ -291,11 +291,11 @@ pub(crate) mod interpose {
     /// The disk and TTL layers' plain writes: after the write segment was
     /// chosen, before it is pinned and appended to.
     pub(crate) const WRITE_BEFORE_APPEND: u8 = 7;
-    /// `SliceSegment::append_with_header`: after the space was reserved
-    /// (`write_offset` already covers it), before the header is written. A
-    /// scan to `write_offset` from here meets bytes that are not an item; a
-    /// scan to `settled_write_offset` waits, so a hook here must not scan
-    /// this segment on the appending thread.
+    /// `SliceSegment::append_with_header` and `DiskSegmentMeta::append_item`:
+    /// after the space was reserved (`write_offset` already covers it),
+    /// before the header is written. A scan to `write_offset` from here meets
+    /// bytes that are not an item; a scan to `settled_write_offset` waits, so
+    /// a hook here must not scan this segment on the appending thread.
     pub(crate) const APPEND_AFTER_RESERVE: u8 = 8;
     /// `TieredCache::set`: after the item is written to its segment, before
     /// its hashtable entry is published.
