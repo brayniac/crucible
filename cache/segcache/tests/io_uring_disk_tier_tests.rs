@@ -1229,8 +1229,15 @@ fn concurrent_appends_to_keys_on_the_mmap_tier_each_land_once() {
         "precondition: no APPEND read its key from disk"
     );
 
+    // Per key, the bytes of the threads whose APPEND was applied, in order.
+    let wanted = (0..KEYS).map(|i| {
+        (0..THREADS)
+            .filter(|&t| landed[t][i])
+            .map(|t| b'a' + t as u8)
+            .collect::<Vec<u8>>()
+    });
     let mut checked = 0;
-    for i in 0..KEYS {
+    for (i, want) in wanted.enumerate() {
         let key = format!("k:{i}");
         let Some(got) = cache.get(key.as_bytes()) else {
             continue;
@@ -1239,10 +1246,6 @@ fn concurrent_appends_to_keys_on_the_mmap_tier_each_land_once() {
         assert_eq!(head, value.as_slice(), "{key}");
         let mut tail = tail.to_vec();
         tail.sort();
-        let want: Vec<u8> = (0..THREADS)
-            .filter(|&t| landed[t][i])
-            .map(|t| b'a' + t as u8)
-            .collect();
         assert_eq!(tail, want, "{key}");
         checked += 1;
     }
