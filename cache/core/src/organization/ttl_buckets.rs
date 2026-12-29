@@ -673,8 +673,9 @@ impl TtlBucket {
         let segment = pool
             .get(segment_id)
             .ok_or(TtlBucketError::InvalidSegmentId)?;
-        if segment.bucket_id() != Some(self.index)
-            || segment.state() != State::Sealed
+        // The state before the bucket id, as in `remove_locked`.
+        if segment.state() != State::Sealed
+            || segment.bucket_id() != Some(self.index)
             || segment.ref_count_seqcst() > 0
             || segment.live_items() > 0
         {
@@ -858,8 +859,18 @@ impl TtlBucket {
             .get(segment_id)
             .ok_or(TtlBucketError::InvalidSegmentId)?;
 
-        // Must be Sealed
+        // Must be Sealed. Read before the bucket id: a segment on the free
+        // queue keeps the id of its last bucket, so an id read first can be
+        // out of date by the time the state is read.
         if segment.state() != State::Sealed {
+            return Err(TtlBucketError::InvalidState);
+        }
+        #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+        crate::segment::interpose::fire(crate::segment::interpose::REMOVE_BETWEEN_CHECKS);
+        // The caller read `bucket_id()` without the mutex, so the segment can
+        // be in another bucket now. Removing it here would change that
+        // bucket's chain and this bucket's count (CRUCIBLE-103).
+        if segment.bucket_id() != Some(self.index) {
             return Err(TtlBucketError::InvalidState);
         }
 
@@ -1935,6 +1946,96 @@ mod tests {
         assert_eq!(bucket.head(), Some(segs[2]));
     }
 
+    /// `remove_segment` refuses a segment that was freed and reused into
+    /// another bucket since the caller resolved its bucket (CRUCIBLE-103).
+    ///
+    /// `TtlLayer::detach` reads `bucket_id()` outside the chain mutex. If
+    /// the segment moves to another bucket before the removal, removing it
+    /// here would unlink it from the new bucket's chain and lower this
+    /// bucket's count. The new bucket would keep a head it no longer holds
+    /// and a count one too high.
+    #[test]
+    fn remove_segment_refuses_a_segment_reused_into_another_bucket() {
+        let pool = create_test_pool();
+        let stale = TtlBucket::new(Duration::from_secs(100), 12);
+        let owner = TtlBucket::new(Duration::from_secs(200), 13);
+
+        // `stale` holds two segments so `moved` is not its head.
+        for _ in 0..2 {
+            let id = pool.reserve().unwrap();
+            pool.get(id).unwrap().set_bucket_id(12);
+            stale.append_segment(id, &pool).unwrap();
+        }
+
+        // The segment the stale caller wants: head of `owner`'s chain of
+        // three, Sealed -- exactly what a segment freed and reused into
+        // another bucket looks like when the stale remove arrives.
+        let segs: Vec<u32> = (0..3)
+            .map(|_| {
+                let id = pool.reserve().unwrap();
+                pool.get(id).unwrap().set_bucket_id(13);
+                owner.append_segment(id, &pool).unwrap();
+                id
+            })
+            .collect();
+        let moved = segs[0];
+
+        assert_eq!(
+            stale.remove_segment(moved, &pool),
+            Err(TtlBucketError::InvalidState),
+            "a segment of another bucket must be refused"
+        );
+        // Both buckets are unchanged.
+        assert_eq!(stale.segment_count(), 2);
+        assert_eq!(owner.segment_count(), 3);
+        assert_eq!(owner.head(), Some(moved));
+        assert_eq!(pool.get(moved).unwrap().state(), State::Sealed);
+        assert_eq!(pool.get(segs[1]).unwrap().prev(), Some(moved));
+    }
+
+    /// `remove_segment` reads the state before the bucket id. The segment
+    /// starts reserved, still naming this bucket, so the removal stops at the
+    /// state check and the hook does not run. With the checks the other way
+    /// round, the hook seals the segment in another bucket between them, and
+    /// the removal would take it.
+    #[cfg(not(any(feature = "loom", feature = "shuttle")))]
+    #[test]
+    fn remove_segment_refuses_a_segment_reused_between_its_checks() {
+        use crate::segment::interpose;
+
+        let pool = std::rc::Rc::new(create_test_pool());
+        let stale = TtlBucket::new(Duration::from_secs(100), 12);
+        let owner = std::rc::Rc::new(TtlBucket::new(Duration::from_secs(200), 13));
+        for _ in 0..2 {
+            let id = pool.reserve().unwrap();
+            pool.get(id).unwrap().set_bucket_id(12);
+            stale.append_segment(id, &*pool).unwrap();
+        }
+        let moved = pool.reserve().unwrap();
+        pool.get(moved).unwrap().set_bucket_id(12);
+
+        let reuse = {
+            let (pool, owner) = (pool.clone(), owner.clone());
+            move || {
+                for id in [moved, pool.reserve().unwrap(), pool.reserve().unwrap()] {
+                    pool.get(id).unwrap().set_bucket_id(13);
+                    owner.append_segment(id, &*pool).unwrap();
+                }
+            }
+        };
+        let hook = interpose::install(Box::new(move |phase| {
+            if phase == interpose::REMOVE_BETWEEN_CHECKS {
+                reuse();
+            }
+        }));
+        let removed = stale.remove_segment(moved, &*pool);
+        drop(hook);
+
+        assert_eq!(removed, Err(TtlBucketError::InvalidState));
+        assert_eq!(stale.segment_count(), 2);
+        assert_eq!(owner.segment_count(), 0, "the hook ran");
+    }
+
     #[test]
     fn test_remove_segment() {
         let pool = create_test_pool();
@@ -1944,9 +2045,10 @@ mod tests {
         let seg2 = pool.reserve().unwrap();
         let seg3 = pool.reserve().unwrap();
 
-        bucket.append_segment(seg1, &pool).unwrap();
-        bucket.append_segment(seg2, &pool).unwrap();
-        bucket.append_segment(seg3, &pool).unwrap();
+        for &seg in &[seg1, seg2, seg3] {
+            pool.get(seg).unwrap().set_bucket_id(12);
+            bucket.append_segment(seg, &pool).unwrap();
+        }
 
         // Remove middle segment (seg2)
         let removed = bucket

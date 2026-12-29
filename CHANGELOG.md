@@ -178,6 +178,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that memory and not the small queue's size limits what it holds. The default of 26 is unchanged
 
 ### Fixed
+- With the segment backend and several workers, removing a segment could corrupt the segment lists
+  of two TTL ranges until restart. This happened when the segment was freed and reused for another
+  TTL range while the removal was waiting. The range it had moved to kept a count one too high, and
+  could keep a first segment it no longer held. Once no other range had two segments, SETs that
+  needed space stored nothing. From v0.3.8 `crucible-server` still answered `+OK` or `STORED` to
+  them and counted a SET error; earlier versions answered an error. All policies of the segment backend are affected; with `s3fifo` the damage is
+  in the main cache, so items promoted to it are dropped instead. The local cache of
+  `crucible-proxy` is affected too. Affects v0.2.13 to v0.5.1
 - A RESP `SET` with `NX` or `XX` that the server first refused for lack of memory and then retried
   after an eviction lost its condition: `NX` replaced a key that existed and `XX` created one that
   did not, and either answered `+OK`. The retry now keeps the condition and answers null when it is
