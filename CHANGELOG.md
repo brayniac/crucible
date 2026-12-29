@@ -180,6 +180,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a flush could write a half-copied item to disk. Each now waits for the copies in progress in the
   segment, which take no longer than copying the item; a large SET still being received is not
   waited for. Affects v0.2.0 to v0.5.1
+- A RESP `SET` with `NX` or `XX` that the server first refused for lack of memory and then retried
+  after an eviction lost its condition: `NX` replaced a key that existed and `XX` created one that
+  did not, and either answered `+OK`. The retry now keeps the condition and answers null when it is
+  not met. Affects v0.4.0 to v0.5.1, which retry a refused SET; the memcache `add` and `replace`
+  commands are not retried and were not affected
+- A RESP `SET` with both `NX` and `XX` ran as a plain SET. It now answers `-ERR syntax error` and
+  stores nothing, as Redis does. In every release from v0.2.0 to v0.5.1
+- A RESP `SET` with a value under 64 KiB and an option the server does not accept, such as an
+  unknown one, discarded the commands pipelined after it in the same read; only its error was
+  answered. The error is now answered and the commands after it run, as for a larger value. Affects
+  v0.2.0 to v0.5.1
 - With the segment backend and several workers, a SET, ADD, REPLACE or CAS answered OK could be
   missing from the next read, as if never stored, when the cache evicted at the same moment.
   Such a key was not counted as evicted, and its entry stayed in the hashtable naming freed memory.
