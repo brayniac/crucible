@@ -224,6 +224,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that memory and not the small queue's size limits what it holds. The default of 26 is unchanged
 
 ### Fixed
+- A RESP request the server refuses — the wrong number of arguments, an unknown command, or an
+  argument that does not parse — discarded the commands pipelined after it in the same read: only
+  the error was answered, the client got fewer replies than requests, and the bytes of the dropped
+  commands could be misread as new requests on the next read. The error is now answered and the
+  commands after it run, as Redis runs them, and the error is answered once even when the request
+  is split across reads. A request whose framing is broken is answered with an error and the
+  connection closes, as Redis does for a protocol error. So is one with more than 2^20 elements, or
+  with a key or argument longer than `max_value_size`. A SET whose value is longer than
+  `max_value_size` is still refused with the connection open, unless the framing of its options is
+  broken. Before, the connection stayed open with the rest of the read discarded, so later bytes of
+  the same request could run as commands. An empty array (`*0`) gets no reply, as in Redis; it was
+  answered with an error. Affects v0.2.0 to v0.5.1
 - With the segment backend, `policy = "s3fifo"` and several workers, a SET into the admission
   queue that stalled between choosing its segment and copying the item in could write into that
   segment after eviction had freed it and another worker had reused it: the stalled copy landed
@@ -239,9 +251,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Compaction, the `merge` policy and the disk tier's eviction and flush read segments the same way;
   a flush could write a half-copied item to disk. Each now waits for the copies in progress in the
   segment, which take no longer than copying the item; a large SET still being received is not
-  waited for. The older `s3fifo` window that stayed open -- a SET into the admission queue that
-  stalls between choosing a segment and copying into it -- is closed by the entry above.
-  Affects v0.2.0 to v0.5.1
+  waited for. Affects v0.2.0 to v0.5.1
 - With the segment backend and several workers, removing a segment could corrupt the segment lists
   of two TTL ranges until restart. This happened when the segment was freed and reused for another
   TTL range while the removal was waiting. The range it had moved to kept a count one too high, and
@@ -260,6 +270,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and its removal (an INCR, a CAS, a merge relink, or an EXPIRE); the delete looks the key up
   again. In v0.4.1 to v0.5.1 such a delete answered `:0` (`NOT_FOUND`) for a key that stayed
   readable
+- RESP `DEL` and memcache `delete` on the heap backend no longer answer that a key was absent, and
+  leave it, when another write moved the key's entry between the delete's lookup and its removal,
+  the defect the entry above fixes for segment and slab. On the heap every SET of a stored key
+  moves its entry, storing into a new slot, so concurrent SETs alone could make a delete of a key
+  that was never absent answer `:0` (`NOT_FOUND`) while it stayed readable. The delete looks the
+  key up again; a key holding a hash, list or set takes the same path. In every release from
+  v0.2.0 to v0.5.1
 - With the segment backend's disk tier, an `INCR`, `DECR`, `INCRBY` or `DECRBY`, or a memcache
   `incr` or `decr`, of a key whose item was on the disk tier could stop the worker that ran it: on
   the mmap tier for any such item, on the direct-I/O tier for one not yet written to disk. It now
@@ -334,8 +351,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gives up on it, and then acts on the old item or finds the key absent. A GET does not wait: it
   answers that the key is absent while its slab is evicted. Affects v0.2.5 to v0.5.1
 - `slab-cache` library: each `SlabCache::begin_slab_set` that added a slab to a class left one slot
-  unused, and that slab could not be evicted. With one slot per slab, almost every call
-  returned `OutOfMemory`. Affects v0.2.0 to v0.5.1
+  unused and kept a reference on the slab, so the slab could never be evicted, and once every slab
+  had been added this way each call returned `OutOfMemory`: streaming 1,000 distinct 100,000-byte
+  values into an 8 MiB heap of 1 MiB slabs failed 944 of them, the first at key 56. With one slot
+  per slab, almost every call failed. `crucible-server` does not use this path — with
+  `backend = "slab"` it receives each value into a buffer and stores it as an ordinary SET, which
+  was not affected. Affects v0.2.0 to v0.5.1
 - A RESP SET with a value of 64 KiB or more ignored its `EX`, `PX`, `NX` and `XX` options: it stored
   the value with the default TTL, replaced a key that `NX` should have kept, answered the options
   as a separate command with `-ERR Protocol error: expected Redis RESP protocol`, and discarded any
