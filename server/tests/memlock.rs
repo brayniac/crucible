@@ -354,6 +354,15 @@ const POOL_ENV: &[(&str, &str)] = &[
     ("CRUCIBLE_SEND_POOL_SLOTS", POOL_SLOTS),
 ];
 const BIG_SEGMENTS: Sizes = ("256MB", "8MB", "6MB");
+/// A pool of 16 slots, which replies of `MID` are wider than: they are sent
+/// a slot at a time, and each client that does not read holds one slot.
+const TINY_POOL_ENV: &[(&str, &str)] = &[
+    ("CRUCIBLE_ZERO_COPY_BUDGET", "0"),
+    ("CRUCIBLE_SEND_POOL_SLOTS", "16"),
+];
+/// A value whose reply takes several slots but stays under the 256 KiB of
+/// pending replies past which a connection stops reading requests.
+const MEDIUM: usize = 100_000;
 const MID_KEYS: usize = 4;
 
 fn mid_body(i: usize) -> Vec<u8> {
@@ -381,6 +390,17 @@ fn load_mid(addr: SocketAddr) {
     s.write_all(&cmd(&[b"SET", b"small", b"v"])).unwrap();
     let mut ok = [0u8; 5];
     s.read_exact(&mut ok).unwrap();
+    s.write_all(&cmd(&[b"SET", b"medium", &vec![b'm'; MEDIUM]]))
+        .unwrap();
+    s.read_exact(&mut ok).unwrap();
+    assert_eq!(&ok, b"+OK\r\n");
+}
+
+fn medium_reply() -> Vec<u8> {
+    let mut v = format!("${MEDIUM}\r\n").into_bytes();
+    v.extend_from_slice(&vec![b'm'; MEDIUM]);
+    v.extend_from_slice(b"\r\n");
+    v
 }
 
 /// A connection with a small receive buffer, so that a large reply stays
@@ -504,8 +524,26 @@ fn replies_that_find_the_pool_full_are_sent_when_it_has_room() {
     let readers = blocked_readers(server.addr, 6);
     std::thread::sleep(Duration::from_millis(500));
     small_requests_answered(server.addr, 20);
+    // A reply of several slots, under the 256 KiB past which a connection
+    // stops reading requests, so it waits while waiting for a request.
+    let mut medium = TcpStream::connect(server.addr).unwrap();
+    medium.write_all(&cmd(&[b"GET", b"medium"])).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    let medium = std::thread::spawn(move || {
+        medium
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let want = medium_reply();
+        let mut got = vec![0u8; want.len()];
+        medium.read_exact(&mut got).map(|()| got == want)
+    });
     let failed = read_all(readers);
     assert!(failed.is_empty(), "{failed:#?}");
+    match medium.join().unwrap() {
+        Ok(true) => {}
+        Ok(false) => panic!("the medium reply had the wrong bytes"),
+        Err(e) => panic!("the medium reply did not arrive: {e}"),
+    }
 }
 
 /// Clients that never read hold their replies' slots for as long as they
@@ -514,9 +552,10 @@ fn replies_that_find_the_pool_full_are_sent_when_it_has_room() {
 #[test]
 #[serial]
 fn clients_that_never_read_leave_room_for_small_replies() {
-    let server = start_with(None, POOL_ENV, BIG_SEGMENTS);
+    let server = start_with(None, TINY_POOL_ENV, BIG_SEGMENTS);
     load_mid(server.addr);
-    let _never = blocked_readers(server.addr, 6);
+    // More than the pool has slots.
+    let _never = blocked_readers(server.addr, 20);
     std::thread::sleep(Duration::from_millis(500));
     small_requests_answered(server.addr, 40);
 }
