@@ -195,10 +195,18 @@ impl IoUringDiskLayer {
                 // The re-check under the reference: expiry can free the
                 // segment chosen above and give it to another bucket before
                 // the reference is taken.
+                //
+                // And `Live` under it: `TtlBucket::evict_sole_segment` seals
+                // a bucket's only segment and then counts references, both
+                // `SeqCst`, as are the pin's increment and its re-check of
+                // the state. So either the evictor sees the reference and
+                // puts the segment back, or the re-check, and this later
+                // load, see it sealed and the write backs out.
                 let bucket_index = self.buckets.get_bucket_index(ttl);
                 let appended = if self.pin_for_read(segment) {
                     let expire_at = segment.expire_at();
-                    let ours = segment.bucket_id() == Some(bucket_index as u16)
+                    let ours = segment.state() == State::Live
+                        && segment.bucket_id() == Some(bucket_index as u16)
                         && (expire_at == 0 || Self::now_secs() < expire_at);
                     let appended = ours.then(|| segment.append_item(key, value, optional));
                     let appended = appended.flatten().map(|offset| {
@@ -1083,18 +1091,22 @@ impl IoUringDiskLayer {
     }
 
     /// Default eviction: weighted random bucket selection.
+    ///
+    /// When no bucket holds two segments, the oldest segment that is its
+    /// bucket's only one is evicted instead. Otherwise a tier whose segments
+    /// are spread one to a TTL bucket evicts nothing, every demotion into it
+    /// fails, and it keeps what it holds until that expires.
     fn evict_randomfifo<H: Hashtable>(&self, hashtable: &H) -> bool {
-        let (_, bucket) = match self.buckets.select_bucket_for_eviction() {
-            Some(b) => b,
-            None => return false,
+        let segment_id = match self.buckets.select_bucket_for_eviction() {
+            Some((_, bucket)) => bucket.evict_head_segment(&self.pool).ok(),
+            None => self.buckets.evict_oldest_sole_segment(&self.pool),
         };
-
-        match bucket.evict_head_segment(&self.pool) {
-            Ok(segment_id) => {
+        match segment_id {
+            Some(segment_id) => {
                 self.process_evicted_segment(segment_id, hashtable);
                 true
             }
-            Err(_) => false,
+            None => false,
         }
     }
 }

@@ -391,18 +391,22 @@ impl DiskLayer {
     }
 
     /// Default eviction: weighted random bucket selection.
+    ///
+    /// When no bucket holds two segments, the oldest segment that is its
+    /// bucket's only one is evicted instead. Otherwise a tier whose segments
+    /// are spread one to a TTL bucket evicts nothing, every demotion into it
+    /// fails, and it keeps what it holds until that expires.
     fn evict_randomfifo<H: Hashtable>(&self, hashtable: &H) -> bool {
-        let (_, bucket) = match self.buckets.select_bucket_for_eviction() {
-            Some(b) => b,
-            None => return false,
+        let segment_id = match self.buckets.select_bucket_for_eviction() {
+            Some((_, bucket)) => bucket.evict_head_segment(&self.pool).ok(),
+            None => self.buckets.evict_oldest_sole_segment(&self.pool),
         };
-
-        match bucket.evict_head_segment(&self.pool) {
-            Ok(segment_id) => {
+        match segment_id {
+            Some(segment_id) => {
                 self.process_evicted_segment(segment_id, hashtable);
                 true
             }
-            Err(_) => false,
+            None => false,
         }
     }
 }

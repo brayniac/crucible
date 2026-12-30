@@ -70,6 +70,9 @@ pub struct DiskSegmentMeta {
     /// Number of times this segment was a merge destination.
     merge_count: AtomicU16,
 
+    /// When this segment was last reserved; see [`Segment::create_seq`].
+    create_seq: AtomicU32,
+
     /// Generation counter - incremented on reuse to prevent ABA.
     generation: AtomicU16,
 
@@ -221,6 +224,7 @@ impl DiskSegmentMeta {
             expire_at: AtomicU32::new(0),
             bucket_id: AtomicU16::new(Self::INVALID_BUCKET_ID),
             merge_count: AtomicU16::new(0),
+            create_seq: AtomicU32::new(0),
             generation: AtomicU16::new(0),
             in_flight: AtomicU16::new(0),
             disk_offset,
@@ -674,6 +678,10 @@ impl Segment for DiskSegmentMeta {
         self.ref_count.load(Ordering::SeqCst)
     }
 
+    fn create_seq(&self) -> u32 {
+        self.create_seq.load(Ordering::Relaxed)
+    }
+
     fn state(&self) -> State {
         let packed = self.metadata.load(Ordering::Acquire);
         Metadata::unpack(packed).state
@@ -702,6 +710,8 @@ impl Segment for DiskSegmentMeta {
                 self.ref_count.store(0, Ordering::Relaxed);
                 self.expire_at.store(0, Ordering::Relaxed);
                 self.merge_count.store(0, Ordering::Relaxed);
+                self.create_seq
+                    .store(crate::slice_segment::next_create_seq(), Ordering::Relaxed);
                 self.increment_generation();
             })
             .is_some()

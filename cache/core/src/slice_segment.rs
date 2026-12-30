@@ -34,7 +34,7 @@ pub type ValueRefRaw = (
 static SEGMENT_CREATE_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 
 /// The next creation ticket.
-fn next_create_seq() -> u32 {
+pub(crate) fn next_create_seq() -> u32 {
     SEGMENT_CREATE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -297,11 +297,6 @@ impl<'a> SliceSegment<'a> {
     /// Tickets induce the same order at a granularity that never ties, and
     /// they are read without touching a clock -- which the eviction path must
     /// not do if replays are to be reproducible (#156).
-    ///
-    /// Not on the [`Segment`] trait: the only rule that needs it is
-    /// `EvictionStrategy::Fifo` in `TtlLayer`, which works against this
-    /// concrete type. The disk segment types would have to carry a field they
-    /// have no reader for.
     #[inline]
     pub fn create_seq(&self) -> u32 {
         self.create_seq.load(Ordering::Relaxed)
@@ -1127,6 +1122,10 @@ impl Segment for SliceSegment<'_> {
 
     fn append_pins_seqcst(&self) -> u32 {
         SliceSegment::append_pins_seqcst(self)
+    }
+
+    fn create_seq(&self) -> u32 {
+        SliceSegment::create_seq(self)
     }
 
     fn state(&self) -> State {

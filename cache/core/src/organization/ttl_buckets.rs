@@ -264,6 +264,54 @@ impl TtlBuckets {
         None
     }
 
+    /// Detach the oldest segment that is its bucket's only one, when no
+    /// bucket holds two or more, leaving it `Draining` for the caller to
+    /// sweep and free. Returns `None` when some bucket holds two (ordinary
+    /// eviction can take from it), when every bucket is empty, and when the
+    /// chosen segment could not be taken.
+    ///
+    /// [`Self::select_bucket_for_eviction`] picks only from buckets holding
+    /// two or more segments, so when each segment in use is the only one of
+    /// a different TTL bucket, it finds nothing and a full layer can evict
+    /// nothing until one of those segments expires. A segment of items with
+    /// no TTL never does. Items whose TTLs drift (each APPEND files its item
+    /// one bucket lower) or a workload with many TTLs reach that state.
+    ///
+    /// Age is [`Segment::create_seq`]. A segment with an append pin is
+    /// skipped: its writer has not yet published its item, and a sweep
+    /// before the publish would leave the entry naming a freed segment.
+    /// [`TtlBucket::evict_sole_segment`] checks again after sealing.
+    pub fn evict_oldest_sole_segment<P: RamPool>(&self, pool: &P) -> Option<u32>
+    where
+        P::Segment: Segment,
+    {
+        let mut oldest: Option<(u32, usize, u32)> = None;
+        for (index, bucket) in self.buckets.iter().enumerate() {
+            match bucket.segment_count() {
+                0 => continue,
+                1 => {}
+                _ => return None,
+            }
+            let Some(head) = bucket.head() else {
+                continue;
+            };
+            let Some(segment) = pool.get(head) else {
+                continue;
+            };
+            if segment.append_pins_seqcst() > 0 {
+                continue;
+            }
+            let seq = segment.create_seq();
+            if oldest.is_none_or(|(best, _, _)| crate::slice_segment::is_older(seq, best)) {
+                oldest = Some((seq, index, head));
+            }
+        }
+        let (_, index, head) = oldest?;
+        self.get_bucket_by_index(index)
+            .evict_sole_segment(pool, head)
+            .ok()
+    }
+
     /// Return every bucket to its freshly constructed state.
     ///
     /// For a reset only. The caller must have already made the segments

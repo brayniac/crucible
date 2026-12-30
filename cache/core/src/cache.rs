@@ -2307,9 +2307,10 @@ impl<H: Hashtable> TieredCache<H> {
     /// hold two or more, so when each segment in use is the only one of a
     /// different TTL bucket, nothing is evictable and every write that needs
     /// space fails with `OutOfMemory`. This takes one of those segments
-    /// instead. It runs only here: `maintain` and the eviction of layer 1
-    /// keep to the strategy, so a short heap is not emptied by a background
-    /// pass, and an S3-FIFO main layer is not emptied of its hot items.
+    /// instead. For layer 0 it runs only here, so a short heap is not
+    /// emptied by a background pass. Layer 1's sole segments are evicted by
+    /// [`Self::evict_until`], and only when layer 1 is full and its strategy
+    /// finds nothing; a disk tier's evictor does the same itself.
     fn evict_sole_segments(&self) -> bool {
         let Some(layer) = self.layers.first() else {
             return false;
@@ -2364,11 +2365,19 @@ impl<H: Hashtable> TieredCache<H> {
             //
             //    A terminal layer 1 is fine here -- `evict_from_layer` falls
             //    through to its discard path when there is no next layer.
+            //
+            //    When layer 1's strategy finds nothing, because each of its
+            //    segments is the only one of its TTL bucket, its oldest such
+            //    segment is evicted (and demoted) instead. Otherwise layer 1
+            //    never frees a segment again: every promotion is discarded,
+            //    nothing reaches a disk tier, and the hit rate falls to what
+            //    layer 0 holds (CRUCIBLE-138).
             if self.layers.len() > 1
                 && let Some(layer1) = self.layers.get(1)
                 && layer1.free_segment_count() == 0
+                && !self.evict_from_layer(1)
             {
-                self.evict_from_layer(1);
+                self.evict_from_layer_by(1, true);
             }
 
             // 3. Evict from Layer 0 (demotes to Layer 1)

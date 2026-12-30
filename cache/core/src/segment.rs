@@ -656,6 +656,11 @@ pub trait Segment: SegmentKeyVerify + Send + Sync {
         self.ref_count_seqcst()
     }
 
+    /// The order this segment last entered service: a ticket drawn when it
+    /// is reserved, from one counter shared by every pool. Compare two with
+    /// [`crate::slice_segment::is_older`]. 0 for a segment never reserved.
+    fn create_seq(&self) -> u32;
+
     // ========== State Machine ==========
 
     /// Get the current state.
