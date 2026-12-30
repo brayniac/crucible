@@ -2398,6 +2398,303 @@ mod tests {
         }
     }
 
+    /// The key check a lookup makes at `location`.
+    fn check_at(layer: &IoUringDiskLayer, location: ItemLocation, key: &[u8]) -> crate::Verdict {
+        let (_, id, incarnation, offset) = location.unpack(layer.pool.layout());
+        layer.pool.get(id).expect("segment").check_key_guarded(
+            location.to_location(),
+            offset,
+            key,
+            false,
+            incarnation,
+        )
+    }
+
+    /// A small write that has seen its segment `Live`, and stalls before its
+    /// append enters the gate while a larger write seals the segment and
+    /// takes the flush's snapshot, appends to another segment. It appended
+    /// past the snapshot, was answered Ok, and was a miss once the flush
+    /// completed (CRUCIBLE-139).
+    #[test]
+    #[cfg(not(feature = "shuttle"))]
+    fn a_write_stalled_across_a_seal_does_not_append_past_the_flush_snapshot() {
+        use crate::segment::interpose;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let layer = test_layer();
+        let ttl = Duration::from_secs(60);
+        // 40 KiB in a 64 KiB segment: a 30 KiB write does not fit after it,
+        // a small one does.
+        let first = layer
+            .write_item(b"a", &[0u8; 40 * 1024], b"", ttl)
+            .expect("write");
+        let full = first.segment_id(layer.pool.layout());
+
+        let ran = Rc::new(Cell::new(false));
+        let small = {
+            let ran = Rc::clone(&ran);
+            let ptr: *const IoUringDiskLayer = &layer;
+            let _hook = interpose::install(Box::new(move |phase| {
+                if phase == interpose::APPEND_BEFORE_ENTER && !ran.replace(true) {
+                    // SAFETY: the layer outlives the hook guard.
+                    let layer = unsafe { &*ptr };
+                    layer
+                        .write_item(b"b", &[0u8; 30 * 1024], b"", ttl)
+                        .expect("write");
+                }
+            }));
+            layer.write_item(b"c", b"small", b"", ttl).expect("write")
+        };
+        assert!(ran.get(), "the hook did not run; the test is vacuous");
+
+        let queued = layer.take_flush_queue();
+        assert_eq!(sealed_flush_counts(&layer, &queued), vec![(full, 1)]);
+        let (_, id, _, offset) = small.unpack(layer.pool.layout());
+        assert!(
+            !(id == full && offset >= queued[0].data_len),
+            "appended at {offset}, past the flush snapshot of {}",
+            queued[0].data_len
+        );
+        layer.complete_flush(full);
+        assert_eq!(
+            check_at(&layer, small, b"c"),
+            crate::Verdict::Match,
+            "the write answered Ok is lost once the flush completes"
+        );
+    }
+
+    /// The segments a flush request in `queued` names that are not sealed.
+    fn flushes_of_unsealed_segments(layer: &IoUringDiskLayer, queued: &[FlushRequest]) -> Vec<u32> {
+        queued
+            .iter()
+            .map(|r| r.segment_id)
+            .filter(|&id| layer.pool.get(id).expect("segment").state() != State::Sealed)
+            .collect()
+    }
+
+    /// A writer that found its segment full seals it, and stalls before the
+    /// flush pins it, while expiry frees the segment and another bucket
+    /// reuses it. The flush pinned the new incarnation: it queued the
+    /// flush of a `Live` segment, and its completion detached the buffer
+    /// that segment's writes still go to (CRUCIBLE-139).
+    #[test]
+    #[cfg(not(feature = "shuttle"))]
+    fn a_seal_by_a_writer_does_not_flush_a_segment_reused_before_the_pin() {
+        use crate::segment::interpose;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let clock = crate::clock::TestClock::start();
+        let layer = test_layer();
+        let hashtable = MultiChoiceHashtable::new(10);
+        let segments = layer.free_segment_count();
+        // Long-lived buckets of one segment each, and one short-lived
+        // segment, fill the layer.
+        for i in 0..segments as u64 - 1 {
+            layer
+                .write_item(b"long", b"v", b"", Duration::from_secs(500 + 8 * i))
+                .expect("write");
+        }
+        let short = Duration::from_secs(4);
+        let sealed = layer
+            .write_item(b"a", &[0u8; 40 * 1024], b"", short)
+            .expect("write")
+            .segment_id(layer.pool.layout());
+        assert_eq!(layer.free_segment_count(), 0);
+
+        let other = Rc::new(Cell::new(None));
+        {
+            let other = Rc::clone(&other);
+            let ran = Cell::new(false);
+            let layer_ptr: *const IoUringDiskLayer = &layer;
+            let ht: *const MultiChoiceHashtable = &hashtable;
+            let now = clock.now();
+            let _hook = interpose::install(Box::new(move |phase| {
+                if phase == interpose::FLUSH_BEFORE_PIN && !ran.replace(true) {
+                    // SAFETY: both outlive the hook guard.
+                    let (layer, ht) = unsafe { (&*layer_ptr, &*ht) };
+                    crate::clock::set_virtual_now(now + 100);
+                    layer.expire(ht);
+                    // Reuses the sealed segment if expiry freed it.
+                    other.set(
+                        layer
+                            .write_item(b"other", b"v", b"", Duration::from_secs(3600))
+                            .ok(),
+                    );
+                }
+            }));
+            // Does not fit: seals the segment. Nothing is left to write it
+            // to, so the write itself may fail.
+            let _ = layer.write_item(b"b", &[0u8; 30 * 1024], b"", short);
+        }
+
+        let queued = layer.take_flush_queue();
+        assert_eq!(
+            flushes_of_unsealed_segments(&layer, &queued),
+            Vec::<u32>::new(),
+            "a flush was queued for a segment that is not sealed"
+        );
+        for request in &queued {
+            layer.complete_flush(request.segment_id);
+        }
+        if let Some(other) = other.get()
+            && other.segment_id(layer.pool.layout()) == sealed
+        {
+            assert!(
+                layer.pool.get(sealed).unwrap().has_write_buffer(),
+                "the reused segment lost the buffer its writes go to"
+            );
+        }
+    }
+
+    /// The same window for a tail sealed by the append that links a segment
+    /// after it, which holds no reference on the tail: evicted, freed and
+    /// reused by another bucket before the flush pins it, the tail is pinned
+    /// in its next incarnation, and no flush may be queued for that.
+    #[test]
+    #[cfg(not(feature = "shuttle"))]
+    fn a_seal_by_a_link_does_not_flush_a_segment_reused_before_the_pin() {
+        use crate::segment::interpose;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let layer = test_layer();
+        let hashtable = MultiChoiceHashtable::new(10);
+        let segments = layer.free_segment_count();
+        let ttl = Duration::from_secs(60);
+        let tail = layer
+            .write_item(b"a", b"v", b"", ttl)
+            .expect("write")
+            .segment_id(layer.pool.layout());
+        // Buckets of one segment each fill all but one segment.
+        for i in 0..segments as u64 - 2 {
+            layer
+                .write_item(b"long", b"v", b"", Duration::from_secs(500 + 8 * i))
+                .expect("write");
+        }
+        assert_eq!(layer.free_segment_count(), 1);
+        let bucket_index = layer.buckets.get_bucket_index(ttl);
+        let bucket_ttl = layer.buckets.get_bucket_by_index(bucket_index).ttl();
+
+        let other = Rc::new(Cell::new(None));
+        {
+            let other = Rc::clone(&other);
+            let ran = Cell::new(false);
+            let layer_ptr: *const IoUringDiskLayer = &layer;
+            let ht: *const MultiChoiceHashtable = &hashtable;
+            let _hook = interpose::install(Box::new(move |phase| {
+                if phase == interpose::FLUSH_BEFORE_PIN && !ran.replace(true) {
+                    // SAFETY: both outlive the hook guard.
+                    let (layer, ht) = unsafe { (&*layer_ptr, &*ht) };
+                    // The tail's bucket is the only one with two segments,
+                    // so its head, the tail just sealed, is evicted.
+                    assert!(layer.evict(ht), "nothing evicted");
+                    other.set(Some(
+                        layer
+                            .write_item(b"other", b"v", b"", Duration::from_secs(3600))
+                            .expect("write"),
+                    ));
+                }
+            }));
+            // As a writer whose look at the tail found it unwritable.
+            layer
+                .allocate_segment_for_bucket(bucket_index, bucket_ttl, Some(tail))
+                .expect("allocate");
+        }
+
+        let other = other.get().expect("the hook ran");
+        assert_eq!(
+            other.segment_id(layer.pool.layout()),
+            tail,
+            "the other bucket did not reuse the evicted tail; the test is vacuous"
+        );
+        let queued = layer.take_flush_queue();
+        assert_eq!(
+            flushes_of_unsealed_segments(&layer, &queued),
+            Vec::<u32>::new(),
+            "a flush was queued for a segment that is not sealed"
+        );
+        for request in &queued {
+            layer.complete_flush(request.segment_id);
+        }
+        assert!(layer.pool.get(tail).unwrap().has_write_buffer());
+        assert_eq!(check_at(&layer, other, b"other"), crate::Verdict::Match);
+    }
+
+    /// Four writers of mixed sizes on one bucket: no item answered Ok is at
+    /// or past the length its segment's flush writes. Writes of one size
+    /// never met the window (CRUCIBLE-139): an item that did not fit seals
+    /// the segment while a smaller one that still fits is on its way in.
+    #[test]
+    #[cfg(not(feature = "shuttle"))]
+    #[cfg_attr(miri, ignore = "thousands of threaded writes are too slow under Miri")]
+    fn concurrent_mixed_size_writers_append_nothing_past_a_flush_snapshot() {
+        const THREADS: usize = 4;
+        const ROUNDS: usize = 10;
+        const WRITES: usize = 500;
+        let sizes = [100usize, 1000, 4000, 500, 8000];
+        let ttl = Duration::from_secs(600);
+        let mut late = Vec::new();
+        for _ in 0..ROUNDS {
+            // Room for every item, so nothing is evicted.
+            let layer = IoUringDiskLayerBuilder::new()
+                .pool_id(2)
+                .segment_size(64 * 1024)
+                .segment_count(256)
+                .write_buffer_count(256)
+                .build();
+            let locations: Vec<ItemLocation> = std::thread::scope(|s| {
+                let writers: Vec<_> = (0..THREADS)
+                    .map(|t| {
+                        let layer = &layer;
+                        s.spawn(move || {
+                            let value = [0u8; 8000];
+                            (0..WRITES)
+                                .map(|i| {
+                                    let len = sizes[(i * 7 + t) % sizes.len()];
+                                    layer
+                                        .write_item(
+                                            format!("{t}-{i}").as_bytes(),
+                                            &value[..len],
+                                            b"",
+                                            ttl,
+                                        )
+                                        .expect("write")
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                writers
+                    .into_iter()
+                    .flat_map(|w| w.join().unwrap())
+                    .collect()
+            });
+            let queued = layer.take_flush_queue();
+            assert_eq!(
+                flushes_of_unsealed_segments(&layer, &queued),
+                Vec::<u32>::new()
+            );
+            let data_len: std::collections::HashMap<u32, u32> =
+                queued.iter().map(|r| (r.segment_id, r.data_len)).collect();
+            late.extend(locations.iter().filter_map(|location| {
+                let (_, id, _, offset) = location.unpack(layer.pool.layout());
+                data_len
+                    .get(&id)
+                    .is_some_and(|&len| offset >= len)
+                    .then(|| (id, offset, data_len[&id]))
+            }));
+            for request in &queued {
+                layer.complete_flush(request.segment_id);
+            }
+        }
+        assert!(
+            late.is_empty(),
+            "items past their flush (segment, offset, data_len): {late:?}"
+        );
+    }
+
     /// A write whose chosen segment expires, is freed and is given to another
     /// bucket before the append does not append into it.
     #[test]
