@@ -1928,3 +1928,150 @@ fn ping_is_answered_with_the_backends_down() {
         assert_eq!(send(&mut client, &[b"PING"]), "+PONG\r\n");
     }
 }
+
+/// Write `bytes` from a thread of its own, so that a long pipeline cannot
+/// fill both directions of the socket, and read `n` replies.
+fn pipeline_bytes(stream: &mut TcpStream, bytes: Vec<u8>, n: usize) -> Vec<String> {
+    let mut writer = stream.try_clone().unwrap();
+    let write = std::thread::spawn(move || writer.write_all(&bytes).unwrap());
+    let replies = read_replies(stream, n);
+    write.join().unwrap();
+    replies
+}
+
+/// A pipeline of requests the proxy answers itself, longer than the worker's
+/// send slots, gets every reply, in order, and the connection stays open.
+#[test]
+fn a_long_pipeline_of_refused_commands_is_answered_in_full() {
+    for (args, reply) in [
+        (
+            &[b"EXPIRE".as_slice(), b"key", b"100"][..],
+            "-ERR unknown command 'EXPIRE'\r\n",
+        ),
+        (&[b"FLUSHALL", b"LATER"], "-ERR syntax error\r\n"),
+        (&[b"PING"], "+PONG\r\n"),
+    ] {
+        let mut setup = Setup::new(false, 1);
+        let mut bytes = request(args).repeat(5000);
+        bytes.extend(request(&[b"GET", b"key"]));
+        let replies = pipeline_bytes(&mut setup.stream, bytes, 5001);
+        assert!(replies[..5000].iter().all(|r| r == reply), "{reply}");
+        assert_eq!(replies[5000], "$-1\r\n");
+        assert_eq!(setup.send(&[b"PING"]), "+PONG\r\n");
+    }
+}
+
+/// A pipeline of GETs the local cache answers, longer than the worker's send
+/// slots, gets every value, in order: none is lost, and none answers another
+/// request.
+#[test]
+fn a_long_pipeline_of_cached_gets_is_answered_in_full() {
+    let mut setup = Setup::new(true, 1);
+    assert_eq!(setup.send(&[b"SET", b"key", b"value"]), "+OK\r\n");
+    get_until_kept(&mut setup, "key", "$5\r\nvalue\r\n");
+    let gets = setup.commands_named(b"GET").len();
+    let mut bytes = request(&[b"GET", b"key"]).repeat(6000);
+    bytes.extend(request(&[b"GET", b"other"]));
+    let replies = pipeline_bytes(&mut setup.stream, bytes, 6001);
+    assert!(replies[..6000].iter().all(|r| r == "$5\r\nvalue\r\n"));
+    assert_eq!(replies[6000], "$-1\r\n");
+    assert_eq!(setup.commands_named(b"GET").len(), gets + 1);
+    assert_eq!(setup.send(&[b"PING"]), "+PONG\r\n");
+}
+
+/// A value longer than the worker's whole send pool (16 MB) is answered in
+/// full, and the connection stays open.
+#[test]
+fn a_value_longer_than_the_send_pool_is_answered() {
+    let mut setup = Setup::new(false, 1);
+    let value = vec![b'v'; 20 << 20];
+    // Put in the node's store: the proxy cannot forward a SET this long.
+    setup.nodes[0]
+        .store
+        .lock()
+        .unwrap()
+        .strings
+        .insert(b"key".to_vec(), value.clone());
+    let replies = pipeline(&mut setup.stream, &[&[b"GET", b"key"], &[b"PING"]]);
+    assert_eq!(replies[0].len(), value.len() + 13);
+    assert!(replies[0].starts_with("$20971520\r\nvvv"));
+    assert_eq!(replies[1], "+PONG\r\n");
+}
+
+/// A `FLUSHALL ASYNC` whose argument arrives in a second write is answered
+/// once, when it has all arrived, and flushes once.
+#[test]
+fn a_flush_whose_argument_arrives_later_is_answered_once() {
+    let mut setup = Setup::new(false, 1);
+    let req = request(&[b"FLUSHALL", b"ASYNC"]);
+    let split = req.len() - b"$5\r\nASYNC\r\n".len();
+    setup.stream.write_all(&req[..split]).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    setup.stream.write_all(&req[split..]).unwrap();
+    setup.stream.write_all(&request(&[b"PING"])).unwrap();
+    assert_eq!(read_replies(&mut setup.stream, 2), ["+OK\r\n", "+PONG\r\n"]);
+    assert_eq!(got(&setup, 0, b"FLUSHALL"), [["FLUSHALL"]]);
+}
+
+/// A flush whose argument is not a bulk string is a protocol error: the
+/// connection is closed and nothing is flushed.
+#[test]
+fn a_flush_with_broken_framing_closes_the_connection() {
+    let mut setup = Setup::new(false, 1);
+    let mut stream = setup.connect();
+    stream.write_all(b"*2\r\n$8\r\nFLUSHALL\r\n:1\r\n").unwrap();
+    stream.write_all(&request(&[b"PING"])).unwrap();
+    assert_eq!(read_until_closed(&mut stream), "-ERR protocol error\r\n");
+    assert!(got(&setup, 0, b"FLUSHALL").is_empty());
+    assert_eq!(setup.send(&[b"PING"]), "+PONG\r\n");
+}
+
+/// An unknown command with a long name is answered with one short error.
+#[test]
+fn a_long_unknown_name_gets_a_short_error() {
+    let mut setup = Setup::new(false, 1);
+    let name = vec![b'N'; 100 * 1024];
+    let replies = pipeline(&mut setup.stream, &[&[&name], &[b"PING"]]);
+    assert_eq!(
+        replies,
+        [
+            format!("-ERR unknown command '{}'\r\n", "N".repeat(128)),
+            "+PONG\r\n".to_string()
+        ]
+    );
+}
+
+/// An argument the parser refuses is named in the error, and the connection
+/// stays open.
+#[test]
+fn a_bad_argument_is_named_in_the_error() {
+    let mut setup = Setup::new(false, 1);
+    let replies = pipeline(&mut setup.stream, &[&[b"INCRBY", b"k", b"z"], &[b"PING"]]);
+    assert_eq!(replies, ["-ERR invalid delta value\r\n", "+PONG\r\n"]);
+    assert!(got(&setup, 0, b"INCRBY").is_empty());
+}
+
+/// QUIT is answered with `+OK` after the replies before it, and the
+/// connection is closed: the requests after it are not run.
+#[test]
+fn quit_answers_and_closes_the_connection() {
+    let mut setup = Setup::new(false, 1);
+    for quit in [&[b"QUIT".as_slice()][..], &[b"quit"]] {
+        let mut stream = setup.connect();
+        let bytes: Vec<u8> = [
+            &[b"SET".as_slice(), b"key", b"value"][..],
+            &[b"GET", b"key"],
+            quit,
+            &[b"SET", b"key", b"later"],
+        ]
+        .iter()
+        .flat_map(|args| request(args))
+        .collect();
+        stream.write_all(&bytes).unwrap();
+        assert_eq!(
+            read_until_closed(&mut stream),
+            "+OK\r\n$5\r\nvalue\r\n+OK\r\n"
+        );
+    }
+    assert_eq!(setup.get("key"), "$5\r\nvalue\r\n");
+}

@@ -10,7 +10,8 @@
 use crate::cache::SharedCache;
 use crate::config::Config;
 use crate::framing::{
-    FLUSH_SYNTAX_ERROR, Framing, MAX_BULK_LEN, error_reply, flush_args_valid, framed_request,
+    FLUSH_SYNTAX_ERROR, Framing, MAX_BULK_LEN, elements, error_reply, flush_args_valid,
+    framed_request,
 };
 use crate::pttl::{self, Outcome, PttlSupport};
 
@@ -281,6 +282,124 @@ impl AsyncEventHandler for AsyncProxyHandler {
 
 // ── Client handler ──────────────────────────────────────────────────────
 
+/// The largest piece of a reply handed to ringline in one send: 16 of the
+/// send pool's default 16 KB slots. A reply longer than the whole pool
+/// (16 MB by default) could never be sent in one piece.
+const SEND_PIECE: usize = 256 * 1024;
+
+/// How long a reply may wait for the worker's send pool to have room for it,
+/// before the client is disconnected.
+const SEND_WAIT: Duration = Duration::from_secs(5);
+
+/// How often a reply waiting for the send pool tries again, when no send of
+/// its own connection is in flight to wake it sooner.
+const SEND_RETRY: Duration = Duration::from_millis(1);
+
+/// The client connection, and the replies to it that could not be sent yet.
+///
+/// ringline copies each send into a pool of slots shared by the worker's
+/// connections (1024 by default), and refuses a send when the pool has no
+/// room for it, with nothing of it sent. A pipeline of requests answered
+/// without a wait, such as GETs the local cache answers, can use them all up
+/// in one read. A reply the pool refuses is kept here, and every reply after
+/// it joins it, so that none is lost or out of order; [`Downstream::flush`],
+/// awaited after each request, sends them once the pool has room. A reply
+/// that cannot be sent at all marks the connection broken: nothing more is
+/// sent on it, and [`handle_client`] closes it.
+struct Downstream {
+    conn: ConnCtx,
+    /// Replies the pool refused, and those after them, in order.
+    pending: RefCell<BytesMut>,
+    /// The last send's future, awaited to learn when a send of this
+    /// connection completes and gives its slots back.
+    last: RefCell<Option<ringline::SendFuture>>,
+    /// A reply was lost: the connection is to be closed.
+    broken: std::cell::Cell<bool>,
+}
+
+impl Downstream {
+    fn new(conn: ConnCtx) -> Self {
+        Downstream {
+            conn,
+            pending: RefCell::new(BytesMut::new()),
+            last: RefCell::new(None),
+            broken: std::cell::Cell::new(false),
+        }
+    }
+
+    /// Send `data` to the client, or keep it to be sent by
+    /// [`flush`](Self::flush) if replies are waiting or the pool has no room.
+    fn send(&self, data: &[u8]) {
+        if self.broken.get() {
+            return;
+        }
+        let mut pending = self.pending.borrow_mut();
+        if !pending.is_empty() || data.len() > SEND_PIECE {
+            pending.extend_from_slice(data);
+            return;
+        }
+        match self.conn.send(data) {
+            Ok(sent) => *self.last.borrow_mut() = Some(sent),
+            // The pool has no room now: nothing of it was sent.
+            Err(e) if e.kind() == std::io::ErrorKind::Other => pending.extend_from_slice(data),
+            Err(_) => self.broken.set(true),
+        }
+    }
+
+    /// Send the replies kept by [`send`](Self::send), waiting for the pool
+    /// to have room for them. Returns false if the connection is broken: a
+    /// reply could not be sent, or waited longer than [`SEND_WAIT`].
+    async fn flush(&self) -> bool {
+        if self.broken.get() {
+            return false;
+        }
+        if self.pending.borrow().is_empty() {
+            return true;
+        }
+        let deadline = Instant::now() + SEND_WAIT;
+        loop {
+            let sent = {
+                let mut pending = self.pending.borrow_mut();
+                if pending.is_empty() {
+                    return true;
+                }
+                let piece = pending.len().min(SEND_PIECE);
+                match self.conn.send(&pending[..piece]) {
+                    Ok(sent) => {
+                        let _ = pending.split_to(piece);
+                        *self.last.borrow_mut() = Some(sent);
+                        continue;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Other => {}
+                    Err(_) => {
+                        self.broken.set(true);
+                        return false;
+                    }
+                }
+                self.last.borrow_mut().take()
+            };
+            if Instant::now() >= deadline {
+                self.broken.set(true);
+                return false;
+            }
+            // Wait for a send of this connection to complete, or try again
+            // shortly if none does: the slots may be held by others.
+            match sent {
+                Some(mut sent) => match bounded(Some(SEND_RETRY), &mut sent).await {
+                    Some(Err(_)) => {
+                        self.broken.set(true);
+                        return false;
+                    }
+                    _ => *self.last.borrow_mut() = Some(sent),
+                },
+                None => {
+                    let _ = bounded(Some(SEND_RETRY), std::future::pending::<()>()).await;
+                }
+            }
+        }
+    }
+}
+
 /// Handle a single client connection: route commands to backends via
 /// ketama consistent hashing, establishing backend connections lazily.
 async fn handle_client(
@@ -289,12 +408,14 @@ async fn handle_client(
     backends: Arc<Backends>,
     cache: Arc<SharedCache>,
 ) {
+    let client = Downstream::new(client);
     let mut conns = BackendConns::default();
     let mut buf = BytesMut::with_capacity(4096);
 
     loop {
         // Wait for client data.
         let got = client
+            .conn
             .with_data(|data| {
                 if data.is_empty() {
                     return ringline::ParseResult::Consumed(0);
@@ -315,99 +436,135 @@ async fn handle_client(
             if buf.is_empty() {
                 break;
             }
-
-            match Command::parse(&buf) {
-                Ok((cmd, mut consumed)) => {
-                    // The parser returns a flush without reading its
-                    // arguments, such as `FLUSHALL ASYNC`: the request ends
-                    // where its framing does.
-                    if matches!(cmd, Command::FlushAll | Command::FlushDb) {
-                        match framed_request(&buf, MAX_BULK_LEN) {
-                            Framing::Complete { end, .. } => consumed = end,
-                            Framing::Incomplete => break,
-                            Framing::Malformed => {
-                                let _ = client.send(b"-ERR protocol error\r\n");
-                                conns.close_all();
-                                return;
-                            }
-                        }
-                        if !flush_args_valid(&buf[..consumed]) {
-                            let _ = client.send(FLUSH_SYNTAX_ERROR);
-                            let _ = buf.split_to(consumed);
-                            continue;
-                        }
-                    }
-                    // PING is answered here, so that it needs no backend.
-                    if let Command::Ping = cmd {
-                        let _ = client.send(Value::PONG);
-                        let _ = buf.split_to(consumed);
-                        continue;
-                    }
-                    // A GET the local cache answers does not reach a backend.
-                    if let Command::Get { key } = &cmd
-                        && let Some(data) = cache.with_value(key, Bytes::copy_from_slice)
-                    {
-                        send_bulk_string(&client, &data);
-                        let _ = buf.split_to(consumed);
-                        continue;
-                    }
-                    let ok = match &cmd {
-                        // Each key of an MGET goes to its own node.
-                        Command::MGet { keys } => {
-                            run_mget(keys, &client, &mut conns, &backends, &ring).await
-                        }
-                        // A flush, and a CONFIG that changes a node, go to
-                        // every node.
-                        _ if backends.nodes.len() > 1 && for_every_node(&cmd) => {
-                            run_on_every_node(&cmd, &client, &mut conns, &backends, &cache).await
-                        }
-                        _ => {
-                            // Route the command to the appropriate backend.
-                            let endpoint_idx = route_command(&cmd, &ring, backends.nodes.len());
-                            let node = Node {
-                                backends: &backends,
-                                idx: endpoint_idx,
-                            };
-                            run_command(&cmd, &client, &mut conns, node, &cache).await
-                        }
-                    };
-                    if !ok {
-                        let _ = client.send(b"-ERR backend unavailable\r\n");
-                        conns.close_all();
-                        return;
-                    }
+            match next_request(&buf, &client, &mut conns, &backends, &ring, &cache).await {
+                Step::Done(consumed) => {
                     let _ = buf.split_to(consumed);
                 }
-                Err(ParseError::Incomplete) => break,
-                // The parser refuses an unknown command, or wrong arguments,
-                // as soon as it reads them, which can be before the whole
-                // request has arrived, and does not say where the request
-                // ends; its framing does.
-                Err(e) => match framed_request(&buf, MAX_BULK_LEN) {
-                    // A well-framed request is answered with an error, and the
-                    // requests pipelined after it are run, as Redis does. An
-                    // empty array holds no command and gets no reply, as in
-                    // Redis.
-                    Framing::Complete { end, count } => {
-                        debug!(error = ?e, "Client command refused");
-                        if count > 0 {
-                            let _ = client.send(&error_reply(&buf[..end], &e));
-                        }
-                        let _ = buf.split_to(end);
-                    }
-                    // Answering now could answer one request twice.
-                    Framing::Incomplete => break,
-                    // Where the request ends is unknown, so nothing after it
-                    // can be run.
-                    Framing::Malformed => {
-                        warn!(error = ?e, "Client parse error");
-                        let _ = client.send(b"-ERR protocol error\r\n");
-                        conns.close_all();
-                        return;
-                    }
-                },
+                Step::Incomplete => break,
+                Step::Close => {
+                    client.flush().await;
+                    conns.close_all();
+                    return;
+                }
+            }
+            // Each reply is sent before the next request is run, so that a
+            // pipeline cannot run the send pool out of room.
+            if !client.flush().await {
+                conns.close_all();
+                return;
             }
         }
+    }
+}
+
+/// What [`next_request`] did with the request at the head of the buffer.
+enum Step {
+    /// It was answered; it ends at this offset.
+    Done(usize),
+    /// It has not all arrived.
+    Incomplete,
+    /// It was answered, if at all, and the connection is to be closed.
+    Close,
+}
+
+/// Run the request at the head of `buf` and answer it.
+async fn next_request(
+    buf: &[u8],
+    client: &Downstream,
+    conns: &mut BackendConns,
+    backends: &Arc<Backends>,
+    ring: &ketama::Ring,
+    cache: &Arc<SharedCache>,
+) -> Step {
+    match Command::parse(buf) {
+        Ok((cmd, mut consumed)) => {
+            // The parser returns a flush without reading its arguments, such
+            // as `FLUSHALL ASYNC`: the request ends where its framing does.
+            if matches!(cmd, Command::FlushAll | Command::FlushDb) {
+                match framed_request(buf, MAX_BULK_LEN) {
+                    Framing::Complete { end, .. } => consumed = end,
+                    Framing::Incomplete => return Step::Incomplete,
+                    Framing::Malformed => {
+                        client.send(b"-ERR protocol error\r\n");
+                        return Step::Close;
+                    }
+                }
+                if !flush_args_valid(&buf[..consumed]) {
+                    client.send(FLUSH_SYNTAX_ERROR);
+                    return Step::Done(consumed);
+                }
+            }
+            // PING is answered here, so that it needs no backend.
+            if let Command::Ping = cmd {
+                client.send(Value::PONG);
+                return Step::Done(consumed);
+            }
+            // A GET the local cache answers does not reach a backend.
+            if let Command::Get { key } = &cmd
+                && let Some(data) = cache.with_value(key, Bytes::copy_from_slice)
+            {
+                send_bulk_string(client, &data);
+                return Step::Done(consumed);
+            }
+            let ok = match &cmd {
+                // Each key of an MGET goes to its own node.
+                Command::MGet { keys } => run_mget(keys, client, conns, backends, ring).await,
+                // A flush, and a CONFIG that changes a node, go to every
+                // node.
+                _ if backends.nodes.len() > 1 && for_every_node(&cmd) => {
+                    run_on_every_node(&cmd, client, conns, backends, cache).await
+                }
+                _ => {
+                    // Route the command to the appropriate backend.
+                    let endpoint_idx = route_command(&cmd, ring, backends.nodes.len());
+                    let node = Node {
+                        backends,
+                        idx: endpoint_idx,
+                    };
+                    run_command(&cmd, client, conns, node, cache).await
+                }
+            };
+            if !ok {
+                client.send(b"-ERR backend unavailable\r\n");
+                return Step::Close;
+            }
+            Step::Done(consumed)
+        }
+        Err(ParseError::Incomplete) => Step::Incomplete,
+        // The parser refuses an unknown command, or wrong arguments, as soon
+        // as it reads them, which can be before the whole request has
+        // arrived, and does not say where the request ends; its framing does.
+        Err(e) => match framed_request(buf, MAX_BULK_LEN) {
+            // A well-framed request is answered with an error, and the
+            // requests pipelined after it are run, as Redis does. An empty
+            // array holds no command and gets no reply, as in Redis.
+            // QUIT, which the parser does not know, is answered and the
+            // connection closed, after the replies before it, as in Redis.
+            Framing::Complete { end, .. }
+                if elements(&buf[..end])
+                    .next()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(b"QUIT")) =>
+            {
+                client.send(Value::OK);
+                Step::Close
+            }
+            Framing::Complete { end, count } => {
+                debug!(error = ?e, "Client command refused");
+                if count > 0 {
+                    client.send(&error_reply(&buf[..end], &e));
+                }
+                Step::Done(end)
+            }
+            // Answering now could answer one request twice.
+            Framing::Incomplete => Step::Incomplete,
+            // Where the request ends is unknown, so nothing after it can be
+            // run.
+            Framing::Malformed => {
+                warn!(error = ?e, "Client parse error");
+                client.send(b"-ERR protocol error\r\n");
+                Step::Close
+            }
+        },
     }
 }
 
@@ -427,7 +584,7 @@ async fn handle_client(
 /// waits for the late reply and then clears the local cache: see [`abandon`].
 async fn run_command(
     cmd: &Command<'_>,
-    client: &ConnCtx,
+    client: &Downstream,
     conns: &mut BackendConns,
     node: Node<'_>,
     cache: &Arc<SharedCache>,
@@ -439,7 +596,7 @@ async fn run_command(
             if resent {
                 // The client is still answered, as when the first attempt
                 // fails after its connection was made.
-                let _ = client.send(b"-ERR backend disconnected\r\n");
+                client.send(b"-ERR backend disconnected\r\n");
                 return true;
             }
             return false;
@@ -451,7 +608,7 @@ async fn run_command(
         .await;
         let Some(result) = timed else {
             abandon(conns, idx, cmd, cache);
-            let _ = client.send(b"-ERR backend timed out\r\n");
+            client.send(b"-ERR backend timed out\r\n");
             return true;
         };
         match result {
@@ -464,7 +621,7 @@ async fn run_command(
             }
             CommandResult::NotSent | CommandResult::BackendDisconnected => {
                 conns.discard(idx);
-                let _ = client.send(b"-ERR backend disconnected\r\n");
+                client.send(b"-ERR backend disconnected\r\n");
             }
             CommandResult::RetryGet => {
                 // The connection closed during the pipeline; send the GET
@@ -474,13 +631,13 @@ async fn run_command(
                     unreachable!("only a GET is retried")
                 };
                 let Some(backend) = conns.get_or_connect(node.backends, idx).await else {
-                    let _ = client.send(b"-ERR backend disconnected\r\n");
+                    client.send(b"-ERR backend disconnected\r\n");
                     return true;
                 };
                 let timed = bounded(read_timeout(node.backends), backend.get(*key)).await;
                 let Some(result) = timed else {
                     conns.discard(idx);
-                    let _ = client.send(b"-ERR backend timed out\r\n");
+                    client.send(b"-ERR backend timed out\r\n");
                     return true;
                 };
                 match send_get_result(client, result) {
@@ -488,7 +645,7 @@ async fn run_command(
                     CommandResult::ConnectionBroken => conns.discard(idx),
                     _ => {
                         conns.discard(idx);
-                        let _ = client.send(b"-ERR backend disconnected\r\n");
+                        client.send(b"-ERR backend disconnected\r\n");
                     }
                 }
             }
@@ -506,7 +663,7 @@ async fn run_command(
 /// not, is sent once more over a new connection.
 async fn run_mget(
     keys: &[&[u8]],
-    client: &ConnCtx,
+    client: &Downstream,
     conns: &mut BackendConns,
     backends: &Arc<Backends>,
     ring: &ketama::Ring,
@@ -525,7 +682,7 @@ async fn run_mget(
         let items = loop {
             let Some(backend) = conns.get_or_connect(backends, idx).await else {
                 if resent {
-                    let _ = client.send(b"-ERR backend disconnected\r\n");
+                    client.send(b"-ERR backend disconnected\r\n");
                     return true;
                 }
                 return false;
@@ -533,7 +690,7 @@ async fn run_mget(
             let timed = bounded(read_timeout(backends), backend.cmd(&req)).await;
             let Some(result) = timed else {
                 conns.discard(idx);
-                let _ = client.send(b"-ERR backend timed out\r\n");
+                client.send(b"-ERR backend timed out\r\n");
                 return true;
             };
             match result {
@@ -551,7 +708,7 @@ async fn run_mget(
                 }
                 Err(ringline_redis::Error::Io(_) | ringline_redis::Error::ConnectionClosed) => {
                     conns.discard(idx);
-                    let _ = client.send(b"-ERR backend disconnected\r\n");
+                    client.send(b"-ERR backend disconnected\r\n");
                     return true;
                 }
                 Err(e) => {
@@ -619,7 +776,7 @@ fn every_node_name(cmd: &Command<'_>) -> String {
 /// last reply, as a flush to one node does.
 async fn run_on_every_node(
     cmd: &Command<'_>,
-    client: &ConnCtx,
+    client: &Downstream,
     conns: &mut BackendConns,
     backends: &Arc<Backends>,
     cache: &Arc<SharedCache>,
@@ -1244,7 +1401,7 @@ impl Drop for ClearOnDrop<'_> {
 /// Process a single parsed command.
 async fn process_command(
     cmd: &Command<'_>,
-    client: &ConnCtx,
+    client: &Downstream,
     backend: &mut Client,
     node: Node<'_>,
     cache: &SharedCache,
@@ -1252,7 +1409,7 @@ async fn process_command(
     match cmd {
         // ── PING: answered in handle_client, without a backend ─────
         Command::Ping => {
-            let _ = client.send(Value::PONG);
+            client.send(Value::PONG);
             CommandResult::Responded
         }
 
@@ -1673,35 +1830,35 @@ async fn process_command(
 // ── Response helpers ────────────────────────────────────────────────────
 
 /// Send a RESP bulk string to the client connection.
-fn send_bulk_string(client: &ConnCtx, data: &[u8]) {
+fn send_bulk_string(client: &Downstream, data: &[u8]) {
     let mut buf = BytesMut::with_capacity(data.len() + 16);
     buf.extend_from_slice(b"$");
     write_usize(&mut buf, data.len());
     buf.extend_from_slice(b"\r\n");
     buf.extend_from_slice(data);
     buf.extend_from_slice(b"\r\n");
-    let _ = client.send(&buf);
+    client.send(&buf);
 }
 
 /// Encode a `resp_proto::Value` into RESP wire format and send to the client.
-fn send_value(client: &ConnCtx, value: &Value) {
+fn send_value(client: &Downstream, value: &Value) {
     let len = value.encoded_len();
     let mut buf = vec![0u8; len];
     value.encode(&mut buf);
-    let _ = client.send(&buf);
+    client.send(&buf);
 }
 
 /// Send an error response to the client.
-fn send_error(client: &ConnCtx, msg: &str) {
+fn send_error(client: &Downstream, msg: &str) {
     let mut buf = BytesMut::with_capacity(msg.len() + 8);
     buf.extend_from_slice(b"-ERR ");
     buf.extend_from_slice(msg.as_bytes());
     buf.extend_from_slice(b"\r\n");
-    let _ = client.send(&buf);
+    client.send(&buf);
 }
 
 /// Convert a typed client result to a wire response and send to the client.
-fn send_result(client: &ConnCtx, result: Result<Value, ringline_redis::Error>) -> CommandResult {
+fn send_result(client: &Downstream, result: Result<Value, ringline_redis::Error>) -> CommandResult {
     match result {
         Ok(value) => {
             send_value(client, &value);
@@ -1735,7 +1892,7 @@ fn leaves_connection_usable(e: &ringline_redis::Error) -> bool {
 
 /// Answer the client with the result of a plain GET.
 fn send_get_result(
-    client: &ConnCtx,
+    client: &Downstream,
     result: Result<Option<Bytes>, ringline_redis::Error>,
 ) -> CommandResult {
     match result {
@@ -1744,7 +1901,7 @@ fn send_get_result(
             CommandResult::ForwardedAndResponded
         }
         Ok(None) => {
-            let _ = client.send(Value::NULL_BULK);
+            client.send(Value::NULL_BULK);
             CommandResult::ForwardedAndResponded
         }
         Err(e) => send_result(client, Err(e)),
@@ -1755,7 +1912,7 @@ fn send_get_result(
 /// read right after the GET on the same connection, so unless another write
 /// lands between the two it is the expiry of the value the GET returned.
 async fn get_with_pttl(
-    client: &ConnCtx,
+    client: &Downstream,
     backend: &mut Client,
     node: Node<'_>,
     cache: &SharedCache,
@@ -1782,7 +1939,7 @@ async fn get_with_pttl(
             CommandResult::ForwardedAndResponded
         }
         Ok([Value::Null, _]) => {
-            let _ = client.send(Value::NULL_BULK);
+            client.send(Value::NULL_BULK);
             CommandResult::ForwardedAndResponded
         }
         Ok([Value::BulkString(value), other]) => {
