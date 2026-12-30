@@ -276,8 +276,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   two segments, the oldest segment that is its range's only one is evicted. Only then: a main
   cache that is full but whose segments still have room keeps its items. With 16 MiB of RAM over
   a 64 MiB mmap tier, 10 KB values, and random GETs with an APPEND on each hit and a SET on each
-  miss, 18 of 20 runs of 300,000 operations stopped evicting, with 17,520 to 144,910 hits (median
-  58,798); now none of 20 do, with 128,112 to 144,498. The io_uring tier also refused writes while
+  miss, 15 of 20 runs of 300,000 operations stopped evicting, with 45,104 to 139,735 hits (median
+  80,778); now none of 20 do, with 133,075 to 146,116 (median 140,126). The io_uring tier also refused writes while
   it had free segments when each of its write buffers (16 by default) was held by a Live segment,
   which is flushed only once it fills, and a bucket no longer written to never fills its own. Such a
   refusal, when no flush is in flight, now seals the oldest Live segment that holds a buffer and
