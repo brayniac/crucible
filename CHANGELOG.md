@@ -12,6 +12,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `CacheInternalStats::hashtable_evictions`: items a write evicted because every slot in its key's
   candidate hashtable buckets held a live entry. A high count means the hashtable, not the heap,
   limits how many items the cache holds; raise `hashtable_power`
+- Admin metric `cache_admission_bypasses` (segment backend only), from the new
+  `CacheInternalStats::admission_bypasses`: with `policy = "s3fifo"`, SETs stored in the main cache
+  because the small queue could make no space: its segments were held by GETs still sending or by
+  large SETs still being received, or taken by other workers' writes and evictions. Such items skip
+  admission and can evict hot items; a count that keeps growing means the small queue is too small
+  for that load
 - `--version` on `crucible-server`, `crucible-proxy` and `ping-server`
 - `slab-cache` library: `SlabCacheConfig::max_value_len`, the longest value a cache of that
   configuration stores with a key of a given length, and the constants `MAX_KEY_LEN` and
@@ -98,6 +104,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Building from source needs Rust 1.95 or later: the workspace now uses `parking_lot` 0.13 (was
   0.12), whose minimum that is. The README said 1.85, but dependencies had already raised it to 1.88
+- `cache-core` library: `TieredCache::begin_segment_set`, and so `SegCache`'s, answer
+  `Unsupported` instead of `OutOfMemory` when layer 0 cannot make space for the reservation, under
+  any segment policy. `Unsupported` is the answer for a reservation layer 0 must refuse: receive
+  the value into a buffer and call `set`. Unlike `OutOfMemory`, `CacheError::is_client_error`
+  reports it as a client error, so a caller that maps errors to replies must handle it before that.
+  With `s3fifo` the `set` can be stored in the main cache; with other policies it can still fail
+  with `OutOfMemory`. `crucible-server` receives such a value into a buffer and stores it with
+  `set`
 - **The proxy's `backend.read_timeout_ms` (default 500) now takes effect.** In v0.2.10 to v0.5.1
   it was read and never used, so a backend that stopped answering blocked its client for ever. A
   command whose reply does not arrive in that time is now answered `-ERR backend timed out` and not
@@ -244,6 +258,74 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that memory and not the small queue's size limits what it holds. The default of 26 is unchanged
 
 ### Fixed
+- Proxy: a GET that missed the local cache could cache the value it read before a write of the
+  key, or a flush, and keep it for up to `cache.ttl_ms` (5 minutes by default) or until the next
+  write of the key. This happened when the GET's reply was handled after the write's reply: for
+  example when another connection's SET was answered while the GET's reply waited on the same
+  worker, or on another worker. Every write and flush now raises a write generation, one per
+  group of keys chosen by the key's hash, or one for every key for a flush; a GET reads it before
+  it is sent and caches its value only if it has not changed. A GET the local cache answers does
+  no more work. Affects v0.2.10 to v0.5.1; for a flush, v0.4.0 to v0.5.1, since earlier versions
+  did not send flushes to the backend
+- With the segment backend, a read could answer another key's value. It checked the key at the
+  item's place in its segment, and only then held the segment against eviction; a read delayed
+  between the two, while the segment was evicted and filled again, was served whatever item was now
+  at that place. It happened under eviction load with any policy, more often with
+  `policy = "s3fifo"`. A read now holds the segment first, checks under the hold that the segment
+  has not been reused since the key was found, and then checks the key; otherwise it is a miss.
+  Affected: `SegCache::get` and `with_item`, and in `crucible-server` every read that copies the
+  value -- MGET, GET with a CAS token (`gets`), and the reads of APPEND, PREPEND, INCR and DECR.
+  `SegCache::ttl` could answer the time left of another key or another segment. The server's
+  zero-copy single-key GET already checked the key under the hold and could not answer another key,
+  but did not check for a reuse: a key written again at the same place while the read was delayed
+  could be answered half written. Every release from v0.2.0 to v0.5.1
+  has the fault. **`crucible-proxy`'s local cache is affected, from v0.2.10**: it reads the segment
+  backend with `with_item`, so a local hit could answer another key's value. `cache-core` library:
+  `SegmentGuard::get_item_verified` is replaced by `SegmentGuard::get_item_at`, which takes the
+  incarnation of the item's location, and `SliceSegment::get_value_ref_raw` and
+  `FileSegment::get_value_ref_raw` take it as a third argument
+- Proxy: with several backend nodes, FLUSHALL and FLUSHDB were sent to the first node only and
+  answered `+OK`, so the other nodes kept their data; CONFIG SET, CONFIG RESETSTAT and CONFIG
+  REWRITE changed the first node only. They now go to every node, one after the other. When every
+  node answers, the client gets the first node's reply; otherwise one error that says how many
+  nodes confirmed it and what went wrong on each of the others, such as `-ERR FLUSHALL confirmed by
+  1 of 2 nodes; 10.0.0.2:6379: backend timed out`, and a node that fails does not stop the others
+  being sent it, nor disconnect the client. A node that timed out may still apply it. If the client
+  disconnects before the end, the nodes not yet sent it do not get it. The other commands without a
+  key are unchanged: CONFIG GET and the other CONFIG subcommands, and CLUSTER, are answered by the
+  first node alone. Affects v0.4.0 to v0.5.1
+- Proxy: the AUTH sent on a new backend connection when `backend.password` is set had no time
+  limit, so a node that accepted the connection and never answered it blocked the client for good.
+  It is now bounded by `backend.read_timeout_ms`; when the limit passes, the connection is closed
+  and the client answered `-ERR backend unavailable` and disconnected, as when the AUTH is refused.
+  Affects v0.4.0 to v0.5.1
+- Proxy: when a client disconnected while the proxy was connecting to a backend node for it, or
+  waiting on that connection's AUTH, the connection stayed open until the node closed it, counting
+  against the worker's connection limit (16,000 by default); clients that leave within a few
+  milliseconds of their first command left about half of them open. They are now closed. Affects
+  v0.4.0 to v0.5.1
+- With `policy = "s3fifo"`, SETs failed with out-of-memory while small-queue segments were held:
+  by a GET whose value was still being sent, from v0.3.0, and by a large SET whose value was still
+  being received, from v0.5.0. Eviction condemns a held segment but cannot free it until the hold
+  ends. At 64 segments of 1 MB (a small queue of 6), one held segment was enough for every SET to
+  fail until the hold ended. From v0.3.8 `crucible-server` still answered `+OK` or `STORED` to such
+  a SET and counted it in `cache_set_errors`; earlier versions answered an error. Each failed SET
+  also evicted main-cache segments without gaining space, and from v0.5.0 so did each `maintain`
+  pass whose free-segment target the small queue could not reach, which could empty the main cache
+  (100 passes took it from about 15,900 resident items to 700). Maintenance is off by default. In
+  v0.2.0 to v0.2.18 the SET that evicted a segment a GET held waited for the send to finish
+  instead, stalling its worker. Now the small queue keeps taking SETs while two of its segments
+  are not held, and with fewer a SET is stored in the main cache: such an item skips admission and
+  can evict items the main cache holds, and `cache_admission_bypasses` counts it. Eviction no
+  longer takes main-cache segments when that cannot help the small queue. While the small queue is
+  held and SETs use more TTL ranges than the main cache has segments, nearly every SET evicts a
+  whole main-cache segment, the only one of another range. Affects v0.3.0 to v0.5.1
+- With `policy = "s3fifo"` and several workers, SETs failed with out-of-memory while the small
+  queue's segments were taken by other workers' writes and evictions: with 8 writers at 64
+  segments of 1 MB, 4,000 to 12,000 of 240,000 SETs failed in v0.2.18 to v0.5.1, and 23 in v0.2.0.
+  Such a SET is now stored in the main cache, waiting for the other workers' evictions there. On a
+  loaded machine a few in 100,000 can still fail.
+  Affects v0.2.0 to v0.5.1
 - A RESP request the server refuses — the wrong number of arguments, an unknown command, or an
   argument that does not parse — discarded the commands pipelined after it in the same read: only
   the error was answered, the client got fewer replies than requests, and the bytes of the dropped

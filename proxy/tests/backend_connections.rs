@@ -210,9 +210,30 @@ impl AsyncEventHandler for FakeRedis {
 
 // ── Harness ─────────────────────────────────────────────────────────
 
+/// A port free now, below the kernel's ephemeral range (32768 and up by
+/// default). A port from that range, as binding port 0 gives, can be taken
+/// as the source port of an outgoing connection before the server binds it;
+/// and a connect to it while nothing listens can pick it as its own source
+/// port and connect to itself, so a wait for the server ends early and the
+/// server's bind then fails.
 fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    const LOW: u32 = 10_000;
+    const SPAN: u32 = 22_000;
+    let seed = std::process::id().wrapping_mul(2_654_435_761)
+        ^ std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos();
+    for _ in 0..SPAN {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let port = (LOW + seed.wrapping_add(n.wrapping_mul(7_919)) % SPAN) as u16;
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+    panic!("no free port below the ephemeral range");
 }
 
 fn wait_for_server(addr: &str) {

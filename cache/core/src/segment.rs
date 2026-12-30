@@ -157,7 +157,7 @@ pub(crate) unsafe fn try_free_condemned<F: FnOnce()>(
 ///
 /// # One body, five call sites
 ///
-/// `SliceSegment::{get_item, get_item_verified, get_value_ref_raw,
+/// `SliceSegment::{get_item, get_item_at, get_value_ref_raw,
 /// try_acquire_read}` and `DiskSegmentMeta::try_acquire_read` each used to
 /// carry their own copy of this sequence, which is why #134 could delete any
 /// one of them and watch the whole suite stay green: there was no single
@@ -213,9 +213,65 @@ where
     A: Fn(State) -> bool,
     B: FnOnce(),
 {
+    try_acquire_pin_if(weight, ref_count, metadata, |m| admits(m.state), back_out)
+}
+
+/// [`try_acquire_pin`], admitting only the incarnation `incarnation`.
+///
+/// For a reader that resolves a `Location`. The tag is checked in the same
+/// post-increment load as the state, so a pin that succeeds holds the
+/// incarnation the location names, and holding it stops that incarnation
+/// ending: the evictor's claim, which every incarnation-ending transition
+/// follows, waits for `ref_count` to reach zero. Bytes read under such a pin
+/// are the location's item's bytes -- unless the 6-bit tag wrapped while the
+/// reader stalled: the segment was reused a multiple of 64 times. The caller
+/// still checks the key under the pin, which refuses another item that lies
+/// at the offset by then. It does not close the wrap entirely: a reuse does
+/// not clear the segment, so the old item's bytes can still lie past the
+/// write offset, pass the check, and be overwritten by an append while the
+/// guard is held.
+///
+/// A reader that checks the key before the pin, or pins without checking the
+/// tag, can be handed the bytes of a later incarnation's item at the same
+/// offset (CRUCIBLE-129).
+#[inline]
+pub(crate) fn try_acquire_pin_at<A, B>(
+    ref_count: &AtomicU32,
+    metadata: &AtomicU64,
+    incarnation: u8,
+    admits: A,
+    back_out: B,
+) -> bool
+where
+    A: Fn(State) -> bool,
+    B: FnOnce(),
+{
+    try_acquire_pin_if(
+        1,
+        ref_count,
+        metadata,
+        |m| m.incarnation == incarnation && admits(m.state),
+        back_out,
+    )
+}
+
+/// The body of every pin: `admits` decides on the whole metadata word, so a
+/// caller can check the incarnation in the same loads as the state.
+#[inline]
+fn try_acquire_pin_if<A, B>(
+    weight: u32,
+    ref_count: &AtomicU32,
+    metadata: &AtomicU64,
+    admits: A,
+    back_out: B,
+) -> bool
+where
+    A: Fn(Metadata) -> bool,
+    B: FnOnce(),
+{
     // `Acquire`: a pure fast path whose answer is re-derived below, ordered
     // against nothing this thread has stored yet.
-    if !admits(Metadata::unpack(metadata.load(Ordering::Acquire)).state) {
+    if !admits(Metadata::unpack(metadata.load(Ordering::Acquire))) {
         return false;
     }
 
@@ -230,7 +286,7 @@ where
     #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
     interpose::fire(interpose::ACQUIRE_AFTER_INCREMENT);
 
-    if !admits(Metadata::unpack(metadata.load(Ordering::SeqCst)).state) {
+    if !admits(Metadata::unpack(metadata.load(Ordering::SeqCst))) {
         #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
         interpose::fire(interpose::ACQUIRE_BEFORE_BACKOUT);
 
@@ -315,6 +371,12 @@ pub(crate) mod interpose {
     /// `TtlBucket::remove_locked`: between the check of the segment's state
     /// and the check of its bucket id.
     pub(crate) const REMOVE_BETWEEN_CHECKS: u8 = 14;
+    /// The RAM and mmap layers' `get_item` and `TieredCache`'s zero-copy
+    /// read: after the location was unpacked and the segment's state checked,
+    /// before the segment is pinned. Also `layer::read_if_current`, before
+    /// its pin. A reader stalled here holds a location whose
+    /// segment may be evicted and reused before the pin (CRUCIBLE-129).
+    pub(crate) const GET_BEFORE_PIN: u8 = 15;
 
     /// What a test installs: called with the phase.
     pub(crate) type Hook = Box<dyn FnMut(u8)>;
@@ -994,27 +1056,22 @@ pub trait SegmentGuard: Segment {
     /// A guard providing access to key, value, and optional data.
     fn get_item(&self, offset: u32, key: &[u8]) -> Result<Self::Guard<'_>, CacheError>;
 
-    /// Get a zero-copy guard for an item that has already been verified.
+    /// Get a zero-copy guard for the item a `Location` names.
     ///
-    /// This is an optimized path that skips header parsing and key verification,
-    /// using pre-parsed header info from a prior `verify_key_unexpired` call.
-    /// The caller must ensure the item was recently verified and is valid.
-    ///
-    /// # Parameters
-    /// - `offset`: Item offset within the segment
-    /// - `header_info`: Pre-parsed `(key_len, optional_len, value_len)` from verification
-    ///
-    /// # Returns
-    /// A guard providing access to key, value, and optional data.
-    ///
-    /// # Safety
-    /// The caller must ensure:
-    /// - The header_info matches the actual item at offset
-    /// - The item was verified (key match, not deleted, not expired) recently
-    fn get_item_verified(
+    /// As [`Self::get_item`], but the pin admits only the incarnation
+    /// `incarnation` -- the one the location was issued in -- and the key,
+    /// deletion and expiry are checked under the pin. This is the ONLY
+    /// correct order for a reader holding a location, the one
+    /// [`SegmentKeyVerify::verify_key_guarded`] follows: pin, check the tag,
+    /// read. A key checked before the pin says nothing about the bytes the
+    /// guard is built over: the segment can be evicted and reused in
+    /// between, and the guard then serves whatever item the next
+    /// incarnation put at `offset` (CRUCIBLE-129).
+    fn get_item_at(
         &self,
         offset: u32,
-        header_info: (u8, u8, u32),
+        key: &[u8],
+        incarnation: u8,
     ) -> Result<Self::Guard<'_>, CacheError>;
 }
 
