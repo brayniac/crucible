@@ -9,6 +9,9 @@
 
 use crate::cache::SharedCache;
 use crate::config::Config;
+use crate::framing::{
+    FLUSH_SYNTAX_ERROR, Framing, MAX_BULK_LEN, error_reply, flush_args_valid, framed_request,
+};
 use crate::pttl::{self, Outcome, PttlSupport};
 
 use bytes::{Bytes, BytesMut};
@@ -314,7 +317,32 @@ async fn handle_client(
             }
 
             match Command::parse(&buf) {
-                Ok((cmd, consumed)) => {
+                Ok((cmd, mut consumed)) => {
+                    // The parser returns a flush without reading its
+                    // arguments, such as `FLUSHALL ASYNC`: the request ends
+                    // where its framing does.
+                    if matches!(cmd, Command::FlushAll | Command::FlushDb) {
+                        match framed_request(&buf, MAX_BULK_LEN) {
+                            Framing::Complete { end, .. } => consumed = end,
+                            Framing::Incomplete => break,
+                            Framing::Malformed => {
+                                let _ = client.send(b"-ERR protocol error\r\n");
+                                conns.close_all();
+                                return;
+                            }
+                        }
+                        if !flush_args_valid(&buf[..consumed]) {
+                            let _ = client.send(FLUSH_SYNTAX_ERROR);
+                            let _ = buf.split_to(consumed);
+                            continue;
+                        }
+                    }
+                    // PING is answered here, so that it needs no backend.
+                    if let Command::Ping = cmd {
+                        let _ = client.send(Value::PONG);
+                        let _ = buf.split_to(consumed);
+                        continue;
+                    }
                     // A GET the local cache answers does not reach a backend.
                     if let Command::Get { key } = &cmd
                         && let Some(data) = cache.with_value(key, Bytes::copy_from_slice)
@@ -351,12 +379,33 @@ async fn handle_client(
                     let _ = buf.split_to(consumed);
                 }
                 Err(ParseError::Incomplete) => break,
-                Err(e) => {
-                    warn!(error = ?e, "Client parse error");
-                    let _ = client.send(b"-ERR protocol error\r\n");
-                    conns.close_all();
-                    return;
-                }
+                // The parser refuses an unknown command, or wrong arguments,
+                // as soon as it reads them, which can be before the whole
+                // request has arrived, and does not say where the request
+                // ends; its framing does.
+                Err(e) => match framed_request(&buf, MAX_BULK_LEN) {
+                    // A well-framed request is answered with an error, and the
+                    // requests pipelined after it are run, as Redis does. An
+                    // empty array holds no command and gets no reply, as in
+                    // Redis.
+                    Framing::Complete { end, count } => {
+                        debug!(error = ?e, "Client command refused");
+                        if count > 0 {
+                            let _ = client.send(&error_reply(&buf[..end], &e));
+                        }
+                        let _ = buf.split_to(end);
+                    }
+                    // Answering now could answer one request twice.
+                    Framing::Incomplete => break,
+                    // Where the request ends is unknown, so nothing after it
+                    // can be run.
+                    Framing::Malformed => {
+                        warn!(error = ?e, "Client parse error");
+                        let _ = client.send(b"-ERR protocol error\r\n");
+                        conns.close_all();
+                        return;
+                    }
+                },
             }
         }
     }

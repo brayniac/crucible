@@ -1721,3 +1721,210 @@ fn a_flush_of_two_nodes_applied_after_its_timeout_leaves_no_old_value() {
         setup.get(&key) == "$-1\r\n"
     });
 }
+
+// ── Requests the proxy refuses, and PING ────────────────────────────
+
+/// The RESP request for `args`.
+fn request(args: &[&[u8]]) -> Vec<u8> {
+    let mut req = format!("*{}\r\n", args.len()).into_bytes();
+    for arg in args {
+        req.extend_from_slice(&bulk(arg));
+    }
+    req
+}
+
+/// Write `requests` to the proxy in one write, and read one reply for each.
+fn pipeline(stream: &mut TcpStream, requests: &[&[&[u8]]]) -> Vec<String> {
+    let bytes: Vec<u8> = requests.iter().flat_map(|args| request(args)).collect();
+    stream.write_all(&bytes).unwrap();
+    read_replies(stream, requests.len())
+}
+
+/// Read `n` complete replies, which may arrive in one read.
+fn read_replies(stream: &mut TcpStream, n: usize) -> Vec<String> {
+    let mut data = Vec::new();
+    let mut buf = [0u8; 4096];
+    let mut replies = Vec::new();
+    while replies.len() < n {
+        match reply_len(&data) {
+            Some(len) if len <= data.len() => {
+                let rest = data.split_off(len);
+                replies.push(String::from_utf8(std::mem::replace(&mut data, rest)).unwrap());
+            }
+            _ => {
+                let got = stream.read(&mut buf).unwrap();
+                assert!(got > 0, "proxy closed the connection after {replies:?}");
+                data.extend_from_slice(&buf[..got]);
+            }
+        }
+    }
+    assert!(data.is_empty(), "more replies than requests: {data:?}");
+    replies
+}
+
+/// Read until the proxy closes the connection, and return what it sent.
+fn read_until_closed(stream: &mut TcpStream) -> String {
+    let mut got = Vec::new();
+    stream.read_to_end(&mut got).unwrap();
+    String::from_utf8(got).unwrap()
+}
+
+/// FLUSHALL and FLUSHDB with `ASYNC` or `SYNC` flush, are answered once, and
+/// the commands pipelined after them run, on one node and on two. The nodes
+/// are sent a plain flush.
+#[test]
+fn a_flush_with_async_or_sync_flushes_and_keeps_the_connection() {
+    for nodes in [1, 2] {
+        for flush in [b"FLUSHALL".as_slice(), b"FLUSHDB".as_slice()] {
+            for modifier in [b"ASYNC".as_slice(), b"SYNC", b"async"] {
+                let what = format!(
+                    "{} {} on {nodes} node(s)",
+                    String::from_utf8_lossy(flush),
+                    String::from_utf8_lossy(modifier)
+                );
+                let mut setup = Setup::new(true, nodes);
+                let replies = pipeline(
+                    &mut setup.stream,
+                    &[
+                        &[b"SET", b"key", b"value"],
+                        &[flush, modifier],
+                        &[b"GET", b"key"],
+                        &[b"PING"],
+                    ],
+                );
+                assert_eq!(
+                    replies,
+                    ["+OK\r\n", "+OK\r\n", "$-1\r\n", "+PONG\r\n"],
+                    "{what}"
+                );
+                for idx in 0..nodes {
+                    assert_eq!(
+                        got(&setup, idx, flush),
+                        [[String::from_utf8_lossy(flush)]],
+                        "{what}: node {idx}"
+                    );
+                }
+                assert_eq!(setup.send(&[b"PING"]), "+PONG\r\n", "{what}");
+            }
+        }
+    }
+}
+
+/// A flush whose argument is not `ASYNC` or `SYNC`, or with more than one, is
+/// answered with Redis's syntax error and flushes nothing; the connection
+/// stays open.
+#[test]
+fn a_flush_with_other_arguments_is_a_syntax_error() {
+    let mut setup = Setup::new(false, 1);
+    let replies = pipeline(
+        &mut setup.stream,
+        &[
+            &[b"SET", b"key", b"value"],
+            &[b"FLUSHALL", b"LATER"],
+            &[b"FLUSHDB", b"ASYNC", b"SYNC"],
+            &[b"GET", b"key"],
+        ],
+    );
+    assert_eq!(
+        replies,
+        [
+            "+OK\r\n",
+            "-ERR syntax error\r\n",
+            "-ERR syntax error\r\n",
+            "$5\r\nvalue\r\n"
+        ]
+    );
+    assert!(got(&setup, 0, b"FLUSHALL").is_empty());
+    assert!(got(&setup, 0, b"FLUSHDB").is_empty());
+    assert_eq!(setup.send(&[b"PING"]), "+PONG\r\n");
+}
+
+/// An unknown command, and a known one with the wrong number of arguments,
+/// are answered with an error in their place in a pipeline, as Redis answers
+/// them, and the connection stays open. Neither reaches the backend.
+#[test]
+fn an_unknown_command_is_an_error_and_keeps_the_connection() {
+    let mut setup = Setup::new(false, 1);
+    let replies = pipeline(
+        &mut setup.stream,
+        &[
+            &[b"SET", b"key", b"1"],
+            &[b"NOSUCHCMD", b"a", b"b"],
+            &[b"GET", b"key"],
+            &[b"GET", b"key", b"extra"],
+            &[b"PING", b"hello"],
+            &[b"INCR", b"key"],
+        ],
+    );
+    assert_eq!(
+        replies,
+        [
+            "+OK\r\n",
+            "-ERR unknown command 'NOSUCHCMD'\r\n",
+            "$1\r\n1\r\n",
+            "-ERR wrong number of arguments for 'get' command\r\n",
+            "-ERR wrong number of arguments for 'ping' command\r\n",
+            ":2\r\n",
+        ]
+    );
+    assert!(got(&setup, 0, b"NOSUCHCMD").is_empty());
+    assert_eq!(got(&setup, 0, b"GET").len(), 1);
+    assert_eq!(setup.send(&[b"PING"]), "+PONG\r\n");
+}
+
+/// An unknown command that arrives in pieces is answered once, when the
+/// whole of it has arrived, and an empty array gets no reply, as in Redis.
+#[test]
+fn an_unknown_command_in_pieces_is_answered_once() {
+    let mut setup = Setup::new(false, 1);
+    let req = request(&[b"NOSUCHCMD", b"an argument that arrives later"]);
+    let (first, rest) = req.split_at(20);
+    setup.stream.write_all(first).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    setup.stream.write_all(rest).unwrap();
+    setup.stream.write_all(b"*0\r\n").unwrap();
+    setup.stream.write_all(&request(&[b"PING"])).unwrap();
+    assert_eq!(
+        read_replies(&mut setup.stream, 2),
+        ["-ERR unknown command 'NOSUCHCMD'\r\n", "+PONG\r\n"]
+    );
+}
+
+/// A request whose framing is not RESP is answered with a protocol error and
+/// the connection is closed: where it ends is unknown.
+#[test]
+fn broken_framing_closes_the_connection() {
+    let mut setup = Setup::new(false, 1);
+    for bytes in [b"*1\r\n:1\r\n".as_slice(), b"*1\r\n$4\r\nPINGxx\r\n"] {
+        let mut stream = setup.connect();
+        stream.write_all(bytes).unwrap();
+        stream.write_all(&request(&[b"PING"])).unwrap();
+        assert_eq!(
+            read_until_closed(&mut stream),
+            "-ERR protocol error\r\n",
+            "{}",
+            String::from_utf8_lossy(bytes)
+        );
+    }
+    assert_eq!(setup.send(&[b"PING"]), "+PONG\r\n");
+}
+
+/// PING is answered without a backend connection: with node 0, or every
+/// node, down, it is answered and the connection stays open.
+#[test]
+fn ping_is_answered_with_the_backends_down() {
+    for down in [&[0][..], &[0, 1]] {
+        let setup = Setup::new(false, 2);
+        for &idx in down {
+            setup.nodes[idx].down.store(true, Ordering::SeqCst);
+            let addr = setup.node_addrs[idx];
+            wait_until("the node to refuse connections", || {
+                TcpStream::connect(addr).is_err()
+            });
+        }
+        let mut client = setup.connect();
+        let replies = pipeline(&mut client, &[&[b"PING"], &[b"PING"]]);
+        assert_eq!(replies, ["+PONG\r\n", "+PONG\r\n"], "nodes {down:?} down");
+        assert_eq!(send(&mut client, &[b"PING"]), "+PONG\r\n");
+    }
+}
