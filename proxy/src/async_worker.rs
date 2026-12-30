@@ -282,39 +282,52 @@ impl AsyncEventHandler for AsyncProxyHandler {
 
 // ── Client handler ──────────────────────────────────────────────────────
 
-/// The largest piece of a reply handed to ringline in one send: 16 of the
-/// send pool's default 16 KB slots. A reply longer than the whole pool
+/// The largest piece of the replies handed to ringline in one send: 4 of the
+/// send pool's default 16 KB slots. A connection has one piece in flight at a
+/// time (see [`Downstream`]), so a client that does not read holds this much
+/// of its worker's pool, and no more. A reply longer than the whole pool
 /// (16 MB by default) could never be sent in one piece.
-const SEND_PIECE: usize = 256 * 1024;
+const SEND_PIECE: usize = 64 * 1024;
 
-/// How long a reply may wait for the worker's send pool to have room for it,
-/// before the client is disconnected.
+/// How long a piece may wait for the worker's send pool to have room for it,
+/// before the client is disconnected. This is not a limit on how long the
+/// client takes to read: once a piece is in the pool, the next waits for it
+/// for as long as the client takes.
 const SEND_WAIT: Duration = Duration::from_secs(5);
 
-/// How often a reply waiting for the send pool tries again, when no send of
-/// its own connection is in flight to wake it sooner.
+/// How often a piece waiting for the send pool tries again.
 const SEND_RETRY: Duration = Duration::from_millis(1);
 
-/// The client connection, and the replies to it that could not be sent yet.
+/// A kept reply buffer of at most this capacity is reused for the next
+/// replies; a larger one, left by a long reply, is freed once sent.
+const KEEP_CAPACITY: usize = 2 * SEND_PIECE;
+
+/// The client connection, and the replies to it not yet sent.
 ///
-/// ringline copies each send into a pool of slots shared by the worker's
-/// connections (1024 by default), and refuses a send when the pool has no
-/// room for it, with nothing of it sent. A pipeline of requests answered
-/// without a wait, such as GETs the local cache answers, can use them all up
-/// in one read. A reply the pool refuses is kept here, and every reply after
-/// it joins it, so that none is lost or out of order; [`Downstream::flush`],
-/// awaited after each request, sends them once the pool has room. A reply
-/// that cannot be sent at all marks the connection broken: nothing more is
-/// sent on it, and [`handle_client`] closes it.
+/// [`send`](Self::send) only appends a reply to `pending`; [`flush`] sends
+/// them, in pieces of at most [`SEND_PIECE`], each once the one before it has
+/// been taken by the socket. [`handle_client`] flushes when a piece is
+/// waiting, before a request waits for a backend, when no complete request is
+/// left in what the client sent, and before a close; a request runs only while
+/// less than a piece is waiting. So many small replies go out in one send, and
+/// a client that does not read holds one piece of the worker's send pool,
+/// which ringline shares among the worker's connections (1024 slots of 16 KB
+/// by default), and at most a piece and a reply of memory.
+///
+/// One send at a time is in flight on the connection, and nothing else sends
+/// on it. This is what makes the awaited [`ringline::SendFuture`] that send's:
+/// ringline 0.6.8 keeps one send result per connection, so with two sends in
+/// flight the first future could resolve with the second's result, or the
+/// second's with the first's.
+///
+/// [`flush`]: Self::flush
 struct Downstream {
     conn: ConnCtx,
-    /// Replies the pool refused, and those after them, in order.
+    /// Replies not yet sent, in order.
     pending: RefCell<BytesMut>,
-    /// The last send's future, awaited to learn when a send of this
-    /// connection completes and gives its slots back.
-    last: RefCell<Option<ringline::SendFuture>>,
-    /// A reply was lost: the connection is to be closed.
-    broken: std::cell::Cell<bool>,
+    /// The send in flight, if any: the last piece [`flush`](Self::flush)
+    /// sent, awaited before the next piece is sent.
+    in_flight: RefCell<Option<ringline::SendFuture>>,
 }
 
 impl Downstream {
@@ -322,81 +335,67 @@ impl Downstream {
         Downstream {
             conn,
             pending: RefCell::new(BytesMut::new()),
-            last: RefCell::new(None),
-            broken: std::cell::Cell::new(false),
+            in_flight: RefCell::new(None),
         }
     }
 
-    /// Send `data` to the client, or keep it to be sent by
-    /// [`flush`](Self::flush) if replies are waiting or the pool has no room.
+    /// Keep `data` to be sent by [`flush`](Self::flush), after the replies
+    /// before it.
     fn send(&self, data: &[u8]) {
-        if self.broken.get() {
-            return;
-        }
-        let mut pending = self.pending.borrow_mut();
-        if !pending.is_empty() || data.len() > SEND_PIECE {
-            pending.extend_from_slice(data);
-            return;
-        }
-        match self.conn.send(data) {
-            Ok(sent) => *self.last.borrow_mut() = Some(sent),
-            // The pool has no room now: nothing of it was sent.
-            Err(e) if e.kind() == std::io::ErrorKind::Other => pending.extend_from_slice(data),
-            Err(_) => self.broken.set(true),
-        }
+        self.pending.borrow_mut().extend_from_slice(data);
     }
 
-    /// Send the replies kept by [`send`](Self::send), waiting for the pool
-    /// to have room for them. Returns false if the connection is broken: a
-    /// reply could not be sent, or waited longer than [`SEND_WAIT`].
+    /// Whether a piece or more is waiting to be sent.
+    fn piece_waiting(&self) -> bool {
+        self.pending.borrow().len() >= SEND_PIECE
+    }
+
+    /// Hand the kept replies to ringline, a piece at a time, each once the
+    /// one before it has been taken by the socket. The last piece is left in
+    /// flight: ringline has copied it, and the next flush waits for it before
+    /// it sends. Returns false, with the rest of the replies dropped, if the
+    /// client can no longer be answered: a send failed, or the pool had no
+    /// room for a piece for [`SEND_WAIT`].
     async fn flush(&self) -> bool {
-        if self.broken.get() {
-            return false;
-        }
-        if self.pending.borrow().is_empty() {
-            return true;
-        }
-        let deadline = Instant::now() + SEND_WAIT;
-        loop {
-            let sent = {
-                let mut pending = self.pending.borrow_mut();
-                if pending.is_empty() {
-                    return true;
-                }
-                let piece = pending.len().min(SEND_PIECE);
-                match self.conn.send(&pending[..piece]) {
-                    Ok(sent) => {
-                        let _ = pending.split_to(piece);
-                        *self.last.borrow_mut() = Some(sent);
-                        continue;
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::Other => {}
-                    Err(_) => {
-                        self.broken.set(true);
-                        return false;
-                    }
-                }
-                self.last.borrow_mut().take()
-            };
-            if Instant::now() >= deadline {
-                self.broken.set(true);
+        // Taken out, so that a long reply's memory is freed once sent.
+        let mut data = self.pending.take();
+        let mut sent_up_to = 0;
+        while sent_up_to < data.len() {
+            // Taken out of the cell, so that no borrow is held across the
+            // await.
+            let in_flight = self.in_flight.borrow_mut().take();
+            if let Some(sending) = in_flight
+                && sending.await.is_err()
+            {
                 return false;
             }
-            // Wait for a send of this connection to complete, or try again
-            // shortly if none does: the slots may be held by others.
-            match sent {
-                Some(mut sent) => match bounded(Some(SEND_RETRY), &mut sent).await {
-                    Some(Err(_)) => {
-                        self.broken.set(true);
-                        return false;
+            let piece = &data[sent_up_to..data.len().min(sent_up_to + SEND_PIECE)];
+            let mut deadline = None;
+            let sending = loop {
+                match self.conn.send(piece) {
+                    Ok(sending) => break sending,
+                    // The pool has no room now: nothing of it was sent.
+                    Err(e) if e.kind() == std::io::ErrorKind::Other => {
+                        let now = Instant::now();
+                        if now >= *deadline.get_or_insert(now + SEND_WAIT) {
+                            debug!("Client send waited too long for the send pool");
+                            return false;
+                        }
+                        let _ = bounded(Some(SEND_RETRY), std::future::pending::<()>()).await;
                     }
-                    _ => *self.last.borrow_mut() = Some(sent),
-                },
-                None => {
-                    let _ = bounded(Some(SEND_RETRY), std::future::pending::<()>()).await;
+                    Err(_) => return false,
                 }
-            }
+            };
+            *self.in_flight.borrow_mut() = Some(sending);
+            sent_up_to += piece.len();
         }
+        // Nothing else sends on this connection, so `pending` is still empty;
+        // a small buffer is put back to be reused.
+        if data.capacity() <= KEEP_CAPACITY {
+            data.clear();
+            *self.pending.borrow_mut() = data;
+        }
+        true
     }
 }
 
@@ -432,9 +431,11 @@ async fn handle_client(
         }
 
         // Parse and process all complete commands in the buffer.
-        loop {
-            if buf.is_empty() {
-                break;
+        while !buf.is_empty() {
+            // A request runs only while less than a piece of replies waits.
+            if client.piece_waiting() && !client.flush().await {
+                conns.close_all();
+                return;
             }
             match next_request(&buf, &client, &mut conns, &backends, &ring, &cache).await {
                 Step::Done(consumed) => {
@@ -447,12 +448,12 @@ async fn handle_client(
                     return;
                 }
             }
-            // Each reply is sent before the next request is run, so that a
-            // pipeline cannot run the send pool out of room.
-            if !client.flush().await {
-                conns.close_all();
-                return;
-            }
+        }
+        // No complete request is left: send the replies before waiting for
+        // the client.
+        if !client.flush().await {
+            conns.close_all();
+            return;
         }
     }
 }
@@ -485,6 +486,7 @@ async fn next_request(
                     Framing::Complete { end, .. } => consumed = end,
                     Framing::Incomplete => return Step::Incomplete,
                     Framing::Malformed => {
+                        warn!("Client parse error: malformed flush");
                         client.send(b"-ERR protocol error\r\n");
                         return Step::Close;
                     }
@@ -505,6 +507,11 @@ async fn next_request(
             {
                 send_bulk_string(client, &data);
                 return Step::Done(consumed);
+            }
+            // The replies before this request are sent before it waits for a
+            // backend.
+            if !client.flush().await {
+                return Step::Close;
             }
             let ok = match &cmd {
                 // Each key of an MGET goes to its own node.
