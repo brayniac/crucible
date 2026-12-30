@@ -227,7 +227,14 @@ struct GrowingWrite {
     write: fn(&HeapCache, usize, &[u8]) -> CacheResult<()>,
 }
 
-const GROWS: usize = 300;
+/// The limit of the tests of each growing write: smaller than [`LIMIT`], so
+/// that the table of writes, run under every policy, stays quick under
+/// ThreadSanitizer.
+const SMALL_LIMIT: usize = 1024 * 1024;
+
+/// Writes of 10 KB per growing write: 750 KB, under [`SMALL_LIMIT`] alone,
+/// over it with the strings written first.
+const GROWS: usize = 75;
 
 fn no_setup(_: &HeapCache) {}
 
@@ -327,8 +334,8 @@ fn every_growing_write_makes_room_at_the_limit() {
     for policy in POLICIES {
         for grow in &GROWING_WRITES {
             let label = format!("{policy:?} {}", grow.name);
-            let cache = cache(policy, 16, LIMIT);
-            for i in 0..400 {
+            let cache = cache(policy, 16, SMALL_LIMIT);
+            for i in 0..100 {
                 Cache::set(&cache, format!("s{i}").as_bytes(), &value, None).expect("SET");
             }
             (grow.setup)(&cache);
@@ -337,11 +344,11 @@ fn every_growing_write_makes_room_at_the_limit() {
                     .unwrap_or_else(|e| panic!("{label}: write {i} refused: {e}"));
                 let used = cache.estimated_memory_used();
                 assert!(
-                    used <= LIMIT,
+                    used <= SMALL_LIMIT,
                     "{label}: {used} bytes estimated after write {i}"
                 );
             }
-            assert!(cache.string_count() < 400, "{label}: no string evicted");
+            assert!(cache.string_count() < 100, "{label}: no string evicted");
             // The collection was not evicted for its own write: it holds
             // every value written.
             if policy != EvictionPolicy::S3Fifo {
@@ -533,14 +540,14 @@ fn concurrent_collection_writes_at_the_limit_are_not_refused() {
 #[test]
 fn a_create_makes_room_for_its_base_bytes() {
     for policy in POLICIES {
-        let cache = cache(policy, 16, LIMIT);
-        for i in 0..2000 {
+        let cache = cache(policy, 16, SMALL_LIMIT);
+        for i in 0..500 {
             let mut key = vec![b'k'; 10 * 1024];
             key.extend_from_slice(format!("{i}").as_bytes());
             cache.sadd(&key, &[b"m"], None).expect("SADD");
             let used = cache.estimated_memory_used();
             assert!(
-                used <= LIMIT,
+                used <= SMALL_LIMIT,
                 "{policy:?}: {used} bytes estimated after {i}"
             );
         }
