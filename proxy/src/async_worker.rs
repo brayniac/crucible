@@ -9,6 +9,10 @@
 
 use crate::cache::SharedCache;
 use crate::config::Config;
+use crate::framing::{
+    FLUSH_SYNTAX_ERROR, Framing, MAX_BULK_LEN, elements, error_reply, flush_args_valid,
+    framed_request,
+};
 use crate::pttl::{self, Outcome, PttlSupport};
 
 use bytes::{Bytes, BytesMut};
@@ -92,7 +96,9 @@ const MAX_CONNECTIONS: u32 = 16_000;
 /// [`bounded`], to a command or to the AUTH on a new connection, holds its
 /// client connection, a task waiting on a late reply in
 /// [`await_late_reply`] and a PTTL probe in [`probe_pttl`] hold their backend
-/// connection, and none of them holds two timers at once. (A connect timeout
+/// connection, a client task waiting in [`Downstream::flush`] for room in the
+/// send pool holds its client connection, and none of them holds two timers
+/// at once. (A connect timeout
 /// uses a timespec of the connection's own, not this pool.) So the timers in
 /// use never outnumber the connections, as long as each timer is given back
 /// when its wait ends. A client that disconnects while its command waits
@@ -278,6 +284,140 @@ impl AsyncEventHandler for AsyncProxyHandler {
 
 // ── Client handler ──────────────────────────────────────────────────────
 
+/// The largest piece of the replies handed to ringline in one send: 4 of the
+/// send pool's default 16 KB slots. A connection has one piece in flight at a
+/// time (see [`Downstream`]), so a client that does not read holds this much
+/// of its worker's pool, and no more. A reply longer than the whole pool
+/// (16 MB by default) could never be sent in one piece.
+const SEND_PIECE: usize = 64 * 1024;
+
+/// How long a piece may wait for the worker's send pool to have room for it,
+/// before the client is disconnected. This is not a limit on how long the
+/// client takes to read: once a piece is in the pool, the next waits for it
+/// for as long as the client takes.
+const SEND_WAIT: Duration = Duration::from_secs(5);
+
+/// How often a piece waiting for the send pool tries again.
+const SEND_RETRY: Duration = Duration::from_millis(1);
+
+/// A kept reply buffer of at most this capacity is reused for the next
+/// replies; a larger one, left by a long reply, is freed once sent.
+const KEEP_CAPACITY: usize = 2 * SEND_PIECE;
+
+/// The client connection, and the replies to it not yet sent.
+///
+/// [`send`](Self::send) only appends a reply to `pending`; [`flush`] sends
+/// them, in pieces of at most [`SEND_PIECE`], each once the one before it has
+/// been taken by the socket. [`handle_client`] flushes when a piece is
+/// waiting, before a request waits for a backend, when no complete request is
+/// left in what the client sent, and before a close; a request runs only while
+/// less than a piece is waiting. So many small replies go out in one send, and
+/// a client that does not read holds one piece of the worker's send pool,
+/// which ringline shares among the worker's connections (1024 slots of 16 KB
+/// by default), and at most a piece and a reply of memory.
+///
+/// One send at a time is in flight on the connection, and nothing else sends
+/// on it. This is what makes the awaited [`ringline::SendFuture`] that send's:
+/// ringline 0.6.8 keeps one send result per connection, so with two sends in
+/// flight the first future could resolve with the second's result, or the
+/// second's with the first's.
+///
+/// [`flush`]: Self::flush
+struct Downstream {
+    conn: ConnCtx,
+    /// Replies not yet sent, in order.
+    pending: RefCell<BytesMut>,
+    /// The send in flight, if any: the last piece [`flush`](Self::flush)
+    /// sent, awaited before the next piece is sent.
+    in_flight: RefCell<Option<ringline::SendFuture>>,
+}
+
+impl Downstream {
+    fn new(conn: ConnCtx) -> Self {
+        Downstream {
+            conn,
+            pending: RefCell::new(BytesMut::new()),
+            in_flight: RefCell::new(None),
+        }
+    }
+
+    /// Keep `data` to be sent by [`flush`](Self::flush), after the replies
+    /// before it.
+    fn send(&self, data: &[u8]) {
+        self.pending.borrow_mut().extend_from_slice(data);
+    }
+
+    /// [`send`](Self::send) the concatenation of `parts`.
+    fn send_parts(&self, parts: &[&[u8]]) {
+        let mut pending = self.pending.borrow_mut();
+        pending.reserve(parts.iter().map(|part| part.len()).sum());
+        for part in parts {
+            pending.extend_from_slice(part);
+        }
+    }
+
+    /// [`send`](Self::send) the `len` bytes `encode` writes.
+    fn send_encoded(&self, len: usize, encode: impl FnOnce(&mut [u8])) {
+        let mut pending = self.pending.borrow_mut();
+        let start = pending.len();
+        pending.resize(start + len, 0);
+        encode(&mut pending[start..]);
+    }
+
+    /// Whether a piece or more is waiting to be sent.
+    fn piece_waiting(&self) -> bool {
+        self.pending.borrow().len() >= SEND_PIECE
+    }
+
+    /// Hand the kept replies to ringline, a piece at a time, each once the
+    /// one before it has been taken by the socket. The last piece is left in
+    /// flight: ringline has copied it, and the next flush waits for it before
+    /// it sends. Returns false, with the rest of the replies dropped, if the
+    /// client can no longer be answered: a send failed, or the pool had no
+    /// room for a piece for [`SEND_WAIT`].
+    async fn flush(&self) -> bool {
+        // Taken out, so that a long reply's memory is freed once sent.
+        let mut data = self.pending.take();
+        let mut sent_up_to = 0;
+        while sent_up_to < data.len() {
+            // Taken out of the cell, so that no borrow is held across the
+            // await.
+            let in_flight = self.in_flight.borrow_mut().take();
+            if let Some(sending) = in_flight
+                && sending.await.is_err()
+            {
+                return false;
+            }
+            let piece = &data[sent_up_to..data.len().min(sent_up_to + SEND_PIECE)];
+            let mut deadline = None;
+            let sending = loop {
+                match self.conn.send(piece) {
+                    Ok(sending) => break sending,
+                    // The pool has no room now: nothing of it was sent.
+                    Err(e) if e.kind() == std::io::ErrorKind::Other => {
+                        let now = Instant::now();
+                        if now >= *deadline.get_or_insert(now + SEND_WAIT) {
+                            debug!("Client send waited too long for the send pool");
+                            return false;
+                        }
+                        let _ = bounded(Some(SEND_RETRY), std::future::pending::<()>()).await;
+                    }
+                    Err(_) => return false,
+                }
+            };
+            *self.in_flight.borrow_mut() = Some(sending);
+            sent_up_to += piece.len();
+        }
+        // Nothing else sends on this connection, so `pending` is still empty;
+        // a small buffer is put back to be reused.
+        if data.capacity() <= KEEP_CAPACITY {
+            data.clear();
+            *self.pending.borrow_mut() = data;
+        }
+        true
+    }
+}
+
 /// Handle a single client connection: route commands to backends via
 /// ketama consistent hashing, establishing backend connections lazily.
 async fn handle_client(
@@ -286,12 +426,14 @@ async fn handle_client(
     backends: Arc<Backends>,
     cache: Arc<SharedCache>,
 ) {
+    let client = Downstream::new(client);
     let mut conns = BackendConns::default();
     let mut buf = BytesMut::with_capacity(4096);
 
     loop {
         // Wait for client data.
         let got = client
+            .conn
             .with_data(|data| {
                 if data.is_empty() {
                     return ringline::ParseResult::Consumed(0);
@@ -308,57 +450,147 @@ async fn handle_client(
         }
 
         // Parse and process all complete commands in the buffer.
-        loop {
-            if buf.is_empty() {
-                break;
+        while !buf.is_empty() {
+            // A request runs only while less than a piece of replies waits.
+            if client.piece_waiting() && !client.flush().await {
+                conns.close_all();
+                return;
             }
-
-            match Command::parse(&buf) {
-                Ok((cmd, consumed)) => {
-                    // A GET the local cache answers does not reach a backend.
-                    if let Command::Get { key } = &cmd
-                        && let Some(data) = cache.with_value(key, Bytes::copy_from_slice)
-                    {
-                        send_bulk_string(&client, &data);
-                        let _ = buf.split_to(consumed);
-                        continue;
-                    }
-                    let ok = match &cmd {
-                        // Each key of an MGET goes to its own node.
-                        Command::MGet { keys } => {
-                            run_mget(keys, &client, &mut conns, &backends, &ring).await
-                        }
-                        // A flush, and a CONFIG that changes a node, go to
-                        // every node.
-                        _ if backends.nodes.len() > 1 && for_every_node(&cmd) => {
-                            run_on_every_node(&cmd, &client, &mut conns, &backends, &cache).await
-                        }
-                        _ => {
-                            // Route the command to the appropriate backend.
-                            let endpoint_idx = route_command(&cmd, &ring, backends.nodes.len());
-                            let node = Node {
-                                backends: &backends,
-                                idx: endpoint_idx,
-                            };
-                            run_command(&cmd, &client, &mut conns, node, &cache).await
-                        }
-                    };
-                    if !ok {
-                        let _ = client.send(b"-ERR backend unavailable\r\n");
-                        conns.close_all();
-                        return;
-                    }
+            match next_request(&buf, &client, &mut conns, &backends, &ring, &cache).await {
+                Step::Done(consumed) => {
                     let _ = buf.split_to(consumed);
                 }
-                Err(ParseError::Incomplete) => break,
-                Err(e) => {
-                    warn!(error = ?e, "Client parse error");
-                    let _ = client.send(b"-ERR protocol error\r\n");
+                Step::Incomplete => break,
+                Step::Close => {
+                    client.flush().await;
                     conns.close_all();
                     return;
                 }
             }
         }
+        // No complete request is left: send the replies before waiting for
+        // the client.
+        if !client.flush().await {
+            conns.close_all();
+            return;
+        }
+    }
+}
+
+/// What [`next_request`] did with the request at the head of the buffer.
+enum Step {
+    /// It was answered; it ends at this offset.
+    Done(usize),
+    /// It has not all arrived.
+    Incomplete,
+    /// It was answered, if at all, and the connection is to be closed.
+    Close,
+}
+
+/// Run the request at the head of `buf` and answer it.
+async fn next_request(
+    buf: &[u8],
+    client: &Downstream,
+    conns: &mut BackendConns,
+    backends: &Arc<Backends>,
+    ring: &ketama::Ring,
+    cache: &Arc<SharedCache>,
+) -> Step {
+    match Command::parse(buf) {
+        Ok((cmd, mut consumed)) => {
+            // The parser returns a flush without reading its arguments, such
+            // as `FLUSHALL ASYNC`: the request ends where its framing does.
+            if matches!(cmd, Command::FlushAll | Command::FlushDb) {
+                match framed_request(buf, MAX_BULK_LEN) {
+                    Framing::Complete { end, .. } => consumed = end,
+                    Framing::Incomplete => return Step::Incomplete,
+                    Framing::Malformed => {
+                        warn!("Client parse error: malformed flush");
+                        client.send(b"-ERR protocol error\r\n");
+                        return Step::Close;
+                    }
+                }
+                if !flush_args_valid(&buf[..consumed]) {
+                    client.send(FLUSH_SYNTAX_ERROR);
+                    return Step::Done(consumed);
+                }
+            }
+            // PING is answered here, so that it needs no backend.
+            if let Command::Ping = cmd {
+                client.send(Value::PONG);
+                return Step::Done(consumed);
+            }
+            // A GET the local cache answers does not reach a backend.
+            if let Command::Get { key } = &cmd
+                && let Some(data) = cache.with_value(key, Bytes::copy_from_slice)
+            {
+                send_bulk_string(client, &data);
+                return Step::Done(consumed);
+            }
+            // The replies before this request are sent before it waits for a
+            // backend.
+            if !client.flush().await {
+                return Step::Close;
+            }
+            let ok = match &cmd {
+                // Each key of an MGET goes to its own node.
+                Command::MGet { keys } => run_mget(keys, client, conns, backends, ring).await,
+                // A flush, and a CONFIG that changes a node, go to every
+                // node.
+                _ if backends.nodes.len() > 1 && for_every_node(&cmd) => {
+                    run_on_every_node(&cmd, client, conns, backends, cache).await
+                }
+                _ => {
+                    // Route the command to the appropriate backend.
+                    let endpoint_idx = route_command(&cmd, ring, backends.nodes.len());
+                    let node = Node {
+                        backends,
+                        idx: endpoint_idx,
+                    };
+                    run_command(&cmd, client, conns, node, cache).await
+                }
+            };
+            if !ok {
+                client.send(b"-ERR backend unavailable\r\n");
+                return Step::Close;
+            }
+            Step::Done(consumed)
+        }
+        Err(ParseError::Incomplete) => Step::Incomplete,
+        // The parser refuses an unknown command, or wrong arguments, as soon
+        // as it reads them, which can be before the whole request has
+        // arrived, and does not say where the request ends; its framing does.
+        Err(e) => match framed_request(buf, MAX_BULK_LEN) {
+            // QUIT, which the parser does not know, is answered and the
+            // connection closed, after the replies before it, as in Redis.
+            Framing::Complete { end, .. }
+                if elements(&buf[..end])
+                    .next()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(b"QUIT")) =>
+            {
+                client.send(Value::OK);
+                Step::Close
+            }
+            // A well-framed request is answered with an error, and the
+            // requests pipelined after it are run, as Redis does. An empty
+            // array holds no command and gets no reply, as in Redis.
+            Framing::Complete { end, count } => {
+                debug!(error = ?e, "Client command refused");
+                if count > 0 {
+                    client.send(&error_reply(&buf[..end], &e));
+                }
+                Step::Done(end)
+            }
+            // Answering now could answer one request twice.
+            Framing::Incomplete => Step::Incomplete,
+            // Where the request ends is unknown, so nothing after it can be
+            // run.
+            Framing::Malformed => {
+                warn!(error = ?e, "Client parse error");
+                client.send(b"-ERR protocol error\r\n");
+                Step::Close
+            }
+        },
     }
 }
 
@@ -378,7 +610,7 @@ async fn handle_client(
 /// waits for the late reply and then clears the local cache: see [`abandon`].
 async fn run_command(
     cmd: &Command<'_>,
-    client: &ConnCtx,
+    client: &Downstream,
     conns: &mut BackendConns,
     node: Node<'_>,
     cache: &Arc<SharedCache>,
@@ -390,7 +622,7 @@ async fn run_command(
             if resent {
                 // The client is still answered, as when the first attempt
                 // fails after its connection was made.
-                let _ = client.send(b"-ERR backend disconnected\r\n");
+                client.send(b"-ERR backend disconnected\r\n");
                 return true;
             }
             return false;
@@ -402,7 +634,7 @@ async fn run_command(
         .await;
         let Some(result) = timed else {
             abandon(conns, idx, cmd, cache);
-            let _ = client.send(b"-ERR backend timed out\r\n");
+            client.send(b"-ERR backend timed out\r\n");
             return true;
         };
         match result {
@@ -415,7 +647,7 @@ async fn run_command(
             }
             CommandResult::NotSent | CommandResult::BackendDisconnected => {
                 conns.discard(idx);
-                let _ = client.send(b"-ERR backend disconnected\r\n");
+                client.send(b"-ERR backend disconnected\r\n");
             }
             CommandResult::RetryGet => {
                 // The connection closed during the pipeline; send the GET
@@ -425,13 +657,13 @@ async fn run_command(
                     unreachable!("only a GET is retried")
                 };
                 let Some(backend) = conns.get_or_connect(node.backends, idx).await else {
-                    let _ = client.send(b"-ERR backend disconnected\r\n");
+                    client.send(b"-ERR backend disconnected\r\n");
                     return true;
                 };
                 let timed = bounded(read_timeout(node.backends), backend.get(*key)).await;
                 let Some(result) = timed else {
                     conns.discard(idx);
-                    let _ = client.send(b"-ERR backend timed out\r\n");
+                    client.send(b"-ERR backend timed out\r\n");
                     return true;
                 };
                 match send_get_result(client, result) {
@@ -439,7 +671,7 @@ async fn run_command(
                     CommandResult::ConnectionBroken => conns.discard(idx),
                     _ => {
                         conns.discard(idx);
-                        let _ = client.send(b"-ERR backend disconnected\r\n");
+                        client.send(b"-ERR backend disconnected\r\n");
                     }
                 }
             }
@@ -457,7 +689,7 @@ async fn run_command(
 /// not, is sent once more over a new connection.
 async fn run_mget(
     keys: &[&[u8]],
-    client: &ConnCtx,
+    client: &Downstream,
     conns: &mut BackendConns,
     backends: &Arc<Backends>,
     ring: &ketama::Ring,
@@ -476,7 +708,7 @@ async fn run_mget(
         let items = loop {
             let Some(backend) = conns.get_or_connect(backends, idx).await else {
                 if resent {
-                    let _ = client.send(b"-ERR backend disconnected\r\n");
+                    client.send(b"-ERR backend disconnected\r\n");
                     return true;
                 }
                 return false;
@@ -484,7 +716,7 @@ async fn run_mget(
             let timed = bounded(read_timeout(backends), backend.cmd(&req)).await;
             let Some(result) = timed else {
                 conns.discard(idx);
-                let _ = client.send(b"-ERR backend timed out\r\n");
+                client.send(b"-ERR backend timed out\r\n");
                 return true;
             };
             match result {
@@ -502,7 +734,7 @@ async fn run_mget(
                 }
                 Err(ringline_redis::Error::Io(_) | ringline_redis::Error::ConnectionClosed) => {
                     conns.discard(idx);
-                    let _ = client.send(b"-ERR backend disconnected\r\n");
+                    client.send(b"-ERR backend disconnected\r\n");
                     return true;
                 }
                 Err(e) => {
@@ -570,7 +802,7 @@ fn every_node_name(cmd: &Command<'_>) -> String {
 /// last reply, as a flush to one node does.
 async fn run_on_every_node(
     cmd: &Command<'_>,
-    client: &ConnCtx,
+    client: &Downstream,
     conns: &mut BackendConns,
     backends: &Arc<Backends>,
     cache: &Arc<SharedCache>,
@@ -712,9 +944,11 @@ impl Stale {
 ///   no task or timer;
 /// - the client disconnects before the timeout: the key is removed at the
 ///   disconnect, when the command's future is dropped, and no late reply is
-///   waited for;
-/// - a GET whose reply was received before the write's, but not yet processed,
-///   caches the old value after the late reply was seen.
+///   waited for.
+///
+/// A GET sent before a removal, whose reply is handled after it, stores
+/// nothing, wherever the removal ran: each removal raises the key's write
+/// generation, see `SharedCache::store`.
 fn abandon(conns: &mut BackendConns, idx: usize, cmd: &Command<'_>, cache: &Arc<SharedCache>) {
     let Some(backend) = conns.take(idx) else {
         return;
@@ -838,12 +1072,12 @@ fn route_command(cmd: &Command<'_>, ring: &ketama::Ring, num_backends: usize) ->
         //
         // Every other command without a key goes to node 0, and the client
         // gets node 0's answer alone: CONFIG GET and the other CONFIG
-        // subcommands, and CLUSTER. PING, HELLO, ASKING, READONLY and
-        // READWRITE are answered by the proxy (PONG, or `-ERR unsupported
-        // command`), but only once a connection to node 0 is made. A command
-        // the proxy does not parse, such as DBSIZE, INFO, KEYS or SCAN, is
-        // answered `-ERR protocol error` and the client disconnected, without
-        // reaching any node.
+        // subcommands, and CLUSTER. HELLO, ASKING, READONLY and READWRITE are
+        // answered `-ERR unsupported command` by the proxy, but only once a
+        // connection to node 0 is made; PING is answered without one, in
+        // `next_request`. A command the proxy does not parse, such as
+        // DBSIZE, INFO, KEYS or SCAN, is answered with an error without
+        // reaching any node, and the connection stays open.
         _ => 0,
     }
 }
@@ -1193,15 +1427,15 @@ impl Drop for ClearOnDrop<'_> {
 /// Process a single parsed command.
 async fn process_command(
     cmd: &Command<'_>,
-    client: &ConnCtx,
+    client: &Downstream,
     backend: &mut Client,
     node: Node<'_>,
     cache: &SharedCache,
 ) -> CommandResult {
     match cmd {
-        // ── PING: respond directly ──────────────────────────────────
+        // ── PING: answered in handle_client, without a backend ─────
         Command::Ping => {
-            let _ = client.send(Value::PONG);
+            client.send(Value::PONG);
             CommandResult::Responded
         }
 
@@ -1236,7 +1470,9 @@ async fn process_command(
             // SET, stored or not, removes the key and never writes it. It is
             // removed before the send, because the backend may apply the SET
             // and never reply, and again afterwards, because a GET on another
-            // connection may have cached the old value meanwhile.
+            // connection may have cached the old value meanwhile. Each removal
+            // also keeps a GET sent before it, on any connection or worker,
+            // from storing the value it read: see `SharedCache::store`.
             cache.delete(key);
             let delete_again = DeleteOnDrop { cache, key };
             let result = backend.cmd(&req).await;
@@ -1620,35 +1856,31 @@ async fn process_command(
 // ── Response helpers ────────────────────────────────────────────────────
 
 /// Send a RESP bulk string to the client connection.
-fn send_bulk_string(client: &ConnCtx, data: &[u8]) {
-    let mut buf = BytesMut::with_capacity(data.len() + 16);
-    buf.extend_from_slice(b"$");
-    write_usize(&mut buf, data.len());
-    buf.extend_from_slice(b"\r\n");
-    buf.extend_from_slice(data);
-    buf.extend_from_slice(b"\r\n");
-    let _ = client.send(&buf);
+///
+/// Written straight into the replies kept to be sent, with one copy of
+/// `data`.
+fn send_bulk_string(client: &Downstream, data: &[u8]) {
+    let mut header = BytesMut::with_capacity(24);
+    header.extend_from_slice(b"$");
+    write_usize(&mut header, data.len());
+    header.extend_from_slice(b"\r\n");
+    client.send_parts(&[&header, data, b"\r\n"]);
 }
 
 /// Encode a `resp_proto::Value` into RESP wire format and send to the client.
-fn send_value(client: &ConnCtx, value: &Value) {
-    let len = value.encoded_len();
-    let mut buf = vec![0u8; len];
-    value.encode(&mut buf);
-    let _ = client.send(&buf);
+fn send_value(client: &Downstream, value: &Value) {
+    client.send_encoded(value.encoded_len(), |buf| {
+        value.encode(buf);
+    });
 }
 
 /// Send an error response to the client.
-fn send_error(client: &ConnCtx, msg: &str) {
-    let mut buf = BytesMut::with_capacity(msg.len() + 8);
-    buf.extend_from_slice(b"-ERR ");
-    buf.extend_from_slice(msg.as_bytes());
-    buf.extend_from_slice(b"\r\n");
-    let _ = client.send(&buf);
+fn send_error(client: &Downstream, msg: &str) {
+    client.send_parts(&[b"-ERR ", msg.as_bytes(), b"\r\n"]);
 }
 
 /// Convert a typed client result to a wire response and send to the client.
-fn send_result(client: &ConnCtx, result: Result<Value, ringline_redis::Error>) -> CommandResult {
+fn send_result(client: &Downstream, result: Result<Value, ringline_redis::Error>) -> CommandResult {
     match result {
         Ok(value) => {
             send_value(client, &value);
@@ -1682,7 +1914,7 @@ fn leaves_connection_usable(e: &ringline_redis::Error) -> bool {
 
 /// Answer the client with the result of a plain GET.
 fn send_get_result(
-    client: &ConnCtx,
+    client: &Downstream,
     result: Result<Option<Bytes>, ringline_redis::Error>,
 ) -> CommandResult {
     match result {
@@ -1691,7 +1923,7 @@ fn send_get_result(
             CommandResult::ForwardedAndResponded
         }
         Ok(None) => {
-            let _ = client.send(Value::NULL_BULK);
+            client.send(Value::NULL_BULK);
             CommandResult::ForwardedAndResponded
         }
         Err(e) => send_result(client, Err(e)),
@@ -1702,12 +1934,15 @@ fn send_get_result(
 /// read right after the GET on the same connection, so unless another write
 /// lands between the two it is the expiry of the value the GET returned.
 async fn get_with_pttl(
-    client: &ConnCtx,
+    client: &Downstream,
     backend: &mut Client,
     node: Node<'_>,
     cache: &SharedCache,
     key: &[u8],
 ) -> CommandResult {
+    // Read before the send: a write of the key answered after this keeps
+    // the value from the local cache, see `SharedCache::store`.
+    let stamp = cache.stamp(key);
     let sent = Instant::now();
     let result = backend
         .pipeline()
@@ -1717,14 +1952,16 @@ async fn get_with_pttl(
         .await;
     match result.as_deref() {
         Ok([Value::BulkString(value), Value::Integer(ms)]) => {
-            if let Some(ttl) = local_ttl(*ms, sent.elapsed(), cache.default_ttl()) {
-                cache.set_with_ttl(key, value, ttl);
+            if let Some(ttl) = local_ttl(*ms, sent.elapsed(), cache.default_ttl())
+                && let Some(stamp) = stamp
+            {
+                cache.store(key, value, ttl, stamp);
             }
             send_bulk_string(client, value);
             CommandResult::ForwardedAndResponded
         }
         Ok([Value::Null, _]) => {
-            let _ = client.send(Value::NULL_BULK);
+            client.send(Value::NULL_BULK);
             CommandResult::ForwardedAndResponded
         }
         Ok([Value::BulkString(value), other]) => {

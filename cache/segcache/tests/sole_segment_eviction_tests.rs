@@ -8,8 +8,8 @@
 //! eviction strategy may take.
 
 use segcache::{Cache, EvictionPolicy, MergeConfig, SegCache, SegCacheBuilder};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 const SEGMENT: usize = 1024 * 1024;
@@ -164,40 +164,66 @@ fn the_oldest_sole_segment_is_evicted() {
 /// eviction was counted in between, and no read returns another value than
 /// the writer's last.
 ///
-/// This checks the retry after another writer takes the freed segment. It
-/// does not detect an eviction that sweeps a segment before a SET publishes
+/// This exercises the retry after another writer takes the freed segment,
+/// but does not fail without it. It does not detect an eviction that sweeps a segment before a SET publishes
 /// into it: that eviction is counted. The interpose tests in `cache-core`
 /// cover that race.
+///
+/// Evictions run inside SETs, and an eviction is counted after its sweep, so
+/// a read can miss before the eviction that swept its key is counted. Each
+/// SET and its read hold `running` shared. A read that missed takes it
+/// exclusively, which waits for the SETs then in progress and holds off new
+/// ones, and only then reads the count.
+///
+/// A SET can fail while other writers hold every segment it could take. Such
+/// a SET is run again with `running` held exclusively, when no other writer
+/// holds a segment, and must then succeed. The first failures are limited
+/// too, at 5% of the SETs.
 #[test]
 fn concurrent_sets_are_readable_or_counted_as_evicted() {
     const THREADS: u64 = 4;
     const SETS: u64 = 5000;
     let cache = Arc::new(cache(8, EvictionPolicy::RandomFifo));
     let failed = Arc::new(AtomicU64::new(0));
+    let running = Arc::new(RwLock::new(()));
     let handles: Vec<_> = (0..THREADS)
         .map(|t| {
             let cache = Arc::clone(&cache);
             let failed = Arc::clone(&failed);
+            let running = Arc::clone(&running);
             std::thread::spawn(move || {
                 let mut value = vec![7u8; 1000];
                 for i in 0..SETS {
                     let key = format!("t{t}k{}", i % 500);
                     value[..8].copy_from_slice(&i.to_le_bytes());
-                    let before = evictions(&cache);
-                    if Cache::set(&*cache, key.as_bytes(), &value, ttl((i + t) % 3)).is_err() {
+                    // The eviction count before the SET, and what a read
+                    // right after it returned; `None` if the SET failed.
+                    let set_and_read = || {
+                        let before = evictions(&cache);
+                        Cache::set(&*cache, key.as_bytes(), &value, ttl((i + t) % 3)).ok()?;
+                        let read = cache.with_value(key.as_bytes(), |v| {
+                            u64::from_le_bytes(v[..8].try_into().unwrap())
+                        });
+                        Some((before, read))
+                    };
+                    let shared = running.read().unwrap_or_else(PoisonError::into_inner);
+                    let first = set_and_read();
+                    drop(shared);
+                    let (before, read) = first.unwrap_or_else(|| {
                         failed.fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    }
-                    let read = cache.with_value(key.as_bytes(), |v| {
-                        u64::from_le_bytes(v[..8].try_into().unwrap())
+                        let _alone = running.write().unwrap_or_else(PoisonError::into_inner);
+                        set_and_read().expect("a SET failed with no other writer running")
                     });
                     match read {
                         Some(x) => assert_eq!(x, i, "{key}: read another value than the last SET"),
-                        None => assert!(
-                            evictions(&cache) > before,
-                            "{key}: SET {i} answered OK, and no eviction was counted before \
-                             its read missed"
-                        ),
+                        None => {
+                            let _alone = running.write().unwrap_or_else(PoisonError::into_inner);
+                            assert!(
+                                evictions(&cache) > before,
+                                "{key}: SET {i} answered OK, its read missed, and no eviction \
+                                 was counted once the SETs in progress had ended"
+                            );
+                        }
                     }
                 }
             })
@@ -209,7 +235,7 @@ fn concurrent_sets_are_readable_or_counted_as_evicted() {
     let failed = failed.load(Ordering::Relaxed);
     assert!(
         failed < THREADS * SETS / 20,
-        "{failed} of {} SETs failed",
+        "{failed} of {} SETs failed on the first try",
         THREADS * SETS
     );
     assert!(evictions(&cache) > 0, "the heap was meant to evict");

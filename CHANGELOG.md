@@ -102,6 +102,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the cache was built
 
 ### Changed
+- Building from source needs Rust 1.95 or later: the workspace now uses `parking_lot` 0.13 (was
+  0.12), whose minimum that is. The README said 1.85, but dependencies had already raised it to 1.88
 - `cache-core` library: `TieredCache::begin_segment_set`, and so `SegCache`'s, answer
   `Unsupported` instead of `OutOfMemory` when layer 0 cannot make space for the reservation, under
   any segment policy. `Unsupported` is the answer for a reservation layer 0 must refuse: receive
@@ -256,6 +258,62 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that memory and not the small queue's size limits what it holds. The default of 26 is unchanged
 
 ### Fixed
+- Proxy: an unknown command, or a known one with a number of arguments the proxy does not accept
+  (such as `PING message` or `DEL k1 k2`), was answered `-ERR protocol error` and the client was
+  disconnected, with the commands pipelined after it lost. It is now answered with an error,
+  `-ERR unknown command 'NAME'`, `-ERR wrong number of arguments for 'name' command`, or one that
+  names the bad argument, and the commands after it run in order, as in Redis. Only a request whose
+  RESP framing is broken still disconnects.
+  `FLUSHALL` and `FLUSHDB` with `ASYNC` or `SYNC` flushed, answered `+OK`, then answered the
+  argument `-ERR protocol error` and disconnected, because `resp-proto` returns a flush without
+  reading its arguments; they are now answered once, and the nodes are sent a plain flush. A flush
+  with any other argument, or more than one, is answered `-ERR syntax error` and flushes nothing.
+  Affects v0.2.10 to v0.5.1; the flushes, v0.4.0 to v0.5.1
+- Proxy: `QUIT` was refused and the client disconnected. It is now answered `+OK` after the
+  replies before it, and the connection is then closed, as in Redis. Affects v0.2.10 to v0.5.1
+- Proxy: replies could be lost in a long pipeline, and the replies after a lost one then answered
+  the requests before them, so a client could read one key's value as another's. A pipeline the
+  proxy answers without a backend, such as GETs the local cache answers, or PINGs, could use up the
+  worker's 1024 send slots in one read, and a reply refused for want of a slot was dropped; 3000
+  cached GETs in one write got about 1025 replies. Replies are now kept in order and sent in
+  pieces of up to 64 KB, each once the one before it has been taken by the socket, so a client
+  that reads slowly sets its own pace, and one that does not read holds 64 KB of the pool and not
+  all of it: the other clients of its worker are still answered. The replies of a pipeline go out
+  together: they are sent when 64 KB are waiting, before a request waits for a backend, when no
+  complete request is left in what the client sent, and before a close; a request runs only while
+  less than 64 KB of replies wait. A piece that finds no room in the pool for 5 seconds closes the
+  connection: the 5 seconds are a wait for a send slot, not a limit on how long the client takes to
+  read. A reply longer than the whole send pool (16 MB), such as a value that long, was never sent;
+  it is now sent in pieces. Affects v0.4.0 to v0.5.1, and v0.3.5 to v0.3.8 run with `--async`
+- Proxy: PING was answered only after a connection to node 0 was made, so with node 0 down a
+  health check got `-ERR backend unavailable` and was disconnected. PING is now answered without a
+  backend. Affects v0.4.0 to v0.5.1, and v0.3.5 to v0.3.8 run with `--async`
+- Proxy: a GET that missed the local cache could cache the value it read before a write of the
+  key, or a flush, and keep it for up to `cache.ttl_ms` (5 minutes by default) or until the next
+  write of the key. This happened when the GET's reply was handled after the write's reply: for
+  example when another connection's SET was answered while the GET's reply waited on the same
+  worker, or on another worker. Every write and flush now raises a write generation, one per
+  group of keys chosen by the key's hash, or one for every key for a flush; a GET reads it before
+  it is sent and caches its value only if it has not changed. A GET the local cache answers does
+  no more work. Affects v0.2.10 to v0.5.1; for a flush, v0.4.0 to v0.5.1, since earlier versions
+  did not send flushes to the backend
+- With the segment backend, a read could answer another key's value. It checked the key at the
+  item's place in its segment, and only then held the segment against eviction; a read delayed
+  between the two, while the segment was evicted and filled again, was served whatever item was now
+  at that place. It happened under eviction load with any policy, more often with
+  `policy = "s3fifo"`. A read now holds the segment first, checks under the hold that the segment
+  has not been reused since the key was found, and then checks the key; otherwise it is a miss.
+  Affected: `SegCache::get` and `with_item`, and in `crucible-server` every read that copies the
+  value -- MGET, GET with a CAS token (`gets`), and the reads of APPEND, PREPEND, INCR and DECR.
+  `SegCache::ttl` could answer the time left of another key or another segment. The server's
+  zero-copy single-key GET already checked the key under the hold and could not answer another key,
+  but did not check for a reuse: a key written again at the same place while the read was delayed
+  could be answered half written. Every release from v0.2.0 to v0.5.1
+  has the fault. **`crucible-proxy`'s local cache is affected, from v0.2.10**: it reads the segment
+  backend with `with_item`, so a local hit could answer another key's value. `cache-core` library:
+  `SegmentGuard::get_item_verified` is replaced by `SegmentGuard::get_item_at`, which takes the
+  incarnation of the item's location, and `SliceSegment::get_value_ref_raw` and
+  `FileSegment::get_value_ref_raw` take it as a third argument
 - **A reply lost at the locked-memory limit no longer makes later replies answer the wrong
   requests.** The kernel charges a zero-copy send to `RLIMIT_MEMLOCK` until the client has
   acknowledged the bytes, and at the limit the send fails with `ENOMEM`. The limit is often 8 MiB,

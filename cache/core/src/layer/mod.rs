@@ -57,6 +57,32 @@ pub(crate) fn mark_if_current<S: SegmentKeyVerify>(
     current
 }
 
+/// Runs `read` while holding a reference on `segment`, if `segment` is still
+/// in the incarnation a location was issued against; `None` if it is not.
+///
+/// For the readers of a location that build no guard -- an item's TTL and
+/// expiry. Unpinned, or pinned with no check of the tag, they read the
+/// header or the segment deadline of whatever the segment holds now, which
+/// after a reuse is another item's (CRUCIBLE-129).
+pub(crate) fn read_if_current<S: SegmentKeyVerify, R>(
+    segment: &S,
+    incarnation: u8,
+    read: impl FnOnce() -> Option<R>,
+) -> Option<R> {
+    #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+    crate::segment::interpose::fire(crate::segment::interpose::GET_BEFORE_PIN);
+    if !segment.try_acquire_read() {
+        return None;
+    }
+    let result = if segment.incarnation() == incarnation {
+        read()
+    } else {
+        None
+    };
+    segment.release_read();
+    result
+}
+
 /// Refuse an item that an empty segment of this pool cannot hold.
 ///
 /// Returns `ItemTooLarge` when `header_size + key_len + optional_len +

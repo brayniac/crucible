@@ -229,7 +229,7 @@ impl State {
         matches!(self, State::Sealed)
     }
 
-    /// Whether a *fresh* guard acquire (`get_item`, `get_item_verified`,
+    /// Whether a *fresh* guard acquire (`get_item`, `get_item_at`,
     /// `get_value_ref_raw`) is admitted in this state.
     ///
     /// `pub(crate)`: this is the predicate the guard sites hand to
