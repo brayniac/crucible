@@ -235,12 +235,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (built and run: v0.3.4, v0.3.5, v0.4.1, v0.5.1; the others between them send the same way).
   v0.3.0 to v0.3.3 waited for each send and closed the connection when one failed; v0.2.18 does not
   stall. Now the server keeps one send in flight per connection and closes the connection when a
-  send fails (metric `send_failures`). It also keeps the bytes of its zero-copy sends under a
-  budget derived from the limit, which it raises from the soft to the hard limit at startup and
-  logs, and sends a reply by copy past the budget (metric `zero_copy_fallbacks`). What operators
+  send fails for want of memory (metric `send_failures`, `ENOMEM` or `ENOBUFS`). It also keeps
+  the bytes of its zero-copy sends under a budget derived from the limit, which it raises from the
+  soft to the hard limit at startup and logs, and sends a reply by copy past the budget (metric
+  `zero_copy_fallbacks`). The budget is half of what the limit leaves after a reserve for the
+  io_uring rings, which grows with the workers: at 8 MiB, 3.05 MiB for 1 worker, 2.00 MiB for 8,
+  and **0 for 32 or more**, when every reply goes by copy and the startup warning says so. What operators
   can do: raise the limit (`LimitMEMLOCK=infinity` in a systemd unit, `--ulimit memlock=-1:-1` in
   Docker, `ulimit -l unlimited`) so large values keep being sent without a copy, and on a release
   before this one, raise it to avoid the hang. See `docs/operations.md`, "Locked Memory"
+- A reply that found the worker's send copy pool full was not sent until the client sent another
+  request, which a client waiting for that reply never does. Since replies past the zero-copy
+  budget now go by copy, a few hundred slow clients of large values could fill the pool and stall
+  other clients' small GETs. Such a reply now waits for a send of its worker to complete and is
+  then sent. The sends of replies larger than one slot of the pool (16 KiB) may hold at most half
+  of it (64 MiB per worker), so clients that do not read cannot keep small replies, errors and
+  PING from being sent; past that, a large reply is sent a slot at a time or waits
 - A RESP request the server refuses — the wrong number of arguments, an unknown command, or an
   argument that does not parse — discarded the commands pipelined after it in the same read: only
   the error was answered, the client got fewer replies than requests, and the bytes of the dropped

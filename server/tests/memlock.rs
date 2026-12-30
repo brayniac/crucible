@@ -82,24 +82,29 @@ fn start(memlock: u64, budget: Option<&str>) -> Server {
         .map(|b| ("CRUCIBLE_ZERO_COPY_BUDGET", b))
         .into_iter()
         .collect();
-    start_with(Some(memlock), &env)
+    start_with(Some(memlock), &env, SMALL_SEGMENTS)
 }
 
-/// Start the server with `env` set, and soft and hard `RLIMIT_MEMLOCK` of
-/// `memlock` bytes when given.
-fn start_with(memlock: Option<u64>, env: &[(&str, &str)]) -> Server {
+/// `heap_size`, `segment_size` and `max_value_size` of the cache.
+type Sizes = (&'static str, &'static str, &'static str);
+const SMALL_SEGMENTS: Sizes = ("64MB", "1MB", "900KB");
+
+/// Start the server with `env` set, the cache's `sizes`, and soft and hard
+/// `RLIMIT_MEMLOCK` of `memlock` bytes when given.
+fn start_with(memlock: Option<u64>, env: &[(&str, &str)], sizes: Sizes) -> Server {
     // A connection attempt before the server listens can connect to itself
     // when the kernel picks the server's port as the source port, and the
     // server then cannot bind. Start again on other ports when it exits.
     for _ in 0..5 {
-        if let Some(server) = try_start(memlock, env) {
+        if let Some(server) = try_start(memlock, env, sizes) {
             return server;
         }
     }
     panic!("server did not come up");
 }
 
-fn try_start(memlock: Option<u64>, env: &[(&str, &str)]) -> Option<Server> {
+fn try_start(memlock: Option<u64>, env: &[(&str, &str)], sizes: Sizes) -> Option<Server> {
+    let (heap_size, segment_size, max_value_size) = sizes;
     let port = free_port();
     let metrics = free_port();
     let config = std::env::temp_dir().join(format!(
@@ -116,9 +121,9 @@ threads = 1
 [cache]
 backend = "segment"
 policy = "fifo"
-heap_size = "64MB"
-segment_size = "1MB"
-max_value_size = "900KB"
+heap_size = "{heap_size}"
+segment_size = "{segment_size}"
+max_value_size = "{max_value_size}"
 hashtable_power = 16
 
 [[listener]]
@@ -336,15 +341,19 @@ fn a_failed_send_closes_the_connection_and_nothing_follows_it() {
 // (`CRUCIBLE_ZERO_COPY_BUDGET=0`), so they do not depend on the memlock
 // limit and need not skip under `CAP_IPC_LOCK`.
 
-/// Slots of 16 KiB: 1 MiB, of which the sends of large replies may hold
-/// half, 32 slots.
-const POOL_SLOTS: &str = "64";
+/// A reply sent by copy holds its pool slots until the kernel has taken all
+/// its bytes into the socket, and a loopback socket takes up to
+/// `net.ipv4.tcp_wmem`'s maximum, 4 MiB by default. So the replies of these
+/// tests are larger than that.
+const MID: usize = 5_000_000;
+/// Slots of 16 KiB in which two replies of `MID` sent whole fill the pool,
+/// and half of which, what the sends of large replies may hold, takes one.
+const POOL_SLOTS: &str = "612";
 const POOL_ENV: &[(&str, &str)] = &[
     ("CRUCIBLE_ZERO_COPY_BUDGET", "0"),
     ("CRUCIBLE_SEND_POOL_SLOTS", POOL_SLOTS),
 ];
-/// A reply of this value takes 32 slots: two sent whole fill the pool.
-const MID: usize = 510_000;
+const BIG_SEGMENTS: Sizes = ("256MB", "8MB", "6MB");
 const MID_KEYS: usize = 4;
 
 fn mid_body(i: usize) -> Vec<u8> {
@@ -445,6 +454,25 @@ fn read_mid(s: &mut TcpStream, i: usize, timeout: Duration) -> Result<(), String
     Ok(())
 }
 
+/// Read every reader's reply at once, each on a thread of its own: which
+/// of them the server sends to first is not known, and the others wait for
+/// it. Returns the failures.
+fn read_all(readers: Vec<(usize, TcpStream)>) -> Vec<String> {
+    let threads: Vec<_> = readers
+        .into_iter()
+        .enumerate()
+        .map(|(c, (i, mut s))| {
+            std::thread::spawn(move || {
+                read_mid(&mut s, i, Duration::from_secs(20)).map_err(|e| format!("reader {c}: {e}"))
+            })
+        })
+        .collect();
+    threads
+        .into_iter()
+        .filter_map(|t| t.join().unwrap().err())
+        .collect()
+}
+
 /// Small GETs and a PING, each on a connection of its own, are all
 /// answered within a second.
 fn small_requests_answered(addr: SocketAddr, n: usize) {
@@ -471,20 +499,12 @@ fn small_requests_answered(addr: SocketAddr, n: usize) {
 #[test]
 #[serial]
 fn replies_that_find_the_pool_full_are_sent_when_it_has_room() {
-    let server = start_with(None, POOL_ENV);
+    let server = start_with(None, POOL_ENV, BIG_SEGMENTS);
     load_mid(server.addr);
-    let mut readers = blocked_readers(server.addr, 40);
+    let readers = blocked_readers(server.addr, 6);
     std::thread::sleep(Duration::from_millis(500));
     small_requests_answered(server.addr, 20);
-    let failed: Vec<_> = readers
-        .iter_mut()
-        .enumerate()
-        .filter_map(|(c, (i, s))| {
-            read_mid(s, *i, Duration::from_secs(10))
-                .err()
-                .map(|e| format!("reader {c}: {e}"))
-        })
-        .collect();
+    let failed = read_all(readers);
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
@@ -494,9 +514,9 @@ fn replies_that_find_the_pool_full_are_sent_when_it_has_room() {
 #[test]
 #[serial]
 fn clients_that_never_read_leave_room_for_small_replies() {
-    let server = start_with(None, POOL_ENV);
+    let server = start_with(None, POOL_ENV, BIG_SEGMENTS);
     load_mid(server.addr);
-    let _never = blocked_readers(server.addr, 40);
+    let _never = blocked_readers(server.addr, 6);
     std::thread::sleep(Duration::from_millis(500));
     small_requests_answered(server.addr, 40);
 }
@@ -507,7 +527,7 @@ fn clients_that_never_read_leave_room_for_small_replies() {
 #[test]
 #[serial]
 fn many_parked_connections_some_of_which_go_away() {
-    let server = start_with(None, POOL_ENV);
+    let server = start_with(None, POOL_ENV, BIG_SEGMENTS);
     load_mid(server.addr);
     let mut readers = blocked_readers(server.addr, 300);
     std::thread::sleep(Duration::from_millis(500));
@@ -519,15 +539,7 @@ fn many_parked_connections_some_of_which_go_away() {
     });
     std::thread::sleep(Duration::from_millis(200));
     small_requests_answered(server.addr, 10);
-    let failed: Vec<_> = readers
-        .iter_mut()
-        .enumerate()
-        .filter_map(|(c, (i, s))| {
-            read_mid(s, *i, Duration::from_secs(10))
-                .err()
-                .map(|e| format!("reader {c}: {e}"))
-        })
-        .collect();
+    let failed = read_all(readers);
     assert!(failed.is_empty(), "{failed:#?}");
     small_requests_answered(server.addr, 4);
 }
