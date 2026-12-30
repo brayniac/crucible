@@ -26,6 +26,19 @@ pub fn spin_loop() {
     loom::thread::yield_now();
 }
 
+/// Yield the thread, for a wait that may outlast a spin.
+///
+/// Under loom, a loom yield, so the model can schedule the thread being
+/// waited on.
+#[inline]
+pub fn yield_now() {
+    #[cfg(not(feature = "loom"))]
+    std::thread::yield_now();
+
+    #[cfg(feature = "loom")]
+    loom::thread::yield_now();
+}
+
 /// Number of randomized schedules each shuttle model explores.
 ///
 /// Overridable via `SHUTTLE_ITERS` for deeper local soaks; the default is

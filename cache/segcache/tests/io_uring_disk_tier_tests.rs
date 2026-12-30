@@ -639,34 +639,68 @@ fn committed_to_disk() -> (SegCache, Vec<u8>) {
     commit_to_disk(create_small_disk_cache(), 0)
 }
 
-/// Write keys `k:0` to `k:7999` into `cache`, a cache with 1 MB segments and
+/// How many keys [`commit_to_disk`] writes before its first flush, and in
+/// each later round.
+const FIRST_ROUND_KEYS: usize = 8000;
+const ROUND_KEYS: usize = 1000;
+/// The most rounds [`commit_to_disk`] writes after the first before giving up.
+const MAX_EXTRA_ROUNDS: usize = 16;
+/// Every key [`commit_to_disk`] can have written is `k:i` for `i` below this.
+const MAX_KEYS: usize = FIRST_ROUND_KEYS + MAX_EXTRA_ROUNDS * ROUND_KEYS;
+
+/// Write keys `k:0`, `k:1`, ... into `cache`, a cache with 1 MB segments and
 /// an 8-segment disk tier, reading each `reads` times after its SET, then
-/// complete every flush. Returns the cache and the bytes the flushes wrote.
+/// complete every flush, until at least one disk segment has been flushed.
+/// Returns the cache and the bytes the flushes wrote.
+///
+/// Writes 8000 keys, then 1000 more at a time while no flush has been
+/// queued, up to [`MAX_KEYS`]. A disk segment is flushed only once it is
+/// sealed, and how much is demoted before one seals depends on the clock:
+/// an item demoted from the main cache keeps its segment's remaining TTL,
+/// which drops into the next lower disk TTL bucket once a second has passed
+/// since that segment was created. With `s3fifo` and reads, 8000 keys demote
+/// only about a segment and a half, so when the demotions straddle a second
+/// they fill two buckets' segments halfway and seal neither.
 fn commit_to_disk(cache: SegCache, reads: usize) -> (SegCache, Vec<u8>) {
     use segcache::CacheLayer;
 
     let segment_size = 1024 * 1024; // as `create_small_disk_cache`
-    for i in 0..8000 {
-        let key = format!("k:{i}");
-        let _ = cache.set(key.as_bytes(), &make_value(i), Duration::from_secs(3600));
-        for _ in 0..reads {
-            let _ = cache.get(key.as_bytes());
-        }
-    }
     let disk_idx = (0..cache.layer_count())
         .find(|&i| matches!(cache.layer(i), Some(CacheLayer::IoUringDisk(_))))
         .expect("no io_uring disk layer");
-    let Some(CacheLayer::IoUringDisk(disk)) = cache.layer(disk_idx) else {
-        unreachable!()
-    };
     let mut disk_data = vec![0u8; 8 * segment_size];
-    for req in disk.take_flush_queue() {
-        let src = unsafe { std::slice::from_raw_parts(req.buffer_ptr, req.data_len as usize) };
-        let offset = req.disk_offset as usize;
-        disk_data[offset..offset + src.len()].copy_from_slice(src);
-        disk.complete_flush(req.segment_id);
+    let mut written = 0;
+    let mut round = FIRST_ROUND_KEYS;
+    loop {
+        for i in written..written + round {
+            let key = format!("k:{i}");
+            let _ = cache.set(key.as_bytes(), &make_value(i), Duration::from_secs(3600));
+            for _ in 0..reads {
+                let _ = cache.get(key.as_bytes());
+            }
+        }
+        written += round;
+        round = ROUND_KEYS;
+
+        let Some(CacheLayer::IoUringDisk(disk)) = cache.layer(disk_idx) else {
+            unreachable!()
+        };
+        let flushes = disk.take_flush_queue();
+        let flushed = !flushes.is_empty();
+        for req in flushes {
+            let src = unsafe { std::slice::from_raw_parts(req.buffer_ptr, req.data_len as usize) };
+            let offset = req.disk_offset as usize;
+            disk_data[offset..offset + src.len()].copy_from_slice(src);
+            disk.complete_flush(req.segment_id);
+        }
+        if flushed {
+            return (cache, disk_data);
+        }
+        assert!(
+            written < MAX_KEYS,
+            "precondition: no disk segment was sealed after {written} keys"
+        );
     }
-    (cache, disk_data)
 }
 
 /// Read the key at `location` from `disk_data`, as the server's key read
@@ -748,7 +782,7 @@ fn is_miss(cache: &SegCache, key: &[u8]) -> bool {
 /// A key whose current item is only on a committed disk segment.
 fn a_key_only_on_disk(cache: &SegCache, disk_data: &[u8]) -> String {
     let memo = cache_core::KeyMemo::new();
-    (0..8000)
+    (0..MAX_KEYS)
         .map(|i| format!("k:{i}"))
         .find(|k| {
             with_key_reads(cache, disk_data, &memo, || {
@@ -1139,6 +1173,120 @@ fn updates_of_a_key_in_a_disk_tier_return() {
         if tier == "mmap" {
             assert_eq!(refused, [0; 4], "{tier}: {OPS:?} refused");
         }
+    }
+}
+
+/// The cache's io_uring disk layer.
+fn io_uring_disk_layer(cache: &SegCache) -> &cache_core::IoUringDiskLayer {
+    (0..cache.layer_count())
+        .find_map(|i| match cache.layer(i) {
+            Some(segcache::CacheLayer::IoUringDisk(disk)) => Some(disk),
+            _ => None,
+        })
+        .expect("no io_uring disk layer")
+}
+
+/// Several workers SET into one TTL bucket while a flusher submits and
+/// completes the disk tier's flushes, as the server does. Every write
+/// buffer comes back to the pool: once the flushes are done, the only
+/// segments still holding one are the buckets' Live write segments.
+///
+/// An append that seals a Live tail without queueing its flush leaves that
+/// segment holding its buffer until eviction, which on the disk tier runs
+/// only when no segment is free.
+#[test]
+fn write_buffers_return_to_the_pool_with_several_workers() {
+    use cache_core::{RamPool, Segment, State};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const WORKERS: usize = 4;
+    for round in 0..5 {
+        let cache = Arc::new(
+            SegCacheBuilder::new()
+                .heap_size(4 * 1024 * 1024)
+                .segment_size(256 * 1024)
+                .hashtable_power(16)
+                .io_uring_disk_tier(IoUringDiskTierConfig {
+                    segment_count: 512,
+                    block_size: 4096,
+                    promotion_threshold: 2,
+                    write_buffer_count: 16,
+                    demotion_threshold: 0,
+                })
+                .build()
+                .expect("Failed to create cache with io_uring disk tier"),
+        );
+        let flush_all = |cache: &SegCache| {
+            let disk = io_uring_disk_layer(cache);
+            let requests = disk.take_flush_queue();
+            for request in &requests {
+                disk.complete_flush(request.segment_id);
+            }
+            requests.len()
+        };
+
+        let done = Arc::new(AtomicBool::new(false));
+        let flushed = std::thread::scope(|s| {
+            let flusher = {
+                let (cache, done) = (&cache, &done);
+                s.spawn(move || {
+                    let mut flushed = 0;
+                    while !done.load(Ordering::Acquire) {
+                        flushed += flush_all(cache);
+                        std::thread::yield_now();
+                    }
+                    flushed
+                })
+            };
+            let workers: Vec<_> = (0..WORKERS)
+                .map(|w| {
+                    let cache = &cache;
+                    s.spawn(move || {
+                        for i in 0..6000 {
+                            let key = format!("w{w}:k{i}");
+                            let _ = cache.set(
+                                key.as_bytes(),
+                                &make_value(i),
+                                Duration::from_secs(3600),
+                            );
+                        }
+                    })
+                })
+                .collect();
+            for worker in workers {
+                worker.join().expect("worker");
+            }
+            done.store(true, Ordering::Release);
+            flusher.join().expect("flusher") + flush_all(&cache)
+        });
+
+        let disk = io_uring_disk_layer(&cache);
+        let stats = cache.internal_stats().expect("stats");
+        assert!(
+            stats.demotions > 1000,
+            "round {round}: too few demotions ({}) to exercise the disk tier",
+            stats.demotions
+        );
+        assert!(flushed > 0, "round {round}: nothing was flushed");
+
+        let pool = disk.pool();
+        let holding: Vec<(u32, State)> = (0..pool.segment_count() as u32)
+            .filter_map(|id| {
+                let segment = pool.get(id)?;
+                segment.has_write_buffer().then(|| (id, segment.state()))
+            })
+            .collect();
+        let stranded: Vec<_> = holding.iter().filter(|(_, s)| *s != State::Live).collect();
+        assert!(
+            stranded.is_empty(),
+            "round {round}: segments hold write buffers with every flush done: {stranded:?}"
+        );
+        assert_eq!(
+            disk.write_buffers_available() + holding.len(),
+            disk.write_buffers_total(),
+            "round {round}: write buffers lost"
+        );
     }
 }
 

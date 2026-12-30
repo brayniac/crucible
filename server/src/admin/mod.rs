@@ -405,6 +405,11 @@ fn generate_prometheus_output(cache_stats_fn: &CacheStatsFn) -> String {
             "cache_hashtable_evictions {}\n\n",
             stats.hashtable_evictions
         ));
+        output.push_str("# TYPE cache_admission_bypasses counter\n");
+        output.push_str(&format!(
+            "cache_admission_bypasses {}\n\n",
+            stats.admission_bypasses
+        ));
     }
 
     output
