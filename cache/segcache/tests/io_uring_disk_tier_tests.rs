@@ -1254,8 +1254,7 @@ fn concurrent_appends_to_keys_on_the_mmap_tier_each_land_once() {
 
 /// A memcache `gets` of a key whose item is on the mmap tier finds it, with
 /// a token that a `cas` can then store against, once: the second `cas` with
-/// the same token does not store. Before every tier had a segment
-/// generation, the `gets` answered a miss.
+/// the same token does not store.
 #[test]
 fn gets_and_cas_of_a_key_on_the_mmap_tier() {
     let ttl = Duration::from_secs(3600);

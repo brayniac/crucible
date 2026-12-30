@@ -2112,9 +2112,10 @@ impl<H: Hashtable> TieredCache<H> {
     /// A caller that reruns the command after `KeyUnresolved` never applies
     /// the concatenation twice. Before the swap, nothing is published. After
     /// it, `KeyUnresolved` can come only from the SET that [`Self::cas`]
-    /// writes again when its segment was condemned before the publish; the
-    /// swap's entry was withdrawn then, so the rerun finds the key absent
-    /// and the APPEND is lost rather than doubled.
+    /// writes again when its segment was condemned before the publish. The
+    /// swap's entry was withdrawn then and the swap had superseded the item
+    /// read, so the rerun finds the key absent: the old value and the APPEND
+    /// are both lost, and nothing is applied twice.
     fn concat(&self, key: &[u8], data: &[u8], prepend: bool) -> CacheResult<usize> {
         loop {
             match self.read_for_cas_update(key) {

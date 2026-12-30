@@ -722,8 +722,7 @@ fn send_line(stream: &mut TcpStream, args: &[&str]) -> String {
 /// already written to the disk tier, which EXPIRE cannot read
 /// synchronously, answers the error INCR answers for a key it cannot read,
 /// and keeps its value; any other key, including one still in a disk write
-/// buffer, answers `:1` and takes the new TTL. Before CRUCIBLE-77's fix most
-/// keys only on disk answered `:0` and kept their old TTL.
+/// buffer, answers `:1` and takes the new TTL.
 ///
 /// Each EXPIRE that takes effect writes its key into RAM, which can evict
 /// keys not yet visited, so liveness is checked just before each EXPIRE.
