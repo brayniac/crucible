@@ -6941,13 +6941,12 @@ mod tests {
             (own_evictions, fallbacks)
         }
 
+        /// One step of a test, run on its cache.
+        type Step = fn(&TieredCache<MultiChoiceHashtable>);
+
         /// The commands, each with what it must do once a DELETE or flush
         /// removed `KEY` before its publish: run as on an absent key.
-        fn after_a_removal() -> [(
-            &'static str,
-            fn(&TieredCache<MultiChoiceHashtable>),
-            fn(&TieredCache<MultiChoiceHashtable>),
-        ); 3] {
+        fn after_a_removal() -> [(&'static str, Step, Step); 3] {
             [
                 (
                     "INCR",
@@ -6971,7 +6970,7 @@ mod tests {
         /// the item read and its ADD has not yet published: the key is
         /// absent, so a DELETE finds nothing, or a SET's value, and a flush
         /// clears nothing of it. The removal still wins.
-        fn removals() -> [(&'static str, fn(&TieredCache<MultiChoiceHashtable>)); 3] {
+        fn removals() -> [(&'static str, Step); 3] {
             [
                 ("DEL", |cache| {
                     cache.delete(KEY);
