@@ -1120,7 +1120,9 @@ mod tests {
     /// storage is therefore used for fewer than 512 hashes, so no two hashes
     /// a writer can see share a generation.
     ///
-    /// Fewer storages and rounds under Miri, which runs this far slower.
+    /// Fewer storages and rounds under Miri, where the spinning writers make
+    /// each round slow: 2 storages of 50 rounds took 30 minutes on a loaded
+    /// Linux box.
     #[test]
     fn a_stale_generation_does_not_change_the_next_hash() {
         use std::sync::atomic::{AtomicBool, AtomicU32};
@@ -1135,9 +1137,9 @@ mod tests {
             }
         }
 
-        let storages: u32 = if cfg!(miri) { 2 } else { 40 };
+        let storages: u32 = if cfg!(miri) { 1 } else { 40 };
         // Below the 512 generations a slot has, so none repeats.
-        let rounds_per_storage: u32 = if cfg!(miri) { 50 } else { 500 };
+        let rounds_per_storage: u32 = if cfg!(miri) { 20 } else { 500 };
         const NO_HASH: u32 = u32::MAX;
 
         let stale_writes = AtomicU32::new(0);
