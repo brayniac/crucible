@@ -197,7 +197,7 @@ impl CacheLayer {
                 if location.pool_id() != pool.pool_id() {
                     return None;
                 }
-                let (_, segment_id, _, offset) = location.unpack(pool.layout());
+                let (_, segment_id, incarnation, offset) = location.unpack(pool.layout());
                 let segment = pool.get(segment_id)?;
                 let state = segment.state();
                 // Condemned: hashtable entries are gone, so this location is
@@ -205,7 +205,11 @@ impl CacheLayer {
                 if !state.is_readable() || state.is_condemned() {
                     return None;
                 }
-                segment.get_value_ref_raw(offset, key).ok()
+                #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+                crate::segment::interpose::fire(crate::segment::interpose::GET_BEFORE_PIN);
+                // Pinned at the location's incarnation, the key checked under
+                // the pin (CRUCIBLE-129).
+                segment.get_value_ref_raw(offset, key, incarnation).ok()
             }};
         }
 
@@ -1938,12 +1942,22 @@ impl<H: Hashtable> TieredCache<H> {
         }
         let verifier = self.create_key_verifier();
 
-        let (location, _freq) = self.hashtable.lookup(key, &verifier)?;
-        let item_loc = ItemLocation::from_location(location);
-        let layer_idx = self.layer_for_pool(item_loc.pool_id())?;
-        let layer = self.layers.get(layer_idx)?;
-
-        layer.item_ttl(item_loc)
+        let (mut location, _freq) = self.hashtable.lookup(key, &verifier)?;
+        loop {
+            let item_loc = ItemLocation::from_location(location);
+            let layer_idx = self.layer_for_pool(item_loc.pool_id())?;
+            let layer = self.layers.get(layer_idx)?;
+            if let Some(ttl) = layer.item_ttl(item_loc) {
+                return Some(ttl);
+            }
+            // `None` also when the segment was condemned or reused since the
+            // lookup; compaction or demotion may have moved the item.
+            let (now_at, _freq) = self.hashtable.lookup(key, &verifier)?;
+            if now_at == location {
+                return None;
+            }
+            location = now_at;
+        }
     }
 
     /// When `key` stops being served because it expires; see
@@ -1959,14 +1973,22 @@ impl<H: Hashtable> TieredCache<H> {
             return crate::KeyExpiry::Absent;
         }
         let verifier = self.create_key_verifier();
-        let Some((location, _freq)) = self.hashtable.lookup(key, &verifier) else {
-            return crate::KeyExpiry::Absent;
-        };
-        let item_loc = ItemLocation::from_location(location);
-        self.layer_for_pool(item_loc.pool_id())
-            .and_then(|idx| self.layers.get(idx))
-            .and_then(|layer| layer.item_expiry(item_loc))
-            .unwrap_or(crate::KeyExpiry::Absent)
+        let mut last = None;
+        while let Some((location, _freq)) = self.hashtable.lookup(key, &verifier) {
+            if last == Some(location) {
+                break;
+            }
+            last = Some(location);
+            let item_loc = ItemLocation::from_location(location);
+            if let Some(expiry) = self
+                .layer_for_pool(item_loc.pool_id())
+                .and_then(|idx| self.layers.get(idx))
+                .and_then(|layer| layer.item_expiry(item_loc))
+            {
+                return expiry;
+            }
+        }
+        crate::KeyExpiry::Absent
     }
 
     /// Get the frequency counter for an item.
@@ -6743,6 +6765,64 @@ mod tests {
                 .with_fifo_layer(fifo)
                 .with_ttl_layer(main)
                 .build()
+        }
+
+        /// Run `read` on a cache that holds `key`, and between its lookup and
+        /// its pin move the item: SETs of other keys evict its segment, and a
+        /// SET of `key` after each keeps it present throughout.
+        fn read_while_the_item_moves<R>(
+            read: impl FnOnce(&TieredCache<MultiChoiceHashtable>) -> R,
+        ) -> R {
+            let cache = s3fifo_cache();
+            cache.set(b"key", b"value", b"", TTL).expect("set");
+            let locate = |cache: &TieredCache<MultiChoiceHashtable>| {
+                let verifier = cache.create_key_verifier();
+                let (location, _) = cache.hashtable.lookup(b"key", &verifier).expect("present");
+                location
+            };
+            let before = locate(&cache);
+
+            let cache_ptr: *const TieredCache<MultiChoiceHashtable> = &cache;
+            let ran = Rc::new(Cell::new(false));
+            let r = Rc::clone(&ran);
+            let hook = interpose::install(Box::new(move |phase| {
+                if phase != interpose::GET_BEFORE_PIN || r.replace(true) {
+                    return;
+                }
+                // SAFETY: `cache` outlives `hook`, which uninstalls this.
+                let cache = unsafe { &*cache_ptr };
+                for i in 0..8 {
+                    let filler = format!("fill{i}");
+                    cache
+                        .set(filler.as_bytes(), &[b'f'; SEGMENT - 1024], b"", TTL)
+                        .expect("fill");
+                    cache.set(b"key", b"value", b"", TTL).expect("set");
+                }
+            }));
+            let result = read(&cache);
+            drop(hook);
+            assert!(ran.get());
+            assert_ne!(locate(&cache), before, "the item must have moved");
+            let layer = cache.layer(0).expect("layer 0");
+            assert_eq!(
+                layer.item_ttl(ItemLocation::from_location(before)),
+                None,
+                "its first segment must have been reused; the test is vacuous"
+            );
+            result
+        }
+
+        /// A TTL read whose item moves between the lookup and the pin finds
+        /// it at its new place: the key was never absent.
+        #[test]
+        fn a_ttl_read_finds_an_item_that_moved_after_its_lookup() {
+            let ttl = read_while_the_item_moves(|cache| cache.ttl(b"key"));
+            assert!(ttl.is_some(), "ttl: a present key is absent");
+            let expiry = read_while_the_item_moves(|cache| cache.expiry(b"key"));
+            assert!(
+                matches!(expiry, crate::KeyExpiry::At(_)),
+                "expiry: a present key is {expiry:?}"
+            );
         }
 
         /// Under `s3fifo`, the small-queue segment a SET appended to is

@@ -264,6 +264,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   group of keys chosen by the key's hash, or one for every key for a flush; a GET reads it before
   it is sent and caches its value only if it has not changed. A GET the local cache answers does
   no more work. Affects v0.2.10 to v0.5.1
+- With the segment backend, a read could answer another key's value. It checked the key at the
+  item's place in its segment, and only then held the segment against eviction; a read delayed
+  between the two, while the segment was evicted and filled again, was served whatever item was now
+  at that place. It happened under eviction load with any policy, more often with
+  `policy = "s3fifo"`. A read now holds the segment first, checks under the hold that the segment
+  has not been reused since the key was found, and then checks the key; otherwise it is a miss.
+  Affected: `SegCache::get` and `with_item`, and in `crucible-server` every read that copies the
+  value -- MGET, GET with a CAS token (`gets`), and the reads of APPEND, PREPEND, INCR and DECR.
+  `SegCache::ttl` could answer the time left of another key or another segment. The server's
+  zero-copy single-key GET already checked the key under the hold and could not answer another key,
+  but did not check for a reuse: a key written again at the same place while the read was delayed
+  could be answered half written. Every release from v0.2.0 to v0.5.1
+  has the fault. **`crucible-proxy`'s local cache is affected, from v0.2.10**: it reads the segment
+  backend with `with_item`, so a local hit could answer another key's value. `cache-core` library:
+  `SegmentGuard::get_item_verified` is replaced by `SegmentGuard::get_item_at`, which takes the
+  incarnation of the item's location, and `SliceSegment::get_value_ref_raw` and
+  `FileSegment::get_value_ref_raw` take it as a third argument
 - Proxy: with several backend nodes, FLUSHALL and FLUSHDB were sent to the first node only and
   answered `+OK`, so the other nodes kept their data; CONFIG SET, CONFIG RESETSTAT and CONFIG
   REWRITE changed the first node only. They now go to every node, one after the other. When every
