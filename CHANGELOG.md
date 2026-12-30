@@ -271,15 +271,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Server: a memcache ASCII command that does not parse, such as an unknown command or `get` with no
   key, was answered `ERROR ...` and every command after it in the same read was dropped unanswered.
   Now only its line is consumed and the commands after it run, as memcached runs them. A storage
-  command whose line does not parse, and a line over the parser's length limit, are still answered
-  and close the connection, since where the request ends is unknown. Affects v0.2.0 to v0.5.1
+  command whose line does not parse is still answered and closes the connection, since where the
+  request ends is unknown. A line over the parser's length limit, one that holds a bare LF, and an
+  HTTP request now close it too, and nothing after them is run. Affects v0.2.0 to v0.5.1
 - Server: `TTL`, `PTTL`, `EXPIRE` and `PEXPIRE` whose array count had 9 or more digits, with leading
   zeros, got no reply and the connection read nothing more from them. They are now answered as GET
   is: the parser accepts a count of up to 19 digits. Not in a release
 - Server: a SET retried after the cache was full, and refused by its condition, answered a RESP
   null on any connection. Only a RESP SET with `NX` or `XX` makes such a retry, so no memcache
   client saw it; a memcache one would now be answered `NOT_STORED`, or the binary protocol's
-  "key exists" or "key not found" status. Not in a release
+  "key exists" or "key not found" status, the latter for a quiet
+  request too. Not in a release
 - Proxy: an unknown command, or a known one with a number of arguments the proxy does not accept
   (such as `PING message` or `DEL k1 k2`), was answered `-ERR protocol error` and the client was
   disconnected, with the commands pipelined after it lost. It is now answered with an error,

@@ -598,9 +598,10 @@ pub struct Connection {
     retry_on_eviction: bool,
 }
 
-/// Whether `buf` starts with a memcache ASCII command that a value follows.
-fn starts_with_storage_command(buf: &[u8]) -> bool {
-    let verb = buf
+/// Whether `line` is a memcache ASCII command that a value follows. Pass one
+/// line only: a blank one must not take its verb from the line after it.
+fn starts_with_storage_command(line: &[u8]) -> bool {
+    let verb = line
         .trim_ascii_start()
         .split(|b| b.is_ascii_whitespace())
         .next()
@@ -616,6 +617,18 @@ fn starts_with_storage_command(buf: &[u8]) -> bool {
     ]
     .iter()
     .any(|v| verb.eq_ignore_ascii_case(v))
+}
+
+/// Whether `line` is an HTTP request line or a `Host` header. An HTTP client
+/// is at the wrong port, and nothing that it sends may run as a command. The
+/// header is needed for `GET / HTTP/1.1`, which parses as a `get` of two keys.
+fn is_http_line(line: &[u8]) -> bool {
+    line.rsplit(|&b| b == b' ')
+        .next()
+        .is_some_and(|last| last.starts_with(b"HTTP/"))
+        || line
+            .get(..5)
+            .is_some_and(|name| name.eq_ignore_ascii_case(b"host:"))
 }
 
 /// Whether the command line at the start of `data` ends with `noreply`.
@@ -956,9 +969,9 @@ impl Connection {
 
     /// Write the reply to a SET whose condition refused it, `e` being
     /// `KeyExists` (the key was there) or `KeyNotFound` (it was not): a null
-    /// in RESP, `NOT_STORED` in memcache ASCII, and in memcache binary the
-    /// status memcached answers, "key exists" or "key not found". A quiet
-    /// memcache request gets no reply.
+    /// in RESP, `NOT_STORED` in memcache ASCII unless the request said
+    /// `noreply`, and in memcache binary the status "key exists" or "key not
+    /// found", for a quiet request too: quiet hides successes only.
     fn write_set_not_stored_response(&mut self, e: &cache_core::CacheError) {
         match self.protocol {
             DetectedProtocol::Resp | DetectedProtocol::Unknown => {
@@ -974,9 +987,7 @@ impl Connection {
                 }
             }
             DetectedProtocol::MemcacheBinary => {
-                if let Some(retry) = &self.pending_retry
-                    && !retry.quiet
-                {
+                if let Some(retry) = &self.pending_retry {
                     use memcache_proto::binary::{BinaryResponse, Opcode, Status};
                     let status = if matches!(e, cache_core::CacheError::KeyExists) {
                         Status::KeyExists
@@ -2231,15 +2242,27 @@ impl Connection {
                     // arrived, except a line over its length limit. A
                     // refused command that carries no value ends at that
                     // CRLF: skip the line and run the commands after it, as
-                    // memcached does. A storage command's value follows its
-                    // line, and the parser does not say how long it is, so
-                    // it cannot be skipped and reading on would run it as
-                    // commands; with no CRLF, where the line ends is
-                    // unknown. Either way nothing more is run and the
-                    // connection closes.
-                    match buf.as_slice().windows(2).position(|w| w == b"\r\n") {
-                        Some(cr) if !starts_with_storage_command(buf.as_slice()) => {
-                            buf.consume(cr + 2);
+                    // memcached does. Close the connection, and run nothing
+                    // more, where what follows may not be commands:
+                    // - a storage command, whose value follows; the parser
+                    //   does not say how long it is;
+                    // - a line with a bare LF, which can hide a storage
+                    //   command and its value from this check;
+                    // - an HTTP request, as memcached does;
+                    // - no CRLF: where the line ends is unknown.
+                    let data = buf.as_slice();
+                    let line = data
+                        .windows(2)
+                        .position(|w| w == b"\r\n")
+                        .map(|cr| &data[..cr]);
+                    match line {
+                        Some(line)
+                            if !starts_with_storage_command(line)
+                                && !line.contains(&b'\n')
+                                && !is_http_line(line) =>
+                        {
+                            let line_len = line.len() + 2;
+                            buf.consume(line_len);
                         }
                         _ => {
                             self.should_close = true;
@@ -6547,6 +6570,7 @@ mod tests {
         for bad in [
             request(&[b"foo\r\n+PONG"]),
             request(&[b"foo\n:1\x00\x1b\x7f", b"k"]),
+            request(&["foo\u{85}bar".as_bytes()]),
             request(&[&long]),
             request(&[b"SET", b"k", b"v", b"EX\r\n+OK"]),
             request(&[b"HELLO", b"3", b"BAD\r\n+OK"]),
@@ -6567,9 +6591,7 @@ mod tests {
                 assert!(error.starts_with(b"-ERR "), "{}", out.escape_ascii());
                 assert!(error.ends_with(b"\r"), "{}", out.escape_ascii());
                 assert!(
-                    !error[..error.len() - 1]
-                        .iter()
-                        .any(|b| b.is_ascii_control()),
+                    !String::from_utf8_lossy(&error[..error.len() - 1]).contains(char::is_control),
                     "{}",
                     out.escape_ascii()
                 );
@@ -6596,9 +6618,25 @@ mod tests {
             &b"nonsense\r\n"[..],
             b"get\r\n",
             b"\r\n",
+            b" \r\n",
             b"incr\r\n",
             b"delete\r\n",
         ] {
+            // The next command is a storage command: its verb must not be
+            // taken for the refused line's.
+            let mut input = bad.to_vec();
+            input.extend_from_slice(b"set new 0 0 1\r\nx\r\nget new\r\n");
+            for chunk in [1, 3, input.len()] {
+                let out = replies_in_chunks(&cache, &input, chunk);
+                let out = String::from_utf8_lossy(&out);
+                assert!(
+                    out.starts_with("ERROR ")
+                        && out.ends_with("\r\nSTORED\r\nVALUE new 0 1\r\nx\r\nEND\r\n"),
+                    "{} chunk {chunk}: {out:?}",
+                    bad.escape_ascii()
+                );
+            }
+
             let mut input = bad.to_vec();
             input.extend_from_slice(b"get kept\r\n");
             for chunk in [1, 3, input.len()] {
@@ -6627,6 +6665,38 @@ mod tests {
         assert!(conn.pending_write_data().starts_with(b"ERROR "));
         assert!(conn.should_close());
         assert!(buf.is_empty());
+    }
+
+    /// What follows a refused line is not run when it may not be commands:
+    /// after an HTTP request, and after a line in which a bare LF hides a
+    /// storage command.
+    #[test]
+    fn ascii_input_that_is_not_memcache_runs_nothing_and_closes() {
+        let cache = segment_cache();
+        cache.set(b"kept", b"1", Duration::from_secs(60)).unwrap();
+        for (input, commands_run) in [
+            (&b"POST / HTTP/1.1\r\nHost: a\r\n\r\ndelete kept\r\n"[..], 0),
+            // Parses as a `get` of two keys; the header closes.
+            (b"GET / HTTP/1.1\r\nhost: a\r\n\r\ndelete kept\r\n", 1),
+            (b"touch a 0\nset b 0 0 13\r\ndelete kept\r\n\r\n", 0),
+        ] {
+            for chunk in [1, 7, input.len()] {
+                let mut conn = Connection::new(1024 * 1024);
+                let mut buf = TestRecvBuf::new(b"");
+                for part in input.chunks(chunk) {
+                    if conn.should_close() {
+                        break;
+                    }
+                    buf.append(part);
+                    conn.process_from(&mut buf, &cache);
+                }
+                let out = String::from_utf8_lossy(conn.pending_write_data()).into_owned();
+                assert!(conn.should_close(), "{} {out:?}", input.escape_ascii());
+                assert_eq!(out.matches("ERROR ").count(), 1, "{out:?}");
+                assert_eq!(out.matches("END\r\n").count(), commands_run, "{out:?}");
+                assert!(cache.contains(b"kept"), "{}", input.escape_ascii());
+            }
+        }
     }
 
     /// `TTL`, `PTTL`, `EXPIRE` and `PEXPIRE` with an array count that has
@@ -6690,7 +6760,9 @@ mod tests {
                     assert!(!conn.has_pending_retry());
                     let out = conn.pending_write_data().to_vec();
                     match (protocol, quiet) {
-                        (_, true) => assert!(out.is_empty(), "{}", out.escape_ascii()),
+                        (DetectedProtocol::MemcacheAscii, true) => {
+                            assert!(out.is_empty(), "{}", out.escape_ascii())
+                        }
                         (DetectedProtocol::MemcacheAscii, false) => {
                             assert_eq!(out, b"NOT_STORED\r\n")
                         }
