@@ -95,9 +95,10 @@ fn run(name: &str, cache: &SegCache, mut between: impl FnMut()) {
         // Some demotions fail even so: the demoter does not evict in the
         // layer it writes to, and a small-queue segment holds items of
         // several TTL buckets, each needing a main-cache segment. Measured
-        // at e98d6d8, before the fix, 12 of 1,976 succeeded in window 3,
-        // and with it 1,592 to 2,360 a window, against 856 to 1,192
-        // failures.
+        // at e98d6d8, before the fix, 12 of 1,976 succeeded in window 3.
+        // With it, at c8dcf2f, 1,216 to 1,780 a window succeeded against
+        // 1,384 to 1,672 failures with a disk tier, and 784 to 1,160
+        // against 856 to 1,192 without one.
         assert!(
             2 * demotions > failures,
             "{name}: window {}: {failures} of {} demotions failed ({evictions} evictions)",
