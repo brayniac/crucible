@@ -6,6 +6,7 @@
 //! protocol framing) and zero-copy guard sends (large values).
 
 use super::send_pool::{self, LargeCopy};
+use super::timer;
 use crate::connection::{Connection, PendingDiskReadInfo, SliceRecvBuf, Suspended};
 use crate::disk_io::DiskBackend;
 use crate::disk_io::DiskIoWorkerConfig;
@@ -138,6 +139,7 @@ impl<C: Cache + 'static> AsyncEventHandler for AsyncServerHandler<C> {
             ctx.request_shutdown();
         }
         send_pool::tick();
+        timer::tick();
     }
 
     fn on_start(&self) -> Option<Pin<Box<dyn Future<Output = ()> + 'static>>> {
@@ -204,7 +206,7 @@ async fn flush_worker<C: Cache>(
 
     // Loop: sleep briefly, drain flush queue, submit writes, complete flushes.
     loop {
-        ringline::sleep(std::time::Duration::from_millis(1)).await;
+        timer::pause(std::time::Duration::from_millis(1)).await;
 
         if shutdown.load(Ordering::Relaxed) {
             return;
@@ -531,7 +533,7 @@ async fn handle_connection<C: Cache>(
                         break;
                     }
                 } else {
-                    ringline::sleep(Duration::from_micros(50)).await;
+                    timer::pause(Duration::from_micros(50)).await;
                 }
                 let key_memo = connection.key_memo.clone();
                 if cache_core::with_key_memo(&key_memo, || connection.retry_set(&*cache)) {
@@ -670,9 +672,10 @@ enum KeyRead {
 /// How long `read_key` waits between attempts to take a pooled read buffer.
 const BUFFER_WAIT: std::time::Duration = std::time::Duration::from_micros(50);
 
-/// Attempts `read_key` makes at taking a pooled read buffer (about one
-/// second) before the read fails.
-const BUFFER_ATTEMPTS: usize = 20_000;
+/// How long `read_key` tries to take a pooled read buffer before the read
+/// fails. A time and not a count of attempts: a wait without a timer slot
+/// can take a millisecond (see `timer::pause`).
+const BUFFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Read the key stored at `location`, keeping its segment pin in `key_pins`.
 async fn read_key<'c, C: Cache>(
@@ -689,20 +692,20 @@ async fn read_key<'c, C: Cache>(
         segment_id: params.segment_id,
         pool_id: params.pool_id,
     };
-    let mut buffer = None;
-    for _ in 0..BUFFER_ATTEMPTS {
+    let mut deadline = None;
+    let mut buffer = loop {
         let allocated = match disk_io.lock().as_mut() {
             Some(dio) => dio.read_buffer_pool.allocate(),
             None => return KeyRead::Failed,
         };
-        if allocated.is_some() {
-            buffer = allocated;
-            break;
+        if let Some(buffer) = allocated {
+            break buffer;
         }
-        ringline::sleep(BUFFER_WAIT).await;
-    }
-    let Some(mut buffer) = buffer else {
-        return KeyRead::Failed;
+        let deadline = deadline.get_or_insert_with(|| ringline::Deadline::after(BUFFER_TIMEOUT));
+        if deadline.remaining().is_zero() {
+            return KeyRead::Failed;
+        }
+        timer::pause(BUFFER_WAIT).await;
     };
     let release_buffer = |buffer| {
         if let Some(dio) = disk_io.lock().as_mut() {
