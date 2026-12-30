@@ -231,7 +231,8 @@ taken all its bytes into the socket. So that clients which do not read
 cannot fill the pool, the sends of large replies (more than one slot) may
 hold at most half of it (64 MiB) per worker. A large reply is sent whole
 while that half has room for it, else one slot at a time; when the half is
-spent, the reply waits until a send of the worker completes. The other half
+spent, the reply waits in a queue, first come first served, for room to come
+free. The other half
 stays for small replies, errors and PING. Each connection has one send in
 flight at most, so it would take 4096 clients that do not read on one worker
 to fill that half. A connection whose reply finds the pool full waits the

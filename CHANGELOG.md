@@ -250,7 +250,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   other clients' small GETs. Such a reply now waits for a send of its worker to complete and is
   then sent. The sends of replies larger than one slot of the pool (16 KiB) may hold at most half
   of it (64 MiB per worker), so clients that do not read cannot keep small replies, errors and
-  PING from being sent; past that, a large reply is sent a slot at a time or waits
+  PING from being sent; past that, a large reply is sent a slot at a time or waits its turn, first
+  come first served
 - A RESP request the server refuses — the wrong number of arguments, an unknown command, or an
   argument that does not parse — discarded the commands pipelined after it in the same read: only
   the error was answered, the client got fewer replies than requests, and the bytes of the dropped
