@@ -18,13 +18,17 @@
 //!   slot) may hold are capped per worker at [`large_copy_limit`], half the
 //!   pool. A large reply is sent whole while the cap has room for it, else
 //!   one slot at a time, each piece awaited before the next; when the cap
-//!   has no room even for a piece, the reply parks like one that finds the
-//!   pool full. The other half of the pool stays for replies of one slot or
+//!   has no room even for a piece, the reply waits in a queue
+//!   ([`try_take_fair`]). The queue is first come, first served, so that no
+//!   reply waits for ever while others take the room as it comes free, and
+//!   a release wakes only the reply at its head, so that many waiting
+//!   replies do not make the worker spin. The other half of the pool stays for replies of one slot or
 //!   less: small values, errors, PING. Each connection has at most one send
 //!   in flight, so only as many clients that do not read as that half has
 //!   slots (4096 with the default pool) could fill it.
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::future::Future;
 use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
@@ -34,6 +38,11 @@ thread_local! {
     static LAST_TICK_WAKE: Cell<Option<Instant>> = const { Cell::new(None) };
     static LARGE_HELD: Cell<usize> = const { Cell::new(0) };
     static LARGE_LIMIT: Cell<usize> = const { Cell::new(usize::MAX) };
+    /// Replies waiting for room under the cap, first come first served: a
+    /// ticket and the waker of its connection's task.
+    static CAP_QUEUE: RefCell<VecDeque<(u64, Option<Waker>)>> =
+        const { RefCell::new(VecDeque::new()) };
+    static NEXT_TICKET: Cell<u64> = const { Cell::new(0) };
 }
 
 /// How often `on_tick` wakes parked connections, for slots freed by sends
@@ -84,16 +93,115 @@ pub(crate) fn wake_parked() {
     }
 }
 
-/// From `on_tick`: wake parked connections if none were woken for
-/// [`TICK_WAKE`].
+/// From `on_tick`: wake parked connections, and the head of the cap's
+/// queue, if none were woken for [`TICK_WAKE`].
 pub(crate) fn tick() {
-    if PARKED.with(|p| p.borrow().is_empty()) {
+    let queued = CAP_QUEUE.with(|q| !q.borrow().is_empty());
+    if !queued && PARKED.with(|p| p.borrow().is_empty()) {
         return;
     }
     let due = LAST_TICK_WAKE.with(|t| t.get().is_none_or(|last| last.elapsed() >= TICK_WAKE));
     if due {
+        LAST_TICK_WAKE.with(|t| t.set(Some(Instant::now())));
         wake_parked();
+        wake_queue_head();
     }
+}
+
+/// Wake the reply at the head of the cap's queue.
+fn wake_queue_head() {
+    let waker = CAP_QUEUE.with(|q| q.borrow_mut().front_mut().and_then(|(_, w)| w.take()));
+    if let Some(w) = waker {
+        w.wake();
+    }
+}
+
+/// A reply's place in the cap's queue. Dropping it leaves the queue, and
+/// wakes the next reply when it was at the head.
+#[derive(Debug)]
+pub(crate) struct CapTicket(u64);
+
+impl CapTicket {
+    fn join() -> CapTicket {
+        let id = NEXT_TICKET.with(|n| {
+            let id = n.get();
+            n.set(id + 1);
+            id
+        });
+        CAP_QUEUE.with(|q| q.borrow_mut().push_back((id, None)));
+        CapTicket(id)
+    }
+}
+
+impl Drop for CapTicket {
+    fn drop(&mut self) {
+        let was_head = CAP_QUEUE.with(|q| {
+            let mut q = q.borrow_mut();
+            let pos = q.iter().position(|(id, _)| *id == self.0);
+            if let Some(pos) = pos {
+                q.remove(pos);
+            }
+            pos == Some(0)
+        });
+        if was_head {
+            wake_queue_head();
+        }
+    }
+}
+
+/// Take `len` bytes of the cap for a reply whose place in the queue, if it
+/// has one, is `ticket`. The room goes first come, first served: a reply
+/// gets it only at the head of the queue, or when nobody waits. When it
+/// does not get it, it joins the queue (if it is not in it yet) and must
+/// wait with [`queued`] before it tries again.
+pub(crate) fn try_take_fair(len: usize, ticket: &mut Option<CapTicket>) -> Option<LargeCopy> {
+    let head = CAP_QUEUE.with(|q| q.borrow().front().map(|(id, _)| *id));
+    let my_turn = head.is_none() || head == ticket.as_ref().map(|t| t.0);
+    let taken = if my_turn {
+        LargeCopy::try_take(len)
+    } else {
+        None
+    };
+    match taken {
+        Some(c) => {
+            // Leave the queue; the next reply may fit too.
+            *ticket = None;
+            Some(c)
+        }
+        None => {
+            if ticket.is_none() {
+                *ticket = Some(CapTicket::join());
+            }
+            None
+        }
+    }
+}
+
+/// Wait until the reply of `ticket` may have room: it is at the head of the
+/// queue and room came free. Spurious returns are fine.
+pub(crate) fn queued(ticket: &CapTicket) -> impl Future<Output = ()> + use<> {
+    let id = ticket.0;
+    let mut registered = false;
+    std::future::poll_fn(move |cx| {
+        if registered {
+            return Poll::Ready(());
+        }
+        let found = CAP_QUEUE.with(|q| {
+            let mut q = q.borrow_mut();
+            match q.iter_mut().find(|(t, _)| *t == id) {
+                Some((_, w)) => {
+                    *w = Some(cx.waker().clone());
+                    true
+                }
+                None => false,
+            }
+        });
+        if !found {
+            return Poll::Ready(());
+        }
+        registered = true;
+        Poll::Pending
+    })
 }
 
 /// Connections parked now on this worker.
@@ -125,6 +233,7 @@ impl LargeCopy {
 impl Drop for LargeCopy {
     fn drop(&mut self) {
         LARGE_HELD.with(|h| h.set(h.get() - self.0));
+        wake_queue_head();
     }
 }
 
@@ -153,6 +262,38 @@ mod tests {
         let c = LargeCopy::try_take(3000).unwrap();
         drop((b, c));
         assert!(LargeCopy::try_take(4000).is_some());
+    }
+
+    #[test]
+    fn the_cap_goes_first_come_first_served() {
+        let count = Arc::new(Count(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&count));
+        let mut cx = Context::from_waker(&waker);
+        configure_worker(8, 1000);
+        let (mut a, mut b, mut c) = (None, None, None);
+        let held = try_take_fair(4000, &mut a).unwrap();
+        assert!(a.is_none());
+        // Neither fits; both queue, b first.
+        assert!(try_take_fair(1000, &mut b).is_none());
+        assert!(try_take_fair(1000, &mut c).is_none());
+        let mut wait_b = Box::pin(queued(b.as_ref().unwrap()));
+        let mut wait_c = Box::pin(queued(c.as_ref().unwrap()));
+        assert!(wait_b.as_mut().poll(&mut cx).is_pending());
+        assert!(wait_c.as_mut().poll(&mut cx).is_pending());
+        // A newcomer does not jump the queue, though there is room now.
+        drop(held);
+        assert_eq!(count.0.load(Ordering::Relaxed), 1, "only the head is woken");
+        let mut d = None;
+        assert!(try_take_fair(1000, &mut d).is_none());
+        // c is not at the head.
+        assert!(try_take_fair(1000, &mut c).is_none());
+        let got_b = try_take_fair(1000, &mut b).unwrap();
+        assert!(b.is_none());
+        let got_c = try_take_fair(1000, &mut c).unwrap();
+        // d leaves the queue: nothing is left waiting.
+        drop(d);
+        assert!(CAP_QUEUE.with(|q| q.borrow().is_empty()));
+        drop((got_b, got_c));
     }
 
     #[test]

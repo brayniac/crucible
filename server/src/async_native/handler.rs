@@ -1070,6 +1070,9 @@ pub(crate) struct ReplySender {
     /// The send in flight, and its share of the worker's cap on large
     /// copies when it is one.
     last: Option<(SendFuture, Option<LargeCopy>)>,
+    /// The connection's place in the queue for the cap on large copies,
+    /// while its reply waits for room there.
+    ticket: Option<send_pool::CapTicket>,
 }
 
 impl ReplySender {
@@ -1077,6 +1080,7 @@ impl ReplySender {
         Self {
             slot_size,
             last: None,
+            ticket: None,
         }
     }
 
@@ -1125,12 +1129,22 @@ impl ReplySender {
     fn in_flight(&mut self, fut: SendFuture, large: Option<LargeCopy>) {
         debug_assert!(self.last.is_none(), "two sends in flight");
         self.last = Some((fut, large));
+        // A reply that went out without the cap's room (a part of it that
+        // fits in a slot, or by zero copy) must not hold up its queue.
+        self.ticket = None;
     }
 
-    /// Wait, watching the send in flight, until the send pool may have
-    /// room. `Err` when the send in flight failed.
+    /// Wait, watching the send in flight, until the send pool, or the cap
+    /// on large copies when the reply waits in its queue, may have room.
+    /// `Err` when the send in flight failed.
     async fn wait_for_pool(&mut self) -> Result<(), ()> {
-        self.while_waiting(send_pool::parked()).await
+        match self.ticket.as_ref() {
+            Some(ticket) => {
+                let wait = send_pool::queued(ticket);
+                self.while_waiting(wait).await
+            }
+            None => self.while_waiting(send_pool::parked()).await,
+        }
     }
 }
 
@@ -1189,7 +1203,7 @@ async fn send_copy(
         }
         let mut large = None;
         if large_reply && whole {
-            large = LargeCopy::try_take(data.len() - offset);
+            large = send_pool::try_take_fair(data.len() - offset, &mut sender.ticket);
             whole = large.is_some();
         }
         let end = if whole {
@@ -1198,7 +1212,7 @@ async fn send_copy(
             (offset + sender.slot_size).min(data.len())
         };
         if large_reply && !whole {
-            large = LargeCopy::try_take(end - offset);
+            large = send_pool::try_take_fair(end - offset, &mut sender.ticket);
             if large.is_none() {
                 return (offset, Ok(Submit::Full));
             }
