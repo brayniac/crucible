@@ -284,8 +284,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   taken evicts one of that type, the least read of 5 sampled (the first sampled under `Random`),
   evicting up to 9 times before it returns `OutOfMemory`; and LSET counts its change, smaller or
   larger. `Lfu` and `Random` never evict the collection being written, so a write that would need to
-  returns `OutOfMemory`; `S3Fifo` can, and the write then creates it again with only what it writes.
-  Affects v0.3.0 to v0.5.1
+  returns `OutOfMemory`; `S3Fifo` can: a write that creates its collection then creates it again
+  with only what it writes, and LPUSHX, RPUSHX and LSET find no key. Affects v0.3.0 to v0.5.1
 - With the segment backend and the cache full, INCR, DECR, INCRBY and DECRBY (RESP) and incr,
   decr and cas (memcache) could lose the key when the write of the new value evicted the segment
   holding it, most often under `policy = "fifo"`, where the segment evicted is the oldest. INCR
