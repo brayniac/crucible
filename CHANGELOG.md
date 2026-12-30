@@ -256,6 +256,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that memory and not the small queue's size limits what it holds. The default of 26 is unchanged
 
 ### Fixed
+- Proxy: an unknown command, or a known one with a number of arguments the proxy does not accept
+  (such as `PING message` or `DEL k1 k2`), was answered `-ERR protocol error` and the client was
+  disconnected, with the commands pipelined after it lost. It is now answered as Redis answers it,
+  `-ERR unknown command 'NAME'` or `-ERR wrong number of arguments for 'name' command`, and the
+  commands after it run in order. Only a request whose RESP framing is broken still disconnects.
+  `FLUSHALL` and `FLUSHDB` with `ASYNC` or `SYNC` flushed, answered `+OK`, then answered the
+  argument `-ERR protocol error` and disconnected, because `resp-proto` returns a flush without
+  reading its arguments; they are now answered once, and the nodes are sent a plain flush. A flush
+  with any other argument, or more than one, is answered `-ERR syntax error` and flushes nothing.
+  Affects v0.2.10 to v0.5.1
+- Proxy: PING was answered only after a connection to node 0 was made, so with node 0 down a
+  health check got `-ERR backend unavailable` and was disconnected. PING is now answered without a
+  backend. Affects v0.4.0 to v0.5.1, and v0.3.5 to v0.3.8 run with `--async`
 - Proxy: a GET that missed the local cache could cache the value it read before a write of the
   key, or a flush, and keep it for up to `cache.ttl_ms` (5 minutes by default) or until the next
   write of the key. This happened when the GET's reply was handled after the write's reply: for

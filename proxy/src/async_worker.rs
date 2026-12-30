@@ -1250,7 +1250,7 @@ async fn process_command(
     cache: &SharedCache,
 ) -> CommandResult {
     match cmd {
-        // ── PING: respond directly ──────────────────────────────────
+        // ── PING: answered in handle_client, without a backend ─────
         Command::Ping => {
             let _ = client.send(Value::PONG);
             CommandResult::Responded
