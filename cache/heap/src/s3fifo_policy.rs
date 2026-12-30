@@ -391,8 +391,10 @@ mod tests {
     use super::*;
 
     /// Holds every item: these tests have no slots.
+    #[cfg(not(feature = "loom"))]
     struct AnyItem;
 
+    #[cfg(not(feature = "loom"))]
     impl ItemHolder for AnyItem {
         fn with_held<R>(&self, _: u64, _: u32, f: impl FnOnce() -> R) -> Option<R> {
             Some(f())
