@@ -152,15 +152,17 @@ Lock-free multi-choice hashtable shared by all layers:
 ┌─────────────────────────────────────────────────────┐
 │                    Hashtable                         │
 ├─────────────────────────────────────────────────────┤
-│  Bucket 0: [Slot][Slot][Slot][Slot][Slot][Slot]    │
-│  Bucket 1: [Slot][Slot][Slot][Slot][Slot][Slot]    │
+│  Bucket 0: [S0][S1][S2][S3][S4][S5][S6][S7]        │
+│  Bucket 1: [S0][S1][S2][S3][S4][S5][S6][S7]        │
 │  ...                                                │
-│  Bucket N: [Slot][Slot][Slot][Slot][Slot][Slot]    │
+│  Bucket N: [S0][S1][S2][S3][S4][S5][S6][S7]        │
 └─────────────────────────────────────────────────────┘
 ```
 
 Features:
 - **Multi-choice hashing**: Two candidate buckets per key reduces collision rate
+- **Cache-line buckets**: A bucket is 64 bytes and holds 8 slots, so the table
+  has `2^hashtable_power * 8` slots in `2^hashtable_power * 64` bytes
 - **Frequency counter**: Per-key access tracking for scan-resistant eviction
 - **Ghost entries**: Track recently-evicted keys for smarter re-admission
 - **Lock-free**: All operations via atomic CAS, no blocking

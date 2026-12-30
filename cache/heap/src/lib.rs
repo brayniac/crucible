@@ -837,25 +837,38 @@ impl HeapCache {
     /// Returns `true` if this call removed an item that had not expired. An
     /// expired item is removed and freed too, but the call returns `false`.
     fn delete_item(&self, key: &[u8]) -> bool {
+        self.delete_item_with(key, || {})
+    }
+
+    /// [`Self::delete_item`], calling `before_remove` between each lookup
+    /// and its remove, so a test can move the entry there.
+    #[inline]
+    fn delete_item_with(&self, key: &[u8], mut before_remove: impl FnMut()) -> bool {
         let verifier = self.string_verifier();
 
-        let (location, _freq) = match self.hashtable.lookup(key, &verifier) {
-            Some(result) => result,
-            None => return false,
-        };
-        let typed_loc = TypedLocation::from_location(location);
-        let live = match typed_loc.value_type() {
-            ValueType::String => self.is_live(typed_loc),
-            _ => self.collection_expired(typed_loc) == Some(false),
-        };
+        // Loops while the entry changes between the lookup and the remove: a
+        // SET stores into a new slot and swaps the entry to it. The type and
+        // liveness are read again each pass, since a write can also change
+        // the key's type. The remove fails only if another thread replaced or
+        // removed the entry since the lookup, so each repeated pass follows
+        // another thread's completed operation. If the entry was removed, the
+        // next lookup misses and the loop ends.
+        loop {
+            let Some((location, _freq)) = self.hashtable.lookup(key, &verifier) else {
+                return false;
+            };
+            let typed_loc = TypedLocation::from_location(location);
+            let live = match typed_loc.value_type() {
+                ValueType::String => self.is_live(typed_loc),
+                _ => self.collection_expired(typed_loc) == Some(false),
+            };
 
-        if !self.hashtable.remove(key, location) {
-            return false;
+            before_remove();
+            if self.hashtable.remove(key, location) {
+                self.deallocate_typed_slot(typed_loc);
+                return live;
+            }
         }
-
-        self.deallocate_typed_slot(typed_loc);
-
-        live
     }
 
     /// Check if a key exists. An expired item is removed and reported absent.
@@ -1411,7 +1424,8 @@ impl HeapCache {
     /// If the key doesn't exist, allocates a new slot and inserts it.
     /// If the key exists with wrong type, returns WrongType error.
     /// A key whose item has expired counts as absent: its entry is removed,
-    /// its item freed, and a new slot created with the TTL `ttl`.
+    /// its item freed, and a new slot created with the TTL `ttl` — `None`,
+    /// or zero, and the collection never expires, as Redis's do.
     ///
     /// The returned slot can expire, or be deleted, before the caller writes
     /// to it. The storage writes return `None` then, and the caller calls
@@ -1423,8 +1437,10 @@ impl HeapCache {
         &self,
         key: &[u8],
         value_type: ValueType,
-        ttl: Duration,
+        ttl: Option<Duration>,
     ) -> CacheResult<(u32, u16, bool)> {
+        // A zero TTL means no expiry, as it does for a string.
+        let ttl = ttl.filter(|ttl| !ttl.is_zero());
         // Loops while the key's item is replaced or created concurrently.
         loop {
             // Check if key already exists
@@ -1471,9 +1487,9 @@ impl HeapCache {
             // Initialize the slot
             let cas_token = self.cas_counter.fetch_add(1, Ordering::Relaxed);
             match value_type {
-                ValueType::Hash => self.hash_storage.init_slot(idx, key, Some(ttl), cas_token),
-                ValueType::List => self.list_storage.init_slot(idx, key, Some(ttl), cas_token),
-                ValueType::Set => self.set_storage.init_slot(idx, key, Some(ttl), cas_token),
+                ValueType::Hash => self.hash_storage.init_slot(idx, key, ttl, cas_token),
+                ValueType::List => self.list_storage.init_slot(idx, key, ttl, cas_token),
+                ValueType::Set => self.set_storage.init_slot(idx, key, ttl, cas_token),
                 ValueType::String => unreachable!(),
             };
 
@@ -1553,6 +1569,12 @@ impl HeapCache {
     /// Delete a typed key from the cache.
     ///
     /// Returns true if the key was deleted.
+    ///
+    /// Unlike [`HeapCache::delete_item`], a removal that finds the entry
+    /// moved is not retried: the entry then names a value another write
+    /// stored. The collection is not checked again for emptiness, so one
+    /// that a concurrent write added to after the caller saw it empty is
+    /// removed with that write.
     fn delete_typed(&self, key: &[u8], expected_type: ValueType) -> CacheResult<bool> {
         let verifier = self.multi_type_verifier();
         let (location, _freq) = match self.hashtable.lookup(key, &verifier) {
@@ -1647,6 +1669,68 @@ impl Cache for HeapCache {
     fn set(&self, key: &[u8], value: &[u8], ttl: Option<Duration>) -> Result<(), CacheError> {
         let ttl = ttl.unwrap_or(self.default_ttl);
         self.set_item(key, value, ttl)
+    }
+
+    /// Sets the expiry in place, for a key of any type, without touching the
+    /// value: a concurrent write of the key cannot be lost, unlike the
+    /// trait's default rewrite. A zero `ttl` removes the expiry.
+    fn expire(&self, key: &[u8], ttl: Duration) -> Result<bool, CacheError> {
+        let deadline = if ttl.is_zero() {
+            0
+        } else {
+            cache_core::clock::deadline(entry::current_time_secs(), ttl)
+        };
+        // Loops while the key's item is replaced concurrently.
+        loop {
+            let verifier = self.string_verifier();
+            let Some((location, _freq)) = self.hashtable.lookup(key, &verifier) else {
+                return Ok(false);
+            };
+            let typed_loc = TypedLocation::from_location(location);
+            let (idx, generation) = (typed_loc.slot_index(), typed_loc.generation());
+            let updated = match typed_loc.value_type() {
+                ValueType::String => {
+                    let Some(slot) = self.storage.get(idx) else {
+                        return Ok(false);
+                    };
+                    match slot.get(generation, false) {
+                        Some(entry) => {
+                            entry.set_expire_at(deadline);
+                            slot.release_read();
+                            Some(true)
+                        }
+                        // Expired, or the slot was cleared since the lookup.
+                        // The remove below tells the two apart: it succeeds
+                        // only on the stale (expired) entry, and the string
+                        // path frees through `deallocate_and_track`.
+                        None => {
+                            if self.hashtable.remove(key, location) {
+                                self.deallocate_and_track(SlotLocation::new(idx, generation));
+                                return Ok(false);
+                            }
+                            None
+                        }
+                    }
+                }
+                ValueType::Hash => self.hash_storage.set_expire_at(idx, generation, deadline),
+                ValueType::List => self.list_storage.set_expire_at(idx, generation, deadline),
+                ValueType::Set => self.set_storage.set_expire_at(idx, generation, deadline),
+            };
+            match updated {
+                Some(true) => return Ok(true),
+                // The item has expired, so the key is absent. Remove the
+                // stale entry as a read would, if no write has replaced it.
+                Some(false) => {
+                    if self.hashtable.remove(key, location) {
+                        self.deallocate_typed_slot(typed_loc);
+                    }
+                    return Ok(false);
+                }
+                // The slot was freed and reused since the lookup: the entry
+                // has changed, so look the key up again.
+                None => {}
+            }
+        }
     }
 
     fn delete(&self, key: &[u8]) -> bool {
@@ -1830,7 +1914,6 @@ impl HashCache for HeapCache {
         if !self.data_structures_enabled {
             return Err(CacheError::Unsupported);
         }
-        let ttl = ttl.unwrap_or(self.default_ttl);
         loop {
             let (idx, generation, created) = self.get_or_create_typed(key, ValueType::Hash, ttl)?;
             // `None`: the hash expired, or was deleted or replaced, since the
@@ -1855,7 +1938,6 @@ impl HashCache for HeapCache {
         if !self.data_structures_enabled {
             return Err(CacheError::Unsupported);
         }
-        let ttl = ttl.unwrap_or(self.default_ttl);
         'attempt: loop {
             let (idx, generation, created) = self.get_or_create_typed(key, ValueType::Hash, ttl)?;
 
@@ -2000,7 +2082,6 @@ impl HashCache for HeapCache {
         if !self.data_structures_enabled {
             return Err(CacheError::Unsupported);
         }
-        let ttl = ttl.unwrap_or(self.default_ttl);
         loop {
             let (idx, generation, created) = self.get_or_create_typed(key, ValueType::Hash, ttl)?;
             // The check and the set of the field happen under one lock.
@@ -2021,9 +2102,9 @@ impl HashCache for HeapCache {
         if !self.data_structures_enabled {
             return Err(CacheError::Unsupported);
         }
-        let ttl = self.default_ttl;
         loop {
-            let (idx, generation, created) = self.get_or_create_typed(key, ValueType::Hash, ttl)?;
+            let (idx, generation, created) =
+                self.get_or_create_typed(key, ValueType::Hash, None)?;
             // The read and the write of the field happen under one lock.
             // `None`: the hash expired, or was deleted or replaced, since the
             // lookup.
@@ -2045,7 +2126,6 @@ impl ListCache for HeapCache {
         if !self.data_structures_enabled {
             return Err(CacheError::Unsupported);
         }
-        let ttl = ttl.unwrap_or(self.default_ttl);
         loop {
             let (idx, generation, created) = self.get_or_create_typed(key, ValueType::List, ttl)?;
             // `None`: the list expired, or was deleted or replaced, since the
@@ -2064,7 +2144,6 @@ impl ListCache for HeapCache {
         if !self.data_structures_enabled {
             return Err(CacheError::Unsupported);
         }
-        let ttl = ttl.unwrap_or(self.default_ttl);
         loop {
             let (idx, generation, created) = self.get_or_create_typed(key, ValueType::List, ttl)?;
             // `None`: the list expired, or was deleted or replaced, since the
@@ -2273,7 +2352,6 @@ impl SetCache for HeapCache {
         if !self.data_structures_enabled {
             return Err(CacheError::Unsupported);
         }
-        let ttl = ttl.unwrap_or(self.default_ttl);
         loop {
             let (idx, generation, created) = self.get_or_create_typed(key, ValueType::Set, ttl)?;
             // `None`: the set expired, or was deleted or replaced, since the
@@ -2507,7 +2585,9 @@ impl HeapCacheBuilder {
         self
     }
 
-    /// Set the default TTL for items.
+    /// Set the default TTL for string items stored without one. A hash,
+    /// list or set created without a TTL never expires instead, as Redis's
+    /// collections do.
     pub fn default_ttl(mut self, ttl: Duration) -> Self {
         self.default_ttl = ttl;
         self
@@ -4335,6 +4415,43 @@ mod tests {
             }
             assert_eq!(cache.len(), 0, "{name}: slots leaked");
             assert_eq!(cache.bytes_used(), 0, "{name}: bytes leaked");
+        }
+    }
+
+    /// A write that moves a key's entry between DELETE's lookup and its
+    /// remove makes DELETE look the key up again and remove what that write
+    /// stored, whatever type each value has.
+    #[test]
+    fn delete_retries_when_a_write_moves_the_entry() {
+        type Write = fn(&HeapCache);
+        let writes: [Write; 4] = [
+            |c| c.set(b"k", b"v", None).expect("set"),
+            |c| assert_eq!(c.hset(b"k", b"f", b"v", None), Ok(1)),
+            |c| assert_eq!(c.rpush(b"k", &[b"v"], None), Ok(1)),
+            |c| assert_eq!(c.sadd(b"k", &[b"v"], None), Ok(1)),
+        ];
+        let cache = HeapCache::builder()
+            .memory_limit(64 * 1024 * 1024)
+            .data_structures(true)
+            .build()
+            .expect("cache");
+        for first in writes {
+            for second in writes {
+                first(&cache);
+                let mut passes = 0;
+                let deleted = cache.delete_item_with(b"k", || {
+                    passes += 1;
+                    if passes == 1 {
+                        assert!(cache.delete_item(b"k"));
+                        second(&cache);
+                    }
+                });
+                assert!(deleted, "DELETE answered that a present key was absent");
+                assert_eq!(passes, 2);
+                assert!(!cache.contains_key(b"k"));
+                assert_eq!(cache.len(), 0);
+                assert_eq!(cache.bytes_used(), 0);
+            }
         }
     }
 }

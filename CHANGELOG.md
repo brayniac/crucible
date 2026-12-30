@@ -26,9 +26,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   segment expires, which is when the key stops being served, and never later. That can be much
   sooner than the TTL asked for, because a segment is filed under the shortest TTL of its bucket
   (1 s for TTLs under 8 s, a multiple of 8 s under 2048 s, of 128 s under 32768 s) and takes
-  writes until it expires; with `policy = "s3fifo"` a key in the small queue keeps its own TTL. A key on the disk tier answers as one in RAM. A key that holds a hash, list or set answers its time left.
+  writes until it expires; with `policy = "s3fifo"` a key in the small queue keeps its own TTL. A key on the disk tier answers as one in RAM. A key that holds a hash, list or set answers its time left: -1, a collection having no expiry, unless `EXPIRE` gave it a deadline.
   With this, `crucible-proxy`'s local cache keeps
   values from `crucible-server`
+- **RESP `EXPIRE key seconds` and `PEXPIRE key milliseconds` on `crucible-server`**, answered as
+  Redis does: `:1` with the key's time left set, `:0` for an absent key, and a time that has
+  already passed deletes the key and answers whether it existed. They run on a key of any kind —
+  a string on every backend, and a hash, list or set on the heap backend. The time is parsed as
+  Redis parses an integer, so `+5`, `05` and `-0` answer `-ERR value is not an integer or out of
+  range`, and a time whose deadline in milliseconds overflows a signed 64-bit integer answers
+  `-ERR invalid expire time in 'expire' command` (`'pexpire'` for PEXPIRE). A write, `DEL` or
+  flush of the key at the same time is never undone: the heap backend changes the deadline in
+  place, and the segment and slab backends write the value again only over the item they read.
+  Not as Redis:
+  - The `NX`, `XX`, `GT` and `LT` options are refused as a wrong number of arguments.
+  - Deadlines are whole seconds, rounded down: on slab and heap a `PEXPIRE` under 1000 ms expires
+    the key at once, and on segment the key takes the time left of the segment it is written
+    into, as for a SET, so a time under 8 s expires it within the second.
+  - A time beyond a backend's furthest deadline is cut to it: about 96 days from now on segment,
+    mid-2032 on slab, 2106 on heap.
+  - On the segment backend's disk tier, a key whose item is on disk answers `-ERR cache error`,
+    as `INCR` does, and keeps its TTL.
+  - On the segment backend, with the cache full, the write of the value can evict the key's own
+    segment; the key is then gone and EXPIRE answers `:0`
+- `cache-core` library: `Cache::expire`, a new TTL for a stored key, as Redis `EXPIRE` gives one,
+  and `TieredCache::expire_key`, which the segment backend's uses: the value is written again
+  with a compare-and-swap on the item read, retried as `increment` retries. The slab backend's
+  writes it again with the read-modify-write APPEND uses, and the heap backend's changes the
+  deadline in place (now atomic in the entry), for a key of any type. The trait's default
+  returns `CacheError::Unsupported`. A key the call cannot read, such as one on the segment
+  backend's disk tier, returns `CacheError::SegmentNotAccessible`. `SegCache` has an inherent
+  `expire(&self)`, which expires segments, so on a `SegCache` call `Cache::expire(&cache, key,
+  ttl)`
 - **RESP hash, list and set commands on the heap backend.** In v0.5.1 `crucible-server` answered
   every one of the 30 commands the README listed (`HSET`, `HGET`, `HMGET`, `HGETALL`, `HDEL`,
   `HEXISTS`, `HLEN`, `HKEYS`, `HVALS`, `HSETNX`, `HINCRBY`, `LPUSH`, `RPUSH`, `LPOP`, `RPOP`,
@@ -41,8 +70,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   key. `TYPE` answers `hash`, `list` or `set` for such a key, and `DEL` removes it. The option is
   off by default, and refused at startup with another backend, because the storage is allocated
   when the server starts: about 68 bytes per hashtable slot (`2^hashtable_power * 8` slots), so
-  about 570 MB at `hashtable_power = 20` and 9 GB at 24 (`server/config/heap.toml`). A hash, list
-  or set expires after the default TTL of one hour, and there is no command to change it.
+  about 570 MB at `hashtable_power = 20` and 9 GB at 24. A hash, list or set never expires, as
+  Redis's do, and `TTL` answers -1 for it, until `EXPIRE` or `PEXPIRE` gives it a deadline. Under
+  `policy = "s3fifo"`, the heap backend's default, collections are not evicted to free memory
+  either, so one stays until `DEL`, and once the storage for a kind is full a new hash, list or set of that kind
+  is refused (CRUCIBLE-109).
   The string commands see a hash, list or set under their key, as Redis's do: `GET`, `APPEND`,
   `INCR`, `DECR`, `INCRBY` and `DECRBY` answer WRONGTYPE, `SET` (with or without `XX`) replaces it
   and frees its memory, `SET NX` does not store, `MGET` answers nil for it, and `TTL` and `PTTL`
@@ -79,6 +111,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   absent to all of them. `get`, `with_value`, `get_value_ref`, `get_with_cas` and `with_value_cas`
   still miss a collection. `crucible-server` v0.4.1 to v0.5.1 were not affected: they created no
   hash, list or set. Without `data_structures(true)` nothing changes
+- **`heap-cache` library: a hash, list or set created without a TTL never expires**, as Redis's
+  collections do: `hset`, `hmset`, `hsetnx`, `lpush`, `rpush` and `sadd` with `ttl: None`, and
+  `hincrby`, create a collection with no expiry, and `Cache::expiry` answers `KeyExpiry::Never`
+  for it. In v0.4.1 to v0.5.1 they created it with the cache's default TTL (one hour unless
+  `default_ttl` was set), so a collection expired when that passed. A zero TTL also
+  means no expiry, as it does for a string. A TTL asked for is honoured as before, and
+  `default_ttl` still applies to strings. `crucible-server` v0.4.1 to v0.5.1 were not affected:
+  they created no hash, list or set
 - RESP requests with the wrong number of arguments answer Redis's error, such as
   `-ERR wrong number of arguments for 'get' command`; before, `-ERR wrong number of arguments: GET
   requires exactly 1 argument`. An argument that must be an integer and is not (the increment of
@@ -147,6 +187,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `CacheError::Unsupported` when the small queue has too few segments left. The caller then
   receives the value into its own buffer and calls `set`. `FifoLayerBuilder` keeps no spare
   segments unless `spare_capacity` is called
+- `cache-core` library: `Segment` has a new required method, `settled_write_offset`, the offset a
+  scan may read items up to; `write_offset` moves at an append's reservation, before the bytes are
+  written. A pool of 2^24 or more segments is refused when it is built; before, segment ids past
+  24 bits were truncated in the segment chain. `SegmentIter::for_each_item` passes a deleted item
+  with an empty value, so `count_items` leaves the values out of its `deleted_bytes`; both, and the
+  `SegmentPrune` methods, now wait for appends that are still writing a header or key
 - Once the hashtable is full, each eviction from it lowers by one the frequency of the other
   entries in the key's candidate buckets, so keys that are no longer read give up their slots to
   new ones. Demotion and merge retention read the same frequency, so while
@@ -174,6 +220,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   commands in progress until the eviction has run. With `policy = "s3fifo"`, that eviction can
   remove the value just stored if the other items are read more often. Before, the eviction ran
   first
+- The example configs size the hashtable by its 8 slots per bucket, so a server started from one gets
+  a different table. `hashtable_power` in `example.toml`, which the packages install as
+  `/etc/crucible/server.toml.example`, is 21, was 16: a 128 MiB table, was 4 MiB. `redis.toml` and
+  `memcached.toml` are 22, were 21; `directio.toml` 17, was 16; `disk-tier.toml` 25, was 26;
+  `smoketest.toml` 17, was 14. `heap.toml` is 20, was 24, and sets `small_queue_percent = 50`, so
+  that memory and not the small queue's size limits what it holds. The default of 26 is unchanged
 
 ### Fixed
 - With `policy = "s3fifo"`, SETs could fail with out-of-memory while enough small-queue segments
@@ -190,11 +242,72 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from its own pool. SETs failed this way in v0.3.0 to v0.5.1; in v0.2.0 to v0.2.18 the SET doing
   the eviction instead waited for the reader to finish, stalling its worker. `maintain` drained
   the main cache in v0.5.0 and v0.5.1, and only when maintenance was enabled; it is off by default
+- A RESP request the server refuses — the wrong number of arguments, an unknown command, or an
+  argument that does not parse — discarded the commands pipelined after it in the same read: only
+  the error was answered, the client got fewer replies than requests, and the bytes of the dropped
+  commands could be misread as new requests on the next read. The error is now answered and the
+  commands after it run, as Redis runs them, and the error is answered once even when the request
+  is split across reads. A request whose framing is broken is answered with an error and the
+  connection closes, as Redis does for a protocol error. So is one with more than 2^20 elements, or
+  with a key or argument longer than `max_value_size`. A SET whose value is longer than
+  `max_value_size` is still refused with the connection open, unless the framing of its options is
+  broken. Before, the connection stayed open with the rest of the read discarded, so later bytes of
+  the same request could run as commands. An empty array (`*0`) gets no reply, as in Redis; it was
+  answered with an error. Affects v0.2.0 to v0.5.1
+- With the segment backend, `policy = "s3fifo"` and several workers, a SET into the admission
+  queue that stalled between choosing its segment and copying the item in could write into that
+  segment after eviction had freed it and another worker had reused it: the stalled copy landed
+  over items of the segment's new use, so a GET of one of those keys could answer the stalled
+  key's bytes or a torn mix, and the eviction that later scanned them could misread where each
+  item starts. The write now holds the segment, as a two-phase SET does, so eviction leaves a
+  segment a SET is copying into unreused until the copy ends, and a SET whose segment was freed
+  while it was choosing takes another. Affects v0.2.0 to v0.5.1
+- With the segment backend and `policy = "s3fifo"`, a SET was refused with an out-of-memory error
+  when eviction could free no segment of the admission queue, even though the item fit in the
+  queue's current segment and needed none. Such a SET is now stored. Affects v0.2.0 to v0.5.1
+- With the segment backend and several workers, evicting a segment could read an item that a SET
+  on another worker was still copying into it. The eviction could then misread that item's length,
+  and with it where every later item in the segment starts: an item it skipped or misread kept its
+  hashtable entry, naming freed memory.
+  Compaction, the `merge` policy and the disk tier's eviction and flush read segments the same way;
+  a flush could write a half-copied item to disk. Each now waits for the copies in progress in the
+  segment, which take no longer than copying the item; a large SET still being received is not
+  waited for. Affects v0.2.0 to v0.5.1
+- With the segment backend and several workers, removing a segment could corrupt the segment lists
+  of two TTL ranges until restart. This happened when the segment was freed and reused for another
+  TTL range while the removal was waiting. The range it had moved to kept a count one too high, and
+  could keep a first segment it no longer held. Once no other range had two segments, SETs that
+  needed space stored nothing. From v0.3.8 `crucible-server` still answered `+OK` or `STORED` to
+  them and counted a SET error; earlier versions answered an error. All policies of the segment
+  backend are affected; with `s3fifo` the damage is in the main cache, so items promoted to it are
+  dropped instead. The local cache of `crucible-proxy` is affected too. Affects v0.2.13 to v0.5.1
 - A RESP `SET` with `NX` or `XX` that the server first refused for lack of memory and then retried
   after an eviction lost its condition: `NX` replaced a key that existed and `XX` created one that
   did not, and either answered `+OK`. The retry now keeps the condition and answers null when it is
   not met. Affects v0.4.0 to v0.5.1, which retry a refused SET; the memcache `add` and `replace`
   commands are not retried and were not affected
+- RESP `DEL` and memcache `delete` on the segment and slab backends no longer answer that a key
+  was absent, and leave it, when another write moved the key's entry between the delete's lookup
+  and its removal (an INCR, a CAS, a merge relink, or an EXPIRE); the delete looks the key up
+  again. In v0.4.1 to v0.5.1 such a delete answered `:0` (`NOT_FOUND`) for a key that stayed
+  readable
+- RESP `DEL` and memcache `delete` on the heap backend no longer answer that a key was absent, and
+  leave it, when another write moved the key's entry between the delete's lookup and its removal,
+  the defect the entry above fixes for segment and slab. On the heap every SET of a stored key
+  moves its entry, storing into a new slot, so concurrent SETs alone could make a delete of a key
+  that was never absent answer `:0` (`NOT_FOUND`) while it stayed readable. The delete looks the
+  key up again; a key holding a hash, list or set takes the same path. In every release from
+  v0.2.0 to v0.5.1
+- With the segment backend's disk tier (io_uring), a full segment could be left in RAM and never
+  written to disk: its seal failed when another thread changed the segment's chain link at the
+  same moment (the bucket's head being evicted, for one), and the write then sealed the segment, on
+  appending a new one, without queueing its flush. Its items stayed served from the write buffer,
+  never reached the disk, and kept a write buffer from the pool until the segment was evicted. The
+  seal now retries while the segment is still live. Affects v0.4.0 to v0.5.1
+- With the segment backend's disk tier, an `INCR`, `DECR`, `INCRBY` or `DECRBY`, or a memcache
+  `incr` or `decr`, of a key whose item was on the disk tier could stop the worker that ran it: on
+  the mmap tier for any such item, on the direct-I/O tier for one not yet written to disk. It now
+  answers an error, as it did for an item already written to disk. Affects v0.5.0 and v0.5.1
 - A RESP `SET` with both `NX` and `XX` ran as a plain SET. It now answers `-ERR syntax error` and
   stores nothing, as Redis does. In every release from v0.2.0 to v0.5.1
 - A RESP `SET` with a value under 64 KiB and an option the server does not accept, such as an
@@ -265,8 +378,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gives up on it, and then acts on the old item or finds the key absent. A GET does not wait: it
   answers that the key is absent while its slab is evicted. Affects v0.2.5 to v0.5.1
 - `slab-cache` library: each `SlabCache::begin_slab_set` that added a slab to a class left one slot
-  unused, and that slab could not be evicted. With one slot per slab, almost every call
-  returned `OutOfMemory`. Affects v0.2.0 to v0.5.1
+  unused and kept a reference on the slab, so the slab could never be evicted, and once every slab
+  had been added this way each call returned `OutOfMemory`: streaming 1,000 distinct 100,000-byte
+  values into an 8 MiB heap of 1 MiB slabs failed 944 of them, the first at key 56. With one slot
+  per slab, almost every call failed. `crucible-server` does not use this path — with
+  `backend = "slab"` it receives each value into a buffer and stores it as an ordinary SET, which
+  was not affected. Affects v0.2.0 to v0.5.1
 - A RESP SET with a value of 64 KiB or more ignored its `EX`, `PX`, `NX` and `XX` options: it stored
   the value with the default TTL, replaced a key that `NX` should have kept, answered the options
   as a separate command with `-ERR Protocol error: expected Redis RESP protocol`, and discarded any
@@ -303,8 +420,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   filled, on the segment, slab and heap backends. The server answered such a RESP SET with OK
   after retrying, and counted it in `cache_set_errors`. With the segment backend each refused
   write, and each retry, still used segment space, so the heap filled with them and segment
-  eviction then discarded live items. With `hashtable_power = 16` (524,288 slots), the value in
-  `server/config/example.toml`, and a 1 GiB heap, 524,288 of the first 6 million distinct keys
+  eviction then discarded live items. With `hashtable_power = 16` (524,288 slots), the value
+  `server/config/example.toml` had, and a 1 GiB heap, 524,288 of the first 6 million distinct keys
   with 100-byte values were stored. A write now evicts the least-read entry in its key's candidate
   buckets and frees that item. In the proxy, a response that its cache refused this way was not
   cached. Affects v0.4.1, v0.5.0 and v0.5.1

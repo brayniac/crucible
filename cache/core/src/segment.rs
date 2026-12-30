@@ -288,12 +288,14 @@ pub(crate) mod interpose {
     /// expired, before the bucket re-checks it under its chain mutex and
     /// evicts it.
     pub(crate) const EXPIRE_BEFORE_EVICT: u8 = 6;
-    /// The disk and TTL layers' plain writes: after the write segment was
-    /// chosen, before it is pinned and appended to.
+    /// The disk, TTL and FIFO layers' plain writes: after the write segment
+    /// was chosen, before it is pinned and appended to.
     pub(crate) const WRITE_BEFORE_APPEND: u8 = 7;
-    /// `SliceSegment::append_with_header`: after the space was reserved
-    /// (`write_offset` already covers it), before the header is written. A
-    /// scan to `write_offset` from here meets bytes that are not an item.
+    /// `SliceSegment::append_with_header` and `DiskSegmentMeta::append_item`:
+    /// after the space was reserved (`write_offset` already covers it),
+    /// before the header is written. A scan to `write_offset` from here meets
+    /// bytes that are not an item; a scan to `settled_write_offset` waits, so
+    /// a hook here must not scan this segment on the appending thread.
     pub(crate) const APPEND_AFTER_RESERVE: u8 = 8;
     /// `TieredCache::set`: after the item is written to its segment, before
     /// its hashtable entry is published.
@@ -304,11 +306,15 @@ pub(crate) mod interpose {
     /// `TtlLayer::try_compact_segment` and `try_merge_eviction`: after the
     /// sources were chosen, before the first is moved to `Relinking`.
     pub(crate) const RELOCATE_BEFORE_CLAIM: u8 = 11;
-    /// `SliceSegment::cas_metadata`: after the word was read, before the CAS.
+    /// `SliceSegment::cas_metadata` and `DiskSegmentMeta::cas_metadata`:
+    /// after the word was read, before the CAS.
     pub(crate) const CAS_AFTER_LOAD: u8 = 12;
     /// `TtlLayer::try_compact_segment`: after the claimed sources' append pins
     /// were read, before their live bytes are.
     pub(crate) const COMPACT_AFTER_PINS: u8 = 13;
+    /// `TtlBucket::remove_locked`: between the check of the segment's state
+    /// and the check of its bucket id.
+    pub(crate) const REMOVE_BETWEEN_CHECKS: u8 = 14;
 
     /// What a test installs: called with the phase.
     pub(crate) type Hook = Box<dyn FnMut(u8)>;
@@ -568,7 +574,21 @@ pub trait Segment: SegmentKeyVerify + Send + Sync {
     fn capacity(&self) -> usize;
 
     /// Get the current write offset (next write position).
+    ///
+    /// Reservations move it before their bytes are written, so it is not a
+    /// bound for reading items: an append can still be copying a header
+    /// below it. A scan that reads items uses [`Self::settled_write_offset`].
     fn write_offset(&self) -> u32;
+
+    /// The offset a scan may read items up to: [`Self::write_offset`], once
+    /// no append that reserved below it is still writing its header or key.
+    ///
+    /// Waits for those appends, which wait on nothing; a streamed append
+    /// (`begin_append`) stops counting once its header and key are written,
+    /// before its value is received. See `append_gate` for the protocol.
+    /// Must not be called by a thread with an append in progress on this
+    /// segment, which would wait on itself.
+    fn settled_write_offset(&self) -> u32;
 
     /// Get free space remaining in the segment.
     fn free_space(&self) -> usize {
@@ -1081,7 +1101,11 @@ pub trait SegmentIter: Segment {
     /// Iterate over all items in the segment.
     ///
     /// The callback receives `(offset, key, value, optional, is_deleted)` for each item.
-    /// Returns early if the callback returns `false`.
+    /// Returns early if the callback returns `false`. The value of a deleted
+    /// item is passed as empty: it can still be being received.
+    ///
+    /// Waits as [`Segment::settled_write_offset`] does, and like it must not
+    /// be called by a thread with an append in progress on this segment.
     ///
     /// # Type Parameters
     /// - `F`: Callback function returning `true` to continue, `false` to stop
@@ -1095,7 +1119,8 @@ pub trait SegmentIter: Segment {
     /// Count items by their properties.
     ///
     /// # Returns
-    /// `(total_items, deleted_items, total_bytes, deleted_bytes)`
+    /// `(total_items, deleted_items, total_bytes, deleted_bytes)`. The bytes
+    /// of a deleted item are its key and optional data, without its value.
     fn count_items(&self) -> (u32, u32, u32, u32) {
         let mut total_items = 0u32;
         let mut deleted_items = 0u32;

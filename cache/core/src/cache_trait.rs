@@ -474,6 +474,33 @@ pub trait Cache: Send + Sync + 'static {
         }
     }
 
+    /// Give `key` a new time-to-live of `ttl` from now, as Redis `EXPIRE`
+    /// does, without changing its value. A zero `ttl` removes the expiry
+    /// where the backend stores keys without one (slab and heap), as a SET
+    /// with a zero TTL does.
+    ///
+    /// Returns `Ok(true)` if the key was found and its expiry set, and
+    /// `Ok(false)` if the key is absent (or has expired). On the segment
+    /// backend a key whose item is on the disk tier returns
+    /// `Err(CacheError::SegmentNotAccessible)` and keeps its TTL: the
+    /// compare-and-swap that writes it again reads only RAM items.
+    ///
+    /// A write, DEL or flush of the key concurrent with `expire` is not
+    /// undone by it: the segment and slab backends, which cannot change an
+    /// item's deadline in place, write the value again only if the item
+    /// read is still the key's current one, and the heap backend changes
+    /// the deadline in place.
+    ///
+    /// # Default Implementation
+    ///
+    /// Returns `Err(CacheError::Unsupported)`. Storing the value read again
+    /// with `set` would overwrite a concurrent write of the key and bring
+    /// back a key a concurrent DEL or flush removed, so a backend must
+    /// supply its own.
+    fn expire(&self, _key: &[u8], _ttl: Duration) -> Result<bool, CacheError> {
+        Err(CacheError::Unsupported)
+    }
+
     /// Remove every item: once this returns, no key written before the call
     /// is readable. Safe under concurrent operations; a write concurrent
     /// with the flush may survive it.

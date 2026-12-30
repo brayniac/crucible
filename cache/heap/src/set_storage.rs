@@ -746,6 +746,30 @@ impl SetStorage {
         Some(data.expire_at != 0 && is_expired(data.expire_at))
     }
 
+    /// Set when the set at a slot expires: a deadline in unix seconds, or 0
+    /// for no expiry. Returns `Some(false)` without writing if the set has
+    /// already expired, and `None` if the slot no longer holds generation
+    /// `expected_gen`.
+    pub fn set_expire_at(&self, idx: u32, expected_gen: u16, expire_at: u32) -> Option<bool> {
+        let slot = self.get(idx)?;
+        if slot.generation() != expected_gen {
+            return None;
+        }
+        let mut guard = slot.data.write();
+        // Checked again under the lock: the slot may have been freed and
+        // reused for another key since the check above.
+        if slot.generation() != expected_gen {
+            return None;
+        }
+        let data = guard.as_mut()?;
+        // An expired set is absent: it cannot be revived.
+        if data.expire_at != 0 && is_expired(data.expire_at) {
+            return Some(false);
+        }
+        data.expire_at = expire_at;
+        Some(true)
+    }
+
     /// The expiry deadline of the set at a slot (0 for none), or `None` if the slot no
     /// longer holds generation `expected_gen`.
     pub fn expire_at(&self, idx: u32, expected_gen: u16) -> Option<u32> {
@@ -839,6 +863,26 @@ unsafe impl Sync for SetStorage {}
 #[cfg(all(test, not(feature = "loom")))]
 mod tests {
     use super::*;
+
+    /// `set_expire_at` checks the generation again once it holds the lock:
+    /// a slot freed and reused while it waited keeps the new key's expiry.
+    #[test]
+    fn set_expire_at_rechecks_the_generation_under_the_lock() {
+        let storage = SetStorage::new(4);
+        let (idx, _) = storage.allocate().unwrap();
+        let generation = storage.init_slot(idx, b"k", None, 1).unwrap();
+        let slot = storage.get(idx).unwrap();
+        let guard = slot.data.write();
+        std::thread::scope(|s| {
+            let setter = s.spawn(|| storage.set_expire_at(idx, generation, 12345));
+            // Let the setter pass its first check and wait on the lock.
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            slot.increment_generation();
+            drop(guard);
+            assert_eq!(setter.join().unwrap(), None);
+        });
+        assert_eq!(storage.expire_at(idx, slot.generation()), Some(0));
+    }
 
     #[test]
     fn test_set_members_small() {

@@ -347,7 +347,7 @@ Features:
 - **No locks**: All operations use atomic compare-and-swap
 - **Multi-choice**: Two candidate buckets reduces collision rate
 - **Ghost entries**: Track recently-evicted keys for admission decisions
-- **Inline frequency**: 4-bit counter stored in slot metadata
+- **Inline frequency**: 8-bit counter stored in slot metadata
 
 ## Benchmark Design
 

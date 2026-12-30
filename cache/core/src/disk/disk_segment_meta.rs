@@ -73,6 +73,11 @@ pub struct DiskSegmentMeta {
     /// Generation counter - incremented on reuse to prevent ABA.
     generation: AtomicU16,
 
+    /// Appends reserved and not yet done writing their header and key; see
+    /// [`crate::append_gate`]. Never reset: each `leave` balances its own
+    /// `enter`.
+    in_flight: AtomicU16,
+
     /// Byte offset of this segment's data on the disk device/file.
     disk_offset: u64,
 
@@ -217,6 +222,7 @@ impl DiskSegmentMeta {
             bucket_id: AtomicU16::new(Self::INVALID_BUCKET_ID),
             merge_count: AtomicU16::new(0),
             generation: AtomicU16::new(0),
+            in_flight: AtomicU16::new(0),
             disk_offset,
             free_queue,
             write_buffer: UnsafeCell::new(None),
@@ -645,6 +651,10 @@ impl Segment for DiskSegmentMeta {
         self.write_offset.load(Ordering::Acquire)
     }
 
+    fn settled_write_offset(&self) -> u32 {
+        crate::append_gate::settled_write_offset(&self.write_offset, &self.in_flight)
+    }
+
     #[inline]
     fn live_items(&self) -> u32 {
         self.live_items.load(Ordering::Relaxed)
@@ -733,53 +743,70 @@ impl Segment for DiskSegmentMeta {
         new_next: Option<u32>,
         new_prev: Option<u32>,
     ) -> bool {
-        let packed = self.metadata.load(Ordering::Acquire);
-        let meta = Metadata::unpack(packed);
+        // Retried while the state is still `expected_state`: a concurrent
+        // change to another field (a chain pointer rewritten under the
+        // bucket's chain mutex) is not a refusal. A caller that took it for
+        // one would lose its transition -- `IoUringDiskLayer::seal_and_queue_flush`
+        // would return without queueing the flush, and the segment, sealed
+        // later by the next append, would never reach the disk. The same loop
+        // as `SliceSegment::cas_metadata`.
+        let mut packed = self.metadata.load(Ordering::Acquire);
+        loop {
+            let meta = Metadata::unpack(packed);
 
-        if meta.state != expected_state {
-            return false;
-        }
+            if meta.state != expected_state {
+                return false;
+            }
 
-        let next = new_next.unwrap_or(meta.next);
-        let prev = new_prev.unwrap_or(meta.prev);
+            let next = new_next.unwrap_or(meta.next);
+            let prev = new_prev.unwrap_or(meta.prev);
 
-        let new_meta = meta.with_state(new_state).with_chain_ids(next, prev);
+            let new_meta = meta.with_state(new_state).with_chain_ids(next, prev);
 
-        // *Recycling out of* `Locked` ends a used incarnation -- not merely
-        // being `Locked`, and not every way of leaving it. The layers recycle
-        // a drained segment as `Locked -> Reserved` before releasing it
-        // `Reserved -> Free`. Bumping inside the same CAS that publishes the
-        // new state means no thread can observe the new state paired with the
-        // old tag.
-        //
-        // Naming the destinations is load-bearing twice over: a
-        // chain-pointer-only rewrite that stays in `Locked` is mid-life,
-        // and `Locked -> AwaitingRelease` is #133's deferral, where nothing
-        // has been cleared and the incarnation ends later at
-        // `AwaitingRelease -> Free`. Keying on the source state alone would
-        // advance the tag twice in one lifetime, halving the space the
-        // collision argument rests on. See the matching note in
-        // `SliceSegment::cas_metadata`.
-        let new_meta =
-            if meta.state == State::Locked && matches!(new_state, State::Reserved | State::Free) {
+            // *Recycling out of* `Locked` ends a used incarnation -- not merely
+            // being `Locked`, and not every way of leaving it. The layers recycle
+            // a drained segment as `Locked -> Reserved` before releasing it
+            // `Reserved -> Free`. Bumping inside the same CAS that publishes the
+            // new state means no thread can observe the new state paired with the
+            // old tag.
+            //
+            // Naming the destinations is load-bearing twice over: a
+            // chain-pointer-only rewrite that stays in `Locked` is mid-life,
+            // and `Locked -> AwaitingRelease` is #133's deferral, where nothing
+            // has been cleared and the incarnation ends later at
+            // `AwaitingRelease -> Free`. Keying on the source state alone would
+            // advance the tag twice in one lifetime, halving the space the
+            // collision argument rests on. See the matching note in
+            // `SliceSegment::cas_metadata`.
+            let new_meta = if meta.state == State::Locked
+                && matches!(new_state, State::Reserved | State::Free)
+            {
                 new_meta.bump_incarnation()
             } else {
                 new_meta
             };
 
-        // SeqCst for the transitions that end reader admission -- see the
-        // matching note in `SliceSegment::cas_metadata` and
-        // `Segment::ref_count_seqcst`. Everything else stays `AcqRel`.
-        let (success, failure) =
-            if crate::state::transition_excludes_readers(expected_state, new_state) {
-                (Ordering::SeqCst, Ordering::SeqCst)
-            } else {
-                (Ordering::AcqRel, Ordering::Relaxed)
-            };
-
-        self.metadata
-            .compare_exchange(packed, new_meta.pack(), success, failure)
-            .is_ok()
+            // SeqCst for the transitions that end reader admission -- see the
+            // matching note in `SliceSegment::cas_metadata` and
+            // `Segment::ref_count_seqcst`. Everything else stays `AcqRel`.
+            // The failure ordering is `Acquire`: the value read on failure is
+            // the next attempt's starting point.
+            let (success, failure) =
+                if crate::state::transition_excludes_readers(expected_state, new_state) {
+                    (Ordering::SeqCst, Ordering::SeqCst)
+                } else {
+                    (Ordering::AcqRel, Ordering::Acquire)
+                };
+            #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+            crate::segment::interpose::fire(crate::segment::interpose::CAS_AFTER_LOAD);
+            match self
+                .metadata
+                .compare_exchange(packed, new_meta.pack(), success, failure)
+            {
+                Ok(_) => return true,
+                Err(actual) => packed = actual,
+            }
+        }
     }
 
     fn release_condemned(&self) -> bool {
@@ -892,8 +919,15 @@ impl Segment for DiskSegmentMeta {
         // quantity, and a `Location` cannot name a finer offset.
         let padded_size = self.item_stride(item_size) as usize;
 
-        // Reserve space atomically
-        let offset = self.reserve_space(padded_size as u32)?;
+        // Reserve space atomically. The gate is held until the item is
+        // written, so a scan never reads it mid-copy (CRUCIBLE-80).
+        crate::append_gate::enter(&self.in_flight);
+        let Some(offset) = self.reserve_space(padded_size as u32) else {
+            crate::append_gate::leave(&self.in_flight);
+            return None;
+        };
+        #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+        crate::segment::interpose::fire(crate::segment::interpose::APPEND_AFTER_RESERVE);
 
         // Write the item to the write buffer
         unsafe {
@@ -921,6 +955,7 @@ impl Segment for DiskSegmentMeta {
         }
 
         fence(Ordering::Release);
+        crate::append_gate::leave(&self.in_flight);
 
         self.live_items.fetch_add(1, Ordering::Relaxed);
         self.live_bytes
@@ -969,7 +1004,13 @@ impl Segment for DiskSegmentMeta {
         }
         let padded_size = self.item_stride(item_size) as usize;
 
-        let offset = self.reserve_space(padded_size as u32)?;
+        // Held until the header and key are written, not across the value's
+        // receive; see `SliceSegment::begin_append`.
+        crate::append_gate::enter(&self.in_flight);
+        let Some(offset) = self.reserve_space(padded_size as u32) else {
+            crate::append_gate::leave(&self.in_flight);
+            return None;
+        };
 
         unsafe {
             let mut ptr = data_ptr.add(offset as usize);
@@ -991,6 +1032,7 @@ impl Segment for DiskSegmentMeta {
             // Write key
             std::ptr::copy_nonoverlapping(key.as_ptr(), ptr, key.len());
             ptr = ptr.add(key.len());
+            crate::append_gate::leave(&self.in_flight);
 
             // Return pointer to value area
             Some((offset, padded_size as u32, ptr))
@@ -1200,6 +1242,38 @@ impl DiskSegmentMeta {
 mod tests {
     use super::*;
     use crate::disk::aligned_buffer::AlignedBufferPool;
+
+    /// A transition whose state still matches is made although a chain
+    /// pointer changed between the read of the word and the CAS.
+    #[test]
+    #[cfg(not(feature = "shuttle"))]
+    fn cas_metadata_survives_a_concurrent_chain_pointer_change() {
+        use crate::segment::interpose;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let (seg, _pool, _injector) = segment_with_item(b"k", b"v");
+        assert!(seg.try_reserve());
+        let ran = Rc::new(Cell::new(false));
+        {
+            let flag = Rc::clone(&ran);
+            let ptr: *const DiskSegmentMeta = &seg;
+            let _hook = interpose::install(Box::new(move |phase| {
+                if phase == interpose::CAS_AFTER_LOAD && !flag.replace(true) {
+                    // SAFETY: `seg` outlives the hook.
+                    unsafe { &*ptr }.set_chain_ids(None, Some(5));
+                }
+            }));
+            assert!(seg.cas_metadata(State::Reserved, State::Linking, Some(7), None));
+        }
+        assert!(ran.get());
+        assert_eq!(
+            (seg.state(), seg.next(), seg.prev()),
+            (State::Linking, Some(7), Some(5))
+        );
+        // A changed state is still a refusal.
+        assert!(!seg.cas_metadata(State::Reserved, State::Linking, None, None));
+    }
 
     /// Build a segment holding one item: `key` then `value`, at offset 0.
     ///

@@ -47,11 +47,14 @@ segment_size = "8MB"
 # Redis default: 512MB, but most values are much smaller
 max_value_size = "1MB"
 
-# Hashtable sizing for expected key count
-# Redis: check INFO keyspace for db0:keys=N
-# Use 2^N where N gives ~50% load factor
-# Example: 1M keys -> 2^21 = 2M buckets
-hashtable_power = 21
+# Hashtable sizing for expected key count: 2^power buckets of 8 slots,
+# 64 bytes per bucket. Redis: check INFO keyspace for db0:keys=N, and
+# size so N is at most 60% of the 2^power * 8 slots
+# (see docs/operations.md, "Hashtable Sizing").
+# Example: 1M keys -> 2^18 buckets = 2M slots (~48% load, 16 MiB table)
+# 2^22 indexes this 4GB heap down to ~256-byte items (~16M keys,
+# ~50% load, 256 MiB table).
+hashtable_power = 22
 
 # Maximum time (microseconds) to retry a SET that failed due to eviction
 # pressure (async server only). 0 = disable, default: 1000 (1ms).

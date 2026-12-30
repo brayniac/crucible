@@ -163,13 +163,19 @@ See [docs/design.md](docs/design.md) for design rationale.
 Supported commands:
 - **Basic**: `GET`, `SET`, `MGET`, `DEL`, `APPEND`, `TYPE` (`string`, `hash`, `list`, `set` or `none`)
 - **SET options**: `EX` (seconds), `PX` (milliseconds), `NX`, `XX`
-- **Expiry**: `TTL`, `PTTL`: -2 when the key is absent, -1 when it has no expiry, else the time left, rounded down. A SET without `EX` or `PX` gets a TTL of one hour. With the segment backend the time left is that of the key's segment, which can be much less than the TTL asked for (a segment is filed under the shortest TTL of its TTL bucket and takes writes until it expires), and never more than the key is served for
+- **Expiry**: `TTL`, `PTTL`: -2 when the key is absent, -1 when it has no expiry, else the time left, rounded down. A SET without `EX` or `PX` gets a TTL of one hour, and a hash, list or set has no expiry until `EXPIRE` gives it one. `INCR`, `DECR`, `INCRBY` and `DECRBY`, and `APPEND` on the slab and heap backends, give the key the TTL of one hour again (CRUCIBLE-110). With the segment backend the time left is that of the key's segment, which can be much less than the TTL asked for (a segment is filed under the shortest TTL of its TTL bucket and takes writes until it expires), and never more than the key is served for
+- **EXPIRE**: `EXPIRE key seconds`, `PEXPIRE key milliseconds` set the time left of a key of any kind, as Redis does: `:1` with it set, `:0` for an absent key, and a time that has passed deletes the key and answers whether it existed. The time is parsed as Redis parses it (`+5`, `05` and `-0` are not integers), and a time whose deadline in milliseconds does not fit a signed 64-bit integer answers `-ERR invalid expire time in 'expire' command`. A write, `DEL` or flush of the key at the same time is never undone: on the heap backend the deadline is changed in place, and the segment and slab backends write the value again only over the item they read. Not as Redis:
+  - The `NX`, `XX`, `GT` and `LT` options are not supported.
+  - Deadlines are whole seconds, rounded down, so on the slab and heap backends a `PEXPIRE` under 1000 ms expires the key at once. On the segment backend the key takes the time left of the segment it is written again into, as for a SET: a time under 8 s expires the key within the second.
+  - A time beyond what a backend stores is cut to its furthest deadline: about 96 days from now on the segment backend, mid-2032 on slab, and 2106 on heap.
+  - On the segment backend's disk tier, a key whose item is on disk answers `-ERR cache error`, as `INCR` does for it, and keeps its TTL: the compare-and-swap that writes it again reads only items in RAM.
+  - On the segment backend, the write of the value can evict the segment the key is in, when the cache is full; the key is then gone and `EXPIRE` answers `:0`
 - **Counters**: `INCR`, `DECR`, `INCRBY`, `DECRBY`
 - **Hashes** (heap backend): `HSET`, `HGET`, `HMGET`, `HGETALL`, `HDEL`, `HEXISTS`, `HLEN`, `HKEYS`, `HVALS`, `HSETNX`, `HINCRBY`
 - **Lists** (heap backend): `LPUSH`, `RPUSH`, `LPOP`, `RPOP`, `LRANGE`, `LLEN`, `LINDEX`, `LSET`, `LTRIM`, `LPUSHX`, `RPUSHX`
 - **Sets** (heap backend): `SADD`, `SREM`, `SMEMBERS`, `SISMEMBER`, `SMISMEMBER`, `SCARD`, `SPOP`, `SRANDMEMBER`
 
-The hash, list and set commands need `backend = "heap"` and `data_structures = true` in `[cache]`, and answer an error otherwise. Their storage is allocated at startup: about 68 bytes per hashtable slot (`2^hashtable_power * 8` slots), so about 570 MB at `hashtable_power = 20` and 9 GB at 24. Their replies are Redis's, in RESP2 and RESP3, including WRONGTYPE for a command on another kind of key, and `DEL` and `TYPE` work on each kind. The string commands see a hash, list or set under their key, as Redis's do: `GET`, `APPEND`, `INCR`, `DECR`, `INCRBY` and `DECRBY` answer WRONGTYPE, `SET` replaces it, and `TTL` and `PTTL` answer its time left. Over memcache, `get` misses such a key, `set` replaces it, `delete` removes it, `add` does not store, and `incr`, `decr`, `append`, `prepend` and `cas` answer a `CLIENT_ERROR`. Not yet as Redis: an `SRANDMEMBER` count below -1048576 is refused, because the server builds each reply in memory before sending it. A key's hash, list or set gets the default TTL of one hour and cannot be given another
+The hash, list and set commands need `backend = "heap"` and `data_structures = true` in `[cache]`, and answer an error otherwise. Their storage is allocated at startup: about 68 bytes per hashtable slot (`2^hashtable_power * 8` slots), so about 570 MB at `hashtable_power = 20` and 9 GB at 24. Their replies are Redis's, in RESP2 and RESP3, including WRONGTYPE for a command on another kind of key, and `DEL` and `TYPE` work on each kind. The string commands see a hash, list or set under their key, as Redis's do: `GET`, `APPEND`, `INCR`, `DECR`, `INCRBY` and `DECRBY` answer WRONGTYPE, and `SET` replaces it. Over memcache, `get` misses such a key, `set` replaces it, `delete` removes it, `add` does not store, and `incr`, `decr`, `append`, `prepend` and `cas` answer a `CLIENT_ERROR`. A hash, list or set never expires, as Redis's do, until `EXPIRE` or `PEXPIRE` gives it a deadline: `TTL` and `PTTL` answer -1 for it before then, and its time left after. Not yet as Redis: an `SRANDMEMBER` count below -1048576 is refused, because the server builds each reply in memory before sending it. Under `policy = "s3fifo"`, the heap backend's default, collections are not evicted to free memory, so a collection stays until `DEL`, and once the storage for a kind is full a new hash, list or set of that kind is refused (CRUCIBLE-109); under `lfu`, eviction can choose a collection as it does a string
 - **Admin**: `PING`, `HELLO`, `CONFIG GET/SET`
 - **Flush**: `FLUSHDB`, `FLUSHALL` remove every item when `allow_flush` is enabled, and return an error otherwise
 
@@ -221,9 +227,11 @@ heap_size = "1GB"
 segment_size = "8MB"      # segment/slab only
 max_value_size = "1MB"    # all backends
 
-# Hashtable sizing: 2^power buckets
-# Size for ~50% load factor of expected item count
-hashtable_power = 20
+# Hashtable sizing: 2^power buckets of 8 slots, 64 bytes per bucket.
+# Size so expected items fill at most 60% of the 2^power * 8 slots.
+# This 1GB heap of ~128-byte items (~8M) → 16.8M slots, ~50% load,
+# 128 MiB table. See docs/operations.md, "Hashtable Sizing".
+hashtable_power = 21
 
 # Hugepage support (Linux only): "none", "2mb", "1gb"
 # hugepage = "2mb"
@@ -314,9 +322,10 @@ For best performance on Linux:
 
 1. **Enable hugepages**: Configure 2MB or 1GB hugepages and set `hugepage = "2mb"` in config.
    Reserve (heap_size + 64 bytes x 2^hashtable_power) / 2MB pages; for the
-   example above (1GB heap, `hashtable_power = 20`) that is (1024 + 64) / 2 = 544:
+   example above (1GB heap, `hashtable_power = 21`, a 128 MiB table) that is
+   (1024 + 128) / 2 = 576:
    ```bash
-   echo 544 > /proc/sys/vm/nr_hugepages
+   echo 576 > /proc/sys/vm/nr_hugepages
    ```
 2. **CPU pinning**: Use `cpu_affinity` to pin workers to specific cores
 3. **NUMA awareness**: Set `numa_node` to bind cache memory to the local NUMA node; `hashtable_numa_node`, `layer0_numa_node` and `layer1_numa_node` place components on separate nodes (see [docs/configuration.md](docs/configuration.md))

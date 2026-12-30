@@ -979,19 +979,20 @@ impl SlabCache {
     pub fn delete_item(&self, key: &[u8]) -> bool {
         let verifier = self.write_verifier();
 
-        // Lookup to get location
-        let (location, _freq) = match self.hashtable.lookup(key, &verifier) {
-            Some(result) => result,
-            None => return false,
-        };
+        // Loops while another write moves the entry between the lookup and
+        // the remove: EXPIRE or INCR can rewrite a key, and a DELETE that
+        // then answered false would leave it.
+        loop {
+            let Some((location, _freq)) = self.hashtable.lookup(key, &verifier) else {
+                return false;
+            };
 
-        let superseded = self.pin_superseded(key, location);
-        if !self.hashtable.remove(key, location) {
-            return false;
+            let superseded = self.pin_superseded(key, location);
+            if self.hashtable.remove(key, location) {
+                self.retire_superseded(superseded);
+                return true;
+            }
         }
-        self.retire_superseded(superseded);
-
-        true
     }
 
     /// Check if a key exists.
@@ -1301,6 +1302,20 @@ impl Cache for SlabCache {
             let new_len = new_value.len();
             Ok((new_value, new_len))
         })
+    }
+
+    /// Writes the value again under the new TTL, as APPEND writes its
+    /// result: only over the item read, so a concurrent write is kept and a
+    /// key a concurrent DEL or flush removed stays removed.
+    fn expire(&self, key: &[u8], ttl: Duration) -> Result<bool, CacheError> {
+        let rewritten = self.read_modify_write(key, ttl, |current| {
+            Ok((current.ok_or(CacheError::KeyNotFound)?.to_vec(), ()))
+        });
+        match rewritten {
+            Ok(()) => Ok(true),
+            Err(CacheError::KeyNotFound) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     fn prepend(&self, key: &[u8], data: &[u8]) -> Result<usize, CacheError> {
@@ -3306,6 +3321,55 @@ mod concurrent_slab_allocation_tests {
                 .filter(|j| cache.contains_key(&[b'0' + *j as u8]))
                 .count();
             assert_eq!(held, (i + 1).min(4), "after write {i}");
+        }
+    }
+
+    /// Streamed SETs of distinct keys keep succeeding past the heap size,
+    /// and once every key is deleted no slab holds a reference.
+    ///
+    /// `begin_slab_set` used to discard the slot and keep the write
+    /// reference of each slab it added, so no slab could ever be drained
+    /// for eviction and, once the heap was full, streamed SETs returned
+    /// `OutOfMemory`: of these 1,000 writes, 944 failed (CRUCIBLE-46).
+    #[test]
+    fn streamed_sets_past_the_heap_size_succeed_and_leave_no_slab_reference() {
+        let cache = SlabCacheBuilder::new()
+            .heap_size(8 * 1024 * 1024)
+            .slab_size(1024 * 1024)
+            .hashtable_power(8)
+            .build()
+            .expect("cache");
+        let value = vec![0x5Au8; 100_000];
+        let keys = 1_000u32;
+        for i in 0..keys {
+            let key = format!("k{i:06}");
+            let mut reservation = cache
+                .begin_slab_set(key.as_bytes(), value.len(), Duration::from_secs(3600))
+                .unwrap_or_else(|e| panic!("streamed set of key {i} refused: {e:?}"));
+            reservation.value_mut().copy_from_slice(&value);
+            cache
+                .commit_slab_set(reservation)
+                .unwrap_or_else(|e| panic!("commit of key {i} refused: {e:?}"));
+        }
+
+        // Most keys were evicted along the way; delete those still stored.
+        for i in 0..keys {
+            let key = format!("k{i:06}");
+            if cache.contains_key(key.as_bytes()) {
+                assert!(cache.delete_item(key.as_bytes()), "delete of key {i}");
+            }
+        }
+
+        for class_id in 0..cache.allocator.num_classes() {
+            let class = cache.allocator.class(class_id as u8).expect("class");
+            for (slab_id, _, _) in class.slab_timestamps() {
+                assert_eq!(
+                    crate::class::packed_state::ref_count(class.state_word(slab_id)),
+                    0,
+                    "class {class_id} slab {slab_id} still holds a reference \
+                     after every key was deleted"
+                );
+            }
         }
     }
 }

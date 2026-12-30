@@ -17,7 +17,9 @@ use std::time::Duration;
 pub trait SetCache: Send + Sync {
     /// Add one or more members to a set.
     ///
-    /// Creates the set if it doesn't exist.
+    /// Creates the set if it doesn't exist, with the time-to-live `ttl`:
+    /// `None` and it never expires, as Redis's collections do. The `ttl` of
+    /// a call that finds the set is ignored.
     /// Returns the number of new members added (ignores duplicates).
     ///
     /// # Errors

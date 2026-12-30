@@ -267,9 +267,10 @@ impl CacheLayer {
         }
     }
 
-    /// Whether an item with `ttl` and these lengths fits in the Live tail of
-    /// its TTL bucket. Only a TTL layer has buckets; every other layer
-    /// returns `false`. See [`TtlLayer::write_segment_has_room`].
+    /// Whether an item with these lengths fits in the `Live` tail it would be
+    /// written to: its TTL bucket's in a TTL layer, the chain's in a FIFO
+    /// layer. A disk layer returns `false`. See
+    /// [`TtlLayer::write_segment_has_room`].
     pub fn write_segment_has_room(
         &self,
         ttl: Duration,
@@ -280,6 +281,9 @@ impl CacheLayer {
         match self {
             CacheLayer::Ttl(layer) => {
                 layer.write_segment_has_room(ttl, key_len, value_len, optional_len)
+            }
+            CacheLayer::Fifo(layer) => {
+                layer.write_segment_has_room(key_len, value_len, optional_len)
             }
             _ => false,
         }
@@ -909,11 +913,12 @@ impl<H: Hashtable> TieredCache<H> {
     /// after the evictor's sweep passed its item. The evictor publishes its
     /// state change, fences, then reads the hashtable; this side publishes
     /// the entry, fences, then reads the state. So either the sweep saw the
-    /// entry, or this load sees the state change, or a later one: a layer
-    /// that gives no pin (`FifoLayer`) can free and reuse the segment
-    /// meanwhile, which the incarnation shows. State and incarnation share
-    /// one word, so the incarnation, loaded second, is at least as new as
-    /// the state. As in [`Self::commit_segment_set`].
+    /// entry, or this load sees the state change, or a later one: a caller
+    /// without a pin (the disk layers give none; both RAM layers do) could see
+    /// the segment freed and reused meanwhile, which the incarnation shows.
+    /// State and incarnation share one word, so the incarnation, loaded
+    /// second, is at least as new as the state. As in
+    /// [`Self::commit_segment_set`].
     fn unpublish_if_condemned(
         &self,
         layer: &CacheLayer,
@@ -1729,20 +1734,20 @@ impl<H: Hashtable> TieredCache<H> {
         }
         let verifier = self.create_key_verifier();
 
-        // Lookup in hashtable
-        let Some((location, _freq)) = self.hashtable.lookup(key, &verifier) else {
-            return false;
-        };
+        // Loops while another write moves the entry between the lookup and
+        // the remove: EXPIRE, INCR or a merge relink can rewrite a key in
+        // place, and a DEL that then answered false would leave it.
+        loop {
+            let Some((location, _freq)) = self.hashtable.lookup(key, &verifier) else {
+                return false;
+            };
 
-        // Remove from hashtable
-        if !self.hashtable.remove(key, location) {
-            return false;
+            if self.hashtable.remove(key, location) {
+                // Mark as deleted in the layer and try to compact
+                self.mark_deleted_at_with_compact(location);
+                return true;
+            }
         }
-
-        // Mark as deleted in the layer and try to compact
-        self.mark_deleted_at_with_compact(location);
-
-        true
     }
 
     /// Check if a key exists in the cache.
@@ -1880,7 +1885,7 @@ impl<H: Hashtable> TieredCache<H> {
                     // with_value_cas returns None when the key is absent, and
                     // also for three states of a key the hashtable still
                     // indexes. Only a transient one is worth a retry.
-                    if self.retry_unreadable(key)? {
+                    if self.retry_cas_read(key)? {
                         continue;
                     }
                     match initial {
@@ -1898,6 +1903,67 @@ impl<H: Hashtable> TieredCache<H> {
                 }
             }
         }
+    }
+
+    /// Give `key` the TTL `ttl` from now, keeping its value, as Redis
+    /// `EXPIRE` does. An item's deadline cannot change in place, so the
+    /// value is written again under the new TTL.
+    ///
+    /// The rewrite is a [`Self::cas`] on the version read, retried as
+    /// [`Self::increment`] retries: a write of the key in between is kept,
+    /// and a key a DEL or flush removed in between stays removed.
+    ///
+    /// # Returns
+    /// * `Ok(true)` - The key's TTL was set
+    /// * `Ok(false)` - The key is absent or has expired, or this call's own
+    ///   write evicted it from a full cache
+    /// * `Err(CacheError::SegmentNotAccessible)` - The item is on a disk
+    ///   layer, whose items the compare-and-swap cannot read
+    pub fn expire_key(&self, key: &[u8], ttl: Duration) -> CacheResult<bool> {
+        loop {
+            match self.with_value_cas(key, <[u8]>::to_vec) {
+                Some((value, token)) => match self.cas(key, &value, &[], ttl, token) {
+                    Ok(true) => return Ok(true),
+                    // Another write changed or removed the key; read again.
+                    Ok(false) | Err(CacheError::KeyNotFound) => continue,
+                    Err(e) => return Err(e),
+                },
+                None => {
+                    if let Some(e) = crate::key_memo::refusal() {
+                        return Err(e);
+                    }
+                    if self.retry_cas_read(key)? {
+                        continue;
+                    }
+                    return Ok(false);
+                }
+            }
+        }
+    }
+
+    /// As [`Self::retry_unreadable`], for a loop that reads the key with
+    /// `with_value_cas`. That reads no disk layer's items, so a retry of a
+    /// key on one would spin; it is `SegmentNotAccessible` instead.
+    fn retry_cas_read(&self, key: &[u8]) -> CacheResult<bool> {
+        let retry = self.retry_unreadable(key)?;
+        if retry && self.indexed_on_disk(key) {
+            return Err(CacheError::SegmentNotAccessible);
+        }
+        Ok(retry)
+    }
+
+    /// Whether `key`'s hashtable entry points into a disk layer. Looking the
+    /// key up here does not count as a read.
+    fn indexed_on_disk(&self, key: &[u8]) -> bool {
+        let verifier = self.create_key_verifier();
+        let Some((_, packed)) = self.hashtable.lookup_for_tracking(key, &verifier) else {
+            return false;
+        };
+        let item_loc =
+            ItemLocation::from_location(crate::hashtable_impl::Hashbucket::location(packed));
+        self.layer_for_pool(item_loc.pool_id())
+            .and_then(|idx| self.layers.get(idx))
+            .is_some_and(CacheLayer::is_disk)
     }
 
     /// Retire `key`'s hashtable entry if the item it points at has expired,
@@ -2075,7 +2141,7 @@ impl<H: Hashtable> TieredCache<H> {
                     // with_value_cas returns None when the key is absent, and
                     // also for three states of a key the hashtable still
                     // indexes. Only a transient one is worth a retry.
-                    if self.retry_unreadable(key)? {
+                    if self.retry_cas_read(key)? {
                         continue;
                     }
                     match initial {
@@ -6470,6 +6536,114 @@ mod tests {
             assert_ne!(segment_of(&cache, b"key"), Some(first));
         }
 
+        /// An `s3fifo` cache: a small queue of 4 segments and a main cache of 8.
+        fn s3fifo_cache() -> TieredCache<MultiChoiceHashtable> {
+            let fifo = FifoLayerBuilder::new()
+                .layer_id(0)
+                .pool_id(0)
+                .segment_size(SEGMENT)
+                .heap_size(4 * SEGMENT)
+                .config(LayerConfig::new().with_ghosts(true))
+                .build()
+                .expect("fifo layer");
+            let main = TtlLayerBuilder::new()
+                .layer_id(1)
+                .pool_id(1)
+                .segment_size(SEGMENT)
+                .heap_size(8 * SEGMENT)
+                .spare_capacity(2)
+                .config(LayerConfig::new())
+                .build()
+                .expect("ttl layer");
+            TieredCacheBuilder::new(Arc::new(MultiChoiceHashtable::new(12)))
+                .with_fifo_layer(fifo)
+                .with_ttl_layer(main)
+                .build()
+        }
+
+        /// Under `s3fifo`, the small-queue segment a SET appended to is
+        /// evicted between the append and the publish, and then reused 0, 1
+        /// or 64 times. The SET is still readable: its append pin is held
+        /// until the publish, so the eviction condemns the segment and the
+        /// SET writes again. Without the pin held that long, the segment is
+        /// freed and reused, and after 64 reuses its 6-bit incarnation is the
+        /// one the location names again, so the publish names a slot of the
+        /// new incarnation and the item is lost.
+        #[test]
+        fn an_s3fifo_set_is_readable_when_its_segment_is_evicted_before_its_publish() {
+            for reuses in [0usize, 1, 64] {
+                let cache = s3fifo_cache();
+                cache.set(b"pad", &[b'p'; 4096], b"", TTL).expect("pad");
+                let first = segment_of(&cache, b"pad").expect("pad's segment");
+                let cache_ptr: *const TieredCache<MultiChoiceHashtable> = &cache;
+                let ran = Rc::new(Cell::new(false));
+                let r = Rc::clone(&ran);
+                let hook = interpose::install(Box::new(move |phase| {
+                    if phase != interpose::SET_BEFORE_PUBLISH || r.replace(true) {
+                        return;
+                    }
+                    // SAFETY: `cache` outlives `hook`, which uninstalls this.
+                    let cache = unsafe { &*cache_ptr };
+                    let segment = cache.layer(0).unwrap().get_segment(first).unwrap();
+                    let incarnation = segment.incarnation();
+                    // Each SET fills a segment, so every 4 cycle the queue.
+                    for i in 0..(4 + 4 * reuses) {
+                        let _ = cache.set(
+                            format!("big{i}").as_bytes(),
+                            &[b'b'; SEGMENT - 1024],
+                            b"",
+                            TTL,
+                        );
+                        if reuses == 64
+                            && i > 8
+                            && segment.incarnation() == incarnation
+                            && segment.state() == State::Live
+                        {
+                            break;
+                        }
+                    }
+                }));
+                let result = cache.set(b"key", b"v1", b"", TTL);
+                drop(hook);
+                assert!(ran.get(), "the hook must have run");
+                assert!(result.is_ok(), "reuses {reuses}: {result:?}");
+                assert_eq!(
+                    cache.get(b"key").as_deref(),
+                    Some(&b"v1"[..]),
+                    "reuses {reuses}"
+                );
+            }
+        }
+
+        /// Under `s3fifo`, a SET that fits the small queue's tail is stored
+        /// while every sealed segment of the queue is held: the write needs no
+        /// new segment.
+        #[test]
+        fn a_set_that_fits_the_small_queues_tail_needs_no_eviction() {
+            let cache = s3fifo_cache();
+            let layer = cache.layer(0).expect("layer 0");
+
+            // Hold a reference on each segment as it fills, until the queue
+            // is down to its last free segment.
+            let mut held = Vec::new();
+            for i in 0..3 {
+                let key = format!("fill{i}");
+                layer
+                    .write_item_pinned(key.as_bytes(), &[b'f'; SEGMENT - 8192], b"", TTL)
+                    .map(|(_, pin)| held.push(pin))
+                    .expect("fill");
+            }
+            assert_eq!(layer.free_segment_count(), 1);
+
+            for i in 0..8 {
+                let key = format!("small{i}");
+                cache
+                    .set(key.as_bytes(), b"value", b"", TTL)
+                    .unwrap_or_else(|e| panic!("{key} fits the tail: {e:?}"));
+                assert_eq!(cache.get(key.as_bytes()).as_deref(), Some(&b"value"[..]));
+            }
+        }
+
         /// Several writers on one TTL bucket that keeps evicting: no SET
         /// answered OK leaves an entry naming a segment that was evicted.
         /// Each key is written once, so an entry that resolves to nothing
@@ -6546,6 +6720,159 @@ mod tests {
             }
             assert!(cache.stats().evictions.load(Ordering::Relaxed) > 0);
             assert_eq!(lost, 0, "{lost} of {} SETs lost", THREADS * sets);
+        }
+
+        /// The same writers under the `merge` policy, with DELETEs driving
+        /// compaction: merge passes, compaction and the fallback sweep all
+        /// scan sealed segments while appends run, where the sweep-only test
+        /// above never leaves whole-segment eviction. The deterministic
+        /// tests in this module pin the back-outs one interleaving at a
+        /// time; this one's value is the interleavings CI's TSan job
+        /// explores. No SET answered OK may leave an entry naming a segment
+        /// that was merged, compacted or evicted away.
+        #[test]
+        #[cfg_attr(
+            miri,
+            ignore = "a stress test, too slow under Miri; the interpose tests in this module cover the back-outs"
+        )]
+        fn concurrent_sets_and_deletes_under_merge_leave_no_dangling_entry() {
+            const THREADS: usize = 8;
+            // Few TTL buckets, so each holds a chain long enough to offer
+            // merge candidates.
+            const BUCKETS: usize = 3;
+            let sets: usize = 20_000;
+            let ttl = TtlLayerBuilder::new()
+                .layer_id(0)
+                .pool_id(0)
+                .segment_size(SEGMENT)
+                .heap_size(16 * SEGMENT)
+                .spare_capacity(2)
+                .config(
+                    LayerConfig::new()
+                        .with_ghosts(true)
+                        .with_eviction_strategy(EvictionStrategy::Merge(MergeConfig::default())),
+                )
+                .build()
+                .expect("ttl layer");
+            let cache = Arc::new(
+                TieredCacheBuilder::new(Arc::new(MultiChoiceHashtable::new(18)))
+                    .with_ttl_layer(ttl)
+                    .build(),
+            );
+            let merges = Arc::new(AtomicU64::new(0));
+            let refused = Arc::new(AtomicU64::new(0));
+            let handles: Vec<_> = (0..THREADS)
+                .map(|t| {
+                    let cache = Arc::clone(&cache);
+                    let merges = Arc::clone(&merges);
+                    let refused = Arc::clone(&refused);
+                    std::thread::spawn(move || {
+                        // Compaction reaches this phase too, but only from a
+                        // DELETE: no key is written twice.
+                        let in_set = Rc::new(Cell::new(false));
+                        let flag = Rc::clone(&in_set);
+                        let _hook = interpose::install(Box::new(move |phase| {
+                            if phase == interpose::RELOCATE_BEFORE_SPLICE && flag.get() {
+                                merges.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }));
+                        let value = [b'v'; 1000];
+                        for i in 0..sets {
+                            let key = format!("t{t}k{i}");
+                            let ttl = TTL * (1 + (i % BUCKETS) as u32);
+                            in_set.set(true);
+                            let set = cache.set(key.as_bytes(), &value, b"", ttl);
+                            in_set.set(false);
+                            match set {
+                                Ok(_) => {}
+                                // A SET can be refused while other writers
+                                // run. The key is then not stored, which the
+                                // check below skips; the count is bounded
+                                // after the join.
+                                Err(CacheError::OutOfMemory) => {
+                                    refused.fetch_add(1, Ordering::Relaxed);
+                                }
+                                Err(e) => panic!("set: {e:?}"),
+                            }
+                            // A key 16 sets back on this thread is about two
+                            // segments back across all eight, so it sits in a
+                            // sealed segment with a sealed predecessor --
+                            // what `mark_deleted_and_compact` needs. Three
+                            // deletes per four sets empty those segments to
+                            // where the pair fits compaction's combined-live
+                            // bound.
+                            if i % 4 == 0 && i >= 64 {
+                                for d in 16..19 {
+                                    let old = format!("t{t}k{}", i - d);
+                                    cache.delete(old.as_bytes());
+                                }
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle.join().unwrap();
+            }
+            // See `concurrent_sets_leave_no_entry_in_an_evicted_segment` on
+            // taking the tag's word for the key.
+            struct AnyKey;
+            impl KeyVerifier for AnyKey {
+                fn verify(&self, _: &[u8], _: Location, _: bool) -> bool {
+                    true
+                }
+            }
+            let layer = &cache.layers[0];
+            let mut lost = 0;
+            for t in 0..THREADS {
+                for i in 0..sets {
+                    let key = format!("t{t}k{i}");
+                    let Some((location, _)) = cache.hashtable.lookup(key.as_bytes(), &AnyKey)
+                    else {
+                        continue;
+                    };
+                    let location = ItemLocation::from_location(location);
+                    let (_, segment_id, incarnation, _) = location.unpack(layer.layout());
+                    let held = layer.get_segment(segment_id).is_some_and(|segment| {
+                        segment.incarnation() == incarnation
+                            && matches!(segment.state(), State::Live | State::Sealed)
+                    });
+                    if !held {
+                        lost += 1;
+                    }
+                }
+            }
+            // About 1200 per run at this tuning, so a zero is a broken
+            // workload, not an unlucky one.
+            assert!(
+                cache.stats().compactions.load(Ordering::Relaxed) > 0,
+                "no compaction ran, so this run cannot say anything about its scans"
+            );
+            assert!(
+                merges.load(Ordering::Relaxed) > 0,
+                "no merge pass ran, so this run cannot say anything about its scans"
+            );
+            assert_eq!(
+                lost,
+                0,
+                "{lost} of {} SETs left a dangling entry",
+                THREADS * sets
+            );
+            let refused = refused.load(Ordering::Relaxed);
+            assert!(
+                refused < (THREADS * sets / 10) as u64,
+                "{refused} of {} SETs refused",
+                THREADS * sets
+            );
+            // With the other writers gone nothing may refuse a SET. A
+            // corrupted segment chain keeps refusing them (CRUCIBLE-103).
+            // Twice the heap, so that these SETs evict.
+            for i in 0..2 * 16 * SEGMENT / 1000 {
+                let key = format!("after{i}");
+                cache
+                    .set(key.as_bytes(), &[b'v'; 1000], b"", TTL)
+                    .expect("a SET with no other writer running");
+            }
         }
 
         #[test]
@@ -6644,10 +6971,13 @@ mod tests {
         /// The SET of `parked` is stopped between `reserve_space` and the
         /// header write. Meanwhile a large SET seals its segment and a DELETE
         /// of the segment's other item compacts it with its sealed
-        /// predecessor. The compaction scans to `write_offset`, which covers
-        /// the reservation; the zeroed header there parses as an item with an
-        /// empty key, which fails `append_item`'s assertion and aborts a
-        /// release build.
+        /// predecessor. Scanning to `write_offset`, which covers the
+        /// reservation, the compaction would parse the zeroed header there as
+        /// an item with an empty key, which fails `append_item`'s assertion
+        /// and aborts a release build. It backs out on the SET's append pin
+        /// instead; it must, because this hook runs on the SET's own thread,
+        /// where waiting for the append (`settled_write_offset`) would never
+        /// return.
         #[test]
         fn delete_does_not_compact_a_segment_with_a_reservation_unwritten() {
             let cache = compact_under_a_set(interpose::APPEND_AFTER_RESERVE);
