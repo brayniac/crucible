@@ -1876,10 +1876,6 @@ impl<H: Hashtable> TieredCache<H> {
             return Ok(false);
         }
 
-        // The read item's deadline, for the case below where the write's own
-        // eviction takes it: an item that expired meanwhile stays expired.
-        let read_expiry = layer.item_expiry(item_loc);
-
         #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
         crate::segment::interpose::fire(crate::segment::interpose::CAS_BEFORE_WRITE);
 
@@ -1927,16 +1923,11 @@ impl<H: Hashtable> TieredCache<H> {
             // deleted, and the caller's retry found it absent. Store the new
             // item as an ADD: if another write created the key since the
             // eviction, it ran after this update and keeps its value.
-            let expired = match read_expiry {
-                Some(crate::KeyExpiry::At(deadline)) => crate::clock::now_unix_secs() >= deadline,
-                Some(crate::KeyExpiry::Absent) => true,
-                Some(crate::KeyExpiry::Never) | None => false,
-            };
-            if expired {
-                drop(pin);
-                write_layer.mark_deleted(new_location);
-                return Err(CacheError::KeyNotFound);
-            }
+            //
+            // An item that expired since it was read, and that this write's
+            // own space-making reclaimed, is stored too: had the write found
+            // room, the swap would have replaced it all the same, and the
+            // update is ordered at its read, when the item was live.
             return match self.publish_if_absent(
                 write_layer,
                 key,
@@ -2171,8 +2162,7 @@ impl<H: Hashtable> TieredCache<H> {
     ///
     /// # Returns
     /// * `Ok(true)` - The key's TTL was set
-    /// * `Ok(false)` - The key is absent or has expired, or this call's own
-    ///   write evicted it from a full cache
+    /// * `Ok(false)` - The key is absent or has expired
     /// * `Err(CacheError::SegmentNotAccessible)` - The item is only on a
     ///   committed io_uring disk segment, which this call cannot read
     pub fn expire_key(&self, key: &[u8], ttl: Duration) -> CacheResult<bool> {
@@ -2404,8 +2394,7 @@ impl<H: Hashtable> TieredCache<H> {
     ///
     /// # Returns
     /// * `Ok(new_length)` - The length of the value after appending
-    /// * `Err(CacheError::KeyNotFound)` - The key is absent or has expired,
-    ///   or this call's own write evicted it from a full cache
+    /// * `Err(CacheError::KeyNotFound)` - The key is absent or has expired
     /// * `Err(CacheError::SegmentNotAccessible)` - The item is only on a
     ///   committed io_uring disk segment, which this call cannot read
     pub fn append(&self, key: &[u8], data: &[u8]) -> CacheResult<usize> {
@@ -6699,6 +6688,185 @@ mod tests {
         let value = cache.get(b"counter").unwrap();
         let value: u64 = std::str::from_utf8(&value).unwrap().parse().unwrap();
         assert_eq!(value, THREADS as u64 * PER_THREAD);
+    }
+
+    /// A read-modify-write whose own write evicts the item it read keeps
+    /// the key, and a DELETE or an expiry between the read and the write
+    /// still wins (CRUCIBLE-115). segcache's `own_eviction_tests` cover each
+    /// command keeping its value; these drive the races by hand.
+    #[cfg(not(feature = "shuttle"))]
+    mod own_eviction_races {
+        use super::*;
+        use crate::config::EvictionStrategy;
+        use crate::segment::interpose;
+
+        const SEGMENT: usize = 64 * 1024;
+        const FILLER: usize = 6000;
+        const TTL: Duration = Duration::from_secs(3600);
+        const KEY: &[u8] = b"target";
+
+        /// segcache's `fifo`: one TTL layer evicting its oldest segment.
+        fn fifo_cache() -> TieredCache<MultiChoiceHashtable> {
+            let ttl = TtlLayerBuilder::new()
+                .layer_id(0)
+                .pool_id(0)
+                .segment_size(SEGMENT)
+                .heap_size(8 * SEGMENT)
+                .config(LayerConfig::new().with_eviction_strategy(EvictionStrategy::Fifo))
+                .build()
+                .expect("ttl layer");
+            TieredCacheBuilder::new(Arc::new(MultiChoiceHashtable::new(12)))
+                .with_ttl_layer(ttl)
+                .build()
+        }
+
+        fn evictions(cache: &TieredCache<MultiChoiceHashtable>) -> u64 {
+            cache.stats().evictions.load(Ordering::Relaxed)
+        }
+
+        /// As segcache's `fill_behind`: fill `KEY`'s segment, then open
+        /// `opened` segments more, filling each but the last, with items as
+        /// large as the command's, of `new_len` bytes, last. Returns `false`
+        /// once filling evicted something.
+        fn fill_behind(
+            cache: &TieredCache<MultiChoiceHashtable>,
+            opened: usize,
+            new_len: usize,
+        ) -> bool {
+            let layer = &cache.layers[0];
+            let mut i = 0;
+            let mut set = |len: usize| {
+                let key = format!("f{i:05}");
+                cache
+                    .set(key.as_bytes(), &vec![b'x'; len], b"", TTL)
+                    .unwrap();
+                i += 1;
+            };
+            for round in 0..=opened {
+                if round > 0 {
+                    set(new_len);
+                    if round == opened {
+                        break;
+                    }
+                }
+                while layer.write_segment_has_room(TTL, KEY.len(), FILLER, 0) {
+                    set(FILLER);
+                }
+                while layer.write_segment_has_room(TTL, KEY.len(), new_len, 0) {
+                    set(new_len);
+                }
+            }
+            evictions(cache) == 0 && cache.contains(KEY)
+        }
+
+        /// For each fill of a fresh cache holding `KEY`, run `race` at
+        /// `CAS_BEFORE_WRITE` of the first compare-and-swap, then `command`,
+        /// and check what it did with `check`. Asserts that the command's
+        /// write evicted for some fill if `writes_evict`, else for none.
+        fn on_full_caches(
+            new_len: usize,
+            writes_evict: bool,
+            race: impl Fn(&TieredCache<MultiChoiceHashtable>) + Clone + 'static,
+            command: impl Fn(&TieredCache<MultiChoiceHashtable>),
+            check: impl Fn(&TieredCache<MultiChoiceHashtable>),
+        ) {
+            let mut own_evictions = 0;
+            for opened in 0..16 {
+                let cache = fifo_cache();
+                cache.set(KEY, b"41", b"", TTL).unwrap();
+                if !fill_behind(&cache, opened, new_len) {
+                    break;
+                }
+                let before = evictions(&cache);
+                let cache_ptr: *const TieredCache<MultiChoiceHashtable> = &cache;
+                let race = race.clone();
+                let mut ran = false;
+                let hook = interpose::install(Box::new(move |phase| {
+                    if phase == interpose::CAS_BEFORE_WRITE && !ran {
+                        ran = true;
+                        // SAFETY: `cache` outlives `hook`, which uninstalls this.
+                        race(unsafe { &*cache_ptr });
+                    }
+                }));
+                command(&cache);
+                drop(hook);
+                if evictions(&cache) > before {
+                    own_evictions += 1;
+                }
+                check(&cache);
+            }
+            assert_eq!(
+                own_evictions > 0,
+                writes_evict,
+                "{own_evictions} writes evicted"
+            );
+        }
+
+        #[test]
+        fn an_incr_whose_write_evicts_the_counter_keeps_the_count() {
+            on_full_caches(
+                2,
+                true,
+                |_| {},
+                |cache| assert_eq!(cache.increment(KEY, 1, Some(0), TTL), Ok(42)),
+                |cache| assert_eq!(cache.get(KEY).as_deref(), Some(&b"42"[..])),
+            );
+        }
+
+        /// memcache `cas`: the token is the client's, and the swap stores.
+        #[test]
+        fn a_cas_whose_write_evicts_the_item_stores() {
+            on_full_caches(
+                2,
+                true,
+                |_| {},
+                |cache| {
+                    let ((), token) = cache.with_value_cas(KEY, |_| ()).expect("read");
+                    assert_eq!(cache.cas(KEY, b"43", b"", TTL, token), Ok(true));
+                },
+                |cache| assert_eq!(cache.get(KEY).as_deref(), Some(&b"43"[..])),
+            );
+        }
+
+        #[test]
+        fn a_delete_between_the_read_and_the_write_still_wins() {
+            let delete = |cache: &TieredCache<MultiChoiceHashtable>| assert!(cache.delete(KEY));
+            on_full_caches(
+                2,
+                true,
+                delete,
+                |cache| assert_eq!(cache.expire_key(KEY, TTL), Ok(false)),
+                |cache| assert_eq!(cache.get(KEY), None),
+            );
+            on_full_caches(
+                3,
+                true,
+                delete,
+                |cache| assert_eq!(cache.append(KEY, b"x"), Err(CacheError::KeyNotFound)),
+                |cache| assert_eq!(cache.get(KEY), None),
+            );
+        }
+
+        /// An expiry pass run by another caller between the read and the
+        /// write reclaims the key, and the command finds it absent.
+        #[test]
+        fn a_key_expired_by_another_caller_between_the_read_and_the_write_stays_expired() {
+            let clock = crate::clock::TestClock::start();
+            let now = clock.now();
+            on_full_caches(
+                2,
+                false,
+                move |cache| {
+                    crate::clock::set_virtual_now(now + 2 * TTL.as_secs() as u32);
+                    assert!(cache.expire() > 0);
+                },
+                |cache| assert_eq!(cache.expire_key(KEY, TTL), Ok(false)),
+                |cache| {
+                    assert_eq!(cache.get(KEY), None);
+                    crate::clock::set_virtual_now(now);
+                },
+            );
+        }
     }
 
     /// Races between a writer and a compaction pass, driven by hand through
