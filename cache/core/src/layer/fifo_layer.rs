@@ -35,17 +35,18 @@ use std::time::Duration;
 /// free of append pins: the `Live` tail, a `Sealed` head that eviction can
 /// free (`FifoChain::pop` refuses when head and tail are the same segment),
 /// and a free segment, so that freeing the head lifts the free count above
-/// `TieredCache`'s default eviction threshold of one. With fewer, every SET
-/// fails until a write ends, so `begin_write_item` refuses a pin that would
-/// leave fewer with `CacheError::Unsupported`, which callers answer by
-/// receiving the value into their own buffer and calling `set`.
+/// `TieredCache`'s default eviction threshold of one. With two, the layer
+/// still turns over, a write taking the free segment when eviction cannot
+/// reach the threshold; with one or none, `TieredCache` writes SETs to the
+/// main cache, past admission (`TieredCache::write_layer0_pinned`). So
+/// `begin_write_item` refuses a pin that would leave fewer than three with
+/// `CacheError::Unsupported`, which callers answer by receiving the value
+/// into their own buffer and calling `set`.
 ///
 /// The count has limits:
 ///
-/// - Readers that hold a segment are not counted. They are not admission
-///   bound, so no count of them could refuse anything; instead, a layer 0
-///   that cannot make space sends ordinary writes to layer 1
-///   (`TieredCache::write_layer1_pinned`).
+/// - Readers that hold a segment are not counted. A read is never refused
+///   for it; the write path above copes with the segments they hold.
 /// - Concurrent writers that fill the tail together can still briefly find
 ///   no free segment.
 /// - A higher `TieredCacheBuilder::eviction_threshold`, or

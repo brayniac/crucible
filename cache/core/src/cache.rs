@@ -1,7 +1,8 @@
 //! TieredCache - orchestrating cache with multiple layers.
 //!
 //! [`TieredCache`] manages a hierarchy of cache layers, providing:
-//! - Unified write path (all writes go to Layer 0)
+//! - Unified write path (writes go to Layer 0, or to Layer 1 while Layer
+//!   0's segments are held)
 //! - Ghost-aware insertion (preserves frequency for re-inserted keys)
 //! - Synchronous eviction when space is needed
 //! - Layer-based read with proper frequency tracking
@@ -669,9 +670,11 @@ impl Default for CacheStats {
 ///
 /// # Write Path
 ///
-/// 1. All writes go to Layer 0
+/// 1. Writes go to Layer 0
 /// 2. If Layer 0 is full, evict a segment (demoting hot items to Layer 1)
-/// 3. Insert into hashtable, preserving ghost frequency if present
+/// 3. If Layer 0 has no segment to free or to write into, because its
+///    segments are held by readers or streamed SETs, write to Layer 1
+/// 4. Insert into hashtable, preserving ghost frequency if present
 ///
 /// # Read Path
 ///
@@ -890,8 +893,9 @@ impl<H: Hashtable> TieredCache<H> {
 
     /// Store an item in the cache.
     ///
-    /// The item is always written to Layer 0 (admission queue).
-    /// If space is needed, segments are evicted first.
+    /// The item is written to Layer 0 (admission queue), or to Layer 1 when
+    /// Layer 0's segments are held (see `write_layer0_pinned`). If space is
+    /// needed, segments are evicted first.
     ///
     /// # Ghost Handling
     ///
@@ -997,14 +1001,19 @@ impl<H: Hashtable> TieredCache<H> {
     /// fails with `OutOfMemory` makes space again and retries, at most
     /// `WRITE_RETRIES` times.
     ///
-    /// When layer 0 cannot make space at all, the item is written to layer 1
-    /// instead ([`Self::write_layer1_pinned`]): held segments (a reader
-    /// mid-send, a streamed SET mid-receive) are condemned by eviction but
-    /// not freed, and enough of them leave the admission queue with nothing
-    /// to free for as long as they are held. The rule keeps every SET
-    /// working however layer 0's segments are held; its cost is that such
-    /// items skip admission filtering and age by the main cache's strategy,
-    /// only while layer 0 is wedged.
+    /// A segment is *held* while a reader's guard (a GET mid-send) or a
+    /// streamed SET's reservation references it. Eviction condemns a held
+    /// segment but cannot free it until the hold ends. Layer 0 keeps taking
+    /// writes while two of its segments are not held, the write segment and
+    /// a free one: when eviction cannot reach the free-segment target, the
+    /// write still takes a free segment if there is one.
+    ///
+    /// When layer 0 has no free segment and nothing it could evict (see
+    /// [`Self::layer0_is_held`]), or makes no space at all, the item is
+    /// written to layer 1 instead ([`Self::write_layer1_pinned`]) and
+    /// counted in `admission_bypasses`. Such an item skips admission
+    /// filtering, ages by layer 1's strategy, and can evict items layer 1
+    /// holds.
     fn write_layer0_pinned(
         &self,
         key: &[u8],
@@ -1227,21 +1236,19 @@ impl<H: Hashtable> TieredCache<H> {
         value_len: usize,
         ttl: Duration,
     ) -> CacheResult<crate::SegmentReservation> {
-        // A layer 0 that cannot make space now -- held segments (a reader
-        // mid-send, a streamed SET mid-receive) are condemned by eviction
-        // but not freed -- answers as `begin_write_item` answers a pin it
-        // must refuse: `Unsupported`, so the caller receives the value into
-        // its own buffer and calls `set`, which a wedged layer 0 sends to
-        // layer 1. A reservation is layer 0's alone, so there is nothing
-        // better a two-phase write could do here.
-        let wedged = |e| match e {
+        // A layer 0 that cannot make space (its segments held; see
+        // `write_layer0_pinned`) answers as `begin_write_item` answers a pin
+        // it must refuse: `Unsupported`, so the caller receives the value
+        // into its own buffer and calls `set`, which can write to layer 1.
+        // A reservation is made in layer 0 only.
+        let held = |e| match e {
             CacheError::OutOfMemory => CacheError::Unsupported,
             e => e,
         };
 
         // Ensure we have space in Layer 0
         self.ensure_space_for(key.len(), value_len, 0, ttl)
-            .map_err(wedged)?;
+            .map_err(held)?;
 
         // Reserve space in Layer 0, retrying as `write_layer0_pinned` does.
         let layer = self.layers.first().ok_or(CacheError::Unsupported)?;
@@ -1250,9 +1257,9 @@ impl<H: Hashtable> TieredCache<H> {
             match layer.begin_write_item(key, value_len, &[], ttl) {
                 Err(CacheError::OutOfMemory) if retries < WRITE_RETRIES => {
                     retries += 1;
-                    self.ensure_space(None).map_err(wedged)?;
+                    self.ensure_space(None).map_err(held)?;
                 }
-                result => break result.map_err(wedged)?,
+                result => break result.map_err(held)?,
             }
         };
 
@@ -2532,16 +2539,11 @@ impl<H: Hashtable> TieredCache<H> {
         let disk_layer_idx = self.layers.iter().position(|l| l.is_disk());
 
         for _ in 0..self.max_eviction_attempts {
-            // Downstream evictions exist to make room for this round's
-            // demotions. Each layer has its own pool, so they free no
-            // layer-0 segment themselves; when layer 0 has nothing to evict
-            // they are skipped, and the round can change nothing. An earlier
-            // round's "Layer 0 eviction failed, try Layer 1 directly"
-            // fallback ran unconditionally, so a target that held segments
-            // (readers mid-send, streamed SETs mid-receive) left out of
-            // layer 0's reach -- `maintain`'s default of 4 needs 5 free of
-            // the small queue's 6 -- drained the main cache a segment per
-            // round, every pass, and raised layer 0's free count by nothing.
+            // Downstream evictions make room for this round's demotions.
+            // Each layer has its own pool, so they free no layer-0 segment
+            // themselves: when layer 0 has nothing to evict they are
+            // skipped. Otherwise a target that held segments put out of
+            // layer 0's reach would discard a layer-1 segment every round.
             if !layer.can_evict() {
                 // A concurrent release (a reader dropping the last reference
                 // to a condemned segment) can still get layer 0 there.

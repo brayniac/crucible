@@ -4,9 +4,10 @@
 //! A GET holds its segment for as long as the returned guard lives (the
 //! server holds one across a zero-copy send), and a streamed SET holds its
 //! segment until it is committed or cancelled. Eviction condemns a held
-//! segment without freeing it, so enough held segments used to leave the
-//! small queue with nothing to free: every ordinary SET failed, and each
-//! failure (and each `maintain` pass) evicted the main cache instead.
+//! segment without freeing it, so enough held segments leave the small
+//! queue with nothing to free. Ordinary SETs must still be stored, and
+//! neither they nor `maintain` may empty the main cache trying to make
+//! space the small queue cannot use.
 
 use segcache::{Cache, CacheError, DiskTierConfig, EvictionPolicy, SegCache, SegCacheBuilder};
 use std::time::Duration;
@@ -153,9 +154,9 @@ fn sets_succeed_with_four_held_readers() {
 /// `maintain` with a held segment does not empty the main cache.
 ///
 /// One streamed SET holds a small-queue segment, so layer 0 can never reach
-/// `maintain`'s target of 4 free segments. Each pass used to evict from
-/// layer 1 instead, which cannot raise layer 0's free count, and 100 passes
-/// emptied the main cache of its resident items.
+/// `maintain`'s target of 4 free segments. Evicting layer 1 instead cannot
+/// raise layer 0's free count, and 100 such passes would empty the main
+/// cache of its resident items.
 #[test]
 fn maintain_with_a_held_segment_does_not_empty_the_main_cache() {
     let c = cache();
@@ -188,10 +189,10 @@ fn maintain_with_a_held_segment_does_not_empty_the_main_cache() {
 }
 
 /// Several writers at once, with four readers holding small-queue segments.
-/// Layer 0 can then only turn over with every writer's SET in the same
-/// write segment, so most SETs go to the main cache, whose evictions the
-/// writers contend for. They used to give up after three tries: about half
-/// of all SETs failed at eight writers.
+/// Layer 0 is left with its write segment and one free segment, which the
+/// writers often find taken, so many SETs go to the main cache and contend
+/// for its evictions. A writer that gave up after three tries failed about
+/// half of all SETs at eight writers.
 #[test]
 fn sets_succeed_with_several_writers_and_four_held_readers() {
     const THREADS: usize = 8;
@@ -229,7 +230,7 @@ fn sets_succeed_with_several_writers_and_four_held_readers() {
 /// SETs whose TTLs fall in more TTL ranges than the main cache has
 /// segments, with four readers holding small-queue segments. Each range
 /// then has at most one main-cache segment, which no eviction strategy
-/// takes; every such SET used to fail.
+/// takes, so a SET there must evict a range's only segment.
 #[test]
 fn sets_over_many_ttl_ranges_succeed_with_four_held_readers() {
     const RANGES: u64 = 100;
@@ -251,9 +252,8 @@ fn sets_over_many_ttl_ranges_succeed_with_four_held_readers() {
 /// With a disk tier and four readers holding small-queue segments, the
 /// main cache's evictions still demote to disk: a SET sent to the main
 /// cache makes room on disk before it evicts there, as the small queue's
-/// evictions do. Before, about 20 demotions failed for each one that
-/// reached the disk tier once it was full; with nothing held, about one in
-/// five fails.
+/// evictions do. Without that, about 20 demotions failed for each one that
+/// reached a full disk tier; with nothing held, about one in five fails.
 #[test]
 fn demotions_reach_a_full_disk_tier_with_four_held_readers() {
     let dir = tempfile::tempdir().expect("tempdir");
