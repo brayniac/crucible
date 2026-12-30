@@ -416,9 +416,11 @@ pub struct TtlBucket {
 /// What [`TtlBucket::append_segment_after_reporting`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Appended {
-    /// The segment was linked as the new tail. `sealed_tail` is the old
-    /// tail if the link moved it from `Live` to `Sealed`.
-    Linked { sealed_tail: Option<u32> },
+    /// The segment was linked as the new tail.
+    Linked {
+        /// The old tail, if the link moved it from `Live` to `Sealed`.
+        sealed_tail: Option<u32>,
+    },
     /// Nothing was linked: another writer appended this writable tail since
     /// `seen_tail` was read. The caller still owns its segment.
     UseTail(u32),

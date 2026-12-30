@@ -80,9 +80,8 @@ pub struct FlushRequest {
 }
 
 // SAFETY: `buffer_ptr` points into a write buffer on which the request holds
-// a pin and a segment reference, taken in `seal_and_queue_flush`. The buffer
-// cannot return to the pool before `complete_flush` or `cancel_flush` drops
-// that pin.
+// a pin and a segment reference, taken in `queue_flush`. The buffer cannot
+// return to the pool before `complete_flush` or `cancel_flush` drops that pin.
 unsafe impl Send for FlushRequest {}
 
 /// io_uring-based disk layer for the cache hierarchy.
@@ -720,9 +719,8 @@ impl IoUringDiskLayer {
     /// to; `None` accepts any writable tail. The tail is checked again
     /// under the bucket's chain mutex, so of several writers that found the
     /// same segment full, or the bucket empty, one appends and the rest use
-    /// its segment. Each appending a segment of its own would seal the one
-    /// before by linking after it, nearly empty and with no flush queued
-    /// (CRUCIBLE-130).
+    /// its segment. If each appended a segment of its own, each append would
+    /// seal the one before it nearly empty.
     fn allocate_segment_for_bucket(
         &self,
         bucket_index: usize,
@@ -1935,9 +1933,9 @@ mod tests {
 
     /// Two writers that find one segment full: the first seals it and
     /// appends a new one, and the second, whose seal then fails, writes to
-    /// the new one rather than appending a third after it. A third would seal
-    /// the second by linking after it, nearly empty, with no flush queued, so
-    /// its item never reached the disk and its buffer never returned.
+    /// the new one rather than appending a third after it. The pool has two
+    /// segments, so a writer that reserved one before looking at the tail
+    /// would fail.
     #[test]
     #[cfg(not(feature = "shuttle"))]
     fn two_writers_on_a_full_segment_leave_no_segment_sealed_without_a_flush() {
@@ -1945,7 +1943,11 @@ mod tests {
         use std::cell::Cell;
         use std::rc::Rc;
 
-        let layer = test_layer();
+        let layer = IoUringDiskLayerBuilder::new()
+            .pool_id(2)
+            .segment_size(64 * 1024)
+            .segment_count(2)
+            .build();
         let ttl = Duration::from_secs(60);
         // 40 KiB in a 64 KiB segment, so neither 30 KiB write fits after it,
         // and both fit in the next segment.
@@ -2045,10 +2047,8 @@ mod tests {
     }
 
     /// Several writers on one bucket: every segment sealed is queued for
-    /// flush exactly once. Before CRUCIBLE-130, writers that found the same
-    /// segment full each appended a segment, and each but the last sealed
-    /// the one before with no flush: hundreds of segments a run at 4
-    /// threads, each holding its write buffer.
+    /// flush exactly once. An append that seals a Live tail without queueing
+    /// its flush leaves that segment holding its write buffer.
     #[test]
     #[cfg(not(feature = "shuttle"))]
     fn concurrent_writers_on_one_bucket_queue_one_flush_per_sealed_segment() {
