@@ -263,7 +263,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   worker, or on another worker. Every write and flush now raises a write generation, one per
   group of keys chosen by the key's hash, or one for every key for a flush; a GET reads it before
   it is sent and caches its value only if it has not changed. A GET the local cache answers does
-  no more work. Affects v0.2.10 to v0.5.1
+  no more work. Affects v0.2.10 to v0.5.1; for a flush, v0.4.0 to v0.5.1, since earlier versions
+  did not send flushes to the backend
 - With the segment backend, a read could answer another key's value. It checked the key at the
   item's place in its segment, and only then held the segment against eviction; a read delayed
   between the two, while the segment was evicted and filled again, was served whatever item was now

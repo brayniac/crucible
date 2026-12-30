@@ -23,7 +23,9 @@
 //! the generation and then removes; a store stores and then reads it, each
 //! side with a `SeqCst` fence between its two steps. So either the store's
 //! second read sees the new generation, or the removal comes after the store
-//! and removes the value: the old value is never left.
+//! and removes the value: the old value never stays. Between the store and
+//! that removal a GET can still be answered the old value, for as long as the
+//! storing thread takes to get from one to the other.
 //!
 //! A GET the local cache answers reads no generation: only a miss's store
 //! and a write's removal touch them.
@@ -34,14 +36,10 @@ use std::sync::atomic::{AtomicU64, Ordering, fence};
 use std::time::Duration;
 
 /// The number of per-key write generations. Two keys that share one only
-/// cost each other a value not stored.
-pub const STRIPES: usize = 1024;
-
-/// One write generation, on a cache line of its own so that writes of keys
-/// on different stripes do not contend.
-#[repr(align(64))]
-#[derive(Default)]
-struct Generation(AtomicU64);
+/// cost each other a value not stored: at `W` writes a second and a backend
+/// round trip of `T` seconds, a miss's value is not stored with a
+/// probability of about `2 * W * T / STRIPES`. They take 64 KiB.
+pub const STRIPES: usize = 8192;
 
 /// The write generations of one key, read before its GET is sent: see the
 /// module documentation.
@@ -60,9 +58,9 @@ pub struct SharedCache {
     inner: Option<SegCache>,
     default_ttl: Duration,
     /// Raised by a removal of a key on the stripe.
-    stripes: Box<[Generation]>,
+    stripes: Box<[AtomicU64]>,
     /// Raised by a clear.
-    all: Generation,
+    all: AtomicU64,
     hasher: ahash::RandomState,
 }
 
@@ -99,14 +97,14 @@ impl SharedCache {
 
     fn with_inner(inner: Option<SegCache>, config: &CacheConfig) -> Self {
         let stripes = match inner {
-            Some(_) => (0..STRIPES).map(|_| Generation::default()).collect(),
+            Some(_) => (0..STRIPES).map(|_| AtomicU64::new(0)).collect(),
             None => Box::default(),
         };
         Self {
             inner,
             default_ttl: Duration::from_millis(config.ttl_ms),
             stripes,
-            all: Generation::default(),
+            all: AtomicU64::new(0),
             hasher: ahash::RandomState::with_seeds(
                 0x243f_6a88_85a3_08d3,
                 0x1319_8a2e_0370_7344,
@@ -123,8 +121,8 @@ impl SharedCache {
     fn current(&self, stripe: usize) -> Stamp {
         Stamp {
             stripe,
-            key: self.stripes[stripe].0.load(Ordering::SeqCst),
-            all: self.all.0.load(Ordering::SeqCst),
+            key: self.stripes[stripe].load(Ordering::SeqCst),
+            all: self.all.load(Ordering::SeqCst),
         }
     }
 
@@ -155,9 +153,24 @@ impl SharedCache {
     /// came after `stamp` was read: the value may be older than the write.
     #[inline]
     pub fn store(&self, key: &[u8], value: &[u8], ttl: Duration, stamp: Stamp) {
+        self.store_after(key, value, ttl, stamp, || {});
+    }
+
+    /// [`store`](Self::store), with `between` run after the first check and
+    /// before the set: a test puts a removal there.
+    #[inline]
+    fn store_after(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        ttl: Duration,
+        stamp: Stamp,
+        between: impl FnOnce(),
+    ) {
         if self.current(stamp.stripe) != stamp {
             return;
         }
+        between();
         self.set_with_ttl(key, value, ttl);
         // A removal that raised the generation after the check above may have
         // run before the set: it then removed nothing, and this does.
@@ -197,16 +210,16 @@ impl SharedCache {
         if self.inner.is_none() {
             return;
         }
-        self.stripes[self.stripe(key)]
-            .0
-            .fetch_add(1, Ordering::SeqCst);
+        self.stripes[self.stripe(key)].fetch_add(1, Ordering::SeqCst);
         fence(Ordering::SeqCst);
         self.remove(key);
     }
 
     fn remove(&self, key: &[u8]) {
         if let Some(cache) = &self.inner {
-            cache.delete(key);
+            // Two stores at once can briefly leave two entries for the key,
+            // and `delete` removes one.
+            while cache.delete(key) {}
         }
     }
 
@@ -215,7 +228,7 @@ impl SharedCache {
     #[inline]
     pub fn clear(&self) {
         if let Some(cache) = &self.inner {
-            self.all.0.fetch_add(1, Ordering::SeqCst);
+            self.all.fetch_add(1, Ordering::SeqCst);
             fence(Ordering::SeqCst);
             segcache::Cache::flush(cache);
         }
@@ -332,6 +345,33 @@ mod tests {
         cache.clear();
         cache.store(b"key", b"old", Duration::from_secs(60), stamp);
         assert!(get_value(&cache, b"key").is_none());
+    }
+
+    /// The second check: the first one passed before the removal.
+    #[test]
+    fn a_removal_between_the_check_and_the_set_leaves_no_old_value() {
+        let removals: [fn(&SharedCache); 2] = [|c| c.delete(b"key"), |c| c.clear()];
+        for removal in removals {
+            let cache = SharedCache::new(&test_config());
+            let stamp = cache.stamp(b"key").unwrap();
+            cache.store_after(b"key", b"old", Duration::from_secs(60), stamp, || {
+                removal(&cache)
+            });
+            assert!(get_value(&cache, b"key").is_none());
+        }
+    }
+
+    /// The first check: without it the store replaces the newer value, and
+    /// the second check then removes the key.
+    #[test]
+    fn a_dropped_store_leaves_a_newer_value() {
+        let cache = SharedCache::new(&test_config());
+        let old = cache.stamp(b"key").unwrap();
+        cache.delete(b"key");
+        let new = cache.stamp(b"key").unwrap();
+        cache.store(b"key", b"new", Duration::from_secs(60), new);
+        cache.store(b"key", b"old", Duration::from_secs(60), old);
+        assert_eq!(get_value(&cache, b"key"), Some(b"new".to_vec()));
     }
 
     #[test]
