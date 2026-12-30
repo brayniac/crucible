@@ -227,8 +227,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   service, by which the eviction of a segment that is its TTL bucket's only one takes the oldest.
   It has a default, 0, which makes every segment equally old; the crate's segments draw it from
   one counter shared by every pool. `TtlBuckets` has `evict_oldest_sole_segment` and
-  `evict_oldest_sole_segment_if_refused`, with `note_refused`, `refused` and `clear_refused` for
-  the record of a write refused for want of a segment; `TtlLayer`, `DiskLayer`,
+  `evict_oldest_sole_segment_if_refused`, with `note_refused` and `refused` for the record of a
+  write refused for want of a segment, which `reset` clears; `TtlLayer`, `DiskLayer`,
   `IoUringDiskLayer` and `CacheLayer` have `write_refused`, and `CacheLayer` has
   `segment_state_and_incarnation`, which also reads a disk tier's segments
 - Once the hashtable is full, each eviction from it lowers by one the frequency of the other
@@ -278,8 +278,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a 64 MiB mmap tier, 10 KB values, and random GETs with an APPEND on each hit and a SET on each
   miss, 18 of 20 runs of 300,000 operations stopped evicting, with 17,520 to 144,910 hits (median
   58,798); now none of 20 do, with 128,112 to 144,498. The io_uring tier also refused writes while
-  it had free segments when each of its write buffers (16 by default) was held by a segment that is
-  its range's only one, which is flushed only once it fills; such a segment is now evicted too.
+  it had free segments when each of its write buffers (16 by default) was held by a Live segment,
+  which is flushed only once it fills, and a bucket no longer written to never fills its own. Such a
+  refusal now seals the oldest Live segment that holds a buffer and queues its flush, which returns
+  the buffer when it completes; it evicts nothing, and loses no item.
   Affects v0.2.0 to v0.5.1 (the io_uring tier since v0.3.6)
 - Proxy: a GET that missed the local cache could cache the value it read before a write of the
   key, or a flush, and keep it for up to `cache.ttl_ms` (5 minutes by default) or until the next
