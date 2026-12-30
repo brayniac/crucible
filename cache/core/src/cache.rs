@@ -6814,8 +6814,8 @@ mod tests {
         use crate::config::EvictionStrategy;
         use crate::segment::interpose;
 
-        const SEGMENT: usize = 64 * 1024;
-        const FILLER: usize = 6000;
+        const SEGMENT: usize = 16 * 1024;
+        const FILLER: usize = 1500;
         const TTL: Duration = Duration::from_secs(3600);
         const KEY: &[u8] = b"target";
 
@@ -6829,7 +6829,8 @@ mod tests {
                 .config(LayerConfig::new().with_eviction_strategy(EvictionStrategy::Fifo))
                 .build()
                 .expect("ttl layer");
-            TieredCacheBuilder::new(Arc::new(MultiChoiceHashtable::new(12)))
+            // A small table: Miri takes seconds to make a large one.
+            TieredCacheBuilder::new(Arc::new(MultiChoiceHashtable::new(8)))
                 .with_ttl_layer(ttl)
                 .build()
         }
@@ -6863,8 +6864,12 @@ mod tests {
                         break;
                     }
                 }
-                while layer.write_segment_has_room(TTL, KEY.len(), FILLER, 0) {
-                    set(FILLER);
+                // Falling sizes, so that few items fill the segment: Miri, which
+                // runs these tests too, is slow at each write.
+                for len in [FILLER, FILLER / 8] {
+                    while layer.write_segment_has_room(TTL, KEY.len(), len, 0) {
+                        set(len);
+                    }
                 }
                 while layer.write_segment_has_room(TTL, KEY.len(), new_len, 0) {
                     set(new_len);
@@ -7143,7 +7148,10 @@ mod tests {
         #[test]
         fn a_delete_wins_though_the_published_item_moved_before_the_check() {
             let mut moves = 0;
-            for others in 12..32u32 {
+            // The item moves at 21 in the present layout. Miri, slow at each
+            // write, runs that count and its neighbours.
+            let counts = if cfg!(miri) { 20..23u32 } else { 12..32 };
+            for others in counts {
                 let cache = fifo_cache();
                 cache.set(KEY, b"41", b"", TTL).unwrap();
                 assert!(fill_behind(&cache, 2, 2));
@@ -7168,7 +7176,7 @@ mod tests {
                     let other = |i: u32| format!("g{i:05}");
                     for i in 0..others {
                         cache
-                            .set(other(i).as_bytes(), &[b'y'; 6000], b"", TTL)
+                            .set(other(i).as_bytes(), &[b'y'; FILLER], b"", TTL)
                             .unwrap();
                     }
                     for i in 0..others {
