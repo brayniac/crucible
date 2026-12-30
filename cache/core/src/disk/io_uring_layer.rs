@@ -225,18 +225,22 @@ impl IoUringDiskLayer {
                             offset,
                         )
                     });
+                    // Full, or sealed since the check above: seal it, if no
+                    // one has, and queue its flush, under this reference, so
+                    // the segment the flush pins is the one sealed. Neither is
+                    // a refused write: the loop chooses another segment.
+                    if ours && appended.is_none() {
+                        self.seal_pinned_and_queue_flush(segment_id, segment);
+                    }
                     self.release_segment_ref(segment);
                     ours.then_some(appended)
                 } else {
                     None
                 };
-                match appended {
-                    Some(Some(location)) => return Ok(location),
-                    // Segment is full — seal it and queue for flush
-                    Some(None) => self.seal_and_queue_flush(segment_id),
-                    // Being evicted, or no longer this bucket's writable
-                    // segment
-                    None => {}
+                // `None`: being evicted, or no longer this bucket's writable
+                // segment. `Some(None)`: sealed above.
+                if let Some(Some(location)) = appended {
+                    return Ok(location);
                 }
 
                 // Reset cached write segment for this bucket
@@ -664,32 +668,61 @@ impl IoUringDiskLayer {
         }
     }
 
-    /// Seal a segment and queue it for flushing to disk.
+    /// Seal a segment and queue it for flushing to disk, as a writer that
+    /// found it full does.
+    #[cfg(test)]
     fn seal_and_queue_flush(&self, segment_id: u32) {
-        let segment = match self.pool.get(segment_id) {
-            Some(s) => s,
-            None => return,
+        let Some(segment) = self.pool.get(segment_id) else {
+            return;
         };
+        if self.pin_for_read(segment) {
+            self.seal_pinned_and_queue_flush(segment_id, segment);
+            self.release_segment_ref(segment);
+        }
+    }
 
-        // Transition Live -> Sealed
+    /// Seal `segment`, on which the caller holds a reference, and queue its
+    /// flush; nothing if it is not `Live`.
+    ///
+    /// The reference is what makes the flush pin the segment sealed: without
+    /// it, the segment can be evicted, freed and reused by another bucket
+    /// between the seal and the flush's pin, and the flush pins, snapshots
+    /// and later detaches the buffer of a `Live` segment (CRUCIBLE-139).
+    fn seal_pinned_and_queue_flush(&self, segment_id: u32, segment: &DiskSegmentMeta) {
+        // `SeqCst` (`transition_excludes_readers`): the seal half of the
+        // pair `DiskSegmentMeta::enter_live` completes.
         if !segment.cas_metadata(State::Live, State::Sealed, None, None) {
             return; // Already sealed or in wrong state
         }
-        self.queue_flush(segment_id, segment);
+        self.queue_flush(segment_id, segment, segment.generation());
     }
 
     /// Queue the flush of `segment`, which the caller has just moved from
-    /// `Live` to `Sealed`.
+    /// `Live` to `Sealed` in the incarnation numbered `generation`.
     ///
     /// Exactly one caller makes that move for each seal, so each sealed
-    /// segment is queued once: [`Self::seal_and_queue_flush`], or the append
-    /// in [`Self::allocate_segment_for_bucket`] that sealed the bucket's Live
-    /// tail by linking a segment after it.
-    fn queue_flush(&self, segment_id: u32, segment: &DiskSegmentMeta) {
+    /// segment is queued once: [`Self::seal_pinned_and_queue_flush`], or the
+    /// append in [`Self::allocate_segment_for_bucket`] that sealed the
+    /// bucket's Live tail by linking a segment after it.
+    ///
+    /// The second holds no reference on the tail, which can be evicted, freed
+    /// and reused before the pin below. The pin then holds the next
+    /// incarnation, whose generation differs, and nothing is queued: the
+    /// incarnation sealed is gone, and the flush would snapshot a segment
+    /// still taking appends and detach its buffer under them.
+    fn queue_flush(&self, segment_id: u32, segment: &DiskSegmentMeta, generation: u16) {
+        #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+        crate::segment::interpose::fire(crate::segment::interpose::FLUSH_BEFORE_PIN);
         // The request holds a segment reference and a buffer pin until
         // `complete_flush`: eviction cannot free the segment, nor return the
         // buffer to the pool, while the kernel reads from it.
         if !self.pin_for_read(segment) {
+            return;
+        }
+        // Under the pin the generation is fixed: it changes only when a free
+        // segment is reserved.
+        if segment.generation() != generation || segment.state() != State::Sealed {
+            self.release_segment_ref(segment);
             return;
         }
         let Some(pin) = segment.pin_write_buffer() else {
@@ -704,7 +737,9 @@ impl IoUringDiskLayer {
             // gate before its value arrives and so could be snapshotted
             // half-received, never lands here -- `begin_write_item` refuses
             // it, and `TieredCache::begin_segment_set` reserves in layer 0
-            // only.
+            // only. And no append reserves at or past it: one that enters
+            // the gate after the seal sees it and backs out, and the wait
+            // here outlasts every one that entered before (CRUCIBLE-139).
             let write_offset = segment.settled_write_offset();
             let block_size = self.pool.block_size() as u64;
 
@@ -809,12 +844,12 @@ impl IoUringDiskLayer {
                 // queued its flush. Only an expired one is left unqueued --
                 // its items are already misses, and expiry reclaims it and
                 // its buffer.
-                if let Some(tail_id) = sealed_tail
+                if let Some((tail_id, generation)) = sealed_tail
                     && let Some(tail) = self.pool.get(tail_id)
                 {
                     let expire_at = tail.expire_at();
                     if expire_at == 0 || now < expire_at {
-                        self.queue_flush(tail_id, tail);
+                        self.queue_flush(tail_id, tail, generation);
                     }
                 }
                 cache_write_segment(segment_id);

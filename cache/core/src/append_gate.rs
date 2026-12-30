@@ -47,7 +47,7 @@
 //! `Acquire` load of `write_offset` that covers the reservation reads that CAS
 //! or a later one in its release sequence (every change to `write_offset`
 //! outside an exclusively-owned reset is a CAS), so `enter` happens before the
-//! scan's load of the count, which reads `enter` or a later change. Each
+//! scan's second load of the count, which reads `enter` or a later change. Each
 //! append's `leave` follows its own `enter`, so a count of zero read there
 //! means that append's `leave` is already in the count's modification order;
 //! every change to the count is a read-modify-write, so the `Acquire` load
@@ -75,6 +75,29 @@
 //! such a copy before a scan of the new incarnation nor stops it overwriting
 //! that incarnation's items, so every append path must pin.
 //!
+//! # An append against a seal
+//!
+//! A segment whose items are snapshotted when it is sealed -- the io_uring
+//! disk tier flushes `[0, settled_write_offset)` and drops everything past it
+//! -- needs more than a scan does: every append that reserves must be below
+//! the snapshot. An append that saw the segment `Live` before the seal and
+//! reserved after the snapshot was answered Ok and then lost (CRUCIBLE-139).
+//!
+//! So such an append enters with [`enter_seqcst`], loads the state `SeqCst`
+//! and backs out unless it is `Live`; the seal is a `SeqCst` CAS, and the
+//! sealer's [`settled_write_offset`] loads the count `SeqCst` before it loads
+//! the offset. In the single total order of those four, either the append's
+//! state load follows the seal and it backs out, or its `enter` precedes the
+//! sealer's load of the count: the sealer waits until it leaves, and its
+//! `Release` `leave`, read by that load, orders the reservation before the
+//! sealer's load of the offset. An append that backs out leaves without
+//! reserving. A count loaded before the offset is what lets an append that
+//! enters and leaves between the two loads escape the snapshot, which is why
+//! the count is loaded first.
+//!
+//! The RAM appends keep `Relaxed` [`enter`]: no RAM segment drops an item
+//! past a snapshot, and their scans need only the argument above.
+//!
 //! # What the gate does not cover: value bytes of a streamed SET
 //!
 //! A streamed append leaves the gate before its value is received, so the
@@ -99,6 +122,19 @@ pub(crate) fn enter(in_flight: &AtomicU16) {
     debug_assert!(previous < u16::MAX, "appends in progress overflow");
 }
 
+/// As [`enter`], for an append that then checks the segment is still `Live`
+/// and backs out if it is not (`DiskSegmentMeta::append_item`).
+///
+/// `SeqCst`, as are the check's load, the seal's CAS and the loads in
+/// [`settled_write_offset`]: a store-load pair on each side, so either the
+/// append sees the seal and does not reserve, or the sealer's wait sees the
+/// append. See "An append against a seal" in the module docs.
+#[inline]
+pub(crate) fn enter_seqcst(in_flight: &AtomicU16) {
+    let previous = in_flight.fetch_add(1, Ordering::SeqCst);
+    debug_assert!(previous < u16::MAX, "appends in progress overflow");
+}
+
 /// Mark an append done: its reservation failed, or its header, optional
 /// bytes and key are written.
 #[inline]
@@ -114,9 +150,16 @@ pub(crate) fn leave(in_flight: &AtomicU16) {
 pub(crate) fn settled_write_offset(write_offset: &AtomicU32, in_flight: &AtomicU16) -> u32 {
     let mut spins = 0u32;
     loop {
-        let offset = write_offset.load(Ordering::Acquire);
-        if in_flight.load(Ordering::Acquire) == 0 {
-            return offset;
+        // Zero, then the offset, then zero again. The first zero is what a
+        // sealer needs: every append that entered before it has left, and
+        // its reservation is below the offset loaded after it. The second is
+        // what a scan of a segment still taking appends needs: an append
+        // that reserved below the offset is done writing.
+        if in_flight.load(Ordering::SeqCst) == 0 {
+            let offset = write_offset.load(Ordering::Acquire);
+            if in_flight.load(Ordering::SeqCst) == 0 {
+                return offset;
+            }
         }
         if spins < SPINS_BEFORE_YIELD {
             spins += 1;
