@@ -529,7 +529,7 @@ impl Layer for FifoLayer {
             return None;
         }
 
-        let (_, segment_id, _, offset) = location.unpack(self.pool.layout());
+        let (_, segment_id, incarnation, offset) = location.unpack(self.pool.layout());
         let segment = self.pool.get(segment_id)?;
 
         // Check segment state. Condemned is excluded: the hashtable entries are
@@ -539,12 +539,14 @@ impl Layer for FifoLayer {
             return None;
         }
 
-        // Verify key matches and check expiration in one parse (before acquiring ref count)
-        let now = Self::now_secs();
-        let header_info = segment.verify_key_unexpired(offset, key, now)?;
+        #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+        crate::segment::interpose::fire(crate::segment::interpose::GET_BEFORE_PIN);
 
-        // Get item using pre-verified header info (single parse path)
-        segment.get_item_verified(offset, header_info).ok()
+        // Pin the location's incarnation, then check the key, deletion and
+        // expiry under the pin. Checking the key first left a window in which
+        // the segment could be evicted and reused, and the guard then served
+        // the next incarnation's bytes at `offset` (CRUCIBLE-129).
+        segment.get_item_at(offset, key, incarnation).ok()
     }
 
     fn mark_deleted(&self, location: ItemLocation) {
@@ -574,10 +576,10 @@ impl Layer for FifoLayer {
             return None;
         }
 
-        let (_, segment_id, _, offset) = location.unpack(self.pool.layout());
+        let (_, segment_id, incarnation, offset) = location.unpack(self.pool.layout());
         let segment = self.pool.get(segment_id)?;
         let now = Self::now_secs();
-        segment.item_ttl(offset, now)
+        super::read_if_current(segment, incarnation, || segment.item_ttl(offset, now))
     }
 
     fn item_expiry(&self, location: ItemLocation) -> Option<crate::KeyExpiry> {
@@ -585,9 +587,11 @@ impl Layer for FifoLayer {
             return None;
         }
 
-        let (_, segment_id, _, offset) = location.unpack(self.pool.layout());
+        let (_, segment_id, incarnation, offset) = location.unpack(self.pool.layout());
         let segment = self.pool.get(segment_id)?;
-        segment.item_expiry(offset, Self::now_secs())
+        super::read_if_current(segment, incarnation, || {
+            segment.item_expiry(offset, Self::now_secs())
+        })
     }
 
     fn evict<H: Hashtable>(&self, hashtable: &H) -> bool {
@@ -1455,6 +1459,91 @@ mod tests {
         }
 
         // ---- a SET stalled between choosing its segment and copying (#105) --
+
+        /// A GET that stalls after resolving its location, while the segment is
+        /// evicted and reused, answers a miss -- not the bytes the segment's
+        /// next incarnation holds at that offset (CRUCIBLE-129).
+        ///
+        /// The victim and its replacement have the same header shape at offset
+        /// 0 of the same segment, so a guard built from the victim's header
+        /// over the reused segment's bytes reads as a valid item: the
+        /// replacement's value under the victim's key.
+        #[test]
+        fn a_get_stalled_before_its_pin_does_not_read_a_reused_segment() {
+            use std::cell::Cell;
+            use std::rc::Rc;
+
+            const SEGMENT: usize = 64 * 1024;
+            let ttl = Duration::from_secs(3600);
+            let layer = FifoLayerBuilder::new()
+                .layer_id(0)
+                .pool_id(0)
+                .segment_size(SEGMENT)
+                .heap_size(2 * SEGMENT)
+                .spare_capacity(0)
+                .build()
+                .expect("layer");
+            let hashtable = MultiChoiceHashtable::new(10);
+
+            // One item fills each segment exactly (8-byte keys, and
+            // `TtlHeader::SIZE` is a multiple of 8).
+            let full_len = SEGMENT - TtlHeader::SIZE - 8;
+            let victim = layer
+                .write_item(b"victim..", &vec![b'v'; full_len], b"", ttl)
+                .expect("victim");
+            layer
+                .write_item(b"fill-b..", &vec![b'b'; full_len], b"", ttl)
+                .expect("fill B");
+            let layout = layer.pool().layout();
+            let (_, victim_segment, _, victim_offset) = victim.unpack(layout);
+            assert_eq!(victim_offset, 0);
+
+            let reused = Rc::new(Cell::new(None));
+            let guard = {
+                let reused = Rc::clone(&reused);
+                let layer_ptr: *const FifoLayer = &layer;
+                let hashtable_ptr: *const MultiChoiceHashtable = &hashtable;
+                let _hook = interpose::install(Box::new(move |phase| {
+                    if phase != interpose::GET_BEFORE_PIN || reused.get().is_some() {
+                        return;
+                    }
+                    // SAFETY: `layer` and `hashtable` outlive the hook guard.
+                    let (layer, hashtable) = unsafe { (&*layer_ptr, &*hashtable_ptr) };
+                    assert_eq!(
+                        layer.evict_nonblocking(hashtable),
+                        EvictResult::Freed,
+                        "the victim's segment must be freed"
+                    );
+                    let location = layer
+                        .write_item(b"other...", &vec![b'o'; full_len], b"", ttl)
+                        .expect("reuse");
+                    reused.set(Some(location));
+                }));
+                layer
+                    .get_item(victim, b"victim..")
+                    .map(|guard| guard.value().to_vec())
+            };
+
+            let reused = reused.get().expect("the hook must run");
+            let (_, reused_segment, _, reused_offset) = reused.unpack(layout);
+            assert_eq!(
+                (reused_segment, reused_offset),
+                (victim_segment, 0),
+                "the replacement must land where the victim was; the test is vacuous"
+            );
+            if let Some(value) = guard {
+                assert!(
+                    value.iter().all(|&b| b == b'v'),
+                    "a stale GET answered bytes of the reused segment (CRUCIBLE-129)"
+                );
+            }
+            assert_eq!(layer.item_ttl(victim), None, "the TTL of another item");
+            assert_eq!(
+                layer.item_expiry(victim),
+                None,
+                "the expiry of another item"
+            );
+        }
 
         /// A writer stalled after choosing its write segment must not damage
         /// the items a reuse of that segment wrote.
