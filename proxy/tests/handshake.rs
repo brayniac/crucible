@@ -164,13 +164,24 @@ fn start_node(listener: TcpListener, accepting: bool) -> (SocketAddr, Arc<Node>)
 
 /// Sockets on this host in state SYN-SENT to port `port` on 127.0.0.1.
 fn syn_sent_to(port: u16) -> usize {
+    sockets_to(port, "02")
+}
+
+/// Sockets on this host in state ESTABLISHED to port `port` on 127.0.0.1.
+fn established_to(port: u16) -> usize {
+    sockets_to(port, "01")
+}
+
+/// Sockets on this host in TCP state `state` (as `/proc/net/tcp` gives it) to
+/// port `port` on 127.0.0.1.
+fn sockets_to(port: u16, state: &str) -> usize {
     let tcp = std::fs::read_to_string("/proc/net/tcp").unwrap();
     let remote = format!("0100007F:{port:04X}");
     tcp.lines()
         .skip(1)
         .filter(|line| {
             let cols: Vec<&str> = line.split_whitespace().collect();
-            cols.len() > 3 && cols[2] == remote && cols[3] == "02"
+            cols.len() > 3 && cols[2] == remote && cols[3] == state
         })
         .count()
 }
@@ -405,13 +416,23 @@ fn no_connection_outlives_a_client_that_left_during_connect() {
         node.accepted.load(Ordering::SeqCst) >= 1
     });
     drop(filler);
-    wait_until(
-        "every connect to complete and its connection to close",
-        Duration::from_secs(20),
-        || {
-            node.accepted.load(Ordering::SeqCst) == CLIENTS + 1
-                && node.open.load(Ordering::SeqCst) == 0
-        },
-    );
+    // A connect ringline closes as it completes may never be accepted, so
+    // the test waits for the proxy's side: no socket to the node still
+    // connecting or established, and none open at the node.
+    let start = Instant::now();
+    loop {
+        let (syn_sent, established) = (syn_sent_to(addr.port()), established_to(addr.port()));
+        let open = node.open.load(Ordering::SeqCst);
+        if syn_sent == 0 && established == 0 && open == 0 {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "after 20 s: {syn_sent} connects in flight, {established} connections \
+             established to the node, {open} open at the node, {} accepted",
+            node.accepted.load(Ordering::SeqCst) - 1,
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
     assert_eq!(node.commands_named(b"GET"), 0);
 }
