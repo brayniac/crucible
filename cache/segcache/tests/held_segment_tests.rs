@@ -9,7 +9,10 @@
 //! neither they nor `maintain` may empty the main cache trying to make
 //! space the small queue cannot use.
 
-use segcache::{Cache, CacheError, DiskTierConfig, EvictionPolicy, SegCache, SegCacheBuilder};
+use segcache::{
+    Cache, CacheError, DiskTierConfig, EvictionPolicy, IoUringDiskTierConfig, SegCache,
+    SegCacheBuilder,
+};
 use std::time::Duration;
 
 const SEGMENT: usize = 1024 * 1024;
@@ -249,28 +252,32 @@ fn sets_over_many_ttl_ranges_succeed_with_four_held_readers() {
     drop(holds);
 }
 
-/// With a disk tier and four readers holding small-queue segments, the
-/// main cache's evictions still demote to disk: a SET sent to the main
-/// cache makes room on disk before it evicts there, as the small queue's
-/// evictions do. Without that, about 20 demotions failed for each one that
-/// reached a full disk tier; with nothing held, about one in five fails.
-#[test]
-fn demotions_reach_a_full_disk_tier_with_four_held_readers() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let c = builder()
-        .disk_tier(DiskTierConfig::new(dir.path().join("disk"), 32 * SEGMENT))
-        .build()
-        .expect("build");
-    let holds = hold(&c, 0, 4);
+/// SETs and reads with every small-queue segment held, so every SET goes to
+/// the main cache and the main cache's evictions do all the demoting. Each
+/// SET must make room on a full disk tier before it evicts the main cache,
+/// as the small queue's evictions do; without that, about 20 demotions
+/// failed for each one that reached the disk tier. With nothing held, about
+/// one in five fails.
+fn demotions_reach_a_full_disk_tier_with_every_small_queue_segment_held(c: SegCache) {
+    let holds = hold(&c, 0, 6);
     let mut failed = 0;
     for i in 0..SEGMENTS * 1500 {
         let key = format!("key{i}");
-        if c.set(key.as_bytes(), &value(i), TTL.unwrap()).is_err() {
-            failed += 1;
+        match c.set(key.as_bytes(), &value(i), TTL.unwrap()) {
+            // A key on the io_uring tier must be read from disk before a
+            // write can tell whether it is the same key; the server does
+            // that read, and this test does not.
+            Ok(()) | Err(CacheError::KeyUnresolved(_)) => {}
+            Err(_) => failed += 1,
         }
         // Read past the demotion threshold, so evictions demote.
         for _ in 0..3 {
             let _ = c.get(key.as_bytes());
+        }
+        // The server's part for the io_uring tier: write buffers are
+        // reused once their flush completes.
+        for request in c.take_flush_queue() {
+            c.complete_flush(request.segment_id);
         }
     }
     let stats = c.internal_stats().expect("internal stats");
@@ -282,6 +289,33 @@ fn demotions_reach_a_full_disk_tier_with_four_held_readers() {
         stats.demotion_failures
     );
     drop(holds);
+}
+
+#[test]
+fn demotions_reach_a_full_file_disk_tier_with_every_small_queue_segment_held() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    demotions_reach_a_full_disk_tier_with_every_small_queue_segment_held(
+        builder()
+            .disk_tier(DiskTierConfig::new(dir.path().join("disk"), 32 * SEGMENT))
+            .build()
+            .expect("build"),
+    );
+}
+
+#[test]
+fn demotions_reach_a_full_io_uring_disk_tier_with_every_small_queue_segment_held() {
+    demotions_reach_a_full_disk_tier_with_every_small_queue_segment_held(
+        builder()
+            .io_uring_disk_tier(IoUringDiskTierConfig {
+                segment_count: 32,
+                block_size: 4096,
+                promotion_threshold: 2,
+                write_buffer_count: 4,
+                demotion_threshold: 0,
+            })
+            .build()
+            .expect("build"),
+    );
 }
 
 /// Six readers hold all six of the small queue's segments, so it has no
