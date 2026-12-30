@@ -12,8 +12,10 @@
 //! build aborts it, and the test must see that.
 
 use serial_test::serial;
+use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -36,7 +38,7 @@ fn free_port() -> u16 {
 }
 
 struct Server {
-    child: Child,
+    child: RefCell<Child>,
     addr: SocketAddr,
     metrics: SocketAddr,
     config: std::path::PathBuf,
@@ -44,8 +46,9 @@ struct Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let child = self.child.get_mut();
+        let _ = child.kill();
+        let _ = child.wait();
         let _ = std::fs::remove_file(&self.config);
     }
 }
@@ -109,8 +112,8 @@ buffer_size = "4KB"
             .stderr(Stdio::null())
             .spawn()
             .expect("server starts");
-        let mut server = Server {
-            child,
+        let server = Server {
+            child: RefCell::new(child),
             addr: format!("127.0.0.1:{port}").parse().unwrap(),
             metrics: format!("127.0.0.1:{metrics}").parse().unwrap(),
             config,
@@ -123,7 +126,7 @@ buffer_size = "4KB"
             {
                 return Some(server);
             }
-            if server.child.try_wait().unwrap().is_some() || Instant::now() > deadline {
+            if !server.child_alive() || Instant::now() > deadline {
                 return None;
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -179,20 +182,18 @@ buffer_size = "4KB"
     }
 
     fn child_alive(&self) -> bool {
-        // `try_wait` needs `&mut`; look at /proc instead.
-        let stat = std::fs::read_to_string(format!("/proc/{}/stat", self.child.id()));
-        stat.is_ok_and(|s| {
-            let state = s
-                .rsplit(')')
-                .next()
-                .and_then(|r| r.split_whitespace().next());
-            state != Some("Z")
-        })
+        self.child.borrow_mut().try_wait().unwrap().is_none()
     }
 
+    /// How the server exited, if it did.
     fn exit_status(&self) -> String {
-        std::fs::read_to_string(format!("/proc/{}/stat", self.child.id()))
-            .unwrap_or_else(|e| format!("gone ({e})"))
+        match self.child.borrow_mut().try_wait().unwrap() {
+            None => "still running".into(),
+            Some(status) => match status.signal() {
+                Some(sig) => format!("killed by signal {sig}"),
+                None => format!("{status}"),
+            },
+        }
     }
 
     /// The metric `name`.
@@ -216,6 +217,11 @@ buffer_size = "4KB"
     fn wait_for(&self, name: &str, n: i64) {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
+            assert!(
+                self.child_alive(),
+                "the server exited: {}",
+                self.exit_status()
+            );
             let value = self.metric(name);
             if value == n {
                 return;
@@ -303,7 +309,11 @@ fn more_clients_leave_while_waiting_than_a_worker_has_timer_slots() {
         server.wait_for("cache_set_retries", retries + 50);
         drop(conns);
         server.wait_for_active(0);
-        assert!(server.child_alive(), "the server exited in round {round}");
+        assert!(
+            server.child_alive(),
+            "the server exited in round {round}: {}",
+            server.exit_status()
+        );
     }
     server.answers();
     let mut s = waiting_sets(&server, 1).pop().unwrap();
