@@ -326,8 +326,8 @@ mod loom_tests {
                 .compare_exchange(LIVE, SEALED, Ordering::SeqCst, Ordering::SeqCst)
                 .expect("one sealer");
             let bound = settle(&self.write_offset, &self.in_flight);
-            for slot in 0..bound as usize {
-                self.slots[slot].with(|p| unsafe { *p });
+            for slot in &self.slots[..bound as usize] {
+                slot.with(|p| unsafe { *p });
             }
             bound
         }

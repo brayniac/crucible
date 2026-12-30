@@ -670,7 +670,7 @@ impl IoUringDiskLayer {
 
     /// Seal a segment and queue it for flushing to disk, as a writer that
     /// found it full does.
-    #[cfg(test)]
+    #[cfg(all(test, not(feature = "loom")))]
     fn seal_and_queue_flush(&self, segment_id: u32) {
         let Some(segment) = self.pool.get(segment_id) else {
             return;
@@ -2399,6 +2399,7 @@ mod tests {
     }
 
     /// The key check a lookup makes at `location`.
+    #[cfg(not(feature = "shuttle"))]
     fn check_at(layer: &IoUringDiskLayer, location: ItemLocation, key: &[u8]) -> crate::Verdict {
         let (_, id, incarnation, offset) = location.unpack(layer.pool.layout());
         layer.pool.get(id).expect("segment").check_key_guarded(
@@ -2465,6 +2466,7 @@ mod tests {
     }
 
     /// The segments a flush request in `queued` names that are not sealed.
+    #[cfg(not(feature = "shuttle"))]
     fn flushes_of_unsealed_segments(layer: &IoUringDiskLayer, queued: &[FlushRequest]) -> Vec<u32> {
         queued
             .iter()
