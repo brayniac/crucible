@@ -208,17 +208,26 @@ impl ListStorage {
     /// counts them: the sum of what the writes to it added less what the
     /// removals took. It is read under the lock that clears the data, so a
     /// write that lands before the clear is counted, and one after it fails.
-    pub fn deallocate(&self, idx: u32) -> usize {
+    ///
+    /// The second value is whether the slot held a live list: one with
+    /// at least one element that has not expired. A DEL answers by it, so
+    /// one that frees an empty list another command has not yet
+    /// unlinked answers that the key was absent.
+    pub fn deallocate(&self, idx: u32) -> (usize, bool) {
         if idx as usize >= self.slots.len() {
-            return 0;
+            return (0, false);
         }
 
         let slot = &self.slots[idx as usize];
 
         // Clear the data
-        let freed = {
+        let (freed, live) = {
             let mut guard = slot.data.lock();
-            guard.take().map_or(0, |data| data.size())
+            guard.take().map_or((0, false), |data| {
+                let live =
+                    !data.items.is_empty() && !(data.expire_at != 0 && is_expired(data.expire_at));
+                (data.size(), live)
+            })
         };
 
         // Increment generation for ABA protection
@@ -244,7 +253,7 @@ impl ListStorage {
                 Err(_) => spin_loop(),
             }
         }
-        freed
+        (freed, live)
     }
 
     /// Get a slot by index.
@@ -684,7 +693,10 @@ impl ListStorage {
     }
 
     /// Trim a list to the specified range.
-    pub fn ltrim(&self, idx: u32, expected_gen: u16, start: i64, stop: i64) -> Option<()> {
+    ///
+    /// Returns the bytes the removed elements were counted as, as `lpop`
+    /// does, or `None` if the slot is invalid.
+    pub fn ltrim(&self, idx: u32, expected_gen: u16, start: i64, stop: i64) -> Option<usize> {
         let slot = self.get(idx)?;
         if slot.generation() != expected_gen {
             return None;
@@ -700,25 +712,26 @@ impl ListStorage {
 
         let len = data.items.len() as i64;
         if len == 0 {
-            return Some(());
+            return Some(0);
         }
 
         let start_idx = normalize_index(start, len);
         let stop_idx = normalize_index(stop, len);
 
         if start_idx > stop_idx || start_idx >= len as usize {
+            let freed = data.items.iter().map(|v| v.len() + 8).sum();
             data.items.clear();
-            return Some(());
+            return Some(freed);
         }
 
         let stop_idx = stop_idx.min(len as usize - 1);
 
-        // Remove from the end first
-        data.items.truncate(stop_idx + 1);
-        // Remove from the front
-        data.items.drain(..start_idx);
+        // Remove from the end first, then from the front.
+        let size = |v: Box<[u8]>| v.len() + 8;
+        let mut freed: usize = data.items.drain(stop_idx + 1..).map(size).sum();
+        freed += data.items.drain(..start_idx).map(size).sum::<usize>();
 
-        Some(())
+        Some(freed)
     }
 
     /// Whether the list at a slot has expired, or `None` if the slot no
@@ -800,21 +813,46 @@ impl ListStorage {
         }
     }
 
-    /// Check if the list is empty.
-    pub fn is_empty(&self, idx: u32, expected_gen: u16) -> Option<bool> {
+    /// Remove the list at a slot if it is empty, with the check and the
+    /// unlinking of its entry both under the slot's lock, so that no write
+    /// can land between them. `unlink` removes the slot's hashtable entry by
+    /// its exact location. It runs under the lock, so it must not take it;
+    /// the hashtable's remove is a compare-and-swap and takes no lock. If it
+    /// succeeds the data is taken: the slot keeps its generation, with no
+    /// data and no entry, until the caller frees it with [`Self::deallocate`],
+    /// which then finds no bytes to free. A write whose lookup found the
+    /// entry before fails on the missing data, as for a freed slot, and looks
+    /// the key up again.
+    ///
+    /// Returns the bytes the list was counted as holding, which the caller
+    /// subtracts from `bytes_used` before freeing the slot. `None`, with
+    /// nothing changed, if the list is not empty, the slot no longer holds
+    /// `expected_gen` or any data, or `unlink` fails: another caller has
+    /// unlinked the entry and frees the slot itself.
+    pub fn remove_if_empty(
+        &self,
+        idx: u32,
+        expected_gen: u16,
+        unlink: impl FnOnce() -> bool,
+    ) -> Option<usize> {
         let slot = self.get(idx)?;
         if slot.generation() != expected_gen {
             return None;
         }
 
-        let guard = slot.data.lock();
+        let mut guard = slot.data.lock();
         // Checked again under the lock: the slot may have been freed and
         // reused for another key since the check above.
         if slot.generation() != expected_gen {
             return None;
         }
-        let data = guard.as_ref()?;
-        Some(data.items.is_empty())
+        if !guard.as_ref()?.items.is_empty() {
+            return None;
+        }
+        if !unlink() {
+            return None;
+        }
+        guard.take().map(|data| data.size())
     }
 }
 

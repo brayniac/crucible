@@ -72,6 +72,8 @@
 #![warn(missing_docs)]
 #![warn(clippy::all)]
 
+#[cfg(all(test, not(feature = "loom")))]
+mod collection_empty_tests;
 mod entry;
 mod fifo_queue;
 mod hash_storage;
@@ -858,15 +860,17 @@ impl HeapCache {
                 return false;
             };
             let typed_loc = TypedLocation::from_location(location);
-            let live = match typed_loc.value_type() {
-                ValueType::String => self.is_live(typed_loc),
-                _ => self.collection_expired(typed_loc) == Some(false),
-            };
+            // A string's liveness is read before the remove. A collection's
+            // is read when it is freed, under its slot's lock: an empty one
+            // that the command emptying it has not yet unlinked is absent,
+            // and an element written to it before the free counts.
+            let string_live =
+                typed_loc.value_type() == ValueType::String && self.is_live(typed_loc);
 
             before_remove();
             if self.hashtable.remove(key, location) {
-                self.deallocate_typed_slot(typed_loc);
-                return live;
+                let collection_live = self.free_typed_slot(typed_loc);
+                return string_live || collection_live;
             }
         }
     }
@@ -1546,53 +1550,57 @@ impl HeapCache {
 
     /// Deallocate a typed slot.
     fn deallocate_typed_slot(&self, typed_loc: TypedLocation) {
-        match typed_loc.value_type() {
+        self.free_typed_slot(typed_loc);
+    }
+
+    /// [`Self::deallocate_typed_slot`], returning whether the slot held a
+    /// live hash, list or set: one with at least one element that had not
+    /// expired, read under the lock that frees it. `false` for a string.
+    fn free_typed_slot(&self, typed_loc: TypedLocation) -> bool {
+        let (freed, live) = match typed_loc.value_type() {
             ValueType::String => {
                 let slot_loc = SlotLocation::new(typed_loc.slot_index(), typed_loc.generation());
                 self.deallocate_and_track(slot_loc);
+                return false;
             }
-            ValueType::Hash => {
-                let freed = self.hash_storage.deallocate(typed_loc.slot_index());
-                self.bytes_used.fetch_sub(freed, Ordering::Relaxed);
-            }
-            ValueType::List => {
-                let freed = self.list_storage.deallocate(typed_loc.slot_index());
-                self.bytes_used.fetch_sub(freed, Ordering::Relaxed);
-            }
-            ValueType::Set => {
-                let freed = self.set_storage.deallocate(typed_loc.slot_index());
-                self.bytes_used.fetch_sub(freed, Ordering::Relaxed);
-            }
-        }
+            ValueType::Hash => self.hash_storage.deallocate(typed_loc.slot_index()),
+            ValueType::List => self.list_storage.deallocate(typed_loc.slot_index()),
+            ValueType::Set => self.set_storage.deallocate(typed_loc.slot_index()),
+        };
+        self.bytes_used.fetch_sub(freed, Ordering::Relaxed);
+        live
     }
 
-    /// Delete a typed key from the cache.
+    /// Remove the hash, list or set at `typed_loc`, which a command has
+    /// just removed elements from, if it is now empty.
     ///
-    /// Returns true if the key was deleted.
-    ///
-    /// Unlike [`HeapCache::delete_item`], a removal that finds the entry
-    /// moved is not retried: the entry then names a value another write
-    /// stored. The collection is not checked again for emptiness, so one
-    /// that a concurrent write added to after the caller saw it empty is
-    /// removed with that write.
-    fn delete_typed(&self, key: &[u8], expected_type: ValueType) -> CacheResult<bool> {
-        let verifier = self.multi_type_verifier();
-        let (location, _freq) = match self.hashtable.lookup(key, &verifier) {
-            Some(result) => result,
-            None => return Ok(false),
+    /// The emptiness check and the unlinking of the entry are one step
+    /// under the slot's lock (`remove_if_empty`), so a write that lands first
+    /// keeps the collection, with its element, and one that lands after
+    /// finds the entry gone and creates a new collection. The entry is
+    /// unlinked by `typed_loc` itself, so an entry that names a collection
+    /// created since under the same key is left alone. Of this call and any
+    /// other that unlinks the entry (a DEL, a SET over the key, eviction),
+    /// only the one whose remove succeeds frees the slot.
+    fn unlink_if_empty(&self, key: &[u8], typed_loc: TypedLocation) {
+        let (idx, generation) = (typed_loc.slot_index(), typed_loc.generation());
+        let bytes = match typed_loc.value_type() {
+            ValueType::String => None,
+            ValueType::Hash => self.hash_storage.remove_if_empty(idx, generation, || {
+                self.hashtable.remove(key, typed_loc.to_location())
+            }),
+            ValueType::List => self.list_storage.remove_if_empty(idx, generation, || {
+                self.hashtable.remove(key, typed_loc.to_location())
+            }),
+            ValueType::Set => self.set_storage.remove_if_empty(idx, generation, || {
+                self.hashtable.remove(key, typed_loc.to_location())
+            }),
         };
-
-        let typed_loc = TypedLocation::from_location(location);
-        if typed_loc.value_type() != expected_type {
-            return Err(CacheError::WrongType);
-        }
-
-        if !self.hashtable.remove(key, location) {
-            return Ok(false);
-        }
-
+        let Some(bytes) = bytes else {
+            return;
+        };
+        self.bytes_used.fetch_sub(bytes, Ordering::Relaxed);
         self.deallocate_typed_slot(typed_loc);
-        Ok(true)
     }
 }
 
@@ -2015,10 +2023,11 @@ impl HashCache for HeapCache {
                 if bytes_freed > 0 {
                     self.bytes_used.fetch_sub(bytes_freed, Ordering::Relaxed);
                 }
-                // If hash is now empty, delete the key
-                if let Some(true) = self.hash_storage.is_empty(idx, generation) {
-                    let _ = self.delete_typed(key, ValueType::Hash);
-                }
+                // Unlinked if now empty.
+                self.unlink_if_empty(
+                    key,
+                    TypedLocation::with_type(ValueType::Hash, idx, generation),
+                );
                 Ok(deleted)
             }
             None => Ok(0),
@@ -2168,10 +2177,11 @@ impl ListCache for HeapCache {
                 if let Some((_, bytes_freed)) = &result {
                     self.bytes_used.fetch_sub(*bytes_freed, Ordering::Relaxed);
                 }
-                // If list is now empty, delete the key
-                if let Some(true) = self.list_storage.is_empty(idx, generation) {
-                    let _ = self.delete_typed(key, ValueType::List);
-                }
+                // Unlinked if now empty.
+                self.unlink_if_empty(
+                    key,
+                    TypedLocation::with_type(ValueType::List, idx, generation),
+                );
                 Ok(result.map(|(v, _)| v))
             }
             None => Ok(None),
@@ -2188,10 +2198,11 @@ impl ListCache for HeapCache {
                 if let Some((_, bytes_freed)) = &result {
                     self.bytes_used.fetch_sub(*bytes_freed, Ordering::Relaxed);
                 }
-                // If list is now empty, delete the key
-                if let Some(true) = self.list_storage.is_empty(idx, generation) {
-                    let _ = self.delete_typed(key, ValueType::List);
-                }
+                // Unlinked if now empty.
+                self.unlink_if_empty(
+                    key,
+                    TypedLocation::with_type(ValueType::List, idx, generation),
+                );
                 Ok(result.map(|(v, _)| v))
             }
             None => Ok(None),
@@ -2211,10 +2222,11 @@ impl ListCache for HeapCache {
                 if bytes_freed > 0 {
                     self.bytes_used.fetch_sub(bytes_freed, Ordering::Relaxed);
                 }
-                // If list is now empty, delete the key
-                if let Some(true) = self.list_storage.is_empty(idx, generation) {
-                    let _ = self.delete_typed(key, ValueType::List);
-                }
+                // Unlinked if now empty.
+                self.unlink_if_empty(
+                    key,
+                    TypedLocation::with_type(ValueType::List, idx, generation),
+                );
                 Ok(result)
             }
             None => Ok(Vec::new()),
@@ -2234,10 +2246,11 @@ impl ListCache for HeapCache {
                 if bytes_freed > 0 {
                     self.bytes_used.fetch_sub(bytes_freed, Ordering::Relaxed);
                 }
-                // If list is now empty, delete the key
-                if let Some(true) = self.list_storage.is_empty(idx, generation) {
-                    let _ = self.delete_typed(key, ValueType::List);
-                }
+                // Unlinked if now empty.
+                self.unlink_if_empty(
+                    key,
+                    TypedLocation::with_type(ValueType::List, idx, generation),
+                );
                 Ok(result)
             }
             None => Ok(Vec::new()),
@@ -2299,11 +2312,14 @@ impl ListCache for HeapCache {
         }
         match self.lookup_typed(key, ValueType::List)? {
             Some((idx, generation)) => {
-                self.list_storage.ltrim(idx, generation, start, stop);
-                // If list is now empty, delete the key
-                if let Some(true) = self.list_storage.is_empty(idx, generation) {
-                    let _ = self.delete_typed(key, ValueType::List);
+                if let Some(freed) = self.list_storage.ltrim(idx, generation, start, stop) {
+                    self.bytes_used.fetch_sub(freed, Ordering::Relaxed);
                 }
+                // Unlinked if now empty.
+                self.unlink_if_empty(
+                    key,
+                    TypedLocation::with_type(ValueType::List, idx, generation),
+                );
                 Ok(())
             }
             None => Ok(()),
@@ -2379,10 +2395,11 @@ impl SetCache for HeapCache {
                 if bytes_freed > 0 {
                     self.bytes_used.fetch_sub(bytes_freed, Ordering::Relaxed);
                 }
-                // If set is now empty, delete the key
-                if let Some(true) = self.set_storage.is_empty(idx, generation) {
-                    let _ = self.delete_typed(key, ValueType::Set);
-                }
+                // Unlinked if now empty.
+                self.unlink_if_empty(
+                    key,
+                    TypedLocation::with_type(ValueType::Set, idx, generation),
+                );
                 Ok(removed)
             }
             None => Ok(0),
@@ -2448,10 +2465,11 @@ impl SetCache for HeapCache {
                 if let Some((_, bytes_freed)) = &result {
                     self.bytes_used.fetch_sub(*bytes_freed, Ordering::Relaxed);
                 }
-                // If set is now empty, delete the key
-                if let Some(true) = self.set_storage.is_empty(idx, generation) {
-                    let _ = self.delete_typed(key, ValueType::Set);
-                }
+                // Unlinked if now empty.
+                self.unlink_if_empty(
+                    key,
+                    TypedLocation::with_type(ValueType::Set, idx, generation),
+                );
                 Ok(result.map(|(v, _)| v))
             }
             None => Ok(None),
@@ -2471,10 +2489,11 @@ impl SetCache for HeapCache {
                 if bytes_freed > 0 {
                     self.bytes_used.fetch_sub(bytes_freed, Ordering::Relaxed);
                 }
-                // If set is now empty, delete the key
-                if let Some(true) = self.set_storage.is_empty(idx, generation) {
-                    let _ = self.delete_typed(key, ValueType::Set);
-                }
+                // Unlinked if now empty.
+                self.unlink_if_empty(
+                    key,
+                    TypedLocation::with_type(ValueType::Set, idx, generation),
+                );
                 Ok(result)
             }
             None => Ok(Vec::new()),

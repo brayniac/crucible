@@ -19,6 +19,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -70,8 +71,150 @@ struct Backends {
     username: Option<String>,
     tls_server_name: Option<String>,
     connect_timeout_ms: u64,
+    read_timeout_ms: u64,
     /// Whether each node answers `PTTL`.
     pttl: Arc<PttlSupport>,
+}
+
+/// How long a command may wait for its reply, or `None` for no limit.
+fn read_timeout(backends: &Backends) -> Option<Duration> {
+    (backends.read_timeout_ms > 0).then(|| Duration::from_millis(backends.read_timeout_ms))
+}
+
+/// Connection slots per worker. This is ringline's default; it is set here
+/// because [`TIMER_SLOTS`] follows from it.
+const MAX_CONNECTIONS: u32 = 16_000;
+
+/// Timer slots per worker: one per connection slot.
+///
+/// A timer from this pool is held only while waiting, and each holder holds a
+/// connection of its own while it waits: a client task waiting on a reply in
+/// [`bounded`] holds its client connection, a task waiting on a late reply in
+/// [`await_late_reply`] and a PTTL probe in [`probe_pttl`] hold their backend
+/// connection, and none of them holds two timers at once. (A connect timeout
+/// uses a timespec of the connection's own, not this pool.) So the timers in
+/// use never outnumber the connections, as long as each timer is given back
+/// when its wait ends. A client that disconnects while its command waits
+/// would not give it back (ringline 0.6.8), so [`bounded`] hands such a timer
+/// to the worker's `on_tick`, which gives it back within a tick: see
+/// [`HeldTimer`]. Commands beyond the pool would wait without a limit.
+///
+/// A slot costs 27 bytes (a 16-byte timespec, a waker id, a generation, a
+/// flag and a free-list entry): 432 KB per worker.
+const TIMER_SLOTS: u32 = MAX_CONNECTIONS;
+
+/// Late replies waited for at the same time on one worker: see [`abandon`].
+/// Each holds a backend connection for up to [`LATE_REPLY_CAP`], so without a
+/// bound, clients retrying writes to a node that accepts and never answers
+/// would use up the worker's connections, and the node's.
+const LATE_REPLY_LIMIT: usize = 256;
+
+/// Standalone task slots per worker, for `nodes` backend nodes: one per late
+/// reply waited for ([`LATE_REPLY_LIMIT`]) and one per node for PTTL probes, of
+/// which at most one per node runs at a time. Late replies are counted apart
+/// ([`LATE_REPLIES`]), so they cannot take the probes' slots. A slot is an
+/// empty task entry (a boxed future when in use), a free-list entry and a
+/// flag, about 30 bytes.
+fn task_slots(nodes: usize) -> u32 {
+    (LATE_REPLY_LIMIT + nodes) as u32
+}
+
+thread_local! {
+    /// Late replies this worker waits for now; at most [`LATE_REPLY_LIMIT`].
+    static LATE_REPLIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// One of a worker's [`LATE_REPLIES`], given back when dropped: when the late
+/// reply has been waited for, or when its task is dropped at shutdown.
+struct LateReplySlot(());
+
+impl LateReplySlot {
+    /// A slot, or `None` if [`LATE_REPLY_LIMIT`] are in use.
+    fn take() -> Option<Self> {
+        LATE_REPLIES.with(|n| {
+            if n.get() >= LATE_REPLY_LIMIT {
+                return None;
+            }
+            n.set(n.get() + 1);
+            Some(LateReplySlot(()))
+        })
+    }
+}
+
+impl Drop for LateReplySlot {
+    fn drop(&mut self) {
+        // `try_with`: the thread may be exiting.
+        let _ = LATE_REPLIES.try_with(|n| n.set(n.get() - 1));
+    }
+}
+
+/// How long a write or a flush that timed out is waited on for its late
+/// reply, before the local cache is cleared of its key (or emptied) and its
+/// connection closed. See [`abandon`].
+const LATE_REPLY_CAP: Duration = Duration::from_secs(30);
+
+/// Await `fut`, bounded by `limit` when one is set: `None` when the limit
+/// passed first, with `fut` dropped. When the timer pool is exhausted, `fut`
+/// runs without a limit; see [`TIMER_SLOTS`] for why it is not.
+async fn bounded<F: Future>(limit: Option<Duration>, fut: F) -> Option<F::Output> {
+    let Some(limit) = limit else {
+        return Some(fut.await);
+    };
+    let Ok(sleep) = ringline::try_sleep(limit) else {
+        return Some(fut.await);
+    };
+    let mut fut = std::pin::pin!(fut);
+    let mut timer = HeldTimer(Some(sleep));
+    let out = std::future::poll_fn(|cx| {
+        if let std::task::Poll::Ready(out) = fut.as_mut().poll(cx) {
+            return std::task::Poll::Ready(Some(out));
+        }
+        let sleep = timer.0.as_mut().expect("held until the wait ends");
+        if Pin::new(sleep).poll(cx).is_ready() {
+            return std::task::Poll::Ready(None);
+        }
+        std::task::Poll::Pending
+    })
+    .await;
+    // The wait ended inside a poll, where the driver state is installed, so
+    // the timer's slot is given back here.
+    drop(timer.0.take());
+    out
+}
+
+/// The timer of a [`bounded`] wait.
+///
+/// When ringline drops a client's task, because the client disconnected while
+/// a command was in flight, its driver state is not installed, and
+/// `SleepFuture::drop` then returns without giving its slot back to the
+/// worker's timer pool (ringline 0.6.8), which would run out after
+/// [`TIMER_SLOTS`] such disconnects. Dropping this while the wait is pending
+/// hands the timer to [`ORPHANED_TIMERS`], and the worker's `on_tick`, where
+/// the driver state is installed, drops it.
+struct HeldTimer(Option<ringline::SleepFuture>);
+
+impl Drop for HeldTimer {
+    fn drop(&mut self) {
+        if let Some(sleep) = self.0.take() {
+            // `try_with`: the thread may be exiting, when the pool goes too.
+            let _ = ORPHANED_TIMERS.try_with(|timers| timers.borrow_mut().push(sleep));
+        }
+    }
+}
+
+thread_local! {
+    /// Timers of client tasks dropped on this worker, to be dropped by
+    /// `on_tick`.
+    static ORPHANED_TIMERS: RefCell<Vec<ringline::SleepFuture>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// Give back the timer slots of client tasks dropped on this worker.
+fn drop_orphaned_timers() {
+    // Taken out before the drops: a `SleepFuture` does not touch the list, so
+    // nothing is pushed to it while it is emptied.
+    let timers = ORPHANED_TIMERS.with(|timers| std::mem::take(&mut *timers.borrow_mut()));
+    drop(timers);
 }
 
 impl AsyncEventHandler for AsyncProxyHandler {
@@ -84,6 +227,7 @@ impl AsyncEventHandler for AsyncProxyHandler {
 
     fn on_tick(&mut self, ctx: &mut DriverCtx<'_>) {
         close_orphaned(ctx);
+        drop_orphaned_timers();
         if self.shutdown.load(Ordering::Relaxed) {
             ctx.request_shutdown();
         }
@@ -122,6 +266,7 @@ impl AsyncEventHandler for AsyncProxyHandler {
                 username: cfg.config.backend.username.clone(),
                 tls_server_name: cfg.config.backend.tls_server_name.clone(),
                 connect_timeout_ms: cfg.config.backend.connect_timeout_ms,
+                read_timeout_ms: cfg.config.backend.read_timeout_ms,
                 pttl: cfg.pttl,
             }),
             ring,
@@ -168,13 +313,30 @@ async fn handle_client(
 
             match Command::parse(&buf) {
                 Ok((cmd, consumed)) => {
-                    // Route the command to the appropriate backend.
-                    let endpoint_idx = route_command(&cmd, &ring, backends.nodes.len());
-                    let node = Node {
-                        backends: &backends,
-                        idx: endpoint_idx,
+                    // A GET the local cache answers does not reach a backend.
+                    if let Command::Get { key } = &cmd
+                        && let Some(data) = cache.with_value(key, Bytes::copy_from_slice)
+                    {
+                        send_bulk_string(&client, &data);
+                        let _ = buf.split_to(consumed);
+                        continue;
+                    }
+                    let ok = match &cmd {
+                        // Each key of an MGET goes to its own node.
+                        Command::MGet { keys } => {
+                            run_mget(keys, &client, &mut conns, &backends, &ring).await
+                        }
+                        _ => {
+                            // Route the command to the appropriate backend.
+                            let endpoint_idx = route_command(&cmd, &ring, backends.nodes.len());
+                            let node = Node {
+                                backends: &backends,
+                                idx: endpoint_idx,
+                            };
+                            run_command(&cmd, &client, &mut conns, node, &cache).await
+                        }
                     };
-                    if !run_command(&cmd, &client, &mut conns, node, &cache).await {
+                    if !ok {
                         let _ = client.send(b"-ERR backend unavailable\r\n");
                         conns.close_all();
                         return;
@@ -201,12 +363,18 @@ async fn handle_client(
 /// it. A command whose connection closed after it was sent is not, since the
 /// backend may have applied it; the exception is a GET pipelined with `PTTL`,
 /// which is a read.
+///
+/// A command whose reply does not arrive within `read_timeout_ms` is answered
+/// with an error. Its connection is taken out of use, because the reply may
+/// still arrive, and the command is not resent, because the backend may have
+/// applied it. For a write or a flush, the connection is handed to a task that
+/// waits for the late reply and then clears the local cache: see [`abandon`].
 async fn run_command(
     cmd: &Command<'_>,
     client: &ConnCtx,
     conns: &mut BackendConns,
     node: Node<'_>,
-    cache: &SharedCache,
+    cache: &Arc<SharedCache>,
 ) -> bool {
     let idx = node.idx;
     let mut resent = false;
@@ -220,7 +388,17 @@ async fn run_command(
             }
             return false;
         };
-        match process_command(cmd, client, backend, node, cache).await {
+        let timed = bounded(
+            read_timeout(node.backends),
+            process_command(cmd, client, backend, node, cache),
+        )
+        .await;
+        let Some(result) = timed else {
+            abandon(conns, idx, cmd, cache);
+            let _ = client.send(b"-ERR backend timed out\r\n");
+            return true;
+        };
+        match result {
             CommandResult::Responded | CommandResult::ForwardedAndResponded => {}
             CommandResult::ConnectionBroken => conns.discard(idx),
             CommandResult::NotSent if !resent => {
@@ -243,7 +421,12 @@ async fn run_command(
                     let _ = client.send(b"-ERR backend disconnected\r\n");
                     return true;
                 };
-                let result = backend.get(*key).await;
+                let timed = bounded(read_timeout(node.backends), backend.get(*key)).await;
+                let Some(result) = timed else {
+                    conns.discard(idx);
+                    let _ = client.send(b"-ERR backend timed out\r\n");
+                    return true;
+                };
                 match send_get_result(client, result) {
                     CommandResult::Responded | CommandResult::ForwardedAndResponded => {}
                     CommandResult::ConnectionBroken => conns.discard(idx),
@@ -256,6 +439,211 @@ async fn run_command(
         }
         return true;
     }
+}
+
+/// Run an MGET: the keys are grouped by node, each node is sent one MGET of
+/// its keys, and the replies are merged in the order the client gave the
+/// keys. Returns false, with the client not answered, if no connection to a
+/// node could be made.
+///
+/// MGET is a read, so one that was lost when its connection closed, sent or
+/// not, is sent once more over a new connection.
+async fn run_mget(
+    keys: &[&[u8]],
+    client: &ConnCtx,
+    conns: &mut BackendConns,
+    backends: &Arc<Backends>,
+    ring: &ketama::Ring,
+) -> bool {
+    let groups = mget_groups(keys, ring, backends.nodes.len());
+    let mut merged: Vec<Value> = std::iter::repeat_with(|| Value::Null)
+        .take(keys.len())
+        .collect();
+    for (idx, positions) in groups.iter().enumerate() {
+        if positions.is_empty() {
+            continue;
+        }
+        let node_keys: Vec<&[u8]> = positions.iter().map(|&pos| keys[pos]).collect();
+        let req = mget_request(&node_keys);
+        let mut resent = false;
+        let items = loop {
+            let Some(backend) = conns.get_or_connect(backends, idx).await else {
+                if resent {
+                    let _ = client.send(b"-ERR backend disconnected\r\n");
+                    return true;
+                }
+                return false;
+            };
+            let timed = bounded(read_timeout(backends), backend.cmd(&req)).await;
+            let Some(result) = timed else {
+                conns.discard(idx);
+                let _ = client.send(b"-ERR backend timed out\r\n");
+                return true;
+            };
+            match result {
+                Ok(Value::Array(items)) if items.len() == node_keys.len() => break items,
+                Ok(_) => {
+                    let _ = send_result(client, Err(ringline_redis::Error::UnexpectedResponse));
+                    return true;
+                }
+                Err(ringline_redis::Error::Io(_) | ringline_redis::Error::ConnectionClosed)
+                    if !resent =>
+                {
+                    conns.discard(idx);
+                    resent = true;
+                    continue;
+                }
+                Err(ringline_redis::Error::Io(_) | ringline_redis::Error::ConnectionClosed) => {
+                    conns.discard(idx);
+                    let _ = client.send(b"-ERR backend disconnected\r\n");
+                    return true;
+                }
+                Err(e) => {
+                    if matches!(send_result(client, Err(e)), CommandResult::ConnectionBroken) {
+                        conns.discard(idx);
+                    }
+                    return true;
+                }
+            }
+        };
+        for (&pos, value) in positions.iter().zip(items) {
+            merged[pos] = value;
+        }
+    }
+    send_value(client, &Value::Array(merged));
+    true
+}
+
+/// What a write or a flush leaves stale in the local cache.
+enum Stale {
+    /// The key a string write changed or removed.
+    Key(Vec<u8>),
+    /// Every key: a flush.
+    All,
+}
+
+impl Stale {
+    /// What `cmd` leaves stale, or `None` if it changes no value a GET can
+    /// have cached. These are the commands that remove the key (or empty the
+    /// cache) both before the send and after the reply.
+    fn of(cmd: &Command<'_>) -> Option<Self> {
+        match cmd {
+            Command::Set { key, .. }
+            | Command::Del { key }
+            | Command::Incr { key }
+            | Command::Decr { key }
+            | Command::IncrBy { key, .. }
+            | Command::DecrBy { key, .. }
+            | Command::Append { key, .. } => Some(Stale::Key(key.to_vec())),
+            Command::FlushAll | Command::FlushDb => Some(Stale::All),
+            _ => None,
+        }
+    }
+
+    fn clear(&self, cache: &SharedCache) {
+        match self {
+            Stale::Key(key) => cache.delete(key),
+            Stale::All => cache.clear(),
+        }
+    }
+}
+
+/// Take node `idx`'s connection out of use after `cmd` timed out on it. It
+/// never carries another command, since the late reply would be read as the
+/// next command's.
+///
+/// The timeout dropped `cmd`'s future, so the key was removed from the local
+/// cache (or the cache emptied) at the timeout, not at the reply. If the
+/// backend applies the write later, a GET in between can cache the old value
+/// again. So for a write or a flush, the connection is handed to a task of its
+/// own, which waits for the first byte of the late reply, or for the close, up
+/// to [`LATE_REPLY_CAP`]; then removes the key or empties the cache, and closes
+/// the connection.
+///
+/// Only [`LATE_REPLY_LIMIT`] late replies are waited for at the same time on a
+/// worker, since each holds a backend connection. Beyond them, and if no task
+/// or timer can be had, the key is removed (or the cache emptied) and the
+/// connection closed at once.
+///
+/// The close waits for a command that is still being sent, so a node that
+/// does not read keeps such a connection until it reads or closes. This holds
+/// for every close here, and for a read's connection closed at its timeout.
+///
+/// What remains: a GET can keep the old value for up to `cache.ttl_ms` if it
+/// caches it after the key was removed and before the backend applies the
+/// write, in these cases:
+/// - the backend applies the write after [`LATE_REPLY_CAP`];
+/// - the late reply is not waited for: beyond [`LATE_REPLY_LIMIT`], or with
+///   no task or timer;
+/// - the client disconnects before the timeout: the key is removed at the
+///   disconnect, when the command's future is dropped, and no late reply is
+///   waited for;
+/// - a GET whose reply was received before the write's, but not yet processed,
+///   caches the old value after the late reply was seen.
+fn abandon(conns: &mut BackendConns, idx: usize, cmd: &Command<'_>, cache: &Arc<SharedCache>) {
+    let Some(backend) = conns.take(idx) else {
+        return;
+    };
+    let Some(stale) = Stale::of(cmd) else {
+        close_backend(&backend);
+        return;
+    };
+    let Some(slot) = LateReplySlot::take() else {
+        stale.clear(cache);
+        close_backend(&backend);
+        return;
+    };
+    let conn = backend.conn();
+    let task_cache = Arc::clone(cache);
+    let task = ringline::spawn(async move {
+        let _slot = slot;
+        await_late_reply(conn).await;
+        stale.clear(&task_cache);
+        if conn.is_alive() {
+            conn.close();
+        }
+    });
+    if task.is_err() {
+        // The task, and the slot with it, were dropped.
+        if let Some(stale) = Stale::of(cmd) {
+            stale.clear(cache);
+        }
+        close_backend(&backend);
+    }
+}
+
+/// Wait until `conn` receives data or closes, for up to [`LATE_REPLY_CAP`].
+/// The backend replies to a write once it has applied it, so the first byte of
+/// the reply is enough. Returns at once if no timer can be had.
+async fn await_late_reply(conn: ConnCtx) {
+    let reply = conn.with_data(|data| ringline::ParseResult::Consumed(data.len()));
+    if let Ok(capped) = ringline::try_timeout(LATE_REPLY_CAP, reply) {
+        let _ = capped.await;
+    }
+}
+
+/// The keys of an MGET grouped by node: element `idx` holds the positions in
+/// `keys` of the keys node `idx` serves, in the order the client gave them.
+fn mget_groups(keys: &[&[u8]], ring: &ketama::Ring, num_backends: usize) -> Vec<Vec<usize>> {
+    let mut groups = vec![Vec::new(); num_backends];
+    for (pos, key) in keys.iter().enumerate() {
+        let idx = if num_backends == 1 {
+            0
+        } else {
+            ring.route(key)
+        };
+        groups[idx].push(pos);
+    }
+    groups
+}
+
+/// `MGET key...`: the keys one node serves.
+fn mget_request<'a>(keys: &[&'a [u8]]) -> resp_proto::Request<'a> {
+    let mut req = resp_proto::Request::cmd(b"MGET");
+    for key in keys {
+        req = req.arg(key);
+    }
+    req
 }
 
 /// Determine the backend endpoint index for a command using the ketama ring.
@@ -308,14 +696,8 @@ fn route_command(cmd: &Command<'_>, ring: &ketama::Ring, num_backends: usize) ->
         | Command::SRandMember { key, .. } => ring.route(key),
         // Key commands
         Command::Type { key } => ring.route(key),
-        // MGet: route by first key (may span shards, but simple approach)
-        Command::MGet { keys } => {
-            if let Some(first) = keys.first() {
-                ring.route(first)
-            } else {
-                0
-            }
-        }
+        // MGet does not come here: each of its keys goes to its own node,
+        // through `run_mget`.
         // Non-keyed commands go to endpoint 0.
         _ => 0,
     }
@@ -356,6 +738,11 @@ impl BackendConns {
             e.insert(backend);
         }
         self.0.get_mut(&idx)
+    }
+
+    /// Remove the connection to node `idx` and give it to the caller.
+    fn take(&mut self, idx: usize) -> Option<Client> {
+        self.0.remove(&idx)
     }
 
     /// Remove and close the connection to node `idx`, which is unusable.
@@ -536,6 +923,18 @@ impl Drop for DeleteOnDrop<'_> {
     }
 }
 
+/// Empties the local cache when dropped: at the end of a flush, or when the
+/// task is dropped because its client disconnected.
+struct ClearOnDrop<'a> {
+    cache: &'a SharedCache,
+}
+
+impl Drop for ClearOnDrop<'_> {
+    fn drop(&mut self) {
+        self.cache.clear();
+    }
+}
+
 /// Process a single parsed command.
 async fn process_command(
     cmd: &Command<'_>,
@@ -551,14 +950,8 @@ async fn process_command(
             CommandResult::Responded
         }
 
-        // ── GET: check cache first, then backend ────────────────────
+        // ── GET: the local cache was checked before routing ─────────
         Command::Get { key } => {
-            // Cache hit: encode the raw value as a RESP bulk string.
-            if let Some(data) = cache.with_value(key, Bytes::copy_from_slice) {
-                send_bulk_string(client, &data);
-                return CommandResult::Responded;
-            }
-
             if !cache.is_enabled() {
                 return send_get_result(client, backend.get(*key).await);
             }
@@ -597,52 +990,51 @@ async fn process_command(
         }
 
         // ── DEL: forward to backend, invalidate cache ───────────────
+        // DEL, INCR, DECR, INCRBY, DECRBY and APPEND change or remove a
+        // string value a GET may have cached, so each removes the key as a
+        // SET does: before the send, and again after the reply.
         Command::Del { key } => {
             cache.delete(key);
+            let delete_again = DeleteOnDrop { cache, key };
             let result = backend.del(*key).await.map(|n| Value::Integer(n as i64));
-            send_result(client, result)
-        }
-
-        // ── MGET: forward to backend ────────────────────────────────
-        Command::MGet { keys } => {
-            let key_slices: Vec<&[u8]> = keys.to_vec();
-            let result = backend.mget(&key_slices).await.map(|values| {
-                let arr: Vec<Value> = values
-                    .into_iter()
-                    .map(|v| match v {
-                        Some(data) => Value::BulkString(data),
-                        None => Value::Null,
-                    })
-                    .collect();
-                Value::Array(arr)
-            });
+            drop(delete_again);
             send_result(client, result)
         }
 
         // ── INCR/DECR/INCRBY/DECRBY ────────────────────────────────
         Command::Incr { key } => {
             cache.delete(key);
+            let delete_again = DeleteOnDrop { cache, key };
             let result = backend.incr(*key).await.map(Value::Integer);
+            drop(delete_again);
             send_result(client, result)
         }
         Command::Decr { key } => {
             cache.delete(key);
+            let delete_again = DeleteOnDrop { cache, key };
             let result = backend.decr(*key).await.map(Value::Integer);
+            drop(delete_again);
             send_result(client, result)
         }
         Command::IncrBy { key, delta } => {
             cache.delete(key);
+            let delete_again = DeleteOnDrop { cache, key };
             let result = backend.incrby(*key, *delta).await.map(Value::Integer);
+            drop(delete_again);
             send_result(client, result)
         }
         Command::DecrBy { key, delta } => {
             cache.delete(key);
+            let delete_again = DeleteOnDrop { cache, key };
             let result = backend.decrby(*key, *delta).await.map(Value::Integer);
+            drop(delete_again);
             send_result(client, result)
         }
         Command::Append { key, value } => {
             cache.delete(key);
+            let delete_again = DeleteOnDrop { cache, key };
             let result = backend.append(*key, *value).await.map(Value::Integer);
+            drop(delete_again);
             send_result(client, result)
         }
 
@@ -756,20 +1148,35 @@ async fn process_command(
             let result = backend.rpush(*key, &val_slices).await.map(Value::Integer);
             send_result(client, result)
         }
-        Command::LPop { key, .. } => {
+        // LPOP, RPOP and SPOP answer a bulk string without a count and an
+        // array with one, so a count is forwarded and its reply passed
+        // through.
+        Command::LPop { key, count } => {
             cache.delete(key);
-            let result = backend.lpop(*key).await.map(|v| match v {
-                Some(data) => Value::BulkString(data),
-                None => Value::Null,
-            });
+            let result = match count {
+                Some(n) => {
+                    let n = n.to_string();
+                    backend.cmd(&count_request(b"LPOP", key, &n)).await
+                }
+                None => backend.lpop(*key).await.map(|v| match v {
+                    Some(data) => Value::BulkString(data),
+                    None => Value::Null,
+                }),
+            };
             send_result(client, result)
         }
-        Command::RPop { key, .. } => {
+        Command::RPop { key, count } => {
             cache.delete(key);
-            let result = backend.rpop(*key).await.map(|v| match v {
-                Some(data) => Value::BulkString(data),
-                None => Value::Null,
-            });
+            let result = match count {
+                Some(n) => {
+                    let n = n.to_string();
+                    backend.cmd(&count_request(b"RPOP", key, &n)).await
+                }
+                None => backend.rpop(*key).await.map(|v| match v {
+                    Some(data) => Value::BulkString(data),
+                    None => Value::Null,
+                }),
+            };
             send_result(client, result)
         }
         Command::LLen { key } => {
@@ -808,23 +1215,24 @@ async fn process_command(
         }
         Command::LPushX { key, values } => {
             cache.delete(key);
-            // Client only supports single value lpushx; for multi, use first.
-            if let Some(first) = values.first() {
-                let result = backend.lpushx(*key, *first).await.map(Value::Integer);
+            // The typed client only supports single-value LPUSHX, so several
+            // values are sent as a raw command.
+            if let [value] = values[..] {
+                let result = backend.lpushx(*key, value).await.map(Value::Integer);
                 send_result(client, result)
             } else {
-                let _ = client.send(b":0\r\n");
-                CommandResult::Responded
+                let result = forward_raw_value(backend, cmd).await;
+                send_result(client, result)
             }
         }
         Command::RPushX { key, values } => {
             cache.delete(key);
-            if let Some(first) = values.first() {
-                let result = backend.rpushx(*key, *first).await.map(Value::Integer);
+            if let [value] = values[..] {
+                let result = backend.rpushx(*key, value).await.map(Value::Integer);
                 send_result(client, result)
             } else {
-                let _ = client.send(b":0\r\n");
-                CommandResult::Responded
+                let result = forward_raw_value(backend, cmd).await;
+                send_result(client, result)
             }
         }
 
@@ -871,20 +1279,35 @@ async fn process_command(
             });
             send_result(client, result)
         }
-        Command::SPop { key, .. } => {
+        Command::SPop { key, count } => {
             cache.delete(key);
-            let result = backend.spop(*key).await.map(|v| match v {
-                Some(data) => Value::BulkString(data),
-                None => Value::Null,
-            });
+            let result = match count {
+                Some(n) => {
+                    let n = n.to_string();
+                    backend.cmd(&count_request(b"SPOP", key, &n)).await
+                }
+                None => backend.spop(*key).await.map(|v| match v {
+                    Some(data) => Value::BulkString(data),
+                    None => Value::Null,
+                }),
+            };
             send_result(client, result)
         }
+        // SRANDMEMBER answers a bulk string without a count and an array with
+        // one, so it is forwarded as the client sent it and its reply passed
+        // through.
         Command::SRandMember { key, count } => {
-            let count = count.unwrap_or(1);
-            let result = backend
-                .srandmember(*key, count)
-                .await
-                .map(|members| Value::Array(members.into_iter().map(Value::BulkString).collect()));
+            let result = match count {
+                Some(n) => {
+                    let n = n.to_string();
+                    backend.cmd(&count_request(b"SRANDMEMBER", key, &n)).await
+                }
+                None => {
+                    backend
+                        .cmd(&resp_proto::Request::cmd(b"SRANDMEMBER").arg(key))
+                        .await
+                }
+            };
             send_result(client, result)
         }
 
@@ -898,18 +1321,30 @@ async fn process_command(
         }
 
         // ── Server commands ─────────────────────────────────────────
+        // A flush is sent to the first node only, as every command without a
+        // key is, so with several nodes it empties that node and not the
+        // others; the local cache is emptied whole all the same:
+        // before the send, because the backend may apply the flush and never
+        // reply, and again after the reply, because a GET on another
+        // connection may have cached a flushed value meanwhile.
         Command::FlushDb => {
+            cache.clear();
+            let clear_again = ClearOnDrop { cache };
             let result = backend
                 .flushdb()
                 .await
                 .map(|()| Value::SimpleString(Bytes::from_static(b"OK")));
+            drop(clear_again);
             send_result(client, result)
         }
         Command::FlushAll => {
+            cache.clear();
+            let clear_again = ClearOnDrop { cache };
             let result = backend
                 .flushall()
                 .await
                 .map(|()| Value::SimpleString(Bytes::from_static(b"OK")));
+            drop(clear_again);
             send_result(client, result)
         }
 
@@ -1118,6 +1553,18 @@ fn set_request<'a>(
     req
 }
 
+/// `NAME key count`: an LPOP, RPOP, SPOP or SRANDMEMBER with the count the
+/// client gave.
+fn count_request<'a>(
+    name: &'static [u8],
+    key: &'a [u8],
+    count: &'a str,
+) -> resp_proto::Request<'a> {
+    resp_proto::Request::cmd(name)
+        .arg(key)
+        .arg(count.as_bytes())
+}
+
 /// Forward a command to the backend using raw `cmd()` and return the raw Value.
 /// Used for commands with complex flags not covered by typed methods.
 async fn forward_raw_value(
@@ -1156,6 +1603,21 @@ fn build_request<'a>(cmd: &Command<'a>) -> resp_proto::Request<'a> {
             }
             req
         }
+        // Multi-value LPUSHX and RPUSHX
+        Command::LPushX { key, values } => {
+            let mut req = resp_proto::Request::cmd(b"LPUSHX").arg(key);
+            for value in values {
+                req = req.arg(value);
+            }
+            req
+        }
+        Command::RPushX { key, values } => {
+            let mut req = resp_proto::Request::cmd(b"RPUSHX").arg(key);
+            for value in values {
+                req = req.arg(value);
+            }
+            req
+        }
         _ => resp_proto::Request::cmd(b"PING"),
     }
 }
@@ -1182,6 +1644,17 @@ fn write_usize(buf: &mut BytesMut, mut n: usize) {
 pub fn run_async(
     config: &Config,
     shutdown: Arc<AtomicBool>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    run_async_with_timer_slots(config, shutdown, TIMER_SLOTS)
+}
+
+/// [`run_async`] with `timer_slots` timer slots per worker instead of one per
+/// connection slot, so that tests can run the pool out. Not for production.
+#[doc(hidden)]
+pub fn run_async_with_timer_slots(
+    config: &Config,
+    shutdown: Arc<AtomicBool>,
+    timer_slots: u32,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let num_workers = config.threads();
     let cpu_affinity = config.cpu_affinity();
@@ -1240,6 +1713,9 @@ pub fn run_async(
         .core_offset(0)
         .sq_entries(config.uring.sq_depth)
         .tcp_nodelay(true)
+        .max_connections(MAX_CONNECTIONS)
+        .timer_slots(timer_slots)
+        .standalone_task_capacity(task_slots(config.backend.nodes.len()))
         .build()?;
 
     // Launch ringline with async event handler.
@@ -1305,6 +1781,24 @@ mod tests {
         out
     }
 
+    /// A dropped [`LateReplySlot`] is given back: with all
+    /// [`LATE_REPLY_LIMIT`] taken, none is left, and once they are dropped one
+    /// can be taken again. (Each test runs on a thread of its own, so the
+    /// count starts at 0.)
+    #[test]
+    fn a_late_reply_slot_is_given_back_when_dropped() {
+        let slots: Vec<LateReplySlot> = (0..LATE_REPLY_LIMIT)
+            .map(|i| LateReplySlot::take().unwrap_or_else(|| panic!("slot {i} refused")))
+            .collect();
+        assert!(LateReplySlot::take().is_none(), "a slot beyond the limit");
+        drop(slots);
+        assert!(
+            LateReplySlot::take().is_some(),
+            "no slot after all were dropped"
+        );
+        assert_eq!(LATE_REPLIES.with(|n| n.get()), 0);
+    }
+
     #[test]
     fn set_request_sends_every_option() {
         for bits in 0..16u8 {
@@ -1331,6 +1825,76 @@ mod tests {
                 "ex={ex:?} px={px:?} nx={nx} xx={xx}"
             );
         }
+    }
+
+    #[test]
+    fn count_request_sends_the_count() {
+        assert_eq!(
+            encode(&count_request(b"LPOP", b"k", "2")),
+            resp_array(&[b"LPOP", b"k", b"2"])
+        );
+        assert_eq!(
+            encode(&count_request(b"SRANDMEMBER", b"k", "-3")),
+            resp_array(&[b"SRANDMEMBER", b"k", b"-3"])
+        );
+    }
+
+    #[test]
+    fn pushx_requests_send_every_value() {
+        assert_eq!(
+            encode(&build_request(&Command::LPushX {
+                key: b"k",
+                values: vec![b"a", b"b", b"c"],
+            })),
+            resp_array(&[b"LPUSHX", b"k", b"a", b"b", b"c"])
+        );
+        assert_eq!(
+            encode(&build_request(&Command::RPushX {
+                key: b"k",
+                values: vec![b"a", b"b"],
+            })),
+            resp_array(&[b"RPUSHX", b"k", b"a", b"b"])
+        );
+    }
+
+    #[test]
+    fn mget_request_sends_every_key() {
+        assert_eq!(
+            encode(&mget_request(&[b"a", b"b", b"c"])),
+            resp_array(&[b"MGET", b"a", b"b", b"c"])
+        );
+    }
+
+    /// Every key goes to the node the ring routes it to, in client order, and
+    /// each key exactly once.
+    #[test]
+    fn mget_groups_route_each_key_to_its_node() {
+        let ring = ketama::Ring::build(&["10.0.0.1:6379", "10.0.0.2:6379", "10.0.0.3:6379"]);
+        let keys: Vec<Vec<u8>> = (0..50).map(|i| format!("key:{i}").into_bytes()).collect();
+        let keys: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
+
+        let groups = mget_groups(&keys, &ring, 3);
+        assert_eq!(groups.len(), 3);
+        let mut seen = vec![false; keys.len()];
+        for (idx, positions) in groups.iter().enumerate() {
+            assert!(positions.is_sorted(), "client order is kept");
+            for &pos in positions {
+                assert_eq!(ring.route(keys[pos]), idx);
+                assert!(!seen[pos], "a key went to two nodes");
+                seen[pos] = true;
+            }
+        }
+        assert!(seen.iter().all(|&s| s), "a key went to no node");
+        // 50 keys over 3 nodes: the ring uses more than one.
+        assert!(groups.iter().filter(|g| !g.is_empty()).count() > 1);
+    }
+
+    /// With one node the ring is not consulted: every key goes to node 0.
+    #[test]
+    fn mget_groups_with_one_node_use_it_for_every_key() {
+        let ring = ketama::Ring::build(&["10.0.0.1:6379"]);
+        let groups = mget_groups(&[b"a", b"b"], &ring, 1);
+        assert_eq!(groups, vec![vec![0, 1]]);
     }
 
     const DEFAULT: Duration = Duration::from_secs(300);
