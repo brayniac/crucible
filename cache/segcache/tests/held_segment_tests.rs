@@ -249,15 +249,13 @@ fn sets_over_many_ttl_ranges_succeed_with_every_small_queue_segment_held() {
     const RANGES: u64 = 100;
     let c = cache();
     let holds = hold(&c, 0, 6);
-    let mut failed = 0;
     for i in 0..SEGMENTS * 1000 {
         // 8-second steps from 10 minutes: one TTL bucket each.
         let ttl = Duration::from_secs(600 + 8 * (i as u64 % RANGES));
-        if c.set(format!("key{i}").as_bytes(), &value(i), ttl).is_err() {
-            failed += 1;
-        }
+        // Stop at the first failure: each one makes all its attempts.
+        c.set(format!("key{i}").as_bytes(), &value(i), ttl)
+            .unwrap_or_else(|e| panic!("SET {i} failed: {e:?}"));
     }
-    assert_eq!(failed, 0, "{failed} of {} SETs failed", SEGMENTS * 1000);
     let stats = c.internal_stats().expect("internal stats");
     assert!(
         stats.admission_bypasses > 0,

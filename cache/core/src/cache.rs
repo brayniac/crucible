@@ -43,11 +43,15 @@ const LAYER1_WRITE_ATTEMPTS: usize = 64;
 /// How many times [`TieredCache::write_layer1_pinned`] yields, for one write,
 /// to another thread's eviction of layer 1 without counting an attempt.
 ///
-/// It bounds how long a SET that must fail holds its thread, and the
-/// connections that thread serves. The evictions waited for include those
-/// that find nothing, so when readers hold nearly every segment of the
-/// cache, two or more writers use up all their waits on each other.
-const LAYER1_WRITE_WAITS: usize = 256;
+/// A backstop: each wait lasts while some eviction is in flight, and every
+/// eviction ends, but new ones can start as old ones end. The evictions
+/// waited for include those that find nothing. So when readers hold nearly
+/// every segment of the cache, two or more writers use up their waits on each
+/// other, and a SET that must fail holds its thread for all of them: tens of
+/// milliseconds, or hundreds on a loaded machine. Measured with 8 writers and
+/// 4 or 6 readers holding a small queue of 6: with 256 waits, up to 64 of
+/// 80,000 SETs failed; with 4096, none.
+const LAYER1_WRITE_WAITS: usize = 4096;
 
 /// Counts a running operation in `counter` until dropped.
 struct InFlight<'a>(&'a AtomicU64);
