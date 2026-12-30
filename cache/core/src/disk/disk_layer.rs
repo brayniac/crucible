@@ -266,7 +266,7 @@ impl DiskLayer {
     }
 
     /// Process items in an evicted segment.
-    fn process_evicted_segment<H: Hashtable>(&self, segment_id: u32, hashtable: &H) {
+    pub(crate) fn process_evicted_segment<H: Hashtable>(&self, segment_id: u32, hashtable: &H) {
         let segment = match self.pool.get(segment_id) {
             Some(s) => s,
             None => return,
@@ -715,9 +715,17 @@ impl Layer for DiskLayer {
             return;
         }
 
-        let (_, segment_id, _, offset) = location.unpack(self.pool.layout());
+        // As `mark_deleted`: the writer holds no pin on a disk segment, so
+        // the segment can have been evicted and reused since the write, and
+        // the offset now names another key's item. The flag is set only
+        // under a hold on the location's incarnation. A segment that cannot
+        // be held (draining, condemned) is being swept, and its entry is
+        // already unlinked by the caller.
+        let (_, segment_id, incarnation, offset) = location.unpack(self.pool.layout());
         if let Some(segment) = self.pool.get(segment_id) {
-            segment.mark_deleted_at_offset(offset);
+            crate::layer::mark_if_current(segment, incarnation, || {
+                segment.mark_deleted_at_offset(offset);
+            });
         }
     }
 

@@ -1040,8 +1040,13 @@ impl<H: Hashtable> TieredCache<H> {
             // `mark_deleted` uncounts the item where a pass that backs out
             // returns the segment to service; it refuses a segment that is
             // draining, being cleared or condemned, where
-            // `cancel_write_item` still sets the deleted flag. A reused
-            // segment holds the item no longer.
+            // `cancel_write_item` still sets the deleted flag (a disk tier,
+            // the last, only for a segment it can still hold: its sweep
+            // demotes nothing). A reused segment holds the item no longer:
+            // both check the incarnation under a hold on the segment, as the
+            // disk layers' writers hold none.
+            #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+            crate::segment::interpose::fire(crate::segment::interpose::UNPUBLISH_BEFORE_MARK);
             layer.mark_deleted(location);
             layer.cancel_write_item(location);
         }
@@ -6802,6 +6807,96 @@ mod tests {
             assert_eq!(cache.get(b"pad"), None, "the head was evicted");
             assert_eq!(cache.get(b"key").as_deref(), Some(&b"v1"[..]));
             assert_ne!(segment_of(&cache, b"key"), Some(first));
+        }
+
+        /// A demotion into an mmap tier whose segment an evictor takes before
+        /// the entry is published unlinks the entry and marks the item
+        /// deleted. The demoter holds no pin on a disk segment, so the
+        /// segment can finish being swept and be reused before the mark: the
+        /// mark must then not touch the item another key now has at that
+        /// offset. Before, `DiskLayer::cancel_write_item` set its deleted
+        /// flag, a bit of that key's header, unchecked (CRUCIBLE-138).
+        #[test]
+        fn a_demotion_unpublished_after_a_reuse_marks_no_other_item() {
+            let dir = tempfile::tempdir().unwrap();
+            let main = TtlLayerBuilder::new()
+                .layer_id(0)
+                .pool_id(0)
+                .segment_size(SEGMENT)
+                .heap_size(8 * SEGMENT)
+                .spare_capacity(2)
+                .config(
+                    LayerConfig::new()
+                        .with_next_layer(1)
+                        .with_demotion_threshold(0),
+                )
+                .build()
+                .expect("ttl layer");
+            let disk = crate::disk::DiskLayerBuilder::new()
+                .layer_id(1)
+                .pool_id(2)
+                .segment_size(SEGMENT)
+                .path(dir.path().join("disk"))
+                .size(4 * SEGMENT)
+                .build()
+                .expect("disk layer");
+            let cache = TieredCacheBuilder::new(Arc::new(MultiChoiceHashtable::new(12)))
+                .with_ttl_layer(main)
+                .with_disk_layer(disk)
+                .build();
+            cache.set(b"pad", &[b'p'; 4096], b"", TTL).expect("set");
+            cache.set(b"key", b"v1", b"", TTL).expect("set");
+
+            let ptr: *const TieredCache<MultiChoiceHashtable> = &cache;
+            let publishes = Rc::new(Cell::new(0));
+            let taken = Rc::new(Cell::new(None));
+            let victim = Rc::new(std::cell::RefCell::new(None));
+            let (publishes2, taken2, victim2) = (publishes.clone(), taken.clone(), victim.clone());
+            let hook = interpose::install(Box::new(move |phase| {
+                // SAFETY: the cache outlives the hook, dropped below.
+                let cache = unsafe { &*ptr };
+                let CacheLayer::Disk(disk) = cache.layer(1).unwrap() else {
+                    panic!("no mmap tier");
+                };
+                if phase == interpose::SET_BEFORE_PUBLISH {
+                    publishes2.set(publishes2.get() + 1);
+                    if publishes2.get() == 2 {
+                        // Another thread's evictor detaches the segment the
+                        // demotion of `key` wrote to...
+                        taken2.set(disk.buckets().evict_oldest_sole_segment(disk.pool()));
+                        assert!(taken2.get().is_some());
+                    }
+                } else if phase == interpose::UNPUBLISH_BEFORE_MARK && victim2.borrow().is_none() {
+                    // ...and finishes, and writers reuse the segment.
+                    let id = taken2.get().expect("a segment was taken");
+                    disk.process_evicted_segment(id, cache.hashtable.as_ref());
+                    for i in 0..4u64 {
+                        let key = format!("new{i}");
+                        let ttl = Duration::from_secs(5000 + 200 * i);
+                        let location = disk
+                            .write_item(key.as_bytes(), &[0u8; 30 * 1024], b"", ttl)
+                            .expect("write");
+                        if location.segment_id(disk.pool().layout()) == id {
+                            *victim2.borrow_mut() = Some((key, location));
+                            break;
+                        }
+                    }
+                    assert!(victim2.borrow().is_some(), "the segment was not reused");
+                }
+            }));
+            assert!(cache.evict_from_layer_by(0, true));
+            drop(hook);
+            let CacheLayer::Disk(disk) = cache.layer(1).unwrap() else {
+                panic!("no mmap tier");
+            };
+            let (key, location) = victim.borrow().clone().expect("the mark was reached");
+            let guard = disk
+                .get_item(location, key.as_bytes())
+                .expect("the other key's item was deleted");
+            assert!(
+                guard.value().iter().all(|&b| b == 0),
+                "the other key's value was changed"
+            );
         }
 
         /// An `s3fifo` cache: a small queue of 4 segments and a main cache of 8.
