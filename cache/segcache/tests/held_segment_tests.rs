@@ -8,7 +8,7 @@
 //! small queue with nothing to free: every ordinary SET failed, and each
 //! failure (and each `maintain` pass) evicted the main cache instead.
 
-use segcache::{Cache, EvictionPolicy, SegCache, SegCacheBuilder};
+use segcache::{Cache, CacheError, DiskTierConfig, EvictionPolicy, SegCache, SegCacheBuilder};
 use std::time::Duration;
 
 const SEGMENT: usize = 1024 * 1024;
@@ -17,7 +17,7 @@ const STALLED_LEN: usize = 64 * 1024;
 const TTL: Option<Duration> = Some(Duration::from_secs(3600));
 const SEGMENTS: usize = 64;
 
-fn cache() -> SegCache {
+fn builder() -> SegCacheBuilder {
     SegCacheBuilder::new()
         .heap_size(SEGMENTS * SEGMENT)
         .segment_size(SEGMENT)
@@ -26,8 +26,10 @@ fn cache() -> SegCache {
             small_queue_percent: 10,
             demotion_threshold: 1,
         })
-        .build()
-        .expect("build")
+}
+
+fn cache() -> SegCache {
+    builder().build().expect("build")
 }
 
 fn value(i: usize) -> Vec<u8> {
@@ -48,9 +50,8 @@ enum Hold {
 
 /// Open `held_sets` streamed-SET reservations and `held_readers` reader
 /// guards, each in a different small-queue segment (a segment's worth of
-/// fill SETs moves the write segment on between holds), then run
-/// `SEGMENTS * 1000` ordinary SETs and count the ones that fail.
-fn run_with_holds(cache: &SegCache, held_sets: usize, held_readers: usize) -> (Vec<Hold>, usize) {
+/// fill SETs moves the write segment on between holds).
+fn hold(cache: &SegCache, held_sets: usize, held_readers: usize) -> Vec<Hold> {
     let mut holds = Vec::new();
     let mut key = 0usize;
     for h in 0..held_sets + held_readers {
@@ -74,6 +75,13 @@ fn run_with_holds(cache: &SegCache, held_sets: usize, held_readers: usize) -> (V
             key += 1;
         }
     }
+    holds
+}
+
+/// [`hold`], then run `SEGMENTS * 1000` ordinary SETs and count the ones
+/// that fail.
+fn run_with_holds(cache: &SegCache, held_sets: usize, held_readers: usize) -> (Vec<Hold>, usize) {
+    let holds = hold(cache, held_sets, held_readers);
     let mut failed = 0;
     for i in 0..SEGMENTS * 1000 {
         if cache
@@ -177,4 +185,223 @@ fn maintain_with_a_held_segment_does_not_empty_the_main_cache() {
         "maintenance emptied the cache: {before} resident items before, {after} after"
     );
     assert!(resident_values_intact(&c, SEGMENTS * 625) > 0);
+}
+
+/// Several writers at once, with four readers holding small-queue segments.
+/// Layer 0 can then only turn over with every writer's SET in the same
+/// write segment, so most SETs go to the main cache, whose evictions the
+/// writers contend for. They used to give up after three tries: about half
+/// of all SETs failed at eight writers.
+#[test]
+fn sets_succeed_with_several_writers_and_four_held_readers() {
+    const THREADS: usize = 8;
+    const SETS: usize = 20_000;
+    let c = cache();
+    let holds = hold(&c, 0, 4);
+    let failed = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for t in 0..THREADS {
+            let (c, failed) = (&c, &failed);
+            s.spawn(move || {
+                for i in 0..SETS {
+                    let id = t * 1_000_000 + i;
+                    if c.set(format!("key{id}").as_bytes(), &value(id), TTL.unwrap())
+                        .is_err()
+                    {
+                        failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+    let failed = failed.into_inner();
+    // A writer can still lose every segment its evictions free to the other
+    // writers, for all of its attempts; on a loaded machine that was at most
+    // a few SETs in 240,000.
+    assert!(
+        failed * 1000 <= THREADS * SETS,
+        "{failed} of {} SETs failed",
+        THREADS * SETS
+    );
+    drop(holds);
+}
+
+/// SETs whose TTLs fall in more TTL ranges than the main cache has
+/// segments, with four readers holding small-queue segments. Each range
+/// then has at most one main-cache segment, which no eviction strategy
+/// takes; every such SET used to fail.
+#[test]
+fn sets_over_many_ttl_ranges_succeed_with_four_held_readers() {
+    const RANGES: u64 = 100;
+    let c = cache();
+    let holds = hold(&c, 0, 4);
+    let mut failed = 0;
+    for i in 0..SEGMENTS * 1000 {
+        // 8-second steps from 10 minutes: one TTL bucket each.
+        let ttl = Duration::from_secs(600 + 8 * (i as u64 % RANGES));
+        if c.set(format!("key{i}").as_bytes(), &value(i), ttl).is_err() {
+            failed += 1;
+        }
+    }
+    assert_eq!(failed, 0, "{failed} of {} SETs failed", SEGMENTS * 1000);
+    assert!(resident_values_intact(&c, SEGMENTS * 1000) > 0);
+    drop(holds);
+}
+
+/// With a disk tier and four readers holding small-queue segments, the
+/// main cache's evictions still demote to disk: a SET sent to the main
+/// cache makes room on disk before it evicts there, as the small queue's
+/// evictions do. Before, about 20 demotions failed for each one that
+/// reached the disk tier once it was full; with nothing held, about one in
+/// five fails.
+#[test]
+fn demotions_reach_a_full_disk_tier_with_four_held_readers() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let c = builder()
+        .disk_tier(DiskTierConfig::new(dir.path().join("disk"), 32 * SEGMENT))
+        .build()
+        .expect("build");
+    let holds = hold(&c, 0, 4);
+    let mut failed = 0;
+    for i in 0..SEGMENTS * 1500 {
+        let key = format!("key{i}");
+        if c.set(key.as_bytes(), &value(i), TTL.unwrap()).is_err() {
+            failed += 1;
+        }
+        // Read past the demotion threshold, so evictions demote.
+        for _ in 0..3 {
+            let _ = c.get(key.as_bytes());
+        }
+    }
+    let stats = c.internal_stats().expect("internal stats");
+    assert_eq!(failed, 0, "{failed} SETs failed");
+    assert!(
+        stats.demotions > 2 * stats.demotion_failures,
+        "{} demotions, {} failed",
+        stats.demotions,
+        stats.demotion_failures
+    );
+    drop(holds);
+}
+
+/// Six readers hold all six of the small queue's segments, so it has no
+/// segment to free or to write into. A streamed SET is answered
+/// `Unsupported`, which tells the caller to receive the value into a buffer
+/// and call `set`, and that `set` is stored. Once the readers let go,
+/// streamed SETs reserve again.
+#[test]
+fn a_streamed_set_is_unsupported_while_every_small_queue_segment_is_held() {
+    let c = cache();
+    let holds = hold(&c, 0, 6);
+    assert!(
+        matches!(
+            c.begin_segment_set(b"big", STALLED_LEN, TTL),
+            Err(CacheError::Unsupported)
+        ),
+        "a reservation layer 0 cannot make space for"
+    );
+    let big = vec![b'b'; STALLED_LEN];
+    c.set(b"big", &big, TTL.unwrap()).expect("set");
+    assert_eq!(c.get(b"big").as_deref(), Some(&big[..]));
+
+    drop(holds);
+    c.maintain(4);
+    let reservation = c
+        .begin_segment_set(b"big2", STALLED_LEN, TTL)
+        .expect("reserve once the readers let go");
+    drop(reservation);
+}
+
+/// ADD, REPLACE and CAS keep their conditions while every small-queue
+/// segment they could use is held and their writes go to the main cache.
+#[test]
+fn conditional_writes_keep_their_conditions_while_every_small_queue_segment_is_held() {
+    let c = cache();
+    let holds = hold(&c, 0, 6);
+    let t = TTL.unwrap();
+
+    c.set(b"a", &value(1), t).expect("set");
+    assert!(matches!(
+        c.add(b"a", &value(2), t),
+        Err(CacheError::KeyExists)
+    ));
+    assert_eq!(c.get(b"a").as_deref(), Some(&value(1)[..]));
+    c.add(b"b", &value(2), t).expect("add of an absent key");
+    assert_eq!(c.get(b"b").as_deref(), Some(&value(2)[..]));
+
+    c.replace(b"a", &value(3), t).expect("replace");
+    assert!(matches!(
+        c.replace(b"absent", &value(3), t),
+        Err(CacheError::KeyNotFound)
+    ));
+    assert!(!c.contains(b"absent"));
+
+    let (v, cas) = c.get_with_cas(b"a").expect("get with cas");
+    assert_eq!(v, value(3));
+    assert!(
+        c.cas(b"a", &value(4), Some(TTL.unwrap()), cas)
+            .expect("cas")
+    );
+    assert!(
+        !c.cas(b"a", &value(5), Some(TTL.unwrap()), cas)
+            .expect("stale cas")
+    );
+    assert_eq!(c.get(b"a").as_deref(), Some(&value(4)[..]));
+
+    assert!(
+        c.internal_stats()
+            .expect("internal stats")
+            .admission_bypasses
+            > 0,
+        "the writes went to the main cache"
+    );
+    drop(holds);
+}
+
+/// A scan of new keys while four readers hold small-queue segments leaves
+/// the main cache's hot items in place. The small queue still turns over
+/// with its two unheld segments, its write segment and a free one, so the
+/// scan's keys stay there and only items read again are promoted.
+#[test]
+fn a_scan_while_four_readers_are_held_leaves_the_main_caches_hot_items() {
+    const HOT: usize = 8000;
+    let c = cache();
+    let t = TTL.unwrap();
+    // Each is read as it is written and again on later rounds, so it is
+    // promoted when its small-queue segment is evicted; then they are all
+    // pushed out of the small queue.
+    for round in 0..6 {
+        for i in 0..HOT {
+            let key = format!("hot{i}");
+            if round == 0 {
+                c.set(key.as_bytes(), &value(i), t).expect("set");
+            }
+            let _ = c.get(key.as_bytes());
+        }
+    }
+    for i in 0..3000 {
+        let _ = c.set(format!("push{i}").as_bytes(), &value(i), t);
+    }
+    let holds = hold(&c, 0, 4);
+    let resident = |c: &SegCache| {
+        (0..HOT)
+            .filter(|i| c.contains(format!("hot{i}").as_bytes()))
+            .count()
+    };
+    let before = resident(&c);
+    assert!(
+        before > HOT / 2,
+        "{before} of {HOT} hot items in the main cache"
+    );
+
+    for i in 0..SEGMENTS * 1000 {
+        c.set(format!("scan{i}").as_bytes(), &value(i), t)
+            .expect("set");
+    }
+    let after = resident(&c);
+    assert!(
+        after * 10 >= before * 9,
+        "the scan evicted the hot items: {before} before, {after} after"
+    );
+    drop(holds);
 }

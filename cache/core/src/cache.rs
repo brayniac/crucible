@@ -6788,6 +6788,60 @@ mod tests {
             }
         }
 
+        /// Under `s3fifo`, with every small-queue segment held, a SET is
+        /// written to the main cache; when that segment is sealed and
+        /// evicted between the write and the publish, the SET writes again
+        /// and stays readable.
+        #[test]
+        fn a_set_sent_to_the_main_cache_is_readable_when_its_segment_is_evicted_before_its_publish()
+        {
+            let cache = s3fifo_cache();
+            let layer = cache.layer(0).expect("layer 0");
+            let mut held = Vec::new();
+            for i in 0..4 {
+                let key = format!("fill{i}");
+                layer
+                    .write_item_pinned(key.as_bytes(), &[b'f'; SEGMENT - 8192], b"", TTL)
+                    .map(|(_, pin)| held.push(pin))
+                    .expect("fill");
+            }
+            assert_eq!(layer.free_segment_count(), 0);
+
+            let cache_ptr: *const TieredCache<MultiChoiceHashtable> = &cache;
+            let ran = Rc::new(Cell::new(false));
+            let r = Rc::clone(&ran);
+            let hook = interpose::install(Box::new(move |phase| {
+                if phase != interpose::SET_BEFORE_PUBLISH || r.replace(true) {
+                    return;
+                }
+                // SAFETY: `cache` outlives `hook`, which uninstalls this.
+                let cache = unsafe { &*cache_ptr };
+                // Each SET fills a main-cache segment of the same TTL, so the
+                // key's segment is sealed and, with the main cache's 8
+                // segments, evicted.
+                for i in 0..16 {
+                    let _ = cache.set(
+                        format!("big{i}").as_bytes(),
+                        &[b'b'; SEGMENT - 1024],
+                        b"",
+                        TTL,
+                    );
+                }
+            }));
+            // Larger than what the fills left in layer 0's write segment.
+            let value = [b'v'; 16384];
+            let result = cache.set(b"key", &value, b"", TTL);
+            drop(hook);
+            assert!(ran.get(), "the hook must have run");
+            assert!(result.is_ok(), "{result:?}");
+            assert!(
+                cache.stats.admission_bypasses.load(Ordering::Relaxed) > 0,
+                "the SET went to the main cache"
+            );
+            assert_eq!(cache.get(b"key").as_deref(), Some(&value[..]));
+            drop(held);
+        }
+
         /// Several writers on one TTL bucket that keeps evicting: no SET
         /// answered OK leaves an entry naming a segment that was evicted.
         /// Each key is written once, so an entry that resolves to nothing
