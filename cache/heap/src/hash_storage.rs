@@ -1119,11 +1119,9 @@ mod tests {
     /// preempted for 512 rounds would then set its field legitimately. Each
     /// storage is therefore used for fewer than 512 hashes, so no two hashes
     /// a writer can see share a generation.
+    ///
+    /// Fewer storages and rounds under Miri, which runs this far slower.
     #[test]
-    #[cfg_attr(
-        miri,
-        ignore = "Miri rejects parking_lot's futex call when a lock is contended"
-    )]
     fn a_stale_generation_does_not_change_the_next_hash() {
         use std::sync::atomic::{AtomicBool, AtomicU32};
 
@@ -1137,14 +1135,14 @@ mod tests {
             }
         }
 
-        const STORAGES: u32 = 40;
+        let storages: u32 = if cfg!(miri) { 2 } else { 40 };
         // Below the 512 generations a slot has, so none repeats.
-        const ROUNDS_PER_STORAGE: u32 = 500;
+        let rounds_per_storage: u32 = if cfg!(miri) { 50 } else { 500 };
         const NO_HASH: u32 = u32::MAX;
 
         let stale_writes = AtomicU32::new(0);
 
-        for _ in 0..STORAGES {
+        for _ in 0..storages {
             let storage = HashStorage::new(1);
             // The generation writers use: of the current hash once
             // published, until then of the one before it.
@@ -1167,7 +1165,7 @@ mod tests {
 
                 let _stop = StopWriters(&done);
                 let mut seen = std::collections::HashSet::new();
-                for _ in 0..ROUNDS_PER_STORAGE {
+                for _ in 0..rounds_per_storage {
                     let (idx, _) = storage.allocate().expect("the one slot is free");
                     let generation = storage.init_slot(idx, b"k", None, 1).unwrap();
                     assert!(seen.insert(generation), "generation {generation} repeated");
