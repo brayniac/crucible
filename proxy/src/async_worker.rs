@@ -1648,8 +1648,8 @@ pub fn run_async(
     run_async_with_timer_slots(config, shutdown, TIMER_SLOTS)
 }
 
-/// [`run_async`] with `timer_slots` timer slots per worker instead of
-/// [`TIMER_SLOTS`], so that tests can run the pool out. Not for production.
+/// [`run_async`] with `timer_slots` timer slots per worker instead of one per
+/// connection slot, so that tests can run the pool out. Not for production.
 #[doc(hidden)]
 pub fn run_async_with_timer_slots(
     config: &Config,
