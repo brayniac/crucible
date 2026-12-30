@@ -7012,84 +7012,79 @@ mod tests {
         /// One command against one DELETE of the same key, on a full cache,
         /// round after round for about two seconds: an EXPIRE or APPEND
         /// leaves the key absent, an INCR absent or created again from its
-        /// initial value. Fillers between rounds keep the commands' writes
-        /// evicting. Before the fallback checked for removals, about one in
-        /// twenty commands whose write evicted brought the old key back.
+        /// initial value. Each round fills a fresh cache behind the key as
+        /// [`fill_behind`] does, cycling through the fills, so that the
+        /// command's write evicts the key in some of them, and delays the
+        /// DELETE by a time that varies by round, so that it lands at every
+        /// point of the command.
         #[test]
         fn a_delete_racing_a_command_whose_write_evicts_wins() {
-            use std::sync::Barrier;
             use std::sync::atomic::AtomicBool;
+            use std::sync::{Barrier, Mutex};
 
-            let cache = Arc::new(fifo_cache());
+            type Shared = Arc<TieredCache<MultiChoiceHashtable>>;
+            let current: Arc<Mutex<Option<Shared>>> = Arc::new(Mutex::new(None));
             let barrier = Arc::new(Barrier::new(2));
             let stop = Arc::new(AtomicBool::new(false));
-            let round = Arc::new(AtomicU64::new(0));
-            let key = |r: u64| format!("k{r:09}").into_bytes();
             let deleter = {
-                let (cache, barrier, stop, round) =
-                    (cache.clone(), barrier.clone(), stop.clone(), round.clone());
+                let (current, barrier, stop) = (current.clone(), barrier.clone(), stop.clone());
                 std::thread::spawn(move || {
-                    loop {
+                    for r in 0u64.. {
                         barrier.wait();
                         if stop.load(Ordering::Acquire) {
                             return;
                         }
-                        let r = round.load(Ordering::Acquire);
-                        // A delay that varies by round, so that the DELETE
-                        // lands at every point of the command, the
-                        // fallback's window among them.
-                        for _ in 0..(r.wrapping_mul(0x9e37_79b9) >> 7) % 8192 {
+                        let cache = current.lock().unwrap().clone().unwrap();
+                        for _ in 0..(r.wrapping_mul(0x9e37_79b9) >> 7) % 16384 {
                             std::hint::spin_loop();
                         }
-                        cache.delete(&key(r));
+                        cache.delete(KEY);
+                        drop(cache);
                         barrier.wait();
                     }
                 })
             };
             let deadline = std::time::Instant::now() + Duration::from_secs(2);
-            let (mut rng, mut filler, mut rounds) = (0x9e37_79b9_7f4a_7c15u64, 0u64, 0u64);
-            let started = cache.fallbacks.started_count();
+            let (mut rounds, mut fallbacks) = (0u64, 0u64);
+            let mut opened = 0;
             while std::time::Instant::now() < deadline {
-                let r = round.load(Ordering::Relaxed) + 1;
-                round.store(r, Ordering::Release);
-                let k = key(r);
-                cache.set(&k, b"41", b"", TTL).unwrap();
-                rng ^= rng << 13;
-                rng ^= rng >> 7;
-                rng ^= rng << 17;
-                for _ in 0..rng % 24 {
-                    filler += 1;
-                    let f = format!("f{filler:09}");
-                    cache.set(f.as_bytes(), &[b'x'; 3000], b"", TTL).unwrap();
+                let command = rounds % 3;
+                let cache: Shared = Arc::new(fifo_cache());
+                cache.set(KEY, b"41", b"", TTL).unwrap();
+                opened = (opened + 1) % 16;
+                if !fill_behind(&cache, opened, if command == 2 { 3 } else { 2 }) {
+                    opened = 0;
+                    continue;
                 }
+                *current.lock().unwrap() = Some(cache.clone());
                 barrier.wait();
-                match r % 3 {
+                match command {
                     0 => {
-                        let _ = cache.expire_key(&k, TTL);
+                        let _ = cache.expire_key(KEY, TTL);
                     }
                     1 => {
-                        let _ = cache.increment(&k, 1, Some(0), TTL);
+                        let _ = cache.increment(KEY, 1, Some(0), TTL);
                     }
                     _ => {
-                        let _ = cache.append(&k, b"x");
+                        let _ = cache.append(KEY, b"x");
                     }
                 }
                 barrier.wait();
-                let after = cache.get(&k);
-                if r % 3 == 1 {
+                let after = cache.get(KEY);
+                if command == 1 {
                     assert!(
                         matches!(after.as_deref(), None | Some(b"1")),
-                        "round {r}: INCR left {after:?}"
+                        "round {rounds}: INCR left {after:?}"
                     );
                 } else {
-                    assert_eq!(after, None, "round {r}");
+                    assert_eq!(after, None, "round {rounds}, command {command}");
                 }
+                fallbacks += cache.fallbacks.started_count();
                 rounds += 1;
             }
             stop.store(true, Ordering::Release);
             barrier.wait();
             deleter.join().unwrap();
-            let fallbacks = cache.fallbacks.started_count() - started;
             eprintln!("{rounds} rounds, {fallbacks} fallbacks");
         }
 
