@@ -84,8 +84,10 @@ impl ValueType {
 /// can name whatever item the slot then holds, of any key. The free lists are
 /// last in, first out, so one key deleted and created again, or overwritten,
 /// in a loop reuses one or two slots, and 512 frees take as few as 512
-/// commands. The slot index needs all 32 bits (the string slot table holds
-/// up to 2^32 slots), so the generation cannot be wider.
+/// commands. The location's 44 bits are 3 of type, 9 of generation and 32
+/// of slot index; the largest `hashtable_power` that builds a cache is 28,
+/// so a slot table holds at most 2^31 slots, and the generation could take
+/// one bit from the index at most. It would still wrap after 1024 frees.
 ///
 /// Every use of a location that may be stale therefore confirms the item
 /// some other way, under the lock or read hold that keeps the slot from
@@ -99,11 +101,28 @@ impl ValueType {
 ///   entry only while holding a read of the slot whose full generation is
 ///   still that stamp (`ItemHolder`);
 /// - a read-modify-write compares the CAS token of the item it read
-///   (`HeapCache::replace_at`).
+///   (`HeapCache::replace_at`);
+/// - a command that finds an item expired checks it and unlinks its entry
+///   in one step, under that lock or hold (`HeapCache::unlink_if_expired`),
+///   so it cannot unlink a newer item of the key that has taken the slot.
 ///
 /// A location confirmed by its key alone can still name a newer item of the
-/// same key. An operation on it then acts on the key's current item, as it
-/// would have had it started a moment later.
+/// same key. A command on it then acts on that item: a read returns it, a
+/// write changes it. Every such item was the key's current item at some
+/// moment after the command started (the command was paused across all 512
+/// frees), so the command acts as if it had run then: a write that lands in
+/// an item a later command replaced or removed counts as made before that
+/// command.
+///
+/// One case is not covered. A create that loses its insert to another write
+/// of the key (an ADD of a string, or the create of a hash, list or set
+/// that another create of the key beat) has stored the key's item in a slot
+/// and frees it without its ever being indexed. A command whose location
+/// has wrapped onto that slot at that moment finds the key there: a write
+/// lands in an item no read will see, is acknowledged, and is lost when the
+/// slot is freed; a read can return the value of an ADD that was refused.
+/// It needs the slot freed a multiple of 512 times while the command was
+/// paused, and the losing create to hold it between its store and its free.
 pub const MAX_GENERATION: u16 = 0x1FF;
 
 /// Maximum type ID (3 bits = 0-7).

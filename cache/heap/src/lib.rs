@@ -1272,8 +1272,14 @@ impl HeapCache {
     /// Called after a successful hashtable insert of the string item at
     /// `location` when using S3-FIFO policy. `stamp` is its slot's full
     /// generation, read before the item was published (see `Slot::stamp`).
-    /// Nothing is recorded if the key's entry no longer names the item: the
-    /// write that replaced it records its own.
+    /// Nothing is recorded if the key's entry no longer names the item: it
+    /// was removed, or the write that replaced it records its own. Not
+    /// always: an ADD, or the create of a hash, list or set, can publish its
+    /// entry next to this one and then withdraw it, finding the key present
+    /// (see `Hashtable::insert_if_absent_pinned`). If this lookup found the
+    /// withdrawing entry, neither write records an entry for the item left
+    /// indexed, and the S3-FIFO queues do not evict it until the key is
+    /// written again.
     fn maybe_record_insert(&self, key: &[u8], location: cache_core::Location, stamp: u32) {
         if let EvictionState::S3Fifo(policy) = &self.eviction_state {
             let verifier = self.multi_type_verifier();

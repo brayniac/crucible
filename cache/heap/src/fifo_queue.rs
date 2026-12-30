@@ -12,9 +12,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 /// Queue entry stored in the ring buffer.
 ///
 /// Layout: 16 bytes
-/// - `bucket_index`: u32 - Index into the hashtable bucket. The heap cache's
-///   slot table holds at most 2^32 slots, 8 per bucket, so it has at most
-///   2^29 buckets.
+/// - `bucket_index`: u32 - Index into the hashtable bucket. The largest
+///   `hashtable_power` that builds a heap cache is 28: at most 2^28 buckets,
+///   of 8 slots each, so 2^31 slots.
 /// - `stamp`: u32 - The full generation of the item's slot when it was
 ///   queued (see `Slot::stamp`)
 /// - `item_info`: u64 - Packed item info from hashtable [TAG:12][FREQ:8][LOCATION:44]
