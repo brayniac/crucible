@@ -15,7 +15,7 @@ use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use proxy::async_worker::run_async;
 use ringline::{AsyncEventHandler, Config, ConnCtx, RinglineBuilder};
@@ -79,6 +79,28 @@ fn wait_for_server(addr: &str) {
         std::thread::sleep(Duration::from_millis(10));
     }
     panic!("server did not start on {addr}");
+}
+
+/// Wait until the proxy started in `proxy` listens on `addr`.
+///
+/// A debug build of the proxy can take several seconds to start on a loaded
+/// machine, so there is no fixed window for it: the wait ends when the proxy
+/// listens, or fails when its thread has exited, as one that could not bind
+/// its port does. The limit only keeps a proxy that hangs from hanging the
+/// test.
+fn wait_for_proxy<T>(addr: &str, proxy: &std::thread::JoinHandle<T>) {
+    let start = Instant::now();
+    while TcpStream::connect(addr).is_err() {
+        assert!(
+            !proxy.is_finished(),
+            "the proxy exited before it listened on {addr}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "the proxy did not listen on {addr} within 60 s"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 fn send_resp_command(stream: &mut TcpStream, cmd: &[u8]) -> String {
@@ -160,6 +182,8 @@ listen = "127.0.0.1:{listen_port}"
 [backend]
 nodes = ["{backend_addr}"]
 pool_size = 1
+# A loaded test machine must not trip the read timeout.
+read_timeout_ms = 30000
 
 [workers]
 threads = 1
@@ -212,7 +236,7 @@ fn async_proxy_ping() {
     let proxy_shutdown = Arc::new(AtomicBool::new(false));
     let proxy_handle = start_async_proxy(&config, Arc::clone(&proxy_shutdown));
 
-    wait_for_server(&proxy_addr);
+    wait_for_proxy(&proxy_addr, &proxy_handle);
 
     // PING should be handled locally by the proxy.
     let mut stream = TcpStream::connect(&proxy_addr).unwrap();
@@ -244,7 +268,7 @@ fn async_proxy_set_get() {
     let proxy_shutdown = Arc::new(AtomicBool::new(false));
     let proxy_handle = start_async_proxy(&config, Arc::clone(&proxy_shutdown));
 
-    wait_for_server(&proxy_addr);
+    wait_for_proxy(&proxy_addr, &proxy_handle);
 
     let mut stream = TcpStream::connect(&proxy_addr).unwrap();
     stream
@@ -288,7 +312,7 @@ fn async_proxy_get_twice_without_pttl() {
     let proxy_shutdown = Arc::new(AtomicBool::new(false));
     let proxy_handle = start_async_proxy(&config, Arc::clone(&proxy_shutdown));
 
-    wait_for_server(&proxy_addr);
+    wait_for_proxy(&proxy_addr, &proxy_handle);
 
     let mut stream = TcpStream::connect(&proxy_addr).unwrap();
     stream
@@ -333,7 +357,7 @@ fn async_proxy_backend_disconnect() {
     let proxy_shutdown = Arc::new(AtomicBool::new(false));
     let proxy_handle = start_async_proxy(&config, Arc::clone(&proxy_shutdown));
 
-    wait_for_server(&proxy_addr);
+    wait_for_proxy(&proxy_addr, &proxy_handle);
 
     // Shut down the backend while the proxy is running.
     backend_shutdown.shutdown();
@@ -375,7 +399,7 @@ fn async_proxy_multiple_clients() {
     let proxy_shutdown = Arc::new(AtomicBool::new(false));
     let proxy_handle = start_async_proxy(&config, Arc::clone(&proxy_shutdown));
 
-    wait_for_server(&proxy_addr);
+    wait_for_proxy(&proxy_addr, &proxy_handle);
 
     // Connect multiple clients sequentially.
     for i in 0..3 {
@@ -410,7 +434,7 @@ fn async_proxy_idle_backend_disconnect() {
     let proxy_shutdown = Arc::new(AtomicBool::new(false));
     let proxy_handle = start_async_proxy(&config, Arc::clone(&proxy_shutdown));
 
-    wait_for_server(&proxy_addr);
+    wait_for_proxy(&proxy_addr, &proxy_handle);
 
     // 1. Connect client, send PING, get PONG (proves proxy is working).
     let mut stream = TcpStream::connect(&proxy_addr).unwrap();

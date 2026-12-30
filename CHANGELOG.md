@@ -96,6 +96,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the cache was built
 
 ### Changed
+- **The proxy's `backend.read_timeout_ms` (default 500) now takes effect.** In v0.2.10 to v0.5.1
+  it was read and never used, so a backend that stopped answering blocked its client for ever. A
+  command whose reply does not arrive in that time is now answered `-ERR backend timed out` and not
+  sent again, since the backend may have applied it. So a command can now get that error although
+  the backend runs it: a slow one, such as `FLUSHALL` on a large database, one with a large reply,
+  such as an `LRANGE` or `HGETALL` of a big key, or any command while the backend stalls (on a fork
+  for a snapshot, or a slow command from another client). When a write or a flush times out, the
+  proxy waits up to 30 s for its late reply before it removes the key from the local cache (or
+  empties it) and closes the connection. Only 256 late replies are waited for at the same time per
+  worker; beyond them, the key is removed and the connection closed at once. A close waits for a
+  command that is still being sent, so a node that does not read keeps such a connection open until
+  it reads or closes. A write the backend applies after the proxy stopped waiting can leave the
+  old value in the local cache for up to `cache.ttl_ms`. Set `read_timeout_ms = 0` for no limit, as before
+- The proxy answers a GET its local cache holds without connecting to the backend, so such a GET
+  is answered while the backend is down; one the cache does not hold is answered
+  `-ERR backend unavailable`, as before
 - **`heap-cache` library: with `data_structures(true)`, the `Cache` methods see a hash, list or set
   under their key.** In v0.4.1, v0.5.0 and v0.5.1 they looked in string storage only. `set` and
   `add` indexed a string as a second entry for the key, beside the collection, which kept its memory
@@ -392,6 +408,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   them as a separate command. With the segment backend, a large SET with options is received into a
   buffer of the value's size and costs one copy of the value more than one without options. Affects
   v0.2.0 to v0.5.1
+- Proxy: `LPOP`, `RPOP` and `SPOP` with a count were sent without it, so they removed one element
+  and answered it as a bulk string instead of an array of up to that many. Affects v0.4.0 to
+  v0.5.1
+- Proxy: `SRANDMEMBER key` without a count was sent with count 1, so it answered an array instead
+  of a bulk string. Affects v0.4.0 to v0.5.1
+- Proxy: `LPUSHX` and `RPUSHX` with several elements pushed only the first, and answered the list's
+  length after that one. Affects v0.4.0 to v0.5.1
+- Proxy: with several backend nodes, `MGET` sent every key to the node of the first key, so keys
+  that other nodes hold were answered as missing. Each node is now sent an `MGET` of its own keys,
+  and the replies are merged in the order the client gave the keys. An `MGET` one of whose nodes
+  cannot be reached is answered `-ERR backend unavailable`, and the client's connection closed, as
+  for any command whose node cannot be reached. Affects v0.4.0 to v0.5.1
+- Proxy: `FLUSHALL` and `FLUSHDB` left the local cache as it was, so flushed keys were answered for
+  up to `cache.ttl_ms` (5 minutes by default). They now empty it. Affects v0.4.0 to v0.5.1
+- Proxy: `DEL`, `INCR`, `DECR`, `INCRBY`, `DECRBY` and `APPEND` removed the key from the local
+  cache only before they were sent, so a GET on another connection whose reply arrived while the
+  write was in flight cached the old value again, and it was answered for up to `cache.ttl_ms`. They
+  now remove the key again after the reply, as SET does. Affects v0.4.0 to v0.5.1; v0.2.10 to v0.3.8 had
+  this for `DEL`
+- Proxy: the example configuration `crucible-proxy --print-config` prints set `cache.max_items`,
+  which is not a configuration key and was ignored, and said `ttl_ms = 0` means no expiry, which
+  the proxy refuses at startup since v0.5.0. Both are gone. Affects v0.2.10 to v0.5.1
 - Proxy: a SET with `NX` was sent to the backend as `SET key value NX`, without its `EX`, `PX` or
   `XX`, so a key set with `NX EX n` or `NX PX n`, such as a lock, did not expire. A SET with both
   `EX` and `PX` was sent with `EX` only and answered `OK`. The proxy now sends every option the

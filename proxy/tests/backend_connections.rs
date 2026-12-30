@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use proxy::async_worker::run_async;
+use proxy::async_worker::run_async_with_timer_slots;
 use ringline::{AsyncEventHandler, ConnCtx, RinglineBuilder};
 
 static TEST_MUTEX: Mutex<()> = Mutex::new(());
@@ -138,10 +138,14 @@ fn execute(args: Vec<Vec<u8>>) -> Reply {
 /// Connections to the fake backend that are open.
 static OPEN_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
 
+/// Connections the fake backend has accepted since `Setup::new` began.
+static ACCEPTED_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
+
 struct OpenConnection;
 
 impl OpenConnection {
     fn new() -> Self {
+        ACCEPTED_CONNECTIONS.fetch_add(1, Ordering::SeqCst);
         OPEN_CONNECTIONS.fetch_add(1, Ordering::SeqCst);
         OpenConnection
     }
@@ -221,6 +225,28 @@ fn wait_for_server(addr: &str) {
     panic!("server did not start on {addr}");
 }
 
+/// Wait until the proxy started in `proxy` listens on `addr`.
+///
+/// A debug build of the proxy can take several seconds to start on a loaded
+/// machine, so there is no fixed window for it: the wait ends when the proxy
+/// listens, or fails when its thread has exited, as one that could not bind
+/// its port does. The limit only keeps a proxy that hangs from hanging the
+/// test.
+fn wait_for_proxy(addr: &str, proxy: &std::thread::JoinHandle<()>) {
+    let start = Instant::now();
+    while TcpStream::connect(addr).is_err() {
+        assert!(
+            !proxy.is_finished(),
+            "the proxy exited before it listened on {addr}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "the proxy did not listen on {addr} within 60 s"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// A fake backend and a proxy in front of it, stopped on drop.
 struct Setup {
     stream: TcpStream,
@@ -234,6 +260,13 @@ struct Setup {
 
 impl Setup {
     fn new() -> Self {
+        // These tests hold replies back on purpose; the read timeout has its
+        // own tests.
+        Self::with(30_000, 16_000)
+    }
+
+    /// A proxy with `read_timeout_ms` and `timer_slots` timer slots.
+    fn with(read_timeout_ms: u64, timer_slots: u32) -> Self {
         let lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         {
             let mut b = backend();
@@ -258,11 +291,15 @@ impl Setup {
             .bind(backend_addr.parse().unwrap())
             .launch::<FakeRedis>()
             .unwrap();
+        ACCEPTED_CONNECTIONS.store(0, Ordering::SeqCst);
         wait_for_server(&backend_addr);
-        // The connections wait_for_server made were closed at once; wait
-        // until the backend has seen them go.
-        wait_until("the backend to see its probe connections close", || {
-            OPEN_CONNECTIONS.load(Ordering::SeqCst) == 0
+        // wait_for_server returns once one connection succeeds, and closes
+        // it at once; wait until the backend has seen it come and go. The
+        // connection is complete before the backend accepts it, so an open
+        // count of zero alone can be read before the accept.
+        wait_until("the backend to see its probe connection close", || {
+            ACCEPTED_CONNECTIONS.load(Ordering::SeqCst) == 1
+                && OPEN_CONNECTIONS.load(Ordering::SeqCst) == 0
         });
 
         let proxy_port = free_port();
@@ -273,6 +310,7 @@ listen = "127.0.0.1:{proxy_port}"
 
 [backend]
 nodes = ["{backend_addr}"]
+read_timeout_ms = {read_timeout_ms}
 
 [workers]
 threads = 1
@@ -293,10 +331,10 @@ level = "warn"
         let proxy_shutdown = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&proxy_shutdown);
         let proxy = std::thread::spawn(move || {
-            run_async(&proxy_config, flag).unwrap();
+            run_async_with_timer_slots(&proxy_config, flag, timer_slots).unwrap();
         });
         let proxy_addr = format!("127.0.0.1:{proxy_port}");
-        wait_for_server(&proxy_addr);
+        wait_for_proxy(&proxy_addr, &proxy);
 
         let stream = connect(&proxy_addr);
         Setup {
@@ -468,4 +506,31 @@ fn no_backend_connection_outlives_a_client_that_left_mid_command() {
     wait_until("every backend connection to close", || {
         OPEN_CONNECTIONS.load(Ordering::SeqCst) == 0
     });
+}
+
+/// When clients disconnect while their command waits for its reply, the
+/// timers of their read timeouts are given back: with a pool of 4 timers,
+/// a command after 8 such disconnects still times out. (Without that, the
+/// first 4 disconnects would use up the pool, and the last command would wait
+/// for ever.)
+#[test]
+fn a_client_that_left_mid_command_gives_its_timer_back() {
+    const TIMER_SLOTS: u32 = 4;
+    let mut setup = Setup::with(1_000, TIMER_SLOTS);
+    backend().never_answer = Some(b"GET".to_vec());
+    let clients = 2 * TIMER_SLOTS as usize;
+    for i in 0..clients {
+        let mut stream = setup.connect();
+        write_command(&mut stream, &[b"GET", b"k"]);
+        wait_until("the backend to receive the GET", || {
+            commands_named(b"GET").len() == i + 1
+        });
+        drop(stream);
+        // The client's backend connection is closed by the worker's on_tick,
+        // as its timer is given back.
+        wait_until("the client's backend connection to close", || {
+            OPEN_CONNECTIONS.load(Ordering::SeqCst) == 0
+        });
+    }
+    assert_eq!(setup.send(&[b"GET", b"k"]), "-ERR backend timed out\r\n");
 }

@@ -1,0 +1,1362 @@
+//! What the proxy sends to the backend, and answers the client, for
+//! commands with a count, several values or several keys: LPOP, RPOP and
+//! SPOP with a count, SRANDMEMBER with and without one, LPUSHX and RPUSHX
+//! with several values, and MGET over several nodes. Also that FLUSHALL, FLUSHDB and
+//! every string write leave no old value in the local cache, and that the
+//! read timeout answers a backend that stops replying.
+//!
+//! Each backend node is a small in-process RESP server with a store and a
+//! command log of its own. The proxy's config channel is process-global, so
+//! the tests in this binary hold `TEST_MUTEX`.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use proxy::async_worker::run_async;
+
+static TEST_MUTEX: Mutex<()> = Mutex::new(());
+
+// ── Fake backend node ───────────────────────────────────────────────
+
+#[derive(Default)]
+struct Store {
+    strings: BTreeMap<Vec<u8>, Vec<u8>>,
+    lists: BTreeMap<Vec<u8>, VecDeque<Vec<u8>>>,
+    sets: BTreeMap<Vec<u8>, BTreeSet<Vec<u8>>>,
+}
+
+#[derive(Default)]
+struct NodeState {
+    store: Mutex<Store>,
+    /// Every command received, as its arguments.
+    log: Mutex<Vec<Vec<Vec<u8>>>>,
+    /// The reply to the next command of this name is held until its gate is
+    /// released: (name, gate).
+    hold_next: Mutex<Vec<(Vec<u8>, u32)>>,
+    /// The next command of this name is neither run nor answered until its
+    /// gate is released, as a backend that is slow to apply it: (name, gate).
+    defer_next: Mutex<Vec<(Vec<u8>, u32)>>,
+    /// Gates whose command has been received.
+    arrived: Mutex<BTreeSet<u32>>,
+    /// Gates released.
+    released: Mutex<BTreeSet<u32>>,
+    /// Commands of this name are never answered.
+    never_answer: Mutex<Option<Vec<u8>>>,
+    /// The next command of this name closes its connection, unanswered.
+    close_on_next: Mutex<Option<Vec<u8>>>,
+    /// Set to stop listening: connecting to the node is then refused.
+    down: AtomicBool,
+    /// Set when a test ends, to release every held reply.
+    release_all: AtomicBool,
+    /// Connections open now.
+    open: AtomicUsize,
+    /// Set to answer each MGET with one value fewer than it has keys.
+    short_mget: AtomicBool,
+}
+
+impl NodeState {
+    fn commands_named(&self, name: &[u8]) -> Vec<Vec<Vec<u8>>> {
+        self.log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|args| args[0].eq_ignore_ascii_case(name))
+            .cloned()
+            .collect()
+    }
+
+    fn released(&self, gate: u32) -> bool {
+        self.release_all.load(Ordering::SeqCst) || self.released.lock().unwrap().contains(&gate)
+    }
+}
+
+/// Parse one RESP array of bulk strings: its arguments and its length.
+fn parse_command(data: &[u8]) -> Option<(Vec<Vec<u8>>, usize)> {
+    fn line(data: &[u8], pos: usize) -> Option<(&[u8], usize)> {
+        let end = data[pos..].windows(2).position(|w| w == b"\r\n")? + pos;
+        Some((&data[pos..end], end + 2))
+    }
+    let (header, mut pos) = line(data, 0)?;
+    let count: usize = std::str::from_utf8(header.strip_prefix(b"*")?)
+        .ok()?
+        .parse()
+        .ok()?;
+    let mut args = Vec::with_capacity(count);
+    for _ in 0..count {
+        let (len, next) = line(data, pos)?;
+        let len: usize = std::str::from_utf8(len.strip_prefix(b"$")?)
+            .ok()?
+            .parse()
+            .ok()?;
+        if data.len() < next + len + 2 {
+            return None;
+        }
+        args.push(data[next..next + len].to_vec());
+        pos = next + len + 2;
+    }
+    Some((args, pos))
+}
+
+fn bulk(value: &[u8]) -> Vec<u8> {
+    let mut out = format!("${}\r\n", value.len()).into_bytes();
+    out.extend_from_slice(value);
+    out.extend_from_slice(b"\r\n");
+    out
+}
+
+fn array(values: &[&[u8]]) -> Vec<u8> {
+    let mut out = format!("*{}\r\n", values.len()).into_bytes();
+    for value in values {
+        out.extend_from_slice(&bulk(value));
+    }
+    out
+}
+
+fn int_arg(args: &[Vec<u8>], i: usize) -> i64 {
+    std::str::from_utf8(&args[i]).unwrap().parse().unwrap()
+}
+
+/// Execute one command against a node's store, as Redis would, and give the
+/// reply bytes.
+fn respond(store: &mut Store, name: &[u8], args: &[Vec<u8>]) -> Vec<u8> {
+    match name {
+        b"GET" => match store.strings.get(&args[1]) {
+            Some(value) => bulk(value),
+            None => b"$-1\r\n".to_vec(),
+        },
+        b"SET" => {
+            store.strings.insert(args[1].clone(), args[2].clone());
+            b"+OK\r\n".to_vec()
+        }
+        b"DEL" => {
+            let mut removed = 0;
+            for map_removed in [
+                store.strings.remove(&args[1]).is_some(),
+                store.lists.remove(&args[1]).is_some(),
+                store.sets.remove(&args[1]).is_some(),
+            ] {
+                removed += map_removed as i64;
+            }
+            format!(":{}\r\n", removed.min(1)).into_bytes()
+        }
+        b"INCR" | b"DECR" | b"INCRBY" | b"DECRBY" => {
+            let delta = match name {
+                b"INCR" => 1,
+                b"DECR" => -1,
+                b"INCRBY" => int_arg(args, 2),
+                _ => -int_arg(args, 2),
+            };
+            let n: i64 = store
+                .strings
+                .get(&args[1])
+                .map(|v| std::str::from_utf8(v).unwrap().parse().unwrap())
+                .unwrap_or(0)
+                + delta;
+            store
+                .strings
+                .insert(args[1].clone(), n.to_string().into_bytes());
+            format!(":{n}\r\n").into_bytes()
+        }
+        b"APPEND" => {
+            let value = store.strings.entry(args[1].clone()).or_default();
+            value.extend_from_slice(&args[2]);
+            format!(":{}\r\n", value.len()).into_bytes()
+        }
+        b"PTTL" => match store.strings.contains_key(&args[1]) {
+            true => b":-1\r\n".to_vec(),
+            false => b":-2\r\n".to_vec(),
+        },
+        b"MGET" => {
+            let mut out = format!("*{}\r\n", args.len() - 1).into_bytes();
+            for key in &args[1..] {
+                match store.strings.get(key) {
+                    Some(value) => out.extend_from_slice(&bulk(value)),
+                    None => out.extend_from_slice(b"$-1\r\n"),
+                }
+            }
+            out
+        }
+        b"RPUSH" | b"LPUSH" => {
+            let list = store.lists.entry(args[1].clone()).or_default();
+            for value in &args[2..] {
+                match name {
+                    b"RPUSH" => list.push_back(value.clone()),
+                    _ => list.push_front(value.clone()),
+                }
+            }
+            format!(":{}\r\n", list.len()).into_bytes()
+        }
+        b"RPUSHX" | b"LPUSHX" => match store.lists.get_mut(&args[1]) {
+            Some(list) => {
+                for value in &args[2..] {
+                    match name {
+                        b"RPUSHX" => list.push_back(value.clone()),
+                        _ => list.push_front(value.clone()),
+                    }
+                }
+                format!(":{}\r\n", list.len()).into_bytes()
+            }
+            None => b":0\r\n".to_vec(),
+        },
+        b"LPOP" | b"RPOP" => {
+            let pop = |list: &mut VecDeque<Vec<u8>>| match name {
+                b"LPOP" => list.pop_front(),
+                _ => list.pop_back(),
+            };
+            match (store.lists.get_mut(&args[1]), args.len()) {
+                // Without a count: a bulk string, as Redis answers.
+                (Some(list), 2) => pop(list).map(|v| bulk(&v)).unwrap_or(b"$-1\r\n".to_vec()),
+                (None, 2) => b"$-1\r\n".to_vec(),
+                // With one: an array, or a null array for a missing key.
+                (Some(list), _) => {
+                    let count = int_arg(args, 2).max(0) as usize;
+                    let mut popped = Vec::new();
+                    for _ in 0..count {
+                        match pop(list) {
+                            Some(v) => popped.push(v),
+                            None => break,
+                        }
+                    }
+                    array(&popped.iter().map(|v| v.as_slice()).collect::<Vec<_>>())
+                }
+                (None, _) => b"*-1\r\n".to_vec(),
+            }
+        }
+        b"SADD" => {
+            let set = store.sets.entry(args[1].clone()).or_default();
+            let mut added = 0;
+            for member in &args[2..] {
+                added += set.insert(member.clone()) as i64;
+            }
+            format!(":{added}\r\n").into_bytes()
+        }
+        b"SPOP" => match (store.sets.get_mut(&args[1]), args.len()) {
+            (Some(set), 2) => match set.pop_first() {
+                Some(member) => bulk(&member),
+                None => b"$-1\r\n".to_vec(),
+            },
+            (None, 2) => b"$-1\r\n".to_vec(),
+            (Some(set), _) => {
+                let count = int_arg(args, 2).max(0) as usize;
+                let mut popped = Vec::new();
+                for _ in 0..count {
+                    match set.pop_first() {
+                        Some(member) => popped.push(member),
+                        None => break,
+                    }
+                }
+                array(&popped.iter().map(|v| v.as_slice()).collect::<Vec<_>>())
+            }
+            (None, _) => b"*0\r\n".to_vec(),
+        },
+        b"SRANDMEMBER" => match (store.sets.get(&args[1]), args.len()) {
+            // Without a count: a bulk string, as Redis answers.
+            (Some(set), 2) => match set.first() {
+                Some(member) => bulk(member),
+                None => b"$-1\r\n".to_vec(),
+            },
+            (None, 2) => b"$-1\r\n".to_vec(),
+            // With one: an array; a negative count repeats members.
+            (Some(set), _) => {
+                let count = int_arg(args, 2);
+                let members: Vec<&[u8]> = if count >= 0 {
+                    set.iter()
+                        .take(count as usize)
+                        .map(|m| m.as_slice())
+                        .collect()
+                } else {
+                    let first = set.first().map(|m| m.as_slice());
+                    first
+                        .into_iter()
+                        .cycle()
+                        .take(count.unsigned_abs() as usize)
+                        .collect()
+                };
+                array(&members)
+            }
+            (None, _) => b"*0\r\n".to_vec(),
+        },
+        b"FLUSHALL" | b"FLUSHDB" => {
+            store.strings.clear();
+            store.lists.clear();
+            store.sets.clear();
+            b"+OK\r\n".to_vec()
+        }
+        _ => b"-ERR unknown command\r\n".to_vec(),
+    }
+}
+
+/// One reply and how to deliver it.
+enum Reply {
+    Now(Vec<u8>),
+    /// Sent once the gate is released.
+    Held(u32, Vec<u8>),
+    /// Run, and its reply sent, once the gate is released.
+    Deferred(u32, Vec<Vec<u8>>),
+    /// Never sent.
+    Never,
+    /// The connection is closed instead.
+    Close,
+}
+
+/// Take the gate of the first entry in `gates` for `name`, if any.
+fn take_gate(gates: &Mutex<Vec<(Vec<u8>, u32)>>, name: &[u8]) -> Option<u32> {
+    let mut gates = gates.lock().unwrap();
+    gates
+        .iter()
+        .position(|(n, _)| *n == name)
+        .map(|i| gates.remove(i).1)
+}
+
+/// Execute one received command: replies are computed at arrival, so a held
+/// reply delays only the send, as in the other test binaries.
+fn execute(node: &NodeState, args: Vec<Vec<u8>>) -> Reply {
+    let name = args[0].to_ascii_uppercase();
+    node.log.lock().unwrap().push(args.clone());
+    {
+        let mut close = node.close_on_next.lock().unwrap();
+        if close.as_deref() == Some(&name[..]) {
+            *close = None;
+            return Reply::Close;
+        }
+    }
+    if node.never_answer.lock().unwrap().as_deref() == Some(&name[..]) {
+        return Reply::Never;
+    }
+    if let Some(gate) = take_gate(&node.defer_next, &name) {
+        node.arrived.lock().unwrap().insert(gate);
+        return Reply::Deferred(gate, args);
+    }
+    let short = name == b"MGET" && node.short_mget.load(Ordering::SeqCst);
+    let used = if short {
+        &args[..args.len() - 1]
+    } else {
+        &args[..]
+    };
+    let reply = respond(&mut node.store.lock().unwrap(), &name, used);
+    match take_gate(&node.hold_next, &name) {
+        Some(gate) => {
+            node.arrived.lock().unwrap().insert(gate);
+            Reply::Held(gate, reply)
+        }
+        None => Reply::Now(reply),
+    }
+}
+
+/// Counts a connection in [`NodeState::open`] while it is served.
+struct OpenConn(Arc<NodeState>);
+
+impl OpenConn {
+    fn new(node: Arc<NodeState>) -> Self {
+        node.open.fetch_add(1, Ordering::SeqCst);
+        OpenConn(node)
+    }
+}
+
+impl Drop for OpenConn {
+    fn drop(&mut self) {
+        self.0.open.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn serve(mut stream: TcpStream, node: Arc<NodeState>) {
+    let _open = OpenConn::new(Arc::clone(&node));
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 16384];
+    loop {
+        let Ok(n) = stream.read(&mut chunk) else {
+            return;
+        };
+        if n == 0 {
+            return;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        // Execute every complete command first: a pipelined command, such as
+        // the PTTL after a GET, must run before a held reply delays sends.
+        let mut replies = Vec::new();
+        while let Some((args, len)) = parse_command(&buf) {
+            buf.drain(..len);
+            replies.push(execute(&node, args));
+        }
+        for reply in replies {
+            match reply {
+                Reply::Now(bytes) => {
+                    if stream.write_all(&bytes).is_err() {
+                        return;
+                    }
+                }
+                Reply::Held(gate, bytes) => {
+                    while !node.released(gate) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    if stream.write_all(&bytes).is_err() {
+                        return;
+                    }
+                }
+                Reply::Deferred(gate, args) => {
+                    while !node.released(gate) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    let name = args[0].to_ascii_uppercase();
+                    let bytes = respond(&mut node.store.lock().unwrap(), &name, &args);
+                    if stream.write_all(&bytes).is_err() {
+                        return;
+                    }
+                }
+                Reply::Never => {}
+                Reply::Close => return,
+            }
+        }
+    }
+}
+
+/// Start one backend node; its accept loop ends when the test binary does.
+fn start_node() -> (SocketAddr, Arc<NodeState>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let node = Arc::new(NodeState::default());
+    let state = Arc::clone(&node);
+    std::thread::spawn(move || {
+        // Dropping the listener when the node goes down makes a connect fail.
+        while !state.down.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    let state = Arc::clone(&state);
+                    std::thread::spawn(move || serve(stream, state));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (addr, node)
+}
+
+// ── Harness ─────────────────────────────────────────────────────────
+
+fn free_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+/// Wait until the proxy started in `proxy` listens on `addr`.
+///
+/// A debug build of the proxy can take several seconds to start on a loaded
+/// machine, so there is no fixed window for it: the wait ends when the proxy
+/// listens, or fails when its thread has exited, as one that could not bind
+/// its port does. The limit only keeps a proxy that hangs from hanging the
+/// test.
+fn wait_for_proxy(addr: &str, proxy: &std::thread::JoinHandle<()>) {
+    let start = Instant::now();
+    while TcpStream::connect(addr).is_err() {
+        assert!(
+            !proxy.is_finished(),
+            "the proxy exited before it listened on {addr}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "the proxy did not listen on {addr} within 60 s"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Fake backend nodes and a proxy in front of them, stopped on drop.
+struct Setup {
+    stream: TcpStream,
+    proxy_addr: String,
+    node_addrs: Vec<SocketAddr>,
+    nodes: Vec<Arc<NodeState>>,
+    proxy_shutdown: Arc<AtomicBool>,
+    proxy: Option<std::thread::JoinHandle<()>>,
+    _lock: MutexGuard<'static, ()>,
+}
+
+impl Setup {
+    fn new(cache_enabled: bool, num_nodes: usize) -> Self {
+        Self::with_read_timeout(cache_enabled, num_nodes, 30_000)
+    }
+
+    fn with_read_timeout(cache_enabled: bool, num_nodes: usize, read_timeout_ms: u64) -> Self {
+        let lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+
+        let (node_addrs, nodes): (Vec<_>, Vec<_>) = (0..num_nodes).map(|_| start_node()).unzip();
+        let node_list = node_addrs
+            .iter()
+            .map(|a| format!("\"{a}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        let proxy_port = free_port();
+        let proxy_config: proxy::Config = toml::from_str(&format!(
+            r#"
+[proxy]
+listen = "127.0.0.1:{proxy_port}"
+
+[backend]
+nodes = [{node_list}]
+read_timeout_ms = {read_timeout_ms}
+
+[workers]
+threads = 1
+
+[cache]
+enabled = {cache_enabled}
+heap_size = 4194304
+segment_size = 65536
+ttl_ms = 60000
+hashtable_power = 10
+
+[uring]
+buffer_size = 4096
+buffer_count = 64
+sq_depth = 64
+
+[logging]
+level = "warn"
+"#
+        ))
+        .unwrap();
+        let proxy_shutdown = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&proxy_shutdown);
+        let proxy = std::thread::spawn(move || {
+            run_async(&proxy_config, flag).unwrap();
+        });
+        let proxy_addr = format!("127.0.0.1:{proxy_port}");
+        wait_for_proxy(&proxy_addr, &proxy);
+
+        let stream = connect(&proxy_addr);
+        Setup {
+            stream,
+            proxy_addr,
+            node_addrs,
+            nodes,
+            proxy_shutdown,
+            proxy: Some(proxy),
+            _lock: lock,
+        }
+    }
+
+    /// Send a command to the proxy and read one complete reply.
+    fn send(&mut self, args: &[&[u8]]) -> String {
+        send(&mut self.stream, args)
+    }
+
+    /// Another client connection to the proxy.
+    fn connect(&self) -> TcpStream {
+        connect(&self.proxy_addr)
+    }
+
+    fn get(&mut self, key: &str) -> String {
+        self.send(&[b"GET", key.as_bytes()])
+    }
+
+    /// The commands named `name` that node 0 received.
+    fn commands_named(&self, name: &[u8]) -> Vec<Vec<Vec<u8>>> {
+        self.nodes[0].commands_named(name)
+    }
+
+    fn hold_next(&self, name: &[u8], gate: u32) {
+        self.nodes[0]
+            .hold_next
+            .lock()
+            .unwrap()
+            .push((name.to_vec(), gate));
+    }
+
+    fn defer_next(&self, name: &[u8], gate: u32) {
+        self.nodes[0]
+            .defer_next
+            .lock()
+            .unwrap()
+            .push((name.to_vec(), gate));
+    }
+
+    fn release(&self, gate: u32) {
+        self.nodes[0].released.lock().unwrap().insert(gate);
+    }
+
+    fn wait_for_arrival(&self, gate: u32) {
+        wait_until("a held command", || {
+            self.nodes[0].arrived.lock().unwrap().contains(&gate)
+        });
+    }
+}
+
+impl Drop for Setup {
+    fn drop(&mut self) {
+        for node in &self.nodes {
+            node.release_all.store(true, Ordering::SeqCst);
+        }
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        self.proxy_shutdown.store(true, Ordering::SeqCst);
+        if let Some(proxy) = self.proxy.take() {
+            let _ = proxy.join();
+        }
+    }
+}
+
+fn connect(addr: &str) -> TcpStream {
+    let stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+}
+
+fn write_command(stream: &mut TcpStream, args: &[&[u8]]) {
+    let mut req = format!("*{}\r\n", args.len()).into_bytes();
+    for arg in args {
+        req.extend_from_slice(&bulk(arg));
+    }
+    stream.write_all(&req).unwrap();
+}
+
+/// The length of one complete RESP reply at the start of `data`, if whole.
+fn reply_len(data: &[u8]) -> Option<usize> {
+    fn line_end(data: &[u8]) -> Option<usize> {
+        Some(data.windows(2).position(|w| w == b"\r\n")? + 2)
+    }
+    match data.first()? {
+        b'+' | b'-' | b':' => line_end(data),
+        b'$' => {
+            let header = line_end(data)?;
+            let len: i64 = std::str::from_utf8(&data[1..header - 2])
+                .ok()?
+                .parse()
+                .ok()?;
+            if len < 0 {
+                return Some(header);
+            }
+            let whole = header + len as usize + 2;
+            (data.len() >= whole).then_some(whole)
+        }
+        b'*' => {
+            let header = line_end(data)?;
+            let n: i64 = std::str::from_utf8(&data[1..header - 2])
+                .ok()?
+                .parse()
+                .ok()?;
+            let mut pos = header;
+            for _ in 0..n.max(0) {
+                pos += reply_len(&data[pos..])?;
+            }
+            Some(pos)
+        }
+        _ => None,
+    }
+}
+
+fn read_reply(stream: &mut TcpStream) -> String {
+    let mut reply = Vec::new();
+    let mut buf = [0u8; 4096];
+    while reply_len(&reply).is_none_or(|len| len > reply.len()) {
+        let n = stream.read(&mut buf).unwrap();
+        assert!(n > 0, "proxy closed the connection");
+        reply.extend_from_slice(&buf[..n]);
+    }
+    String::from_utf8(reply).unwrap()
+}
+
+/// Send a command to the proxy and read one complete reply.
+fn send(stream: &mut TcpStream, args: &[&[u8]]) -> String {
+    write_command(stream, args);
+    read_reply(stream)
+}
+
+/// Wait until `done` returns true.
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "waited for {what}"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// GET `key` until the local cache answers it, learning on the way that the
+/// node answers PTTL.
+fn get_until_kept(setup: &mut Setup, key: &str, reply: &str) {
+    wait_until("the local cache to keep the key", || {
+        let gets = setup.commands_named(b"GET").len();
+        assert_eq!(setup.get(key), reply);
+        setup.commands_named(b"GET").len() == gets
+    });
+}
+
+/// The arguments node `idx` got for each command named `name`, as strings.
+fn got(setup: &Setup, idx: usize, name: &[u8]) -> Vec<Vec<String>> {
+    setup.nodes[idx]
+        .commands_named(name)
+        .iter()
+        .map(|args| {
+            args.iter()
+                .map(|a| String::from_utf8_lossy(a).into_owned())
+                .collect()
+        })
+        .collect()
+}
+
+// ── Arguments reach the backend, and replies keep their shape ───────
+
+/// `LPOP key n` and `RPOP key n` reach the backend with the count and answer
+/// the array the backend sent; without one they answer a bulk string.
+#[test]
+fn lpop_and_rpop_keep_their_count() {
+    let mut setup = Setup::new(false, 1);
+    assert_eq!(
+        setup.send(&[b"RPUSH", b"list", b"a", b"b", b"c", b"d"]),
+        ":4\r\n"
+    );
+
+    assert_eq!(
+        setup.send(&[b"LPOP", b"list", b"2"]),
+        "*2\r\n$1\r\na\r\n$1\r\nb\r\n"
+    );
+    assert_eq!(got(&setup, 0, b"LPOP"), [["LPOP", "list", "2"]]);
+
+    assert_eq!(
+        setup.send(&[b"RPOP", b"list", b"2"]),
+        "*2\r\n$1\r\nd\r\n$1\r\nc\r\n"
+    );
+    assert_eq!(got(&setup, 0, b"RPOP"), [["RPOP", "list", "2"]]);
+
+    // Without a count: a bulk string, and no count argument.
+    assert_eq!(setup.send(&[b"RPUSH", b"list", b"x", b"y"]), ":2\r\n");
+    assert_eq!(setup.send(&[b"LPOP", b"list"]), "$1\r\nx\r\n");
+    assert_eq!(setup.send(&[b"RPOP", b"list"]), "$1\r\ny\r\n");
+    assert_eq!(
+        got(&setup, 0, b"LPOP"),
+        [vec!["LPOP", "list", "2"], vec!["LPOP", "list"]]
+    );
+
+    // A missing key with a count: the backend's null array reaches the
+    // client as a RESP2 null ($-1), which clients read as nil too.
+    assert_eq!(setup.send(&[b"LPOP", b"none", b"2"]), "$-1\r\n");
+    assert_eq!(setup.send(&[b"LPOP", b"none"]), "$-1\r\n");
+}
+
+/// `SPOP key n` reaches the backend with the count and answers an array;
+/// without one it answers a bulk string.
+#[test]
+fn spop_keeps_its_count() {
+    let mut setup = Setup::new(false, 1);
+    assert_eq!(setup.send(&[b"SADD", b"s", b"a", b"b", b"c"]), ":3\r\n");
+
+    assert_eq!(
+        setup.send(&[b"SPOP", b"s", b"2"]),
+        "*2\r\n$1\r\na\r\n$1\r\nb\r\n"
+    );
+    assert_eq!(got(&setup, 0, b"SPOP"), [["SPOP", "s", "2"]]);
+
+    assert_eq!(setup.send(&[b"SPOP", b"s"]), "$1\r\nc\r\n");
+    assert_eq!(
+        got(&setup, 0, b"SPOP"),
+        [vec!["SPOP", "s", "2"], vec!["SPOP", "s"]]
+    );
+
+    assert_eq!(setup.send(&[b"SPOP", b"none", b"2"]), "*0\r\n");
+    assert_eq!(setup.send(&[b"SPOP", b"none"]), "$-1\r\n");
+}
+
+/// `SRANDMEMBER key` without a count is sent without one and answers a bulk
+/// string; with one it is sent as given and answers an array.
+#[test]
+fn srandmember_keeps_the_shape_of_its_reply() {
+    let mut setup = Setup::new(false, 1);
+    assert_eq!(setup.send(&[b"SADD", b"s", b"a", b"b"]), ":2\r\n");
+
+    assert_eq!(setup.send(&[b"SRANDMEMBER", b"s"]), "$1\r\na\r\n");
+    assert_eq!(got(&setup, 0, b"SRANDMEMBER"), [["SRANDMEMBER", "s"]]);
+
+    assert_eq!(
+        setup.send(&[b"SRANDMEMBER", b"s", b"2"]),
+        "*2\r\n$1\r\na\r\n$1\r\nb\r\n"
+    );
+    // A negative count asks for members with repetition.
+    assert_eq!(
+        setup.send(&[b"SRANDMEMBER", b"s", b"-3"]),
+        "*3\r\n$1\r\na\r\n$1\r\na\r\n$1\r\na\r\n"
+    );
+    assert_eq!(
+        got(&setup, 0, b"SRANDMEMBER"),
+        [
+            vec!["SRANDMEMBER", "s"],
+            vec!["SRANDMEMBER", "s", "2"],
+            vec!["SRANDMEMBER", "s", "-3"],
+        ]
+    );
+
+    assert_eq!(setup.send(&[b"SRANDMEMBER", b"none"]), "$-1\r\n");
+    assert_eq!(setup.send(&[b"SRANDMEMBER", b"none", b"2"]), "*0\r\n");
+}
+
+/// LPUSHX and RPUSHX reach the backend with every value.
+#[test]
+fn lpushx_and_rpushx_push_every_value() {
+    let mut setup = Setup::new(false, 1);
+    assert_eq!(setup.send(&[b"RPUSH", b"list", b"x"]), ":1\r\n");
+
+    assert_eq!(setup.send(&[b"LPUSHX", b"list", b"a", b"b"]), ":3\r\n");
+    assert_eq!(got(&setup, 0, b"LPUSHX"), [["LPUSHX", "list", "a", "b"]]);
+
+    assert_eq!(setup.send(&[b"RPUSHX", b"list", b"c", b"d"]), ":5\r\n");
+    assert_eq!(got(&setup, 0, b"RPUSHX"), [["RPUSHX", "list", "c", "d"]]);
+
+    // The whole list, popped: LPUSHX pushed b then a to the front.
+    assert_eq!(
+        setup.send(&[b"LPOP", b"list", b"5"]),
+        "*5\r\n$1\r\nb\r\n$1\r\na\r\n$1\r\nx\r\n$1\r\nc\r\n$1\r\nd\r\n"
+    );
+
+    // One value still goes through, and a missing key answers 0.
+    assert_eq!(setup.send(&[b"LPUSHX", b"list2", b"a"]), ":0\r\n");
+    assert_eq!(got(&setup, 0, b"LPUSHX").len(), 2);
+}
+
+/// Each key of an MGET is read from its own node, and the replies come back
+/// in the order the client gave the keys.
+#[test]
+fn mget_reads_each_key_from_its_node() {
+    let mut setup = Setup::new(false, 2);
+
+    // The ring the proxy routes with, so each key's node is known.
+    let ids: Vec<String> = setup.node_addrs.iter().map(|a| a.to_string()).collect();
+    let ring = ketama::Ring::build(&ids.iter().map(|s| s.as_str()).collect::<Vec<_>>());
+
+    // Keys for both nodes, seeded at the node the ring routes each to.
+    let mut keys: Vec<String> = Vec::new();
+    let mut per_node = [0usize; 2];
+    for i in 0.. {
+        let key = format!("key:{i}");
+        per_node[ring.route(key.as_bytes())] += 1;
+        keys.push(key);
+        if keys.len() >= 6 && per_node.iter().all(|&n| n >= 2) {
+            break;
+        }
+        assert!(i < 1_000, "the ring never used both nodes");
+    }
+    for key in &keys {
+        let node = ring.route(key.as_bytes());
+        setup.nodes[node].store.lock().unwrap().strings.insert(
+            key.clone().into_bytes(),
+            format!("{key}:value").into_bytes(),
+        );
+    }
+
+    // MGET of every key, with a missing one in the middle.
+    let mut args: Vec<&[u8]> = vec![b"MGET"];
+    args.push(keys[0].as_bytes());
+    args.push(b"missing");
+    for key in &keys[1..] {
+        args.push(key.as_bytes());
+    }
+    let mut expected = format!("*{}\r\n", keys.len() + 1);
+    let value = |key: &str| format!("${}\r\n{key}:value\r\n", key.len() + 6);
+    expected.push_str(&value(&keys[0]));
+    expected.push_str("$-1\r\n");
+    for key in &keys[1..] {
+        expected.push_str(&value(key));
+    }
+    assert_eq!(setup.send(&args), expected);
+
+    // Each node got one MGET, holding exactly its keys in client order.
+    for (idx, node) in setup.nodes.iter().enumerate() {
+        let mgets = node.commands_named(b"MGET");
+        assert_eq!(mgets.len(), 1, "node {idx}");
+        let mut wanted: Vec<&[u8]> = vec![b"MGET"];
+        for arg in &args[1..] {
+            if ring.route(arg) == idx {
+                wanted.push(arg);
+            }
+        }
+        assert_eq!(mgets[0], wanted, "node {idx}");
+    }
+}
+
+/// A node whose MGET reply holds fewer values than it was sent keys is
+/// answered with an error, not with an array that leaves keys out.
+#[test]
+fn an_mget_reply_of_the_wrong_length_is_an_error() {
+    let mut setup = Setup::new(false, 1);
+    assert_eq!(setup.send(&[b"SET", b"a", b"1"]), "+OK\r\n");
+    setup.nodes[0].short_mget.store(true, Ordering::SeqCst);
+    let reply = setup.send(&[b"MGET", b"a", b"b"]);
+    assert!(reply.starts_with("-ERR"), "{reply:?}");
+    setup.nodes[0].short_mget.store(false, Ordering::SeqCst);
+    assert_eq!(
+        setup.send(&[b"MGET", b"a", b"b"]),
+        "*2\r\n$1\r\n1\r\n$-1\r\n"
+    );
+}
+
+/// With one node, an MGET is sent as one MGET with every key.
+#[test]
+fn mget_with_one_node_sends_one_command() {
+    let mut setup = Setup::new(false, 1);
+    assert_eq!(setup.send(&[b"SET", b"a", b"1"]), "+OK\r\n");
+    assert_eq!(setup.send(&[b"SET", b"b", b"2"]), "+OK\r\n");
+    assert_eq!(
+        setup.send(&[b"MGET", b"a", b"missing", b"b"]),
+        "*3\r\n$1\r\n1\r\n$-1\r\n$1\r\n2\r\n"
+    );
+    assert_eq!(got(&setup, 0, b"MGET"), [["MGET", "a", "missing", "b"]]);
+}
+
+// ── The local cache holds no flushed or overwritten value ───────────
+
+/// FLUSHALL and FLUSHDB empty the local cache with the backend.
+#[test]
+fn flushall_and_flushdb_empty_the_local_cache() {
+    for flush in [b"FLUSHALL".as_slice(), b"FLUSHDB".as_slice()] {
+        let mut setup = Setup::new(true, 1);
+        assert_eq!(setup.send(&[b"SET", b"key", b"value"]), "+OK\r\n");
+        get_until_kept(&mut setup, "key", "$5\r\nvalue\r\n");
+
+        assert_eq!(setup.send(&[flush]), "+OK\r\n");
+        assert_eq!(
+            setup.get("key"),
+            "$-1\r\n",
+            "{} left the value in the local cache",
+            String::from_utf8_lossy(flush)
+        );
+    }
+}
+
+/// A GET that read the old value before a write, and whose reply arrives
+/// while the write is in flight, does not leave the old value in the local
+/// cache. The write's reply removes the key again.
+fn write_leaves_no_old_value(write: &[&[u8]], seed: &[u8], after: &str) {
+    let mut setup = Setup::new(true, 1);
+    // The node becomes known to answer PTTL, so GETs are pipelined with one
+    // and their values kept.
+    assert_eq!(setup.send(&[b"SET", b"warm", b"x"]), "+OK\r\n");
+    get_until_kept(&mut setup, "warm", "$1\r\nx\r\n");
+    // The SET leaves `key` out of the local cache, so the reader's GET below
+    // reaches the backend.
+    assert_eq!(setup.send(&[b"SET", b"key", seed]), "+OK\r\n");
+    // The reader's GET reads the old value at the backend; its reply is held.
+    let mut reader = setup.connect();
+    setup.hold_next(b"GET", 1);
+    write_command(&mut reader, &[b"GET", b"key"]);
+    setup.wait_for_arrival(1);
+
+    // The write reaches the backend; its reply is held too.
+    setup.hold_next(write[0], 2);
+    write_command(&mut setup.stream, write);
+    setup.wait_for_arrival(2);
+
+    // The GET's reply, and the PTTL after it, reach the proxy while the
+    // write is in flight: the old value is cached again.
+    setup.release(1);
+    read_reply(&mut reader);
+    setup.release(2);
+    read_reply(&mut setup.stream);
+
+    assert_eq!(
+        setup.get("key"),
+        after,
+        "{} left the old value in the local cache",
+        String::from_utf8_lossy(write[0])
+    );
+}
+
+#[test]
+fn del_leaves_no_old_value_in_the_local_cache() {
+    write_leaves_no_old_value(&[b"DEL", b"key"], b"old", "$-1\r\n");
+}
+
+#[test]
+fn incr_leaves_no_old_value_in_the_local_cache() {
+    write_leaves_no_old_value(&[b"INCR", b"key"], b"5", "$1\r\n6\r\n");
+}
+
+#[test]
+fn decr_leaves_no_old_value_in_the_local_cache() {
+    write_leaves_no_old_value(&[b"DECR", b"key"], b"5", "$1\r\n4\r\n");
+}
+
+#[test]
+fn incrby_leaves_no_old_value_in_the_local_cache() {
+    write_leaves_no_old_value(&[b"INCRBY", b"key", b"10"], b"5", "$2\r\n15\r\n");
+}
+
+#[test]
+fn decrby_leaves_no_old_value_in_the_local_cache() {
+    write_leaves_no_old_value(&[b"DECRBY", b"key", b"2"], b"5", "$1\r\n3\r\n");
+}
+
+#[test]
+fn append_leaves_no_old_value_in_the_local_cache() {
+    write_leaves_no_old_value(&[b"APPEND", b"key", b"x"], b"old", "$4\r\noldx\r\n");
+}
+
+#[test]
+fn flushall_leaves_no_value_cached_while_it_was_in_flight() {
+    write_leaves_no_old_value(&[b"FLUSHALL"], b"old", "$-1\r\n");
+}
+
+#[test]
+fn flushdb_leaves_no_value_cached_while_it_was_in_flight() {
+    write_leaves_no_old_value(&[b"FLUSHDB"], b"old", "$-1\r\n");
+}
+
+// ── Read timeout ────────────────────────────────────────────────────
+
+/// A backend that stops answering does not block its client for ever: the
+/// command is answered with an error within the read timeout, and later
+/// commands go over a new connection.
+#[test]
+fn a_backend_that_stops_answering_times_out() {
+    let mut setup = Setup::with_read_timeout(false, 1, 1_000);
+    assert_eq!(setup.send(&[b"SET", b"k", b"v"]), "+OK\r\n");
+
+    *setup.nodes[0].never_answer.lock().unwrap() = Some(b"GET".to_vec());
+    assert_eq!(setup.get("k"), "-ERR backend timed out\r\n");
+
+    *setup.nodes[0].never_answer.lock().unwrap() = None;
+    assert_eq!(setup.get("k"), "$1\r\nv\r\n");
+    // The GET that was not answered did not reach the client's next command:
+    // the timed out connection was discarded.
+    assert_eq!(got(&setup, 0, b"GET").len(), 2);
+}
+
+/// An MGET to a backend that stops answering times out too.
+#[test]
+fn an_mget_to_a_backend_that_stops_answering_times_out() {
+    let mut setup = Setup::with_read_timeout(false, 1, 1_000);
+    assert_eq!(setup.send(&[b"SET", b"k", b"v"]), "+OK\r\n");
+
+    *setup.nodes[0].never_answer.lock().unwrap() = Some(b"MGET".to_vec());
+    assert_eq!(
+        setup.send(&[b"MGET", b"k", b"other"]),
+        "-ERR backend timed out\r\n"
+    );
+
+    *setup.nodes[0].never_answer.lock().unwrap() = None;
+    assert_eq!(
+        setup.send(&[b"MGET", b"k", b"other"]),
+        "*2\r\n$1\r\nv\r\n$-1\r\n"
+    );
+}
+
+/// A GET whose reply arrives after the timeout does not answer the client's
+/// next command: the connection it was sent on carries no other command.
+#[test]
+fn a_late_get_reply_does_not_answer_the_next_command() {
+    let mut setup = Setup::with_read_timeout(false, 1, 1_000);
+    assert_eq!(setup.send(&[b"SET", b"first", b"one"]), "+OK\r\n");
+    assert_eq!(setup.send(&[b"SET", b"second", b"two"]), "+OK\r\n");
+
+    setup.hold_next(b"GET", 1);
+    assert_eq!(setup.get("first"), "-ERR backend timed out\r\n");
+    write_command(&mut setup.stream, &[b"GET", b"second"]);
+    setup.release(1);
+    assert_eq!(read_reply(&mut setup.stream), "$3\r\ntwo\r\n");
+}
+
+/// The same for an MGET whose reply arrives after the timeout.
+#[test]
+fn a_late_mget_reply_does_not_answer_the_next_command() {
+    let mut setup = Setup::with_read_timeout(false, 1, 1_000);
+    assert_eq!(setup.send(&[b"SET", b"first", b"one"]), "+OK\r\n");
+    assert_eq!(setup.send(&[b"SET", b"second", b"two"]), "+OK\r\n");
+
+    setup.hold_next(b"MGET", 1);
+    assert_eq!(
+        setup.send(&[b"MGET", b"first"]),
+        "-ERR backend timed out\r\n"
+    );
+    write_command(&mut setup.stream, &[b"MGET", b"second"]);
+    setup.release(1);
+    assert_eq!(read_reply(&mut setup.stream), "*1\r\n$3\r\ntwo\r\n");
+}
+
+/// A write that times out, and that the backend applies after that, leaves
+/// no old value in the local cache: a GET between the timeout and the write
+/// caches the old value, and the write's late reply removes it. The write's
+/// connection is closed then.
+fn late_write_leaves_no_old_value(write: &[&[u8]], seed: &[u8], after: &str) {
+    let mut setup = Setup::with_read_timeout(true, 1, 1_000);
+    assert_eq!(setup.send(&[b"SET", b"warm", b"x"]), "+OK\r\n");
+    get_until_kept(&mut setup, "warm", "$1\r\nx\r\n");
+    assert_eq!(setup.send(&[b"SET", b"key", seed]), "+OK\r\n");
+
+    // The backend applies the write only when gate 1 is released.
+    setup.defer_next(write[0], 1);
+    assert_eq!(setup.send(write), "-ERR backend timed out\r\n");
+
+    // A GET reads the old value, and the local cache keeps it.
+    let mut reader = setup.connect();
+    let old = String::from_utf8(bulk(seed)).unwrap();
+    assert_eq!(send(&mut reader, &[b"GET", b"key"]), old);
+    let gets = setup.commands_named(b"GET").len();
+    assert_eq!(send(&mut reader, &[b"GET", b"key"]), old);
+    assert_eq!(
+        setup.commands_named(b"GET").len(),
+        gets,
+        "the local cache did not keep the old value, so the test proves nothing"
+    );
+
+    setup.release(1);
+    wait_until("the late write to clear the local cache", || {
+        send(&mut reader, &[b"GET", b"key"]) == after
+    });
+    // The reader's connection is the only one left: the write's was closed
+    // at its late reply.
+    wait_until("the timed out write's connection to close", || {
+        setup.nodes[0].open.load(Ordering::SeqCst) == 1
+    });
+}
+
+#[test]
+fn a_set_applied_after_its_timeout_leaves_no_old_value() {
+    late_write_leaves_no_old_value(&[b"SET", b"key", b"new"], b"old", "$3\r\nnew\r\n");
+}
+
+#[test]
+fn a_del_applied_after_its_timeout_leaves_no_old_value() {
+    late_write_leaves_no_old_value(&[b"DEL", b"key"], b"old", "$-1\r\n");
+}
+
+#[test]
+fn an_incr_applied_after_its_timeout_leaves_no_old_value() {
+    late_write_leaves_no_old_value(&[b"INCR", b"key"], b"5", "$1\r\n6\r\n");
+}
+
+#[test]
+fn a_decr_applied_after_its_timeout_leaves_no_old_value() {
+    late_write_leaves_no_old_value(&[b"DECR", b"key"], b"5", "$1\r\n4\r\n");
+}
+
+#[test]
+fn an_incrby_applied_after_its_timeout_leaves_no_old_value() {
+    late_write_leaves_no_old_value(&[b"INCRBY", b"key", b"10"], b"5", "$2\r\n15\r\n");
+}
+
+#[test]
+fn a_decrby_applied_after_its_timeout_leaves_no_old_value() {
+    late_write_leaves_no_old_value(&[b"DECRBY", b"key", b"2"], b"5", "$1\r\n3\r\n");
+}
+
+#[test]
+fn an_append_applied_after_its_timeout_leaves_no_old_value() {
+    late_write_leaves_no_old_value(&[b"APPEND", b"key", b"x"], b"old", "$4\r\noldx\r\n");
+}
+
+#[test]
+fn a_flushall_applied_after_its_timeout_leaves_no_old_value() {
+    late_write_leaves_no_old_value(&[b"FLUSHALL"], b"old", "$-1\r\n");
+}
+
+#[test]
+fn a_flushdb_applied_after_its_timeout_leaves_no_old_value() {
+    late_write_leaves_no_old_value(&[b"FLUSHDB"], b"old", "$-1\r\n");
+}
+
+/// The late replies waited for are bounded per worker: more writes than the
+/// bound time out on a node that accepts and never answers, and the
+/// connections beyond the bound are closed at once, not kept for the late
+/// reply. A command to the healthy node is still answered.
+#[test]
+fn late_replies_waited_for_are_bounded() {
+    // The proxy's bound, `LATE_REPLY_LIMIT`.
+    const LIMIT: usize = 256;
+    const CLIENTS: usize = LIMIT + 64;
+    // Long enough that every SET is sent before the first one times out, on
+    // a loaded machine too.
+    const TIMEOUT: Duration = Duration::from_secs(10);
+    let mut setup = Setup::with_read_timeout(true, 2, TIMEOUT.as_millis() as u64);
+
+    let ids: Vec<String> = setup.node_addrs.iter().map(|a| a.to_string()).collect();
+    let ring = ketama::Ring::build(&ids.iter().map(|s| s.as_str()).collect::<Vec<_>>());
+    let key_on = |node: usize| {
+        (0..)
+            .map(|i| format!("key:{i}"))
+            .find(|key| ring.route(key.as_bytes()) == node)
+            .unwrap()
+    };
+    let (healthy, hung) = (key_on(0), key_on(1));
+
+    // Each client's connection to the hung node is made first, as in
+    // `every_waiting_client_of_a_worker_times_out`.
+    let mut clients: Vec<TcpStream> = (0..CLIENTS).map(|_| setup.connect()).collect();
+    for client in &mut clients {
+        assert_eq!(send(client, &[b"SET", hung.as_bytes(), b"v"]), "+OK\r\n");
+    }
+    assert_eq!(setup.nodes[1].open.load(Ordering::SeqCst), CLIENTS);
+    *setup.nodes[1].never_answer.lock().unwrap() = Some(b"SET".to_vec());
+    let sets = setup.nodes[1].commands_named(b"SET").len();
+    let sent = Instant::now();
+    for client in &mut clients {
+        client
+            .set_read_timeout(Some(TIMEOUT + Duration::from_secs(20)))
+            .unwrap();
+        write_command(client, &[b"SET", hung.as_bytes(), b"w"]);
+    }
+    while setup.nodes[1].commands_named(b"SET").len() < sets + CLIENTS {
+        assert!(
+            sent.elapsed() < TIMEOUT,
+            "the SETs took longer than the timeout to arrive, so the test proves nothing"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    for (i, client) in clients.iter_mut().enumerate() {
+        assert_eq!(
+            read_reply(client),
+            "-ERR backend timed out\r\n",
+            "client {i}"
+        );
+    }
+
+    // The late replies are waited for up to 30 s; the connections beyond the
+    // bound are closed well before that.
+    wait_until("the connections beyond the bound to close", || {
+        setup.nodes[1].open.load(Ordering::SeqCst) <= LIMIT
+    });
+    assert_eq!(setup.send(&[b"PING"]), "+PONG\r\n");
+    assert_eq!(setup.send(&[b"SET", healthy.as_bytes(), b"ok"]), "+OK\r\n");
+    assert_eq!(setup.get(&healthy), "$2\r\nok\r\n");
+}
+
+/// More clients than ringline's default of 256 timers per worker, each
+/// waiting on a backend that never answers, all get the timeout.
+#[test]
+fn every_waiting_client_of_a_worker_times_out() {
+    const CLIENTS: usize = 300;
+    // Long enough that every GET is sent before the first one times out, on
+    // a loaded machine too.
+    const TIMEOUT: Duration = Duration::from_secs(10);
+    let setup = Setup::with_read_timeout(false, 1, TIMEOUT.as_millis() as u64);
+
+    // Each client's connection to the backend is made first, one at a time,
+    // so that the GETs below arrive together: 300 connects at once can
+    // overflow the node's listen backlog and arrive seconds apart.
+    let mut clients: Vec<TcpStream> = (0..CLIENTS).map(|_| setup.connect()).collect();
+    for client in &mut clients {
+        assert_eq!(send(client, &[b"SET", b"k", b"v"]), "+OK\r\n");
+    }
+    *setup.nodes[0].never_answer.lock().unwrap() = Some(b"GET".to_vec());
+    let sent = Instant::now();
+    for client in &mut clients {
+        client
+            .set_read_timeout(Some(TIMEOUT + Duration::from_secs(20)))
+            .unwrap();
+        write_command(client, &[b"GET", b"k"]);
+    }
+    while setup.commands_named(b"GET").len() < CLIENTS {
+        assert!(
+            sent.elapsed() < TIMEOUT,
+            "the GETs took longer than the timeout to arrive, so the test proves nothing"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    for (i, client) in clients.iter_mut().enumerate() {
+        assert_eq!(
+            read_reply(client),
+            "-ERR backend timed out\r\n",
+            "client {i}"
+        );
+    }
+}
+
+/// Each string write and each flush removes the key from the local cache (or
+/// empties it) before it is sent: while its reply is held, a GET on another
+/// connection reaches the backend instead of the local cache.
+#[test]
+fn writes_clear_the_local_cache_before_the_send() {
+    let writes: [&[&[u8]]; 9] = [
+        &[b"SET", b"key", b"new"],
+        &[b"DEL", b"key"],
+        &[b"INCR", b"key"],
+        &[b"DECR", b"key"],
+        &[b"INCRBY", b"key", b"2"],
+        &[b"DECRBY", b"key", b"2"],
+        &[b"APPEND", b"key", b"x"],
+        &[b"FLUSHALL"],
+        &[b"FLUSHDB"],
+    ];
+    let mut setup = Setup::new(true, 1);
+    for (gate, write) in (1..).zip(writes) {
+        let name = String::from_utf8_lossy(write[0]).into_owned();
+        assert_eq!(setup.send(&[b"SET", b"key", b"5"]), "+OK\r\n");
+        get_until_kept(&mut setup, "key", "$1\r\n5\r\n");
+
+        setup.hold_next(write[0], gate);
+        write_command(&mut setup.stream, write);
+        setup.wait_for_arrival(gate);
+        let gets = setup.commands_named(b"GET").len();
+        let mut reader = setup.connect();
+        send(&mut reader, &[b"GET", b"key"]);
+        assert_eq!(
+            setup.commands_named(b"GET").len(),
+            gets + 1,
+            "{name} left the key in the local cache while it was in flight"
+        );
+        setup.release(gate);
+        read_reply(&mut setup.stream);
+    }
+}
+
+/// A GET the local cache holds is answered while its backend node cannot be
+/// reached; one it does not hold is refused.
+#[test]
+fn a_cached_get_is_answered_while_the_backend_is_down() {
+    let mut setup = Setup::new(true, 1);
+    assert_eq!(setup.send(&[b"SET", b"key", b"value"]), "+OK\r\n");
+    get_until_kept(&mut setup, "key", "$5\r\nvalue\r\n");
+
+    setup.nodes[0].down.store(true, Ordering::SeqCst);
+    wait_until("the node to refuse connections", || {
+        TcpStream::connect(setup.node_addrs[0]).is_err()
+    });
+    // A new client has no connection to the node yet.
+    let mut client = setup.connect();
+    assert_eq!(send(&mut client, &[b"GET", b"key"]), "$5\r\nvalue\r\n");
+    assert_eq!(
+        send(&mut client, &[b"GET", b"other"]),
+        "-ERR backend unavailable\r\n"
+    );
+}
+
+/// An MGET whose connection the backend closes before replying is sent once
+/// more over a new connection, since it is a read.
+#[test]
+fn an_mget_lost_to_a_close_is_sent_again() {
+    let mut setup = Setup::new(false, 1);
+    assert_eq!(setup.send(&[b"SET", b"a", b"1"]), "+OK\r\n");
+    *setup.nodes[0].close_on_next.lock().unwrap() = Some(b"MGET".to_vec());
+    assert_eq!(
+        setup.send(&[b"MGET", b"a", b"b"]),
+        "*2\r\n$1\r\n1\r\n$-1\r\n"
+    );
+    assert_eq!(got(&setup, 0, b"MGET").len(), 2);
+}
+
+/// A GET sent again alone, after the connection of its GET and PTTL closed,
+/// is bounded by the read timeout too.
+#[test]
+fn a_get_sent_again_times_out() {
+    let mut setup = Setup::with_read_timeout(true, 1, 1_000);
+    assert_eq!(setup.send(&[b"SET", b"warm", b"x"]), "+OK\r\n");
+    get_until_kept(&mut setup, "warm", "$1\r\nx\r\n");
+    assert_eq!(setup.send(&[b"SET", b"key", b"v"]), "+OK\r\n");
+
+    // The GET with its PTTL closes the connection; the GET sent again alone
+    // is never answered.
+    *setup.nodes[0].close_on_next.lock().unwrap() = Some(b"GET".to_vec());
+    *setup.nodes[0].never_answer.lock().unwrap() = Some(b"GET".to_vec());
+    let gets = setup.commands_named(b"GET").len();
+    assert_eq!(setup.get("key"), "-ERR backend timed out\r\n");
+    assert_eq!(setup.commands_named(b"GET").len(), gets + 2);
+}
