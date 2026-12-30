@@ -7,6 +7,7 @@
 //! - `MultiTypeVerifier`: Verification across all value types (strings, hashes, lists, sets)
 //! - `StringCommandVerifier`: one of the two, for string commands, by whether data
 //!   structures are enabled
+//! - `ExactLocationVerifier`: matches one location of a key only
 
 use cache_core::{KeyVerifier, Location};
 
@@ -149,6 +150,33 @@ impl KeyVerifier for StringCommandVerifier<'_> {
             Self::Strings(v) => v.verify(key, location, allow_deleted),
             Self::AllTypes(v) => v.verify(key, location, allow_deleted),
         }
+    }
+}
+
+/// Matches `key` at one location only, `location`, checked as
+/// [`MultiTypeVerifier`] checks it.
+///
+/// A create of a hash, list or set records its entry for S3-FIFO with it.
+/// Looking the key up with any location would find whichever entry of the
+/// key comes first, and while an ADD or another create of the key has
+/// published an entry it is about to withdraw, that can be the other entry:
+/// the create would record nothing, and its collection would never be
+/// evicted (CRUCIBLE-149).
+pub struct ExactLocationVerifier<'a> {
+    inner: MultiTypeVerifier<'a>,
+    location: Location,
+}
+
+impl<'a> ExactLocationVerifier<'a> {
+    /// A verifier that matches `key` at `location` alone.
+    pub fn new(inner: MultiTypeVerifier<'a>, location: Location) -> Self {
+        Self { inner, location }
+    }
+}
+
+impl KeyVerifier for ExactLocationVerifier<'_> {
+    fn verify(&self, key: &[u8], location: Location, allow_deleted: bool) -> bool {
+        location == self.location && self.inner.verify(key, location, allow_deleted)
     }
 }
 

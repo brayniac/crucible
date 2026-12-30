@@ -26,7 +26,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use crate::location::Unlink;
-use crate::sync::{AtomicU16, AtomicU32, AtomicU64, Ordering, spin_loop};
+use crate::sync::{AtomicU32, AtomicU64, Ordering, spin_loop};
 
 /// Threshold for switching from SmallVec to HashSet.
 const SMALL_SET_THRESHOLD: usize = 16;
@@ -57,8 +57,9 @@ pub struct SetStorage {
 
 /// A single set slot with RwLock protection.
 pub struct SetSlot {
-    /// Generation counter for ABA protection.
-    generation: AtomicU16,
+    /// Generation counter for ABA protection. Counts every free of the slot in full; a location carries its low
+    /// 9 bits, and an S3-FIFO queue entry all 32 (see [`Self::stamp`]).
+    generation: AtomicU32,
     /// Next free slot index (when in free list).
     next_free: AtomicU32,
     /// Set data protected by RwLock.
@@ -235,7 +236,7 @@ impl SetSlot {
     /// Create a new empty slot.
     fn new() -> Self {
         Self {
-            generation: AtomicU16::new(0),
+            generation: AtomicU32::new(0),
             next_free: AtomicU32::new(EMPTY_FREE_LIST),
             data: RwLock::new(None),
         }
@@ -244,7 +245,17 @@ impl SetSlot {
     /// Get the current generation (masked to 9 bits for TypedLocation compatibility).
     #[inline]
     pub fn generation(&self) -> u16 {
-        self.generation.load(Ordering::Acquire) & 0x1FF
+        (self.generation.load(Ordering::Acquire) & 0x1FF) as u16
+    }
+
+    /// The generation in full, of which a location carries the low 9 bits.
+    /// Read by the create that allocated the slot, before it publishes the
+    /// set, it names that set alone: the counter takes 2^32 frees of the
+    /// slot to come back to it. The S3-FIFO queues keep it with each entry;
+    /// see [`SetStorage::with_held`].
+    #[inline]
+    pub fn stamp(&self) -> u32 {
+        self.generation.load(Ordering::Acquire)
     }
 
     /// Increment generation (wraps at 9 bits via mask in `generation()`).
@@ -452,6 +463,32 @@ impl SetStorage {
         self.slots
             .get(idx as usize)
             .is_some_and(|slot| slot.is_occupied())
+    }
+
+    /// Run `f` while holding the set in slot `idx` if the slot still holds
+    /// the set whose full generation is `stamp` (see [`SetSlot::stamp`]).
+    /// The slot's lock is held while `f` runs, so the set cannot be freed
+    /// and the slot reused meanwhile. `None`, without running `f`, if the
+    /// slot holds another set or none.
+    ///
+    /// `f` must not take this slot's lock.
+    pub fn with_held<R>(&self, idx: u32, stamp: u32, f: impl FnOnce() -> R) -> Option<R> {
+        let slot = self.get(idx)?;
+        // A stale entry, the common case once its set has been freed,
+        // costs one load rather than a lock.
+        if slot.stamp() != stamp {
+            return None;
+        }
+        let guard = slot.data.read();
+        // A free clears the data under the lock and only then counts the
+        // free, and a create stores its data after the count: so data
+        // present with the generation unchanged is the set stamped.
+        if slot.stamp() != stamp || guard.is_none() {
+            return None;
+        }
+        let result = f();
+        drop(guard);
+        Some(result)
     }
 
     /// Get the key stored in a slot (for eviction).

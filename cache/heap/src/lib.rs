@@ -74,6 +74,8 @@
 
 #[cfg(all(test, not(feature = "loom")))]
 mod collection_empty_tests;
+#[cfg(all(test, not(feature = "loom")))]
+mod collection_eviction_tests;
 mod entry;
 #[cfg(all(test, not(feature = "loom")))]
 mod expired_wrap_tests;
@@ -137,9 +139,12 @@ use entry::HeapEntry;
 use hash_storage::HashStorage;
 use list_storage::ListStorage;
 use location::{SlotLocation, TypedLocation, Unlink};
+use s3fifo_policy::ItemHolder;
 use set_storage::SetStorage;
 use storage::SlotStorage;
-use verifier::{HeapCacheVerifier, MultiTypeVerifier, StringCommandVerifier};
+use verifier::{
+    ExactLocationVerifier, HeapCacheVerifier, MultiTypeVerifier, StringCommandVerifier,
+};
 
 /// Number of random slots to sample when selecting an eviction victim.
 const EVICTION_SAMPLES: usize = 5;
@@ -225,6 +230,103 @@ pub struct HeapCache {
     data_structures_enabled: bool,
     /// Taken by each ADD, so two ADDs of one key never both store.
     add_locks: cache_core::KeyLocks,
+}
+
+/// Times a create of a hash, list or set evicts one of its type when that
+/// type's slots are all taken, before it gives up with `OutOfMemory`. More
+/// than one: other creates can take each slot freed.
+const FULL_TABLE_EVICTIONS: usize = 8;
+
+/// Holds an item of any type for the S3-FIFO policy (see [`ItemHolder`]): a
+/// string as a read of its slot, a hash, list or set under its slot's lock.
+/// The policy runs only hashtable operations while it holds an item, so no
+/// slot lock is taken twice.
+struct TypedHolder<'a> {
+    storage: &'a SlotStorage,
+    hash_storage: &'a HashStorage,
+    list_storage: &'a ListStorage,
+    set_storage: &'a SetStorage,
+}
+
+impl ItemHolder for TypedHolder<'_> {
+    fn with_held<R>(&self, location: u64, stamp: u32, f: impl FnOnce() -> R) -> Option<R> {
+        let loc = TypedLocation::from_location(cache_core::Location::from_raw(location));
+        debug_assert_eq!(
+            u32::from(loc.generation()),
+            stamp & u32::from(location::MAX_GENERATION),
+            "a stamp is its location's generation in full"
+        );
+        let idx = loc.slot_index();
+        match loc.value_type() {
+            ValueType::String => self.storage.with_held(location, stamp, f),
+            ValueType::Hash => self.hash_storage.with_held(idx, stamp, f),
+            ValueType::List => self.list_storage.with_held(idx, stamp, f),
+            ValueType::Set => self.set_storage.with_held(idx, stamp, f),
+        }
+    }
+}
+
+/// Bytes a collection write has added to `bytes_used` ahead of the write:
+/// its largest possible growth. The write settles it to what it actually
+/// added; whatever is not settled is given back when this is dropped.
+///
+/// Counting the growth first means that a free of the collection, which
+/// subtracts its size under the slot's lock, never subtracts a write's bytes
+/// before they are added: `bytes_used` cannot drop below what is stored and
+/// wrap.
+struct Reservation<'a> {
+    bytes_used: &'a AtomicUsize,
+    bytes: usize,
+}
+
+impl Reservation<'_> {
+    /// Settle `reserved` of the bytes reserved, a part no larger than what
+    /// remains, for a write that changed the collection by `delta`.
+    fn settle_part(&mut self, reserved: usize, delta: isize) {
+        debug_assert!(reserved <= self.bytes);
+        debug_assert!(
+            delta <= reserved as isize,
+            "a write grows by its estimate at most"
+        );
+        self.bytes -= reserved;
+        apply_bytes_delta(self.bytes_used, delta - reserved as isize);
+    }
+
+    /// Settle every byte reserved for a write that changed the collection by
+    /// `delta`.
+    fn settle(mut self, delta: isize) {
+        let reserved = self.bytes;
+        self.settle_part(reserved, delta);
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.bytes_used.fetch_sub(self.bytes, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Apply a signed change to a byte count.
+fn apply_bytes_delta(bytes_used: &AtomicUsize, delta: isize) {
+    if delta > 0 {
+        bytes_used.fetch_add(delta as usize, Ordering::Relaxed);
+    } else if delta < 0 {
+        bytes_used.fetch_sub(delta.unsigned_abs(), Ordering::Relaxed);
+    }
+}
+
+/// Bytes `bytes_used` counts for a hash field (`FIELD_OVERHEAD` in
+/// `hash_storage.rs`), at most, for a field of this size.
+fn hash_field_bytes(field: &[u8], value_len: usize) -> usize {
+    field.len() + value_len + 16
+}
+
+/// Bytes `bytes_used` counts for a list element or a set member: its length
+/// and 8 bytes of overhead, as the list and set storages count them.
+fn element_bytes(values: &[&[u8]]) -> usize {
+    values.iter().map(|v| v.len() + 8).sum()
 }
 
 /// Random slots tried per eviction sample before the sample gives up.
@@ -1064,7 +1166,7 @@ impl HeapCache {
     fn evict_s3fifo(&self, policy: &S3FifoPolicy) -> bool {
         // S3FifoPolicy::evict returns the locations of the items it unlinked.
         // We don't create ghosts for heap cache (would need more state)
-        let freed = policy.evict(self.hashtable.as_ref(), &self.storage, false);
+        let freed = policy.evict(self.hashtable.as_ref(), &self.holder(), false);
         for &location in &freed {
             // Use TypedLocation to handle all value types
             self.deallocate_typed_slot(TypedLocation::from_location(location));
@@ -1115,21 +1217,21 @@ impl HeapCache {
                 }
             } else if sample_idx < string_occupied + hash_occupied {
                 // Sample from hash storage
-                if let Some((k, _)) = self.sample_hash_slot(start, i, keep) {
+                if let Some((k, ..)) = self.sample_hash_slot(start, i, keep) {
                     (k, ValueType::Hash)
                 } else {
                     continue;
                 }
             } else if sample_idx < string_occupied + hash_occupied + list_occupied {
                 // Sample from list storage
-                if let Some((k, _)) = self.sample_list_slot(start, i, keep) {
+                if let Some((k, ..)) = self.sample_list_slot(start, i, keep) {
                     (k, ValueType::List)
                 } else {
                     continue;
                 }
             } else {
                 // Sample from set storage
-                if let Some((k, _)) = self.sample_set_slot(start, i, keep) {
+                if let Some((k, ..)) = self.sample_set_slot(start, i, keep) {
                     (k, ValueType::Set)
                 } else {
                     continue;
@@ -1195,11 +1297,11 @@ impl HeapCache {
                 self.sample_string_slot(start, i, keep)
                     .map(|(k, _expired)| k)
             } else if sample_idx < string_occupied + hash_occupied {
-                self.sample_hash_slot(start, i, keep).map(|(k, _)| k)
+                self.sample_hash_slot(start, i, keep).map(|(k, ..)| k)
             } else if sample_idx < string_occupied + hash_occupied + list_occupied {
-                self.sample_list_slot(start, i, keep).map(|(k, _)| k)
+                self.sample_list_slot(start, i, keep).map(|(k, ..)| k)
             } else {
-                self.sample_set_slot(start, i, keep).map(|(k, _)| k)
+                self.sample_set_slot(start, i, keep).map(|(k, ..)| k)
             };
 
             if let Some(key) = key {
@@ -1245,20 +1347,20 @@ impl HeapCache {
     }
 
     /// Sample a random occupied slot from hash storage, passing over one that
-    /// holds the key `keep`.
+    /// holds the key `keep`: its key, index and generation.
     fn sample_hash_slot(
         &self,
         start: u32,
         offset: u32,
         keep: Option<&[u8]>,
-    ) -> Option<(Vec<u8>, u16)> {
+    ) -> Option<(Vec<u8>, u32, u16)> {
         sample_slot(start, offset, self.hash_storage.high_water(), |idx| {
             if !self.hash_storage.is_slot_occupied(idx) {
                 return None;
             }
             let generation = self.hash_storage.get(idx)?.generation();
             let key = self.hash_storage.get_key(idx, generation)?;
-            (keep != Some(key.as_slice())).then_some((key, generation))
+            (keep != Some(key.as_slice())).then_some((key, idx, generation))
         })
     }
 
@@ -1269,14 +1371,14 @@ impl HeapCache {
         start: u32,
         offset: u32,
         keep: Option<&[u8]>,
-    ) -> Option<(Vec<u8>, u16)> {
+    ) -> Option<(Vec<u8>, u32, u16)> {
         sample_slot(start, offset, self.list_storage.high_water(), |idx| {
             if !self.list_storage.is_slot_occupied(idx) {
                 return None;
             }
             let generation = self.list_storage.get(idx)?.generation();
             let key = self.list_storage.get_key(idx, generation)?;
-            (keep != Some(key.as_slice())).then_some((key, generation))
+            (keep != Some(key.as_slice())).then_some((key, idx, generation))
         })
     }
 
@@ -1287,14 +1389,14 @@ impl HeapCache {
         start: u32,
         offset: u32,
         keep: Option<&[u8]>,
-    ) -> Option<(Vec<u8>, u16)> {
+    ) -> Option<(Vec<u8>, u32, u16)> {
         sample_slot(start, offset, self.set_storage.high_water(), |idx| {
             if !self.set_storage.is_slot_occupied(idx) {
                 return None;
             }
             let generation = self.set_storage.get(idx)?.generation();
             let key = self.set_storage.get_key(idx, generation)?;
-            (keep != Some(key.as_slice())).then_some((key, generation))
+            (keep != Some(key.as_slice())).then_some((key, idx, generation))
         })
     }
 
@@ -1325,7 +1427,7 @@ impl HeapCache {
                 // returns.
                 for location in policy.record_insert(
                     self.hashtable.as_ref(),
-                    &self.storage,
+                    &self.holder(),
                     bucket_index,
                     item_info,
                     stamp,
@@ -1595,22 +1697,20 @@ impl HeapCache {
                 }
             }
 
-            // Allocate a new slot based on type
-            let (idx, generation) = match value_type {
-                ValueType::Hash => self
-                    .hash_storage
-                    .allocate()
-                    .ok_or(CacheError::OutOfMemory)?,
-                ValueType::List => self
-                    .list_storage
-                    .allocate()
-                    .ok_or(CacheError::OutOfMemory)?,
-                ValueType::Set => self.set_storage.allocate().ok_or(CacheError::OutOfMemory)?,
-                ValueType::String => {
-                    // String uses regular storage, handle separately
-                    return Err(CacheError::WrongType);
-                }
-            };
+            if value_type == ValueType::String {
+                // String uses regular storage, handle separately
+                return Err(CacheError::WrongType);
+            }
+
+            // Base size: key length + 16 bytes for metadata (expire_at,
+            // cas_token), as each storage's `size` counts it. Room is made
+            // for it as for a string; the caller has reserved the bytes its
+            // write adds.
+            let base_size = key.len() + 16;
+            self.make_room(base_size, Some(key))?;
+
+            // Allocate a new slot, evicting one of the type if all are taken.
+            let (idx, generation, stamp) = self.allocate_typed(key, value_type)?;
 
             // Initialize the slot
             let cas_token = self.cas_counter.fetch_add(1, Ordering::Relaxed);
@@ -1621,9 +1721,8 @@ impl HeapCache {
                 ValueType::String => unreachable!(),
             };
 
-            // Track base size for new key (key + metadata overhead)
-            // Base size: key length + 16 bytes for metadata (expire_at, cas_token)
-            let base_size = key.len() + 16;
+            // Counted before the entry is published: once it is, a DELETE,
+            // a flush or an eviction can free it and subtract its size.
             self.bytes_used.fetch_add(base_size, Ordering::Relaxed);
 
             // Index it unless the key is present. An ADD, so two concurrent
@@ -1644,7 +1743,11 @@ impl HeapCache {
                 self.deallocate_typed_slot(TypedLocation::from_location(old_loc));
             }
             match result {
-                Ok(()) => return Ok((idx, generation, true)),
+                Ok(()) => {
+                    // Tracked, so S3-FIFO can evict it.
+                    self.record_collection_insert(key, typed_loc.to_location(), stamp);
+                    return Ok((idx, generation, true));
+                }
                 Err(e) => {
                     // A write that unlinked the published entry frees the slot
                     // itself; otherwise roll back.
@@ -1662,14 +1765,150 @@ impl HeapCache {
         }
     }
 
-    /// Apply a signed change to the tracked bytes.
-    fn add_bytes_delta(&self, delta: isize) {
-        if delta > 0 {
-            self.bytes_used.fetch_add(delta as usize, Ordering::Relaxed);
-        } else if delta < 0 {
-            self.bytes_used
-                .fetch_sub(delta.unsigned_abs(), Ordering::Relaxed);
+    /// Make room for a collection write to `key` that grows it by `bytes` at
+    /// most, as a SET makes room for its item, and count those bytes now
+    /// (see [`Reservation`]). LFU and random eviction pass over `key`;
+    /// S3-FIFO can evict it, and the write then finds it gone and creates it
+    /// again.
+    fn reserve(&self, key: &[u8], bytes: usize) -> CacheResult<Reservation<'_>> {
+        self.make_room(bytes, Some(key))?;
+        self.bytes_used.fetch_add(bytes, Ordering::Relaxed);
+        Ok(Reservation {
+            bytes_used: &self.bytes_used,
+            bytes,
+        })
+    }
+
+    /// The holder the S3-FIFO policy acts on queue entries through.
+    fn holder(&self) -> TypedHolder<'_> {
+        TypedHolder {
+            storage: &self.storage,
+            hash_storage: &self.hash_storage,
+            list_storage: &self.list_storage,
+            set_storage: &self.set_storage,
         }
+    }
+
+    /// Record the create of a hash, list or set, indexed at `location`, in
+    /// the S3-FIFO queues. `stamp` is its slot's full generation, read
+    /// before it was published.
+    ///
+    /// The entry is found by its exact location ([`ExactLocationVerifier`]),
+    /// not by the key's first entry, so a concurrent ADD or create of the key
+    /// that has published an entry it will withdraw does not hide this one.
+    /// Nothing is recorded if no entry names it any more: another write
+    /// replaced or removed it, and frees it.
+    fn record_collection_insert(&self, key: &[u8], location: cache_core::Location, stamp: u32) {
+        let EvictionState::S3Fifo(policy) = &self.eviction_state else {
+            return;
+        };
+        let verifier = ExactLocationVerifier::new(self.multi_type_verifier(), location);
+        let Some((bucket_index, item_info)) = self.hashtable.lookup_for_tracking(key, &verifier)
+        else {
+            return;
+        };
+        for location in policy.record_insert(
+            self.hashtable.as_ref(),
+            &self.holder(),
+            bucket_index,
+            item_info,
+            stamp,
+            false,
+        ) {
+            self.deallocate_typed_slot(TypedLocation::from_location(location));
+        }
+    }
+
+    /// Allocate a slot of `value_type` (a hash, list or set) and return its
+    /// index, its generation and its stamp (see [`Slot::stamp`]). When
+    /// every slot of the type is taken, evict one item of the type and try
+    /// again, up to [`FULL_TABLE_EVICTIONS`] times, then `OutOfMemory`.
+    ///
+    /// [`Slot::stamp`]: slot::Slot::stamp
+    fn allocate_typed(&self, key: &[u8], value_type: ValueType) -> CacheResult<(u32, u16, u32)> {
+        for _ in 0..=FULL_TABLE_EVICTIONS {
+            // The slot is this create's until it publishes, so the stamp
+            // read now is the generation it allocated.
+            let allocated = match value_type {
+                ValueType::Hash => self.hash_storage.allocate().map(|(idx, generation)| {
+                    (
+                        idx,
+                        generation,
+                        self.hash_storage.get(idx).map(|s| s.stamp()),
+                    )
+                }),
+                ValueType::List => self.list_storage.allocate().map(|(idx, generation)| {
+                    (
+                        idx,
+                        generation,
+                        self.list_storage.get(idx).map(|s| s.stamp()),
+                    )
+                }),
+                ValueType::Set => self.set_storage.allocate().map(|(idx, generation)| {
+                    (
+                        idx,
+                        generation,
+                        self.set_storage.get(idx).map(|s| s.stamp()),
+                    )
+                }),
+                ValueType::String => return Err(CacheError::WrongType),
+            };
+            if let Some((idx, generation, stamp)) = allocated {
+                return Ok((idx, generation, stamp.unwrap_or(u32::from(generation))));
+            }
+            if !self.evict_collection(value_type, key) {
+                return Err(CacheError::OutOfMemory);
+            }
+        }
+        Err(CacheError::OutOfMemory)
+    }
+
+    /// Evict one hash, list or set of `value_type`, not `keep`'s, to free a
+    /// slot of that type. Of [`EVICTION_SAMPLES`] sampled, the least
+    /// frequently read is evicted under LFU and S3-FIFO, and the first under
+    /// random eviction. S3-FIFO's queues cannot pick an item of one type, so
+    /// it samples as LFU does here; the evicted item's queue entry is then
+    /// stale, and dropped when it reaches the head of its queue.
+    fn evict_collection(&self, value_type: ValueType, keep: &[u8]) -> bool {
+        let start = self.eviction_counter.fetch_add(1, Ordering::Relaxed);
+        let random = matches!(self.eviction_state, EvictionState::Random);
+        let mut victim: Option<(Vec<u8>, TypedLocation, u8)> = None;
+        for i in 0..EVICTION_SAMPLES as u32 {
+            let sampled = match value_type {
+                ValueType::Hash => self.sample_hash_slot(start, i, Some(keep)),
+                ValueType::List => self.sample_list_slot(start, i, Some(keep)),
+                ValueType::Set => self.sample_set_slot(start, i, Some(keep)),
+                ValueType::String => return false,
+            };
+            let Some((key, idx, generation)) = sampled else {
+                continue;
+            };
+            let loc = TypedLocation::with_type(value_type, idx, generation);
+            // Read without counting an access, as LFU eviction does.
+            let freq = self
+                .hashtable
+                .get_item_frequency(&key, loc.to_location())
+                .unwrap_or(0);
+            if victim.as_ref().is_none_or(|v| freq < v.2) {
+                victim = Some((key, loc, freq));
+            }
+            if random {
+                break;
+            }
+        }
+        let Some((key, loc, _)) = victim else {
+            return false;
+        };
+        // Unlinked by its exact location: a key moved to another slot, or
+        // replaced by another type, since the sample is left alone. Only the
+        // caller whose remove succeeds frees the slot.
+        if self.hashtable.remove(&key, loc.to_location()) {
+            self.deallocate_typed_slot(loc);
+            return true;
+        }
+        // Another write freed it, or will: the caller tries the allocation
+        // again.
+        true
     }
 
     /// Deallocate a typed slot.
@@ -2050,6 +2289,7 @@ impl HashCache for HeapCache {
         }
         let mut retried = false;
         loop {
+            let reserved = self.reserve(key, hash_field_bytes(field, value.len()))?;
             let (idx, generation, created) =
                 self.get_or_create_typed(key, ValueType::Hash, ttl, &mut retried)?;
             // `None`: the hash expired, or was deleted or replaced, since the
@@ -2060,7 +2300,7 @@ impl HashCache for HeapCache {
             else {
                 continue;
             };
-            self.add_bytes_delta(bytes_delta);
+            reserved.settle(bytes_delta);
             return Ok(created);
         }
     }
@@ -2075,7 +2315,12 @@ impl HashCache for HeapCache {
             return Err(CacheError::Unsupported);
         }
         let mut retried = false;
+        let total: usize = fields
+            .iter()
+            .map(|(field, value)| hash_field_bytes(field, value.len()))
+            .sum();
         'attempt: loop {
+            let mut reserved = self.reserve(key, total)?;
             let (idx, generation, created) =
                 self.get_or_create_typed(key, ValueType::Hash, ttl, &mut retried)?;
 
@@ -2092,8 +2337,8 @@ impl HashCache for HeapCache {
                 };
                 // Counted per field: the fields written before a retry are
                 // in the old hash's size, which is subtracted when it is
-                // freed.
-                self.add_bytes_delta(bytes_delta);
+                // freed. A retry reserves every field again.
+                reserved.settle_part(hash_field_bytes(field, value.len()), bytes_delta);
                 new_count += created;
             }
             return Ok(new_count);
@@ -2227,6 +2472,7 @@ impl HashCache for HeapCache {
         }
         let mut retried = false;
         loop {
+            let reserved = self.reserve(key, hash_field_bytes(field, value.len()))?;
             let (idx, generation, created) =
                 self.get_or_create_typed(key, ValueType::Hash, ttl, &mut retried)?;
             // The check and the set of the field happen under one lock.
@@ -2238,7 +2484,7 @@ impl HashCache for HeapCache {
             else {
                 continue;
             };
-            self.add_bytes_delta(bytes_delta);
+            reserved.settle(bytes_delta);
             return Ok(set);
         }
     }
@@ -2248,7 +2494,10 @@ impl HashCache for HeapCache {
             return Err(CacheError::Unsupported);
         }
         let mut retried = false;
+        // The new value is an i64 in decimal: 20 bytes at most.
+        let most = hash_field_bytes(field, 20);
         loop {
+            let reserved = self.reserve(key, most)?;
             let (idx, generation, created) =
                 self.get_or_create_typed(key, ValueType::Hash, None, &mut retried)?;
             // The read and the write of the field happen under one lock.
@@ -2261,7 +2510,7 @@ impl HashCache for HeapCache {
                 continue;
             };
             let (new_value, bytes_delta) = result?;
-            self.add_bytes_delta(bytes_delta);
+            reserved.settle(bytes_delta);
             return Ok(new_value);
         }
     }
@@ -2273,7 +2522,9 @@ impl ListCache for HeapCache {
             return Err(CacheError::Unsupported);
         }
         let mut retried = false;
+        let most = element_bytes(values);
         loop {
+            let reserved = self.reserve(key, most)?;
             let (idx, generation, created) =
                 self.get_or_create_typed(key, ValueType::List, ttl, &mut retried)?;
             // `None`: the list expired, or was deleted or replaced, since the
@@ -2284,7 +2535,7 @@ impl ListCache for HeapCache {
             else {
                 continue;
             };
-            self.bytes_used.fetch_add(bytes_added, Ordering::Relaxed);
+            reserved.settle(bytes_added as isize);
             return Ok(len);
         }
     }
@@ -2294,7 +2545,9 @@ impl ListCache for HeapCache {
             return Err(CacheError::Unsupported);
         }
         let mut retried = false;
+        let most = element_bytes(values);
         loop {
+            let reserved = self.reserve(key, most)?;
             let (idx, generation, created) =
                 self.get_or_create_typed(key, ValueType::List, ttl, &mut retried)?;
             // `None`: the list expired, or was deleted or replaced, since the
@@ -2305,7 +2558,7 @@ impl ListCache for HeapCache {
             else {
                 continue;
             };
-            self.bytes_used.fetch_add(bytes_added, Ordering::Relaxed);
+            reserved.settle(bytes_added as isize);
             return Ok(len);
         }
     }
@@ -2477,9 +2730,10 @@ impl ListCache for HeapCache {
         }
         match self.lookup_typed(key, ValueType::List)? {
             Some((idx, generation)) => {
+                let reserved = self.reserve(key, element_bytes(values))?;
                 match self.list_storage.lpush(idx, generation, key, values, false) {
                     Some((len, bytes_added)) => {
-                        self.bytes_used.fetch_add(bytes_added, Ordering::Relaxed);
+                        reserved.settle(bytes_added as isize);
                         Ok(len)
                     }
                     None => Ok(0),
@@ -2495,9 +2749,10 @@ impl ListCache for HeapCache {
         }
         match self.lookup_typed(key, ValueType::List)? {
             Some((idx, generation)) => {
+                let reserved = self.reserve(key, element_bytes(values))?;
                 match self.list_storage.rpush(idx, generation, key, values, false) {
                     Some((len, bytes_added)) => {
-                        self.bytes_used.fetch_add(bytes_added, Ordering::Relaxed);
+                        reserved.settle(bytes_added as isize);
                         Ok(len)
                     }
                     None => Ok(0),
@@ -2514,7 +2769,9 @@ impl SetCache for HeapCache {
             return Err(CacheError::Unsupported);
         }
         let mut retried = false;
+        let most = element_bytes(members);
         loop {
+            let reserved = self.reserve(key, most)?;
             let (idx, generation, created) =
                 self.get_or_create_typed(key, ValueType::Set, ttl, &mut retried)?;
             // `None`: the set expired, or was deleted or replaced, since the
@@ -2525,7 +2782,7 @@ impl SetCache for HeapCache {
             else {
                 continue;
             };
-            self.bytes_used.fetch_add(bytes_added, Ordering::Relaxed);
+            reserved.settle(bytes_added as isize);
             return Ok(added);
         }
     }
