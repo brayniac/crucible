@@ -96,7 +96,9 @@ const MAX_CONNECTIONS: u32 = 16_000;
 /// [`bounded`], to a command or to the AUTH on a new connection, holds its
 /// client connection, a task waiting on a late reply in
 /// [`await_late_reply`] and a PTTL probe in [`probe_pttl`] hold their backend
-/// connection, and none of them holds two timers at once. (A connect timeout
+/// connection, a client task waiting in [`Downstream::flush`] for room in the
+/// send pool holds its client connection, and none of them holds two timers
+/// at once. (A connect timeout
 /// uses a timespec of the connection's own, not this pool.) So the timers in
 /// use never outnumber the connections, as long as each timer is given back
 /// when its wait ends. A client that disconnects while its command waits
@@ -1070,12 +1072,12 @@ fn route_command(cmd: &Command<'_>, ring: &ketama::Ring, num_backends: usize) ->
         //
         // Every other command without a key goes to node 0, and the client
         // gets node 0's answer alone: CONFIG GET and the other CONFIG
-        // subcommands, and CLUSTER. PING, HELLO, ASKING, READONLY and
-        // READWRITE are answered by the proxy (PONG, or `-ERR unsupported
-        // command`), but only once a connection to node 0 is made. A command
-        // the proxy does not parse, such as DBSIZE, INFO, KEYS or SCAN, is
-        // answered `-ERR protocol error` and the client disconnected, without
-        // reaching any node.
+        // subcommands, and CLUSTER. HELLO, ASKING, READONLY and READWRITE are
+        // answered `-ERR unsupported command` by the proxy, but only once a
+        // connection to node 0 is made; PING is answered without one, in
+        // `next_request`. A command the proxy does not parse, such as
+        // DBSIZE, INFO, KEYS or SCAN, is answered with an error without
+        // reaching any node, and the connection stays open.
         _ => 0,
     }
 }

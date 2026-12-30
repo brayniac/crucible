@@ -275,11 +275,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the requests before them, so a client could read one key's value as another's. A pipeline the
   proxy answers without a backend, such as GETs the local cache answers, or PINGs, could use up the
   worker's 1024 send slots in one read, and a reply refused for want of a slot was dropped; 3000
-  cached GETs in one write got about 1025 replies. A reply the slots cannot take now waits, in
-  order, until they can, and the next request runs after it is sent; a reply that cannot be sent
-  within 5 seconds closes the connection. A reply longer than the whole send pool (16 MB), such as
-  a value that long, was never sent; it is now sent in pieces. Affects v0.4.0 to v0.5.1, and v0.3.5
-  to v0.3.8 run with `--async`
+  cached GETs in one write got about 1025 replies. Replies are now kept in order and sent in
+  pieces of up to 64 KB, each once the one before it has been taken by the socket, so a client
+  that reads slowly sets its own pace, and one that does not read holds 64 KB of the pool and not
+  all of it: the other clients of its worker are still answered. The replies of a pipeline go out
+  together: they are sent when 64 KB are waiting, before a request waits for a backend, when no
+  complete request is left in what the client sent, and before a close; a request runs only while
+  less than 64 KB of replies wait. A piece that finds no room in the pool for 5 seconds closes the
+  connection: the 5 seconds are a wait for a send slot, not a limit on how long the client takes to
+  read. A reply longer than the whole send pool (16 MB), such as a value that long, was never sent;
+  it is now sent in pieces. Affects v0.4.0 to v0.5.1, and v0.3.5 to v0.3.8 run with `--async`
 - Proxy: PING was answered only after a connection to node 0 was made, so with node 0 down a
   health check got `-ERR backend unavailable` and was disconnected. PING is now answered without a
   backend. Affects v0.4.0 to v0.5.1, and v0.3.5 to v0.3.8 run with `--async`
