@@ -249,12 +249,10 @@ impl S3FifoPolicy {
     ) -> Option<QueueEntry> {
         // The entry is stale if its item was overwritten, deleted or evicted
         // since it was queued; it is dropped.
-        let Some(current_info) = hashtable.get_info_at_bucket(entry.bucket_index(), |info| {
+        let current_info = hashtable.get_info_at_bucket(entry.bucket_index(), |info| {
             // Match tag and location (ignore frequency which may have changed)
             (info & COMPARE_MASK) == (entry.item_info & COMPARE_MASK)
-        }) else {
-            return None;
-        };
+        })?;
 
         let current_freq = ((current_info >> 44) & 0xFF) as u8;
         let location = current_info & LOCATION_MASK;
