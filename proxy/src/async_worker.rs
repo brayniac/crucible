@@ -345,6 +345,23 @@ impl Downstream {
         self.pending.borrow_mut().extend_from_slice(data);
     }
 
+    /// [`send`](Self::send) the concatenation of `parts`.
+    fn send_parts(&self, parts: &[&[u8]]) {
+        let mut pending = self.pending.borrow_mut();
+        pending.reserve(parts.iter().map(|part| part.len()).sum());
+        for part in parts {
+            pending.extend_from_slice(part);
+        }
+    }
+
+    /// [`send`](Self::send) the `len` bytes `encode` writes.
+    fn send_encoded(&self, len: usize, encode: impl FnOnce(&mut [u8])) {
+        let mut pending = self.pending.borrow_mut();
+        let start = pending.len();
+        pending.resize(start + len, 0);
+        encode(&mut pending[start..]);
+    }
+
     /// Whether a piece or more is waiting to be sent.
     fn piece_waiting(&self) -> bool {
         self.pending.borrow().len() >= SEND_PIECE
@@ -1837,31 +1854,27 @@ async fn process_command(
 // ── Response helpers ────────────────────────────────────────────────────
 
 /// Send a RESP bulk string to the client connection.
+///
+/// Written straight into the replies kept to be sent, with one copy of
+/// `data`.
 fn send_bulk_string(client: &Downstream, data: &[u8]) {
-    let mut buf = BytesMut::with_capacity(data.len() + 16);
-    buf.extend_from_slice(b"$");
-    write_usize(&mut buf, data.len());
-    buf.extend_from_slice(b"\r\n");
-    buf.extend_from_slice(data);
-    buf.extend_from_slice(b"\r\n");
-    client.send(&buf);
+    let mut header = BytesMut::with_capacity(24);
+    header.extend_from_slice(b"$");
+    write_usize(&mut header, data.len());
+    header.extend_from_slice(b"\r\n");
+    client.send_parts(&[&header, data, b"\r\n"]);
 }
 
 /// Encode a `resp_proto::Value` into RESP wire format and send to the client.
 fn send_value(client: &Downstream, value: &Value) {
-    let len = value.encoded_len();
-    let mut buf = vec![0u8; len];
-    value.encode(&mut buf);
-    client.send(&buf);
+    client.send_encoded(value.encoded_len(), |buf| {
+        value.encode(buf);
+    });
 }
 
 /// Send an error response to the client.
 fn send_error(client: &Downstream, msg: &str) {
-    let mut buf = BytesMut::with_capacity(msg.len() + 8);
-    buf.extend_from_slice(b"-ERR ");
-    buf.extend_from_slice(msg.as_bytes());
-    buf.extend_from_slice(b"\r\n");
-    client.send(&buf);
+    client.send_parts(&[b"-ERR ", msg.as_bytes(), b"\r\n"]);
 }
 
 /// Convert a typed client result to a wire response and send to the client.
