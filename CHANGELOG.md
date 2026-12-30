@@ -256,6 +256,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that memory and not the small queue's size limits what it holds. The default of 26 is unchanged
 
 ### Fixed
+- Proxy: with several backend nodes, FLUSHALL and FLUSHDB were sent to the first node only and
+  answered `+OK`, so the other nodes kept their data; CONFIG SET, CONFIG RESETSTAT and CONFIG
+  REWRITE changed the first node only. They now go to every node, one after the other. When every
+  node answers, the client gets the first node's reply; otherwise one error that says how many
+  nodes confirmed it and what went wrong on each of the others, such as `-ERR FLUSHALL confirmed by
+  1 of 2 nodes; 10.0.0.2:6379: backend timed out`, and a node that fails does not stop the others
+  being sent it, nor disconnect the client. A node that timed out may still apply it. If the client
+  disconnects before the end, the nodes not yet sent it do not get it. The other commands without a
+  key are unchanged: CONFIG GET and the other CONFIG subcommands, and CLUSTER, are answered by the
+  first node alone. Affects v0.4.0 to v0.5.1
+- Proxy: the AUTH sent on a new backend connection when `backend.password` is set had no time
+  limit, so a node that accepted the connection and never answered it blocked the client for good.
+  It is now bounded by `backend.read_timeout_ms`; when the limit passes, the connection is closed
+  and the client answered `-ERR backend unavailable` and disconnected, as when the AUTH is refused.
+  Affects v0.4.0 to v0.5.1
+- Proxy: when a client disconnected while the proxy was connecting to a backend node for it, or
+  waiting on that connection's AUTH, the connection stayed open until the node closed it, counting
+  against the worker's connection limit (16,000 by default); clients that leave within a few
+  milliseconds of their first command left about half of them open. They are now closed. Affects
+  v0.4.0 to v0.5.1
 - With `policy = "s3fifo"`, SETs failed with out-of-memory while small-queue segments were held:
   by a GET whose value was still being sent, from v0.3.0, and by a large SET whose value was still
   being received, from v0.5.0. Eviction condemns a held segment but cannot free it until the hold
