@@ -286,7 +286,13 @@ fn respond(store: &mut Store, name: &[u8], args: &[Vec<u8>]) -> Vec<u8> {
             store.sets.clear();
             b"+OK\r\n".to_vec()
         }
-        b"CONFIG" if args[1].eq_ignore_ascii_case(b"SET") => b"+OK\r\n".to_vec(),
+        b"CONFIG"
+            if [&b"SET"[..], b"RESETSTAT", b"REWRITE"]
+                .iter()
+                .any(|sub| args[1].eq_ignore_ascii_case(sub)) =>
+        {
+            b"+OK\r\n".to_vec()
+        }
         b"CONFIG" if args[1].eq_ignore_ascii_case(b"GET") => array(&[&args[2], b"0"]),
         _ => b"-ERR unknown command\r\n".to_vec(),
     }
@@ -1576,18 +1582,27 @@ fn a_flush_with_a_node_down_is_a_partial_error() {
     assert_eq!(got(&setup, 1, b"FLUSHALL").len(), 1);
 }
 
-/// CONFIG SET reaches every node; CONFIG GET is answered by node 0 alone.
+/// CONFIG SET, RESETSTAT and REWRITE reach every node; CONFIG GET is
+/// answered by node 0 alone.
 #[test]
 fn config_set_reaches_every_node_and_config_get_node_0() {
     let mut setup = Setup::new(false, 2);
-    assert_eq!(
-        setup.send(&[b"CONFIG", b"SET", b"maxmemory", b"1mb"]),
-        "+OK\r\n"
-    );
+    let every_node: [&[&[u8]]; 3] = [
+        &[b"CONFIG", b"SET", b"maxmemory", b"1mb"],
+        &[b"CONFIG", b"RESETSTAT"],
+        &[b"CONFIG", b"rewrite"],
+    ];
+    for cmd in every_node {
+        assert_eq!(setup.send(cmd), "+OK\r\n");
+    }
     for idx in 0..2 {
         assert_eq!(
             got(&setup, idx, b"CONFIG"),
-            vec![vec!["CONFIG", "SET", "maxmemory", "1mb"]],
+            vec![
+                vec!["CONFIG", "SET", "maxmemory", "1mb"],
+                vec!["CONFIG", "RESETSTAT"],
+                vec!["CONFIG", "rewrite"],
+            ],
             "node {idx}"
         );
     }
@@ -1595,8 +1610,8 @@ fn config_set_reaches_every_node_and_config_get_node_0() {
         setup.send(&[b"CONFIG", b"GET", b"maxmemory"]),
         "*2\r\n$9\r\nmaxmemory\r\n$1\r\n0\r\n"
     );
-    assert_eq!(got(&setup, 0, b"CONFIG").len(), 2);
-    assert_eq!(got(&setup, 1, b"CONFIG").len(), 1);
+    assert_eq!(got(&setup, 0, b"CONFIG").len(), 4);
+    assert_eq!(got(&setup, 1, b"CONFIG").len(), 3);
 }
 
 /// A CONFIG SET, RESETSTAT or REWRITE changes no value, so the local cache
@@ -1620,6 +1635,53 @@ fn a_config_command_to_every_node_leaves_the_local_cache() {
     assert_eq!(reply, "+OK\r\n");
     assert_eq!(setup.get(&key), "$1\r\nv\r\n");
     assert_eq!(got(&setup, 0, b"GET").len(), gets);
+}
+
+/// A flush of two nodes empties the local cache before node 0 is sent it,
+/// and again after node 1's reply. While node 1 has not applied it, a GET of
+/// a node 1 key reaches node 1, not the local cache, and the value it caches
+/// is gone once the flush is answered.
+#[test]
+fn a_flush_of_two_nodes_empties_the_local_cache_before_and_after() {
+    let mut setup = Setup::new(true, 2);
+    let keys = keys_on_every_node(&mut setup, 2);
+    let key = keys_on_node(&setup, &keys, 1)[0].clone();
+    get_until_kept_on(&mut setup, 1, &key, "$1\r\nv\r\n");
+
+    // Node 1 applies and answers the flush only when gate 1 is released.
+    setup.nodes[1]
+        .defer_next
+        .lock()
+        .unwrap()
+        .push((b"FLUSHALL".to_vec(), 1));
+    write_command(&mut setup.stream, &[b"FLUSHALL"]);
+    wait_until("node 1's flush", || {
+        setup.nodes[1].arrived.lock().unwrap().contains(&1)
+    });
+    assert_eq!(got(&setup, 0, b"FLUSHALL").len(), 1);
+
+    let mut reader = setup.connect();
+    let gets = got(&setup, 1, b"GET").len();
+    assert_eq!(send(&mut reader, &[b"GET", key.as_bytes()]), "$1\r\nv\r\n");
+    assert_eq!(
+        got(&setup, 1, b"GET").len(),
+        gets + 1,
+        "the flush did not empty the local cache before its first send"
+    );
+    assert_eq!(send(&mut reader, &[b"GET", key.as_bytes()]), "$1\r\nv\r\n");
+    assert_eq!(
+        got(&setup, 1, b"GET").len(),
+        gets + 1,
+        "the local cache did not keep the value, so the test proves nothing"
+    );
+
+    setup.nodes[1].released.lock().unwrap().insert(1);
+    assert_eq!(read_reply(&mut setup.stream), "+OK\r\n");
+    assert_eq!(
+        send(&mut reader, &[b"GET", key.as_bytes()]),
+        "$-1\r\n",
+        "the flush did not empty the local cache after its last reply"
+    );
 }
 
 /// With two nodes, a flush node 0 applies after its timeout leaves no
