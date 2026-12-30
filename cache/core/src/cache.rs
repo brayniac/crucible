@@ -1821,7 +1821,10 @@ impl<H: Hashtable> TieredCache<H> {
     /// This implements memcached CAS semantics:
     /// - If the key doesn't exist, returns `Err(CacheError::KeyNotFound)`
     /// - If the CAS token doesn't match (item was modified), returns `Ok(false)`
-    /// - If the CAS token matches, updates the item and returns `Ok(true)`
+    /// - If the CAS token matches, updates the item and returns `Ok(true)`,
+    ///   also when making space for the new value evicted the item the token
+    ///   names: the new value is then stored if the key is still absent
+    ///   (see the `own_eviction` module)
     ///
     /// # Arguments
     /// * `key` - The key to update
