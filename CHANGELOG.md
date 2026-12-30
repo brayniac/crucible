@@ -280,8 +280,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   58,798); now none of 20 do, with 128,112 to 144,498. The io_uring tier also refused writes while
   it had free segments when each of its write buffers (16 by default) was held by a Live segment,
   which is flushed only once it fills, and a bucket no longer written to never fills its own. Such a
-  refusal now seals the oldest Live segment that holds a buffer and queues its flush, which returns
-  the buffer when it completes; it evicts nothing, and loses no item.
+  refusal, when no flush is in flight, now seals the oldest Live segment that holds a buffer and
+  queues its flush, which returns the buffer when it completes; it evicts nothing, and loses no
+  item.
   Affects v0.2.0 to v0.5.1 (the io_uring tier since v0.3.6)
 - Proxy: a GET that missed the local cache could cache the value it read before a write of the
   key, or a flush, and keep it for up to `cache.ttl_ms` (5 minutes by default) or until the next
