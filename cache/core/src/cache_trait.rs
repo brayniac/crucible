@@ -520,7 +520,8 @@ pub trait Cache: Send + Sync + 'static {
     ///
     /// Returns `CacheError::Unsupported` - only TieredCache supports this.
     /// `TieredCache` also returns `Unsupported` when Layer 0 would be left
-    /// with too few segments free of other writes. The caller then receives
+    /// with too few segments free of other writes, or cannot make space for
+    /// the reservation. The caller then receives
     /// the value into a buffer of its own and stores that with `set`.
     ///
     /// # Example

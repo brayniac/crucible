@@ -14,9 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   limits how many items the cache holds; raise `hashtable_power`
 - Admin metric `cache_admission_bypasses` (segment backend only), from the new
   `CacheInternalStats::admission_bypasses`: with `policy = "s3fifo"`, SETs stored in the main cache
-  because the small queue had no segment to free or to write into, its segments being held by GETs
-  still sending and by large SETs still being received. Such items skip admission and can evict
-  hot items; a count that keeps growing means the small queue is too small for those holds
+  because the small queue could make no space: its segments were held by GETs still sending or by
+  large SETs still being received, or taken by other workers' writes and evictions. Such items skip
+  admission and can evict hot items; a count that keeps growing means the small queue is too small
+  for that load
 - `--version` on `crucible-server`, `crucible-proxy` and `ping-server`
 - `slab-cache` library: `SlabCacheConfig::max_value_len`, the longest value a cache of that
   configuration stores with a key of a given length, and the constants `MAX_KEY_LEN` and

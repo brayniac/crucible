@@ -43,9 +43,11 @@ const LAYER1_WRITE_ATTEMPTS: usize = 64;
 /// How many times [`TieredCache::write_layer1_pinned`] yields, for one write,
 /// to another thread's eviction of layer 1 without counting an attempt.
 ///
-/// A backstop: each wait lasts while some eviction is in flight, and every
-/// eviction ends, but new ones can start as old ones end.
-const LAYER1_WRITE_WAITS: usize = 4096;
+/// It bounds how long a SET that must fail holds its thread, and the
+/// connections that thread serves. The evictions waited for include those
+/// that find nothing, so when readers hold nearly every segment of the
+/// cache, two or more writers use up all their waits on each other.
+const LAYER1_WRITE_WAITS: usize = 256;
 
 /// Counts a running operation in `counter` until dropped.
 struct InFlight<'a>(&'a AtomicU64);
@@ -6903,6 +6905,95 @@ mod tests {
             }
             assert_eq!(cache.stats().snapshot().evictions, before);
             assert_eq!(main.free_segment_count(), 0);
+        }
+
+        /// As the test before it, with the key's main-cache segment numbered
+        /// past the small queue's segments, so the re-check must ask the
+        /// layer that was written.
+        #[test]
+        fn a_set_sent_to_the_main_cache_is_rechecked_there_when_its_segment_id_is_not_layer_0s() {
+            let cache = s3fifo_cache();
+            let layer = cache.layer(0).expect("layer 0");
+            let mut held = Vec::new();
+            for i in 0..4 {
+                let key = format!("fill{i}");
+                layer
+                    .write_item_pinned(key.as_bytes(), &[b'f'; SEGMENT - 8192], b"", TTL)
+                    .map(|(_, pin)| held.push(pin))
+                    .expect("fill");
+            }
+            let main = cache.layer(1).expect("layer 1");
+            for i in 0..5 {
+                main.write_item(
+                    format!("m{i}").as_bytes(),
+                    &[b'm'; SEGMENT - 1024],
+                    b"",
+                    TTL,
+                )
+                .expect("fill layer 1");
+            }
+            let cache_ptr: *const TieredCache<MultiChoiceHashtable> = &cache;
+            let ran = Rc::new(Cell::new(false));
+            let r = Rc::clone(&ran);
+            let hook = interpose::install(Box::new(move |phase| {
+                if phase != interpose::SET_BEFORE_PUBLISH || r.replace(true) {
+                    return;
+                }
+                let cache = unsafe { &*cache_ptr };
+                for i in 0..16 {
+                    let _ = cache.set(
+                        format!("big{i}").as_bytes(),
+                        &[b'b'; SEGMENT - 1024],
+                        b"",
+                        TTL,
+                    );
+                }
+            }));
+            let value = [b'v'; 16384];
+            let result = cache.set(b"key", &value, b"", TTL);
+            drop(hook);
+            assert!(ran.get());
+            assert!(result.is_ok(), "{result:?}");
+            assert_eq!(cache.get(b"key").as_deref(), Some(&value[..]));
+            drop(held);
+        }
+
+        /// `maintain` over held small-queue segments: each is condemned
+        /// without freeing one, and layer 1 loses at most the segment that
+        /// makes room for demotions.
+        #[test]
+        fn maintain_over_held_segments_evicts_at_most_one_layer_1_segment() {
+            let cache = s3fifo_cache();
+            let layer = cache.layer(0).expect("layer 0");
+            let main = cache.layer(1).expect("layer 1");
+            let mut held = Vec::new();
+            for i in 0..4 {
+                layer
+                    .write_item_pinned(
+                        format!("fill{i}").as_bytes(),
+                        &[b'f'; SEGMENT - 8192],
+                        b"",
+                        TTL,
+                    )
+                    .map(|(_, pin)| held.push(pin))
+                    .expect("fill");
+            }
+            let mut i = 0;
+            while main.free_segment_count() > 0 {
+                main.write_item(
+                    format!("main{i}").as_bytes(),
+                    &[b'm'; SEGMENT - 1024],
+                    b"",
+                    TTL,
+                )
+                .expect("fill layer 1");
+                i += 1;
+            }
+            let before = cache.stats().snapshot().evictions;
+            cache.maintain(1);
+            let evictions = cache.stats().snapshot().evictions - before;
+            assert!(evictions <= 1, "{evictions} evictions");
+            drop(held);
         }
 
         /// Several writers on one TTL bucket that keeps evicting: no SET

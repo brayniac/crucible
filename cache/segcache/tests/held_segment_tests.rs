@@ -241,14 +241,14 @@ fn sets_succeed_with_several_writers_and_four_held_readers() {
 }
 
 /// SETs whose TTLs fall in more TTL ranges than the main cache has
-/// segments, with four readers holding small-queue segments. Each range
-/// then has at most one main-cache segment, which no eviction strategy
-/// takes, so a SET there must evict a range's only segment.
+/// segments, with every small-queue segment held, so every SET goes to the
+/// main cache. Each range then has at most one main-cache segment, which no
+/// eviction strategy takes, so a SET must evict a range's only segment.
 #[test]
-fn sets_over_many_ttl_ranges_succeed_with_four_held_readers() {
+fn sets_over_many_ttl_ranges_succeed_with_every_small_queue_segment_held() {
     const RANGES: u64 = 100;
     let c = cache();
-    let holds = hold(&c, 0, 4);
+    let holds = hold(&c, 0, 6);
     let mut failed = 0;
     for i in 0..SEGMENTS * 1000 {
         // 8-second steps from 10 minutes: one TTL bucket each.
@@ -258,6 +258,11 @@ fn sets_over_many_ttl_ranges_succeed_with_four_held_readers() {
         }
     }
     assert_eq!(failed, 0, "{failed} of {} SETs failed", SEGMENTS * 1000);
+    let stats = c.internal_stats().expect("internal stats");
+    assert!(
+        stats.admission_bypasses > 0,
+        "no SET went to the main cache"
+    );
     assert!(resident_values_intact(&c, SEGMENTS * 1000) > 0);
     drop(holds);
 }

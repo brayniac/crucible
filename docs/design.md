@@ -311,7 +311,8 @@ How it works:
 
 **Benefits:**
 - **Scan resistant**: One-hit wonders never pollute main cache, except those written while all but
-  one of the small FIFO's segments are held (step 1)
+  one of the small FIFO's segments are held, or while other workers' writes and evictions have
+  taken them (step 1)
 - **Simple**: Two FIFOs + frequency counter, no complex reordering
 - **Scalable**: FIFO operations are naturally concurrent
 - **Effective**: Matches or beats LRU on most workloads
