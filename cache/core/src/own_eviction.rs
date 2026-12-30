@@ -1,0 +1,522 @@
+//! Whether a write's own eviction took the item its command read, and how
+//! a DELETE or a flush meanwhile still wins.
+//!
+//! A read-modify-write -- INCR, EXPIRE, APPEND, PREPEND, memcache `cas` --
+//! reads an item, writes the new value, and publishes it with a
+//! compare-and-swap on the read item's location. On a full cache the write
+//! makes space first, and that eviction can take the very item that was
+//! read: its entry is then gone, the swap fails, and a retry finds the key
+//! absent. EXPIRE answered `:0`, INCR started the counter again from its
+//! initial value, and APPEND reported the key missing, although nothing but
+//! the command itself had touched the key.
+//!
+//! # The watch
+//!
+//! [`watch`] names the read item's location for the duration of the write.
+//! The hashtable reports here every entry it is about to unlink or turn into
+//! a ghost, every one it did, and every one it moves, on this thread. A
+//! removal of the watched location makes [`Ended::taken`] true; a move (a
+//! demotion or a compaction) watches the new location instead, which
+//! [`Ended::location`] gives. The command's own write is the only thing that
+//! runs on this thread while the watch is set, so a DELETE, a flush or an
+//! eviction by another client never sets it. The caller then publishes the
+//! new item as an ADD would (the *fallback*).
+//!
+//! # A DELETE or flush in the fallback's window
+//!
+//! From the command's own unlink of the entry to the ADD, the key is
+//! absent. A DELETE then finds nothing, or removes a SET that ran meanwhile;
+//! a flush clears nothing of the key. Without more the ADD then brought the
+//! old key back. So the fallback and the removals meet here, through a
+//! [`Fallbacks`] each cache holds:
+//!
+//! * The fallback, just before its unlink of the watched entry, adds one to
+//!   `started` and loads the kill word of its key's stripe (`kills`). After
+//!   its publish it fences and loads the kill word and `flushes_started`
+//!   again. If a DELETE of its key, or any flush, ran meanwhile, it removes
+//!   the entry it published, and the command answers as if its swap had
+//!   lost to that removal. If the item was moved since the publish, by a
+//!   compaction, a merge or a demotion, it is removed at its new place. Then
+//!   it adds one to `finished`.
+//! * A DELETE loads `finished`, looks the key up and removes it, fences,
+//!   and loads `started`. Equal, it is done. Otherwise a fallback may be
+//!   running: it raises its stripe's kill word, fences, and looks the key
+//!   up again, removing what it finds.
+//! * A flush raises `flushes_started`, fences, clears the hashtable, and
+//!   raises `flushes_finished`. The fallback loaded `flushes_finished`
+//!   before its command's first lookup.
+//!
+//! Why a DELETE of the key always wins (every access to the words here is
+//! `SeqCst`; the hashtable's own are weaker, hence the fences):
+//!
+//! * If the DELETE's first lookup saw the fallback's unlink, then `started`
+//!   was raised before that unlink (released by its compare-exchange and
+//!   acquired by the lookup), so the DELETE's load of `started` counts it.
+//!   Any fallback the load counts but whose end the DELETE's earlier load of
+//!   `finished` did not count makes the two differ; one whose end it did
+//!   count had published before the DELETE's lookup, which then saw the
+//!   publish. So when the counts are equal, the first lookup saw the
+//!   key's entry, or a state before the fallback's unlink: its removal then
+//!   took the entry the fallback was to unlink, the fallback's unlink found
+//!   nothing, and no fallback ran.
+//! * Otherwise the DELETE raises the kill word and fences, then looks up;
+//!   the fallback publishes and fences, then loads the kill word. Of the two
+//!   fences one comes first in the single order of `SeqCst` operations:
+//!   the DELETE's second lookup sees the publish and removes it, or the
+//!   fallback's load sees the raised word and removes its own entry.
+//!
+//! A flush is the same exchange through `flushes_started`, with the clear
+//! as the second lookup; a fallback that a flush's start precedes but whose
+//! first lookup it does not (the flush was still clearing) sees
+//! `flushes_started` differ from the `flushes_finished` it loaded.
+//!
+//! The kill word holds a count in its low [`KILL_COUNT_BITS`] bits and, in
+//! the rest, the high bits of the hash of the last key a DELETE killed. A
+//! fallback whose word moved on by one DELETE of another key keeps its
+//! entry, so a DELETE of another key on the stripe does not restart a
+//! counter. Two DELETEs on the stripe during one fallback, or one of
+//! another key whose hash shares those bits, look like a DELETE of the key:
+//! the command then answers as after a DELETE of the key, and an INCR
+//! starts again from its initial value. That needs two DELETEs of keys of
+//! one stripe of [`KILL_STRIPES`] in a window of a few microseconds that
+//! itself opens only when a command's own write evicts the item it read.
+//!
+//! # Cost
+//!
+//! Outside a watch the hooks cost two thread-local loads and compares per
+//! entry the hashtable removes (one before, one after), and one per entry
+//! it moves; a SET pays them only for what its eviction removes or moves.
+//! A DELETE adds two loads of lines written only by fallbacks, and a fence:
+//! measured at about 5 ns of 210 for a DELETE that finds its key and 10 ns
+//! of 175 for one that does not. A flush adds two increments. A GET adds
+//! nothing.
+
+use std::cell::Cell;
+
+use crate::location::Location;
+use crate::sync::{AtomicU64, Ordering, fence};
+
+/// No location is watched. A ghost is never an item's location.
+const NONE: u64 = Location::MAX_RAW;
+
+/// Number of kill words. A power of two.
+pub(crate) const KILL_STRIPES: usize = 1024;
+
+/// Low bits of a kill word that count the DELETEs that raised it.
+pub(crate) const KILL_COUNT_BITS: u32 = 16;
+const KILL_COUNT_MASK: u64 = (1 << KILL_COUNT_BITS) - 1;
+
+/// A counter on a cache line of its own.
+#[repr(align(64))]
+struct Padded(AtomicU64);
+
+/// What the fallbacks and the removals of one cache share; see the module
+/// docs.
+pub(crate) struct Fallbacks {
+    started: Padded,
+    finished: Padded,
+    flushes_started: Padded,
+    flushes_finished: Padded,
+    kills: Box<[AtomicU64]>,
+}
+
+impl Fallbacks {
+    pub(crate) fn new() -> Self {
+        Self {
+            started: Padded(AtomicU64::new(0)),
+            finished: Padded(AtomicU64::new(0)),
+            flushes_started: Padded(AtomicU64::new(0)),
+            flushes_finished: Padded(AtomicU64::new(0)),
+            kills: (0..KILL_STRIPES).map(|_| AtomicU64::new(0)).collect(),
+        }
+    }
+
+    /// Called by a DELETE before its first lookup; pass the result to
+    /// [`Self::delete_must_look_again`].
+    #[inline]
+    pub(crate) fn delete_begin(&self) -> u64 {
+        self.finished.0.load(Ordering::SeqCst)
+    }
+
+    /// Called by a DELETE of `key` after its first lookup and removal:
+    /// whether a fallback may be running, so that the DELETE must look the
+    /// key up and remove it again. If so, it has told such fallbacks of the
+    /// key to remove what they publish.
+    #[inline]
+    pub(crate) fn delete_must_look_again(&self, begun: u64, key: &[u8]) -> bool {
+        fence(Ordering::SeqCst);
+        if self.started.0.load(Ordering::SeqCst) == begun {
+            return false;
+        }
+        let hash = crate::key_locks::key_hash(key);
+        let word = &self.kills[stripe(hash)];
+        let mut current = word.load(Ordering::SeqCst);
+        loop {
+            let next = (hash & !KILL_COUNT_MASK) | (current.wrapping_add(1) & KILL_COUNT_MASK);
+            match word.compare_exchange_weak(current, next, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => break,
+                Err(now) => current = now,
+            }
+        }
+        fence(Ordering::SeqCst);
+        true
+    }
+
+    /// Called by a flush before it clears the hashtable.
+    pub(crate) fn flush_begin(&self) {
+        self.flushes_started.0.fetch_add(1, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
+    }
+
+    /// Called by a flush once it cleared the hashtable.
+    pub(crate) fn flush_end(&self) {
+        self.flushes_finished.0.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Called by a read-modify-write before its first lookup; pass the
+    /// result to [`watch`].
+    #[inline]
+    pub(crate) fn flushes_finished(&self) -> u64 {
+        self.flushes_finished.0.load(Ordering::SeqCst)
+    }
+}
+
+fn stripe(hash: u64) -> usize {
+    (hash as usize) & (KILL_STRIPES - 1)
+}
+
+/// How many fallbacks have entered their window; for tests.
+#[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+impl Fallbacks {
+    pub(crate) fn started_count(&self) -> u64 {
+        self.started.0.load(Ordering::SeqCst)
+    }
+}
+
+/// A key other than `key` whose DELETEs raise `key`'s kill word.
+#[cfg(all(test, not(feature = "loom")))]
+pub(crate) fn same_stripe(key: &[u8]) -> Vec<u8> {
+    let target = stripe(crate::key_locks::key_hash(key));
+    (0u32..)
+        .map(|i| format!("other{i}").into_bytes())
+        .find(|k| k != key && stripe(crate::key_locks::key_hash(k)) == target)
+        .expect("some key shares the stripe")
+}
+
+/// The watch's state beside the location.
+#[derive(Clone, Copy)]
+struct Context {
+    taken: bool,
+    /// Set once `started` was raised, with `kills_seen`.
+    entered: bool,
+    kills_seen: u64,
+    key: *const u8,
+    key_len: usize,
+    fallbacks: *const Fallbacks,
+    flushes_seen: u64,
+}
+
+thread_local! {
+    static WATCHED: Cell<u64> = const { Cell::new(NONE) };
+    static CONTEXT: Cell<Option<Context>> = const { Cell::new(None) };
+}
+
+/// A watch on one location, from [`watch`] until [`Watch::end`].
+pub(crate) struct Watch<'a> {
+    previous: (u64, Option<Context>),
+    /// [`Watch::end`] ran: a [`Pending`] counts the fallback's end.
+    ended: bool,
+    _borrows: std::marker::PhantomData<(&'a [u8], &'a Fallbacks)>,
+}
+
+/// Watch `location`, where `key`'s item was read, on this thread until the
+/// returned [`Watch`] ends. `flushes_seen` is
+/// [`Fallbacks::flushes_finished`], loaded before the read.
+///
+/// Watches do not nest in practice; a nested one restores the outer watch
+/// when it ends, though removals seen meanwhile are its own.
+pub(crate) fn watch<'a>(
+    location: Location,
+    key: &'a [u8],
+    fallbacks: &'a Fallbacks,
+    flushes_seen: u64,
+) -> Watch<'a> {
+    let context = Context {
+        taken: false,
+        entered: false,
+        kills_seen: 0,
+        key: key.as_ptr(),
+        key_len: key.len(),
+        fallbacks,
+        flushes_seen,
+    };
+    let previous = (
+        WATCHED.with(|w| w.replace(location.as_raw())),
+        CONTEXT.with(|c| c.replace(Some(context))),
+    );
+    Watch {
+        previous,
+        ended: false,
+        _borrows: std::marker::PhantomData,
+    }
+}
+
+/// What a watch saw; see [`Watch::end`].
+pub(crate) struct Ended<'a> {
+    /// This thread removed the watched item's entry.
+    pub(crate) taken: bool,
+    /// Where the watched item's entry is now, if not taken.
+    pub(crate) location: Option<Location>,
+    /// Set if this thread was about to remove the entry: held until the
+    /// command has published and checked for removals, see
+    /// [`Pending::removed_meanwhile`].
+    pub(crate) pending: Option<Pending<'a>>,
+}
+
+impl<'a> Watch<'a> {
+    /// End the watch.
+    pub(crate) fn end(mut self) -> Ended<'a> {
+        self.ended = true;
+        let watched = WATCHED.with(Cell::get);
+        let context = CONTEXT.with(Cell::get).expect("a watch is set");
+        let key = std::ptr::slice_from_raw_parts(context.key, context.key_len);
+        // SAFETY: both were borrowed for 'a when the watch was set.
+        let (key, fallbacks): (&'a [u8], &'a Fallbacks) = unsafe { (&*key, &*context.fallbacks) };
+        Ended {
+            taken: context.taken,
+            location: (!context.taken && watched != NONE).then(|| Location::from_raw(watched)),
+            // Built only if entered: a `Pending` counts in `finished` when
+            // dropped.
+            pending: context.entered.then(|| Pending {
+                fallbacks,
+                key,
+                kills_seen: context.kills_seen,
+                flushes_seen: context.flushes_seen,
+            }),
+        }
+        // `self` drops here and restores the previous watch.
+    }
+}
+
+impl Drop for Watch<'_> {
+    fn drop(&mut self) {
+        // Dropped without `end`: the write panicked. Were `finished` left
+        // behind `started`, every later DELETE would look twice.
+        if !self.ended
+            && let Some(context) = CONTEXT.with(Cell::get)
+            && context.entered
+        {
+            // SAFETY: borrowed for as long as the watch.
+            let fallbacks = unsafe { &*context.fallbacks };
+            fallbacks.finished.0.fetch_add(1, Ordering::SeqCst);
+        }
+        WATCHED.with(|w| w.set(self.previous.0));
+        CONTEXT.with(|c| c.set(self.previous.1));
+    }
+}
+
+/// A fallback in its window, from just before its unlink of the watched
+/// entry; counted in `finished` when dropped.
+pub(crate) struct Pending<'a> {
+    fallbacks: &'a Fallbacks,
+    key: &'a [u8],
+    kills_seen: u64,
+    flushes_seen: u64,
+}
+
+impl Pending<'_> {
+    /// After the fallback published: whether a DELETE of the key or a flush
+    /// ran since its read, so that it must remove what it published.
+    pub(crate) fn removed_meanwhile(&self) -> bool {
+        fence(Ordering::SeqCst);
+        if self.fallbacks.flushes_started.0.load(Ordering::SeqCst) != self.flushes_seen {
+            return true;
+        }
+        let hash = crate::key_locks::key_hash(self.key);
+        let now = self.fallbacks.kills[stripe(hash)].load(Ordering::SeqCst);
+        if now == self.kills_seen {
+            return false;
+        }
+        // One DELETE of another key moved the word on: keep the entry.
+        let one_more = now & KILL_COUNT_MASK == self.kills_seen.wrapping_add(1) & KILL_COUNT_MASK;
+        !(one_more && now & !KILL_COUNT_MASK != hash & !KILL_COUNT_MASK)
+    }
+}
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        self.fallbacks.finished.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// The hashtable is about to unlink the entry at `location`, or make it a
+/// ghost. Must be called before the compare-exchange that does it.
+#[inline]
+pub(crate) fn before_remove(location: u64) {
+    if WATCHED.with(Cell::get) == location && location != NONE {
+        enter();
+    }
+}
+
+#[cold]
+fn enter() {
+    CONTEXT.with(|c| {
+        let Some(mut context) = c.get() else {
+            return;
+        };
+        if context.entered {
+            return;
+        }
+        // SAFETY: borrowed by the watch, which is set.
+        let (fallbacks, key) = unsafe {
+            (
+                &*context.fallbacks,
+                &*std::ptr::slice_from_raw_parts(context.key, context.key_len),
+            )
+        };
+        fallbacks.started.0.fetch_add(1, Ordering::SeqCst);
+        context.kills_seen =
+            fallbacks.kills[stripe(crate::key_locks::key_hash(key))].load(Ordering::SeqCst);
+        context.entered = true;
+        c.set(Some(context));
+    });
+}
+
+/// The hashtable unlinked the entry at `location`, or made it a ghost.
+#[inline]
+pub(crate) fn note_removed(location: u64) {
+    WATCHED.with(|w| {
+        if w.get() == location && location != NONE {
+            w.set(NONE);
+            CONTEXT.with(|c| {
+                if let Some(mut context) = c.get() {
+                    context.taken = true;
+                    c.set(Some(context));
+                }
+            });
+        }
+    });
+}
+
+/// The hashtable moved the entry at `from` to `to`.
+#[inline]
+pub(crate) fn note_moved(from: u64, to: u64) {
+    WATCHED.with(|w| {
+        if w.get() == from && from != NONE {
+            w.set(to);
+        }
+    });
+}
+
+#[cfg(all(test, not(feature = "loom")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_removal_of_the_watched_location_is_taken() {
+        let fallbacks = Fallbacks::new();
+        let w = watch(Location::new(7), b"k", &fallbacks, 0);
+        before_remove(8);
+        note_removed(8);
+        note_moved(7, 9);
+        before_remove(7);
+        note_removed(7);
+        let ended = w.end();
+        assert!(!ended.taken, "the entry moved away from 7");
+        assert!(ended.pending.is_none());
+        assert_eq!(ended.location, Some(Location::new(9)));
+
+        let w = watch(Location::new(9), b"k", &fallbacks, 0);
+        before_remove(9);
+        note_removed(9);
+        let ended = w.end();
+        assert!(ended.taken);
+        assert_eq!(ended.location, None);
+        assert!(ended.pending.is_some());
+        assert_eq!(fallbacks.started.0.load(Ordering::SeqCst), 1);
+        drop(ended);
+        assert_eq!(fallbacks.finished.0.load(Ordering::SeqCst), 1);
+
+        let w = watch(Location::new(9), b"k", &fallbacks, 0);
+        assert!(!w.end().taken, "a new watch starts untaken");
+    }
+
+    #[test]
+    fn a_watch_dropped_by_a_panic_counts_its_fallback_finished() {
+        let fallbacks = Fallbacks::new();
+        let w = watch(Location::new(5), b"k", &fallbacks, 0);
+        before_remove(5);
+        drop(w);
+        assert!(!fallbacks.delete_must_look_again(fallbacks.delete_begin(), b"k"));
+        drop(watch(Location::new(5), b"k", &fallbacks, 0));
+        assert!(!fallbacks.delete_must_look_again(1, b"k"), "not entered");
+    }
+
+    #[test]
+    fn nothing_is_taken_outside_a_watch() {
+        before_remove(NONE);
+        note_removed(NONE);
+        let fallbacks = Fallbacks::new();
+        let ended = watch(Location::new(1), b"k", &fallbacks, 0).end();
+        assert!(!ended.taken);
+        assert!(ended.pending.is_none());
+    }
+
+    fn pending_on<'a>(fallbacks: &'a Fallbacks, key: &'a [u8]) -> Pending<'a> {
+        let w = watch(
+            Location::new(3),
+            key,
+            fallbacks,
+            fallbacks.flushes_finished(),
+        );
+        before_remove(3);
+        note_removed(3);
+        w.end().pending.expect("entered")
+    }
+
+    #[test]
+    fn a_delete_of_the_key_kills_its_fallback_and_one_of_another_key_does_not() {
+        let fallbacks = Fallbacks::new();
+        let other = same_stripe(b"k");
+
+        let pending = pending_on(&fallbacks, b"k");
+        assert!(!pending.removed_meanwhile());
+        assert!(fallbacks.delete_must_look_again(0, &other));
+        assert!(!pending.removed_meanwhile(), "one DELETE of another key");
+        assert!(fallbacks.delete_must_look_again(0, &other));
+        assert!(pending.removed_meanwhile(), "two: taken as one of the key");
+        drop(pending);
+
+        let pending = pending_on(&fallbacks, b"k");
+        assert!(fallbacks.delete_must_look_again(1, b"k"));
+        assert!(pending.removed_meanwhile());
+        drop(pending);
+
+        let begun = fallbacks.delete_begin();
+        assert_eq!(begun, 2);
+        assert!(
+            !fallbacks.delete_must_look_again(begun, b"k"),
+            "no fallback is running"
+        );
+    }
+
+    #[test]
+    fn a_flush_kills_a_fallback_it_overlaps() {
+        let fallbacks = Fallbacks::new();
+        let pending = pending_on(&fallbacks, b"k");
+        fallbacks.flush_begin();
+        assert!(pending.removed_meanwhile());
+        fallbacks.flush_end();
+        drop(pending);
+
+        // Started before the read, finished after it: still overlaps.
+        fallbacks.flush_begin();
+        let pending = pending_on(&fallbacks, b"k");
+        fallbacks.flush_end();
+        assert!(pending.removed_meanwhile());
+        drop(pending);
+
+        let pending = pending_on(&fallbacks, b"k");
+        assert!(!pending.removed_meanwhile(), "both flushes ended before");
+    }
+}
