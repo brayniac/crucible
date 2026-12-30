@@ -4,10 +4,53 @@
 //! lock-free data structures internally, so concurrent access from multiple
 //! threads is safe and efficient. The cache uses pre-allocated segments, so
 //! after initialization there are no allocations on the hot path.
+//!
+//! # Values read before a write
+//!
+//! A GET that misses stores the value the backend sent. Its reply can be
+//! handled after a write of the key on another connection, or on another
+//! worker, has been answered and has removed the key: the GET then stores the
+//! value it read before the write, and nothing removes it until it expires.
+//! So every removal ([`SharedCache::delete`], [`SharedCache::clear`]) first
+//! raises a write generation: one of [`STRIPES`] counters chosen by the key's
+//! hash, or for a clear the one counter every key shares. A GET reads the
+//! generations of its key ([`SharedCache::stamp`]) before it is sent, and
+//! [`SharedCache::store`] stores its value only if they have not changed.
+//!
+//! The check and the store are not one step, so a removal can raise the
+//! generation between them. The store therefore reads the generations again
+//! after it, and removes the value itself if they changed. A removal raises
+//! the generation and then removes; a store stores and then reads it, each
+//! side with a `SeqCst` fence between its two steps. So either the store's
+//! second read sees the new generation, or the removal comes after the store
+//! and removes the value: the old value is never left.
+//!
+//! A GET the local cache answers reads no generation: only a miss's store
+//! and a write's removal touch them.
 
 use crate::config::{CacheConfig, EvictionPolicy};
 use segcache::{EvictionPolicy as SegEviction, MergeConfig, SegCache, SegCacheBuilder};
+use std::sync::atomic::{AtomicU64, Ordering, fence};
 use std::time::Duration;
+
+/// The number of per-key write generations. Two keys that share one only
+/// cost each other a value not stored.
+pub const STRIPES: usize = 1024;
+
+/// One write generation, on a cache line of its own so that writes of keys
+/// on different stripes do not contend.
+#[repr(align(64))]
+#[derive(Default)]
+struct Generation(AtomicU64);
+
+/// The write generations of one key, read before its GET is sent: see the
+/// module documentation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stamp {
+    stripe: usize,
+    key: u64,
+    all: u64,
+}
 
 /// Shared cache using SegCache (allocation-free, lock-free).
 ///
@@ -16,6 +59,11 @@ use std::time::Duration;
 pub struct SharedCache {
     inner: Option<SegCache>,
     default_ttl: Duration,
+    /// Raised by a removal of a key on the stripe.
+    stripes: Box<[Generation]>,
+    /// Raised by a clear.
+    all: Generation,
+    hasher: ahash::RandomState,
 }
 
 impl SharedCache {
@@ -24,10 +72,7 @@ impl SharedCache {
     /// If caching is disabled, returns a no-op cache.
     pub fn new(config: &CacheConfig) -> Self {
         if !config.enabled {
-            return Self {
-                inner: None,
-                default_ttl: Duration::from_millis(config.ttl_ms),
-            };
+            return Self::with_inner(None, config);
         }
 
         let eviction = match config.eviction {
@@ -49,9 +94,37 @@ impl SharedCache {
             .build()
             .expect("failed to build segcache");
 
+        Self::with_inner(Some(cache), config)
+    }
+
+    fn with_inner(inner: Option<SegCache>, config: &CacheConfig) -> Self {
+        let stripes = match inner {
+            Some(_) => (0..STRIPES).map(|_| Generation::default()).collect(),
+            None => Box::default(),
+        };
         Self {
-            inner: Some(cache),
+            inner,
             default_ttl: Duration::from_millis(config.ttl_ms),
+            stripes,
+            all: Generation::default(),
+            hasher: ahash::RandomState::with_seeds(
+                0x243f_6a88_85a3_08d3,
+                0x1319_8a2e_0370_7344,
+                0xa409_3822_299f_31d0,
+                0x082e_fa98_ec4e_6c89,
+            ),
+        }
+    }
+
+    fn stripe(&self, key: &[u8]) -> usize {
+        (self.hasher.hash_one(key) as usize) % STRIPES
+    }
+
+    fn current(&self, stripe: usize) -> Stamp {
+        Stamp {
+            stripe,
+            key: self.stripes[stripe].0.load(Ordering::SeqCst),
+            all: self.all.0.load(Ordering::SeqCst),
         }
     }
 
@@ -69,22 +142,38 @@ impl SharedCache {
             .with_item(key, |guard| f(guard.value()))
     }
 
-    /// Cache a value with the default TTL.
+    /// The write generations of `key`, to read before its GET is sent and to
+    /// give [`store`](Self::store) the value it read. `None` with the cache
+    /// disabled.
     #[inline]
-    pub fn set(&self, key: &[u8], value: &[u8]) {
-        if let Some(cache) = &self.inner
-            && let Err(e) = cache.set(key, value, self.default_ttl)
-        {
-            crate::metrics::CACHE_SET_ERRORS.increment();
-            if e.is_corruption() {
-                tracing::warn!(error = %e, "local cache SET failed with corruption error");
-            }
+    pub fn stamp(&self, key: &[u8]) -> Option<Stamp> {
+        self.inner.as_ref()?;
+        Some(self.current(self.stripe(key)))
+    }
+
+    /// Cache a value a GET read, unless a removal of the key, or a clear,
+    /// came after `stamp` was read: the value may be older than the write.
+    #[inline]
+    pub fn store(&self, key: &[u8], value: &[u8], ttl: Duration, stamp: Stamp) {
+        if self.current(stamp.stripe) != stamp {
+            return;
+        }
+        self.set_with_ttl(key, value, ttl);
+        // A removal that raised the generation after the check above may have
+        // run before the set: it then removed nothing, and this does.
+        fence(Ordering::SeqCst);
+        if self.current(stamp.stripe) != stamp {
+            self.remove(key);
         }
     }
 
-    /// Cache a value with a specific TTL.
-    #[inline]
-    pub fn set_with_ttl(&self, key: &[u8], value: &[u8], ttl: Duration) {
+    /// Cache a value with the default TTL, whatever the write generations.
+    #[cfg(test)]
+    pub fn set(&self, key: &[u8], value: &[u8]) {
+        self.set_with_ttl(key, value, self.default_ttl);
+    }
+
+    fn set_with_ttl(&self, key: &[u8], value: &[u8], ttl: Duration) {
         if let Some(cache) = &self.inner
             && let Err(e) = cache.set(key, value, ttl)
         {
@@ -101,18 +190,33 @@ impl SharedCache {
         self.default_ttl
     }
 
-    /// Delete a key from the cache.
+    /// Delete a key from the cache, and keep a GET sent before this from
+    /// storing the value it read: see [`store`](Self::store).
     #[inline]
     pub fn delete(&self, key: &[u8]) {
+        if self.inner.is_none() {
+            return;
+        }
+        self.stripes[self.stripe(key)]
+            .0
+            .fetch_add(1, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
+        self.remove(key);
+    }
+
+    fn remove(&self, key: &[u8]) {
         if let Some(cache) = &self.inner {
             cache.delete(key);
         }
     }
 
-    /// Remove every value: `FLUSHALL` and `FLUSHDB` do this.
+    /// Remove every value, and keep a GET sent before this from storing the
+    /// value it read: `FLUSHALL` and `FLUSHDB` do this.
     #[inline]
     pub fn clear(&self) {
         if let Some(cache) = &self.inner {
+            self.all.0.fetch_add(1, Ordering::SeqCst);
+            fence(Ordering::SeqCst);
             segcache::Cache::flush(cache);
         }
     }
@@ -205,6 +309,51 @@ mod tests {
         // The cache stays usable after a clear.
         cache.set(b"a", b"3");
         assert_eq!(get_value(&cache, b"a"), Some(b"3".to_vec()));
+    }
+
+    #[test]
+    fn a_store_after_a_delete_of_its_key_is_dropped() {
+        let cache = SharedCache::new(&test_config());
+        let stamp = cache.stamp(b"key").unwrap();
+        cache.delete(b"key");
+        cache.store(b"key", b"old", Duration::from_secs(60), stamp);
+        assert!(get_value(&cache, b"key").is_none());
+
+        // A stamp read after the delete stores.
+        let stamp = cache.stamp(b"key").unwrap();
+        cache.store(b"key", b"new", Duration::from_secs(60), stamp);
+        assert_eq!(get_value(&cache, b"key"), Some(b"new".to_vec()));
+    }
+
+    #[test]
+    fn a_store_after_a_clear_is_dropped() {
+        let cache = SharedCache::new(&test_config());
+        let stamp = cache.stamp(b"key").unwrap();
+        cache.clear();
+        cache.store(b"key", b"old", Duration::from_secs(60), stamp);
+        assert!(get_value(&cache, b"key").is_none());
+    }
+
+    #[test]
+    fn a_delete_of_another_stripe_does_not_drop_a_store() {
+        let cache = SharedCache::new(&test_config());
+        let other = (0..)
+            .map(|i: u32| format!("other:{i}"))
+            .find(|k| cache.stripe(k.as_bytes()) != cache.stripe(b"key"))
+            .unwrap();
+        let stamp = cache.stamp(b"key").unwrap();
+        cache.delete(other.as_bytes());
+        cache.store(b"key", b"v", Duration::from_secs(60), stamp);
+        assert_eq!(get_value(&cache, b"key"), Some(b"v".to_vec()));
+    }
+
+    #[test]
+    fn a_disabled_cache_has_no_stamp() {
+        let config = CacheConfig {
+            enabled: false,
+            ..test_config()
+        };
+        assert!(SharedCache::new(&config).stamp(b"key").is_none());
     }
 
     #[test]

@@ -717,6 +717,24 @@ fn get_until_kept(setup: &mut Setup, key: &str, reply: &str) {
     });
 }
 
+/// [`get_until_kept`] for a key on node `idx`.
+fn get_until_kept_on(setup: &mut Setup, idx: usize, key: &str, reply: &str) {
+    wait_until("the local cache to keep the key", || {
+        let gets = setup.nodes[idx].commands_named(b"GET").len();
+        assert_eq!(setup.get(key), reply);
+        setup.nodes[idx].commands_named(b"GET").len() == gets
+    });
+}
+
+/// The keys of `keys` that were SET on node `idx`.
+fn keys_on_node(setup: &Setup, keys: &[String], idx: usize) -> Vec<String> {
+    let sets = got(setup, idx, b"SET");
+    keys.iter()
+        .filter(|k| sets.iter().any(|args| args[1] == k.as_str()))
+        .cloned()
+        .collect()
+}
+
 /// The arguments node `idx` got for each command named `name`, as strings.
 fn got(setup: &Setup, idx: usize, name: &[u8]) -> Vec<Vec<String>> {
     setup.nodes[idx]
@@ -1032,6 +1050,104 @@ fn flushall_leaves_no_value_cached_while_it_was_in_flight() {
 #[test]
 fn flushdb_leaves_no_value_cached_while_it_was_in_flight() {
     write_leaves_no_old_value(&[b"FLUSHDB"], b"old", "$-1\r\n");
+}
+
+/// A GET that read the old value before a write, and whose reply the proxy
+/// handles only after the write's reply, does not leave the old value in the
+/// local cache. Nothing removes the key after the write's reply, so the GET
+/// must not store a value read before the write.
+fn a_late_get_reply_leaves_no_old_value(write: &[&[u8]], seed: &[u8], after: &str) {
+    let mut setup = Setup::new(true, 1);
+    assert_eq!(setup.send(&[b"SET", b"warm", b"x"]), "+OK\r\n");
+    get_until_kept(&mut setup, "warm", "$1\r\nx\r\n");
+    assert_eq!(setup.send(&[b"SET", b"key", seed]), "+OK\r\n");
+
+    // The reader's GET reads the old value at the backend; its reply, and the
+    // PTTL's, are held.
+    let mut reader = setup.connect();
+    setup.hold_next(b"GET", 1);
+    write_command(&mut reader, &[b"GET", b"key"]);
+    setup.wait_for_arrival(1);
+
+    // The write is applied and answered, and the proxy has handled its reply.
+    setup.send(write);
+
+    // Only then does the GET's reply reach the proxy. The reader is answered
+    // after the proxy stores (or not) the value.
+    setup.release(1);
+    assert_eq!(
+        read_reply(&mut reader),
+        String::from_utf8(bulk(seed)).unwrap()
+    );
+
+    assert_eq!(
+        setup.get("key"),
+        after,
+        "{} left the old value in the local cache",
+        String::from_utf8_lossy(write[0])
+    );
+}
+
+#[test]
+fn a_get_reply_after_a_set_leaves_no_old_value() {
+    a_late_get_reply_leaves_no_old_value(&[b"SET", b"key", b"new"], b"old", "$3\r\nnew\r\n");
+}
+
+#[test]
+fn a_get_reply_after_a_del_leaves_no_old_value() {
+    a_late_get_reply_leaves_no_old_value(&[b"DEL", b"key"], b"old", "$-1\r\n");
+}
+
+#[test]
+fn a_get_reply_after_an_incr_leaves_no_old_value() {
+    a_late_get_reply_leaves_no_old_value(&[b"INCR", b"key"], b"5", "$1\r\n6\r\n");
+}
+
+#[test]
+fn a_get_reply_after_an_append_leaves_no_old_value() {
+    a_late_get_reply_leaves_no_old_value(&[b"APPEND", b"key", b"x"], b"old", "$4\r\noldx\r\n");
+}
+
+#[test]
+fn a_get_reply_after_a_flushall_leaves_no_old_value() {
+    a_late_get_reply_leaves_no_old_value(&[b"FLUSHALL"], b"old", "$-1\r\n");
+}
+
+#[test]
+fn a_get_reply_after_a_flushdb_leaves_no_old_value() {
+    a_late_get_reply_leaves_no_old_value(&[b"FLUSHDB"], b"old", "$-1\r\n");
+}
+
+/// The same with two nodes, where a flush goes to each in turn: a GET of a
+/// node 1 key whose reply is handled after the flush's leaves no old value.
+#[test]
+fn a_get_reply_after_a_flush_of_two_nodes_leaves_no_old_value() {
+    let mut setup = Setup::new(true, 2);
+    let keys = keys_on_every_node(&mut setup, 2);
+    let on_1 = keys_on_node(&setup, &keys, 1);
+    let (key, other) = (on_1[0].clone(), on_1[1].clone());
+    get_until_kept_on(&mut setup, 1, &key, "$1\r\nv\r\n");
+    // `other` is not in the local cache yet: its GET reaches node 1, which
+    // answers PTTL.
+    let mut reader = setup.connect();
+    setup.nodes[1]
+        .hold_next
+        .lock()
+        .unwrap()
+        .push((b"GET".to_vec(), 1));
+    write_command(&mut reader, &[b"GET", other.as_bytes()]);
+    wait_until("the held GET", || {
+        setup.nodes[1].arrived.lock().unwrap().contains(&1)
+    });
+
+    assert_eq!(setup.send(&[b"FLUSHALL"]), "+OK\r\n");
+    setup.nodes[1].released.lock().unwrap().insert(1);
+    assert_eq!(read_reply(&mut reader), "$1\r\nv\r\n");
+    assert_eq!(
+        setup.get(&other),
+        "$-1\r\n",
+        "the flush left the old value in the local cache"
+    );
 }
 
 // ── Read timeout ────────────────────────────────────────────────────
