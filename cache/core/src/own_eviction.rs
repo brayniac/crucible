@@ -35,7 +35,9 @@
 //!   its publish it fences and loads the kill word and `flushes_started`
 //!   again. If a DELETE of its key, or any flush, ran meanwhile, it removes
 //!   the entry it published, and the command answers as if its swap had
-//!   lost to that removal. Then it adds one to `finished`.
+//!   lost to that removal. If the item was moved since the publish, by a
+//!   compaction, a merge or a demotion, it is removed at its new place. Then
+//!   it adds one to `finished`.
 //! * A DELETE loads `finished`, looks the key up and removes it, fences,
 //!   and loads `started`. Equal, it is done. Otherwise a fallback may be
 //!   running: it raises its stripe's kill word, fences, and looks the key
@@ -44,7 +46,8 @@
 //!   raises `flushes_finished`. The fallback loaded `flushes_finished`
 //!   before its command's first lookup.
 //!
-//! Why a DELETE of the key always wins (every access is `SeqCst`):
+//! Why a DELETE of the key always wins (every access to the words here is
+//! `SeqCst`; the hashtable's own are weaker, hence the fences):
 //!
 //! * If the DELETE's first lookup saw the fallback's unlink, then `started`
 //!   was raised before that unlink (released by its compare-exchange and
@@ -221,6 +224,8 @@ thread_local! {
 /// A watch on one location, from [`watch`] until [`Watch::end`].
 pub(crate) struct Watch<'a> {
     previous: (u64, Option<Context>),
+    /// [`Watch::end`] ran: a [`Pending`] counts the fallback's end.
+    ended: bool,
     _borrows: std::marker::PhantomData<(&'a [u8], &'a Fallbacks)>,
 }
 
@@ -251,6 +256,7 @@ pub(crate) fn watch<'a>(
     );
     Watch {
         previous,
+        ended: false,
         _borrows: std::marker::PhantomData,
     }
 }
@@ -269,7 +275,8 @@ pub(crate) struct Ended<'a> {
 
 impl<'a> Watch<'a> {
     /// End the watch.
-    pub(crate) fn end(self) -> Ended<'a> {
+    pub(crate) fn end(mut self) -> Ended<'a> {
+        self.ended = true;
         let watched = WATCHED.with(Cell::get);
         let context = CONTEXT.with(Cell::get).expect("a watch is set");
         let key = std::ptr::slice_from_raw_parts(context.key, context.key_len);
@@ -293,6 +300,16 @@ impl<'a> Watch<'a> {
 
 impl Drop for Watch<'_> {
     fn drop(&mut self) {
+        // Dropped without `end`: the write panicked. Were `finished` left
+        // behind `started`, every later DELETE would look twice.
+        if !self.ended
+            && let Some(context) = CONTEXT.with(Cell::get)
+            && context.entered
+        {
+            // SAFETY: borrowed for as long as the watch.
+            let fallbacks = unsafe { &*context.fallbacks };
+            fallbacks.finished.0.fetch_add(1, Ordering::SeqCst);
+        }
         WATCHED.with(|w| w.set(self.previous.0));
         CONTEXT.with(|c| c.set(self.previous.1));
     }
@@ -422,6 +439,17 @@ mod tests {
 
         let w = watch(Location::new(9), b"k", &fallbacks, 0);
         assert!(!w.end().taken, "a new watch starts untaken");
+    }
+
+    #[test]
+    fn a_watch_dropped_by_a_panic_counts_its_fallback_finished() {
+        let fallbacks = Fallbacks::new();
+        let w = watch(Location::new(5), b"k", &fallbacks, 0);
+        before_remove(5);
+        drop(w);
+        assert!(!fallbacks.delete_must_look_again(fallbacks.delete_begin(), b"k"));
+        drop(watch(Location::new(5), b"k", &fallbacks, 0));
+        assert!(!fallbacks.delete_must_look_again(1, b"k"), "not entered");
     }
 
     #[test]

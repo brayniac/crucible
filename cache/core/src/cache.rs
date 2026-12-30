@@ -1983,9 +1983,7 @@ impl<H: Hashtable> TieredCache<H> {
             // the entry out again, and answer as a swap that lost to it. The
             // caller's retry then finds the key absent, as after a DELETE.
             if pending.removed_meanwhile() {
-                if self.hashtable.remove(key, published) {
-                    self.mark_deleted_at(published);
-                }
+                self.take_back(key, value, published, &verifier);
                 return Ok(false);
             }
             return Ok(true);
@@ -2000,6 +1998,39 @@ impl<H: Hashtable> TieredCache<H> {
         // `try_cas_in_bucket` now absorbs.
         write_layer.mark_deleted(new_location);
         Ok(false)
+    }
+
+    /// Remove the entry this thread published for `key` at `published`, whose
+    /// item holds `value`. A compaction, a merge or a demotion can have moved
+    /// the item since the publish; it is then removed where it is now.
+    ///
+    /// An entry that holds another value is a later write's, and stays. One
+    /// that holds the same value cannot be told from this thread's own, and
+    /// one whose item is only on disk cannot be read here: both are removed,
+    /// which an eviction could have done too.
+    fn take_back(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        published: Location,
+        verifier: &impl KeyVerifier,
+    ) {
+        let mut at = published;
+        while !self.hashtable.remove(key, at) {
+            let Some((now_at, _freq)) = self.hashtable.lookup(key, verifier) else {
+                return;
+            };
+            let item = ItemLocation::from_location(now_at);
+            let ours = self
+                .layer_for_pool(item.pool_id())
+                .and_then(|i| self.layers.get(i))
+                .and_then(|layer| layer.with_item(item, key, |guard| guard.value() == value));
+            if now_at == at || ours == Some(false) {
+                return;
+            }
+            at = now_at;
+        }
+        self.mark_deleted_at(at);
     }
 
     /// Delete an item from the cache.
@@ -2017,7 +2048,14 @@ impl<H: Hashtable> TieredCache<H> {
         let begun = self.fallbacks.delete_begin();
         let mut removed = self.remove_entry(key, &verifier);
         if self.fallbacks.delete_must_look_again(begun, key) {
-            removed |= self.remove_entry(key, &verifier);
+            if self.remove_entry(key, &verifier) {
+                removed = true;
+            } else if removed {
+                // The key is removed. An entry the second lookup could not
+                // tell without a disk read must not have the caller run the
+                // DELETE again: it would then answer that there was no key.
+                crate::key_memo::clear_unresolved_after_publish();
+            }
         }
         removed
     }
@@ -7049,7 +7087,12 @@ mod tests {
             let deadline = std::time::Instant::now() + Duration::from_secs(2);
             let (mut rounds, mut fallbacks) = (0u64, 0u64);
             let mut opened = 0;
-            while std::time::Instant::now() < deadline {
+            // On a loaded machine two seconds may bring no fallback: go on
+            // until one ran, for a minute at most.
+            let last = deadline + Duration::from_secs(60);
+            while std::time::Instant::now() < deadline
+                || (fallbacks == 0 && !cfg!(miri) && std::time::Instant::now() < last)
+            {
                 let command = rounds % 3;
                 let cache: Shared = Arc::new(fifo_cache());
                 cache.set(KEY, b"41", b"", TTL).unwrap();
@@ -7088,6 +7131,84 @@ mod tests {
             barrier.wait();
             deleter.join().unwrap();
             eprintln!("{rounds} rounds, {fallbacks} fallbacks");
+            assert!(
+                fallbacks > 0 || cfg!(miri),
+                "no command's own write evicted its key"
+            );
+        }
+
+        /// A DELETE in the fallback's window, and then another client's
+        /// writes and DELETEs that compact the segment the fallback published
+        /// into, so that its item moves before the fallback checks for
+        /// removals: it takes the item out where it is now.
+        #[test]
+        fn a_delete_wins_though_the_published_item_moved_before_the_check() {
+            let mut moves = 0;
+            for others in 12..32u32 {
+                let cache = fifo_cache();
+                cache.set(KEY, b"41", b"", TTL).unwrap();
+                assert!(fill_behind(&cache, 2, 2));
+                let started = cache.fallbacks.started_count();
+                let cache_ptr: *const TieredCache<MultiChoiceHashtable> = &cache;
+                let moved = std::rc::Rc::new(std::cell::Cell::new(false));
+                let (mut deleted, mut ran, flag) = (false, false, moved.clone());
+                let hook = interpose::install(Box::new(move |phase| {
+                    // SAFETY: the cache outlives the hook, dropped below.
+                    let cache = unsafe { &*cache_ptr };
+                    if phase == interpose::SET_BEFORE_PUBLISH && !deleted {
+                        deleted = true;
+                        cache.delete(KEY);
+                    }
+                    if phase != interpose::CAS_AFTER_FALLBACK || ran {
+                        return;
+                    }
+                    ran = true;
+                    let verifier = cache.create_key_verifier();
+                    let location = || cache.hashtable.lookup(KEY, &verifier).map(|found| found.0);
+                    let published = location();
+                    let other = |i: u32| format!("g{i:05}");
+                    for i in 0..others {
+                        cache
+                            .set(other(i).as_bytes(), &[b'y'; 6000], b"", TTL)
+                            .unwrap();
+                    }
+                    for i in 0..others {
+                        cache.delete(other(i).as_bytes());
+                        let now = location();
+                        if now != published {
+                            flag.set(now.is_some());
+                            break;
+                        }
+                    }
+                }));
+                let answer = cache.expire_key(KEY, TTL);
+                drop(hook);
+                if cache.fallbacks.started_count() > started && moved.get() {
+                    moves += 1;
+                    assert_eq!(answer, Ok(false), "{others} others");
+                    assert_eq!(cache.get(KEY), None, "{others} others");
+                }
+            }
+            assert!(moves > 0, "the published item never moved");
+        }
+
+        /// A flush that ended before the command read its key is no reason to
+        /// take the entry out again: the counter keeps its count.
+        #[test]
+        fn a_flush_before_the_command_does_not_restart_the_count() {
+            let mut fallbacks = 0;
+            for opened in 0..16 {
+                let cache = fifo_cache();
+                cache.flush();
+                cache.set(KEY, b"41", b"", TTL).unwrap();
+                if !fill_behind(&cache, opened, 2) {
+                    break;
+                }
+                let started = cache.fallbacks.started_count();
+                assert_eq!(cache.increment(KEY, 1, Some(0), TTL), Ok(42));
+                fallbacks += cache.fallbacks.started_count() - started;
+            }
+            assert!(fallbacks > 0, "no command's own write evicted its key");
         }
 
         /// A DELETE of the key after the fallback published, before it
