@@ -413,6 +413,19 @@ pub struct TtlBucket {
     chain_mutex: Mutex<()>,
 }
 
+/// What [`TtlBucket::append_segment_after_reporting`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Appended {
+    /// The segment was linked as the new tail.
+    Linked {
+        /// The old tail, if the link moved it from `Live` to `Sealed`.
+        sealed_tail: Option<u32>,
+    },
+    /// Nothing was linked: another writer appended this writable tail since
+    /// `seen_tail` was read. The caller still owns its segment.
+    UseTail(u32),
+}
+
 impl TtlBucket {
     /// Create a new TTL bucket.
     fn new(ttl: Duration, index: u16) -> Self {
@@ -522,7 +535,7 @@ impl TtlBucket {
         P::Segment: Segment,
     {
         let _guard = self.chain_mutex.lock();
-        self.append_locked(segment_id, pool)
+        self.append_locked(segment_id, pool).map(|_| ())
     }
 
     /// As [`Self::append_segment`], unless the tail is no longer
@@ -544,18 +557,47 @@ impl TtlBucket {
     where
         P::Segment: Segment,
     {
+        match self.append_segment_after_reporting(segment_id, seen_tail, pool, writable)? {
+            Appended::Linked { .. } => Ok(None),
+            Appended::UseTail(tail) => Ok(Some(tail)),
+        }
+    }
+
+    /// As [`Self::append_segment_after`], and when the segment is linked,
+    /// says which tail, if any, the link moved from `Live` to `Sealed`.
+    ///
+    /// For a layer that must act on every seal of a segment it writes to:
+    /// the io_uring disk layer queues a flush for each, and a tail sealed
+    /// here was sealed by no writer, so no writer queued it.
+    pub fn append_segment_after_reporting<P: RamPool>(
+        &self,
+        segment_id: u32,
+        seen_tail: Option<u32>,
+        pool: &P,
+        writable: impl Fn(&P::Segment) -> bool,
+    ) -> Result<Appended, TtlBucketError>
+    where
+        P::Segment: Segment,
+    {
         let _guard = self.chain_mutex.lock();
         if let Some(tail) = self.tail()
             && Some(tail) != seen_tail
             && pool.get(tail).is_some_and(&writable)
         {
-            return Ok(Some(tail));
+            return Ok(Appended::UseTail(tail));
         }
-        self.append_locked(segment_id, pool).map(|()| None)
+        self.append_locked(segment_id, pool)
+            .map(|sealed_tail| Appended::Linked { sealed_tail })
     }
 
     /// [`Self::append_segment`]'s body, with the chain mutex held.
-    fn append_locked<P: RamPool>(&self, segment_id: u32, pool: &P) -> Result<(), TtlBucketError>
+    ///
+    /// Returns the old tail if the link moved it from `Live` to `Sealed`.
+    fn append_locked<P: RamPool>(
+        &self,
+        segment_id: u32,
+        pool: &P,
+    ) -> Result<Option<u32>, TtlBucketError>
     where
         P::Segment: Segment,
     {
@@ -589,7 +631,7 @@ impl TtlBucket {
             segment.cas_metadata(State::Linking, State::Live, None, None);
             self.segment_count.fetch_add(1, Ordering::Relaxed);
 
-            Ok(())
+            Ok(None)
         } else {
             // Non-empty bucket - append after current tail
             let tail_segment = pool
@@ -603,18 +645,20 @@ impl TtlBucket {
             // every segment after the head.
             // The tail's state can change under the CAS (merge takes
             // `Sealed -> Relinking` outside this mutex), so re-read and retry.
-            let linked = (0..8).any(|_| {
+            let linked = (0..8).find_map(|_| {
                 let old_tail_state = tail_segment.state();
                 let new_tail_state = if old_tail_state == State::Live {
                     State::Sealed
                 } else {
                     old_tail_state
                 };
-                tail_segment.cas_metadata(old_tail_state, new_tail_state, Some(segment_id), None)
+                tail_segment
+                    .cas_metadata(old_tail_state, new_tail_state, Some(segment_id), None)
+                    .then_some(old_tail_state == State::Live)
             });
-            if !linked {
+            let Some(sealed_live_tail) = linked else {
                 return Err(TtlBucketError::StateTransitionFailed);
-            }
+            };
 
             // Set up new segment: Reserved -> Linking with prev pointing to old tail
             if !segment.cas_metadata(
@@ -633,7 +677,7 @@ impl TtlBucket {
             segment.cas_metadata(State::Linking, State::Live, None, None);
             self.segment_count.fetch_add(1, Ordering::Relaxed);
 
-            Ok(())
+            Ok(sealed_live_tail.then_some(current_tail))
         }
     }
 
@@ -1278,6 +1322,35 @@ mod tests {
             Ok(None)
         );
         assert_eq!(bucket.tail(), Some(third));
+    }
+
+    /// The reporting append names the tail it moved from `Live` to `Sealed`,
+    /// and only that: not for an empty bucket, and not for a tail its writer
+    /// already sealed.
+    #[test]
+    fn append_segment_after_reporting_names_a_live_tail_it_sealed() {
+        let pool = create_test_pool();
+        let bucket = TtlBucket::new(Duration::from_secs(8), 0);
+        let never = |_: &crate::slice_segment::SliceSegment<'static>| false;
+        let append = |id| bucket.append_segment_after_reporting(id, None, &pool, never);
+
+        let first = pool.reserve().unwrap();
+        assert_eq!(append(first), Ok(Appended::Linked { sealed_tail: None }));
+        let second = pool.reserve().unwrap();
+        assert_eq!(
+            append(second),
+            Ok(Appended::Linked {
+                sealed_tail: Some(first)
+            })
+        );
+        assert_eq!(pool.get(first).unwrap().state(), State::Sealed);
+
+        // Sealed by its writer before the append: the append seals nothing.
+        let s = pool.get(second).unwrap();
+        assert!(s.cas_metadata(State::Live, State::Sealed, None, None));
+        let third = pool.reserve().unwrap();
+        assert_eq!(append(third), Ok(Appended::Linked { sealed_tail: None }));
+        assert_eq!(s.next(), Some(third));
     }
 
     #[test]

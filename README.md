@@ -169,7 +169,7 @@ Supported commands:
   - The `NX`, `XX`, `GT` and `LT` options are not supported.
   - Deadlines are whole seconds, rounded down, so on the slab and heap backends a `PEXPIRE` under 1000 ms expires the key at once. On the segment backend the key takes the time left of the segment it is written again into, as for a SET: a time under 8 s expires the key within the second.
   - A time beyond what a backend stores is cut to its furthest deadline: about 96 days from now on the segment backend, mid-2032 on slab, and 2106 on heap.
-  - On the segment backend's disk tier, a key whose item is on disk answers `-ERR cache error`, as `INCR` does for it, and keeps its TTL: the compare-and-swap that writes it again reads only items in RAM.
+  - On the segment backend's disk tier with `io_backend = "directio"` or `"nvme"`, a key whose item is already written to disk answers `-ERR cache error`, as `INCR` does for it, and keeps its TTL. A key on the mmap tier, or not yet written to disk, takes the new TTL, and its value is written again into RAM.
   - On the segment backend, the write of the value can evict the segment the key is in, when the cache is full; the key is then gone and `EXPIRE` answers `:0`
 - **Counters**: `INCR`, `DECR`, `INCRBY`, `DECRBY`
 - **Hashes** (heap backend): `HSET`, `HGET`, `HMGET`, `HGETALL`, `HDEL`, `HEXISTS`, `HLEN`, `HKEYS`, `HVALS`, `HSETNX`, `HINCRBY`

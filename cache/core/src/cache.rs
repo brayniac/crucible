@@ -1,7 +1,8 @@
 //! TieredCache - orchestrating cache with multiple layers.
 //!
 //! [`TieredCache`] manages a hierarchy of cache layers, providing:
-//! - Unified write path (all writes go to Layer 0)
+//! - Unified write path (writes go to Layer 0, or to Layer 1 while Layer
+//!   0's segments are held)
 //! - Ghost-aware insertion (preserves frequency for re-inserted keys)
 //! - Synchronous eviction when space is needed
 //! - Layer-based read with proper frequency tracking
@@ -28,6 +29,45 @@ use std::time::Duration;
 /// How many times a layer-0 write that failed with `OutOfMemory` makes space
 /// again and retries. See `TieredCache::write_layer0_pinned`.
 const WRITE_RETRIES: usize = 3;
+
+/// How many times [`TieredCache::write_layer1_pinned`] makes space in layer 1
+/// for one write before failing it with `OutOfMemory`.
+///
+/// More than [`WRITE_RETRIES`]: these writes are the ones layer 0 could not
+/// take, and with several writers in the fallback at once an eviction
+/// attempt often finds its candidates taken by another. Measured with 4
+/// readers holding a small queue of 6 and 8 writers, 3 attempts failed
+/// about half of all SETs.
+const LAYER1_WRITE_ATTEMPTS: usize = 64;
+
+/// How many times [`TieredCache::write_layer1_pinned`] yields, for one write,
+/// to another thread's eviction of layer 1 without counting an attempt.
+///
+/// A backstop: each wait lasts while some eviction is in flight, and every
+/// eviction ends, but new ones can start as old ones end. The evictions
+/// waited for include those that find nothing. So when readers hold nearly
+/// every segment of the cache, two or more writers use up their waits on each
+/// other, and a SET that must fail holds its thread for all of them: tens of
+/// milliseconds, or hundreds on a loaded machine. Measured with 8 writers and
+/// 4 or 6 readers holding a small queue of 6: with 256 waits, up to 64 of
+/// 80,000 SETs failed; with 4096, none with 4 held and at most 12 with 6.
+const LAYER1_WRITE_WAITS: usize = 4096;
+
+/// Counts a running operation in `counter` until dropped.
+struct InFlight<'a>(&'a AtomicU64);
+
+impl<'a> InFlight<'a> {
+    fn enter(counter: &'a AtomicU64) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter)
+    }
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// Cache layer type enumeration.
 ///
@@ -216,6 +256,22 @@ impl CacheLayer {
         dispatch!(self, evict(hashtable))
     }
 
+    /// Whether an eviction pass on this layer could detach a segment right
+    /// now. Advisory: a concurrent push or pop can change the answer before
+    /// the pass runs, so a `true` is a hint, not a promise.
+    ///
+    /// A FIFO layer answers from its chain: with one segment or none, `pop`
+    /// refuses (the tail stays Live), and held segments it already condemned
+    /// are gone from the chain, so nothing an evictor does here can free
+    /// more. Every other layer answers `true`; their eviction strategies
+    /// weigh candidates themselves.
+    pub fn can_evict(&self) -> bool {
+        match self {
+            CacheLayer::Fifo(layer) => layer.chain().segment_count() > 1,
+            _ => true,
+        }
+    }
+
     /// Try to evict a segment with a demotion callback.
     ///
     /// For items that should be demoted, the callback is called with the item data
@@ -361,6 +417,19 @@ impl CacheLayer {
             CacheLayer::Fifo(layer) => layer.pool().get(segment_id),
             CacheLayer::Ttl(layer) => layer.pool().get(segment_id),
             CacheLayer::Disk(_) | CacheLayer::IoUringDisk(_) => None,
+        }
+    }
+
+    /// The generation of segment `segment_id` in this layer's pool, for a
+    /// CAS token. Every tier's segments bump it each time they are reserved
+    /// again, so a token taken before a segment was evicted and reused does
+    /// not match an item written after.
+    pub fn segment_generation(&self, segment_id: u32) -> Option<u16> {
+        match self {
+            CacheLayer::Fifo(layer) => layer.pool().get(segment_id).map(|s| s.generation()),
+            CacheLayer::Ttl(layer) => layer.pool().get(segment_id).map(|s| s.generation()),
+            CacheLayer::Disk(layer) => layer.pool().get(segment_id).map(|s| s.generation()),
+            CacheLayer::IoUringDisk(layer) => layer.pool().get(segment_id).map(|s| s.generation()),
         }
     }
 
@@ -537,6 +606,8 @@ pub struct CacheStats {
     pub background_eviction_passes: AtomicU64,
     /// See [`CacheInternalStats::hashtable_evictions`].
     pub hashtable_evictions: AtomicU64,
+    /// See [`CacheInternalStats::admission_bypasses`].
+    pub admission_bypasses: AtomicU64,
 }
 
 impl CacheStats {
@@ -553,6 +624,7 @@ impl CacheStats {
             demoted_bytes: AtomicU64::new(0),
             background_eviction_passes: AtomicU64::new(0),
             hashtable_evictions: AtomicU64::new(0),
+            admission_bypasses: AtomicU64::new(0),
         }
     }
 
@@ -575,6 +647,7 @@ impl CacheStats {
             demoted_bytes: self.demoted_bytes.load(Ordering::Relaxed),
             background_eviction_passes: self.background_eviction_passes.load(Ordering::Relaxed),
             hashtable_evictions: self.hashtable_evictions.load(Ordering::Relaxed),
+            admission_bypasses: self.admission_bypasses.load(Ordering::Relaxed),
             ..Default::default()
         }
     }
@@ -616,9 +689,11 @@ impl Default for CacheStats {
 ///
 /// # Write Path
 ///
-/// 1. All writes go to Layer 0
+/// 1. Writes go to Layer 0
 /// 2. If Layer 0 is full, evict a segment (demoting hot items to Layer 1)
-/// 3. Insert into hashtable, preserving ghost frequency if present
+/// 3. If Layer 0 has no segment to free or to write into, because its
+///    segments are held by readers or streamed SETs, write to Layer 1
+/// 4. Insert into hashtable, preserving ghost frequency if present
 ///
 /// # Read Path
 ///
@@ -645,8 +720,15 @@ pub struct TieredCache<H: Hashtable> {
     /// What an overwrite does with the superseded copy's bytes.
     overwrite_reclaim: crate::config::OverwriteReclaim,
 
+    /// Serialises ADDs of one key around their hashtable insert; see
+    /// [`crate::KeyLocks`].
+    add_locks: crate::KeyLocks,
+
     /// Atomic counters for demotion and eviction events.
     stats: CacheStats,
+
+    /// Evictions of layer 1 running now. See [`Self::write_layer1_pinned`].
+    layer1_evictions: AtomicU64,
 }
 
 impl<H: Hashtable> TieredCache<H> {
@@ -834,8 +916,9 @@ impl<H: Hashtable> TieredCache<H> {
 
     /// Store an item in the cache.
     ///
-    /// The item is always written to Layer 0 (admission queue).
-    /// If space is needed, segments are evicted first.
+    /// The item is written to Layer 0 (admission queue), or to Layer 1 when
+    /// Layer 0's segments are held (see `write_layer0_pinned`). If space is
+    /// needed, segments are evicted first.
     ///
     /// # Ghost Handling
     ///
@@ -940,6 +1023,20 @@ impl<H: Hashtable> TieredCache<H> {
     /// `ensure_space` freed before this write reserves it. A write that then
     /// fails with `OutOfMemory` makes space again and retries, at most
     /// `WRITE_RETRIES` times.
+    ///
+    /// A segment is *held* while a reader's guard (a GET mid-send) or a
+    /// streamed SET's reservation references it. Eviction condemns a held
+    /// segment but cannot free it until the hold ends. Layer 0 keeps taking
+    /// writes while two of its segments are not held, the write segment and
+    /// a free one: when eviction cannot reach the free-segment target, the
+    /// write still takes a free segment if there is one.
+    ///
+    /// When layer 0 has no free segment and nothing it could evict (see
+    /// [`Self::layer0_is_held`]), or makes no space at all, the item is
+    /// written to layer 1 instead ([`Self::write_layer1_pinned`]) and
+    /// counted in `admission_bypasses`. Such an item skips admission
+    /// filtering, ages by layer 1's strategy, and can evict items layer 1
+    /// holds.
     fn write_layer0_pinned(
         &self,
         key: &[u8],
@@ -951,17 +1048,154 @@ impl<H: Hashtable> TieredCache<H> {
         ItemLocation,
         Option<crate::cache_trait::ValueRef>,
     )> {
-        self.ensure_space_for(key.len(), value.len(), optional.len(), ttl)?;
         let layer = self.layers.first().ok_or(CacheError::OutOfMemory)?;
-        let mut retries = 0;
+        // Held already: no eviction pass can help, and running one for every
+        // write costs that write an expiry walk and a pass of rounds that
+        // each find nothing.
+        if self.layer0_is_held(layer, key.len(), value.len(), optional.len(), ttl) {
+            layer.check_item_fits(key.len(), value.len(), optional.len())?;
+            return self.write_layer1_pinned(key, value, optional, ttl);
+        }
+        let result = (|| {
+            // Short of its free-segment target, layer 0 can still take the
+            // item into a segment that is free: with two of its segments
+            // unheld, the write segment and a free one, it keeps turning
+            // over, and the main cache keeps only what layer 0 promotes.
+            let made_space =
+                match self.ensure_space_for(key.len(), value.len(), optional.len(), ttl) {
+                    Err(CacheError::OutOfMemory) => false,
+                    made_space => made_space.map(|()| true)?,
+                };
+            let mut retries = 0;
+            loop {
+                match layer.write_item_pinned(key, value, optional, ttl) {
+                    Err(CacheError::OutOfMemory) if made_space && retries < WRITE_RETRIES => {
+                        retries += 1;
+                        self.ensure_space(None)?;
+                    }
+                    result => return result,
+                }
+            }
+        })();
+        match result {
+            Ok((location, pin)) => Ok((layer, location, pin)),
+            Err(CacheError::OutOfMemory) => self.write_layer1_pinned(key, value, optional, ttl),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether `layer` (layer 0) is held: it has no free segment, no
+    /// eviction of it could free one, the item does not fit its write
+    /// segment, and a RAM layer 1 can take the write instead.
+    ///
+    /// A FIFO layer with one segment or none in its chain and none free has
+    /// its other segments condemned but still held, or being evicted by
+    /// another thread. See [`CacheLayer::can_evict`].
+    fn layer0_is_held(
+        &self,
+        layer: &CacheLayer,
+        key_len: usize,
+        value_len: usize,
+        optional_len: usize,
+        ttl: Duration,
+    ) -> bool {
+        !layer.can_evict()
+            && layer.free_segment_count() == 0
+            && self.layers.get(1).is_some_and(|layer| !layer.is_disk())
+            && !layer.write_segment_has_room(ttl, key_len, value_len, optional_len)
+    }
+
+    /// Write the item to layer 1, evicting there by its own strategy when it
+    /// is full. The fallback for a layer 0 that cannot make space; see
+    /// [`Self::write_layer0_pinned`]. Only a RAM layer takes such writes: a
+    /// disk layer 1 (a single RAM layer with a disk tier) stays
+    /// demotion-only, and the write fails with `OutOfMemory`.
+    ///
+    /// Each failed write makes space once and tries again, at most
+    /// [`LAYER1_WRITE_ATTEMPTS`] times:
+    ///
+    /// - a full disk tier is evicted first, so that layer 1's demotions
+    ///   have somewhere to land, as [`Self::evict_until`] does;
+    /// - then layer 1 is evicted by its strategy;
+    /// - when that finds nothing and layer 1 has no free segment, a
+    ///   segment that is its TTL bucket's only one is evicted, as
+    ///   [`Self::evict_sole_segments`] does for layer 0. Every strategy
+    ///   takes only from buckets holding two or more segments, so with
+    ///   items spread over as many TTL ranges as layer 1 has segments,
+    ///   nothing else is evictable;
+    /// - when that finds nothing either, the thread yields. With several
+    ///   writers, an eviction finds nothing while other threads hold its
+    ///   candidates (a merge in progress, a head another evictor took), and
+    ///   the segments they free can be taken before this write retries.
+    ///
+    /// The wait ends after the last attempt even if no thread ever frees a
+    /// segment: each attempt runs one bounded eviction or one yield.
+    fn write_layer1_pinned(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        optional: &[u8],
+        ttl: Duration,
+    ) -> CacheResult<(
+        &CacheLayer,
+        ItemLocation,
+        Option<crate::cache_trait::ValueRef>,
+    )> {
+        let layer = self
+            .layers
+            .get(1)
+            .filter(|layer| !layer.is_disk())
+            .ok_or(CacheError::OutOfMemory)?;
+        layer.check_item_fits(key.len(), value.len(), optional.len())?;
+        let disk = self
+            .layers
+            .iter()
+            .enumerate()
+            .find(|(_, layer)| layer.is_disk());
+        let mut attempts = 0;
+        let mut waits: usize = 0;
+        let mut expired = false;
         loop {
             match layer.write_item_pinned(key, value, optional, ttl) {
-                Err(CacheError::OutOfMemory) if retries < WRITE_RETRIES => {
-                    retries += 1;
-                    self.ensure_space(None)?;
+                Err(CacheError::OutOfMemory) if attempts < LAYER1_WRITE_ATTEMPTS => {}
+                result => {
+                    if result.is_ok() {
+                        self.stats
+                            .admission_bypasses
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    return result.map(|(location, pin)| (layer, location, pin));
                 }
-                result => return result.map(|(location, pin)| (layer, location, pin)),
             }
+            // Expiry first, as `ensure_space` does: it reclaims dead items
+            // and discards nothing live.
+            if !expired {
+                expired = true;
+                if self.expire() > 0 {
+                    continue;
+                }
+            }
+            if let Some((disk_idx, disk)) = disk
+                && disk.free_segment_count() == 0
+            {
+                self.evict_from_layer(disk_idx);
+            }
+            if self.evict_from_layer(1)
+                || layer.free_segment_count() > 0
+                || self.evict_from_layer_by(1, true)
+            {
+                attempts += 1;
+                continue;
+            }
+            // Nothing this thread could evict. While another thread's
+            // eviction of layer 1 runs, its candidates are taken, and its end
+            // frees segments: wait for it without spending an attempt.
+            if waits < LAYER1_WRITE_WAITS && self.layer1_evictions.load(Ordering::Acquire) > 0 {
+                waits += 1;
+            } else {
+                attempts += 1;
+            }
+            crate::sync::yield_now();
         }
     }
 
@@ -1017,26 +1251,38 @@ impl<H: Hashtable> TieredCache<H> {
     ///
     /// Returns `Unsupported` when a Layer 0 that cannot reuse a reserved
     /// segment until the reservation ends has too few segments left to keep
-    /// evicting; receive the value into a buffer and call [`Self::set`].
+    /// evicting, and when Layer 0 cannot make space for the reservation at
+    /// all; receive the value into a buffer and call [`Self::set`].
     pub fn begin_segment_set(
         &self,
         key: &[u8],
         value_len: usize,
         ttl: Duration,
     ) -> CacheResult<crate::SegmentReservation> {
+        // A layer 0 that cannot make space (its segments held; see
+        // `write_layer0_pinned`) answers as `begin_write_item` answers a pin
+        // it must refuse: `Unsupported`, so the caller receives the value
+        // into its own buffer and calls `set`, which can write to layer 1.
+        // A reservation is made in layer 0 only.
+        let held = |e| match e {
+            CacheError::OutOfMemory => CacheError::Unsupported,
+            e => e,
+        };
+
         // Ensure we have space in Layer 0
-        self.ensure_space_for(key.len(), value_len, 0, ttl)?;
+        self.ensure_space_for(key.len(), value_len, 0, ttl)
+            .map_err(held)?;
 
         // Reserve space in Layer 0, retrying as `write_layer0_pinned` does.
-        let layer = self.layers.first().ok_or(CacheError::OutOfMemory)?;
+        let layer = self.layers.first().ok_or(CacheError::Unsupported)?;
         let mut retries = 0;
         let (location, value_ptr, item_size, pin) = loop {
             match layer.begin_write_item(key, value_len, &[], ttl) {
                 Err(CacheError::OutOfMemory) if retries < WRITE_RETRIES => {
                     retries += 1;
-                    self.ensure_space(None)?;
+                    self.ensure_space(None).map_err(held)?;
                 }
-                result => break result?,
+                result => break result.map_err(held)?,
             }
         };
 
@@ -1195,12 +1441,21 @@ impl<H: Hashtable> TieredCache<H> {
         #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
         crate::segment::interpose::fire(crate::segment::interpose::SET_BEFORE_PUBLISH);
 
+        // Taken only around the insert, so that the presence check above and
+        // the item write run without it: the insert checks for the key
+        // again. Two unserialised ADDs can both return Ok with one value
+        // kept; see `KeyLocks`. Dropped before any call that can return
+        // `KeyUnresolved` to the caller, so a suspended ADD holds no lock
+        // while its key is read from disk.
+        let add_lock = self.add_locks.lock(key);
+
         // Insert into hashtable (ADD semantics). Every entry the ADD
         // unlinked to make room is released here whatever its result. `pin`
         // is held until the entry is published; see `set`.
         let (result, displaced) =
             self.hashtable
                 .insert_if_absent_pinned(key, location.to_location(), &verifier, |_| Some(()));
+        drop(add_lock);
         // The ADD stored the key; if its segment was taken before the
         // publish, it is written again as a SET, which keeps that outcome.
         let condemned = result.is_ok() && self.unpublish_if_condemned(layer, key, location);
@@ -1488,9 +1743,8 @@ impl<H: Hashtable> TieredCache<H> {
         let layer_idx = self.layer_for_pool(item_loc.pool_id())?;
         let layer = self.read_layer(layer_idx)?;
 
-        // Get the segment to retrieve its generation
-        let segment = layer.get_segment(item_loc.segment_id(layer.layout()))?;
-        let generation = segment.generation();
+        // The generation of the item's segment, on any tier
+        let generation = layer.segment_generation(item_loc.segment_id(layer.layout()))?;
 
         // Get value from layer
         let value = layer.get_value(item_loc, key)?;
@@ -1525,9 +1779,8 @@ impl<H: Hashtable> TieredCache<H> {
         let layer_idx = self.layer_for_pool(item_loc.pool_id())?;
         let layer = self.read_layer(layer_idx)?;
 
-        // Get the segment to retrieve its generation
-        let segment = layer.get_segment(item_loc.segment_id(layer.layout()))?;
-        let generation = segment.generation();
+        // The generation of the item's segment, on any tier
+        let generation = layer.segment_generation(item_loc.segment_id(layer.layout()))?;
 
         // Call function with value
         let result = layer.with_item(item_loc, key, |guard| f(guard.value()))?;
@@ -1586,11 +1839,10 @@ impl<H: Hashtable> TieredCache<H> {
             .ok_or(CacheError::KeyNotFound)?;
         let layer = self.layers.get(layer_idx).ok_or(CacheError::KeyNotFound)?;
 
-        // Get the segment to check generation
-        let segment = layer
-            .get_segment(item_loc.segment_id(layer.layout()))
+        // The generation of the item's segment, on any tier
+        let current_generation = layer
+            .segment_generation(item_loc.segment_id(layer.layout()))
             .ok_or(CacheError::KeyNotFound)?;
-        let current_generation = segment.generation();
 
         // Build current CAS token and compare
         let current_cas = CasToken::new(current_location, current_generation);
@@ -1803,7 +2055,7 @@ impl<H: Hashtable> TieredCache<H> {
                     // with_value_cas returns None when the key is absent, and
                     // also for three states of a key the hashtable still
                     // indexes. Only a transient one is worth a retry.
-                    if self.retry_cas_read(key)? {
+                    if self.retry_unreadable(key)? {
                         continue;
                     }
                     match initial {
@@ -1835,8 +2087,8 @@ impl<H: Hashtable> TieredCache<H> {
     /// * `Ok(true)` - The key's TTL was set
     /// * `Ok(false)` - The key is absent or has expired, or this call's own
     ///   write evicted it from a full cache
-    /// * `Err(CacheError::SegmentNotAccessible)` - The item is on a disk
-    ///   layer, whose items the compare-and-swap cannot read
+    /// * `Err(CacheError::SegmentNotAccessible)` - The item is only on a
+    ///   committed io_uring disk segment, which this call cannot read
     pub fn expire_key(&self, key: &[u8], ttl: Duration) -> CacheResult<bool> {
         loop {
             match self.with_value_cas(key, <[u8]>::to_vec) {
@@ -1850,38 +2102,13 @@ impl<H: Hashtable> TieredCache<H> {
                     if let Some(e) = crate::key_memo::refusal() {
                         return Err(e);
                     }
-                    if self.retry_cas_read(key)? {
+                    if self.retry_unreadable(key)? {
                         continue;
                     }
                     return Ok(false);
                 }
             }
         }
-    }
-
-    /// As [`Self::retry_unreadable`], for a loop that reads the key with
-    /// `with_value_cas`. That reads no disk layer's items, so a retry of a
-    /// key on one would spin; it is `SegmentNotAccessible` instead.
-    fn retry_cas_read(&self, key: &[u8]) -> CacheResult<bool> {
-        let retry = self.retry_unreadable(key)?;
-        if retry && self.indexed_on_disk(key) {
-            return Err(CacheError::SegmentNotAccessible);
-        }
-        Ok(retry)
-    }
-
-    /// Whether `key`'s hashtable entry points into a disk layer. Looking the
-    /// key up here does not count as a read.
-    fn indexed_on_disk(&self, key: &[u8]) -> bool {
-        let verifier = self.create_key_verifier();
-        let Some((_, packed)) = self.hashtable.lookup_for_tracking(key, &verifier) else {
-            return false;
-        };
-        let item_loc =
-            ItemLocation::from_location(crate::hashtable_impl::Hashbucket::location(packed));
-        self.layer_for_pool(item_loc.pool_id())
-            .and_then(|idx| self.layers.get(idx))
-            .is_some_and(CacheLayer::is_disk)
     }
 
     /// Retire `key`'s hashtable entry if the item it points at has expired,
@@ -1917,43 +2144,40 @@ impl<H: Hashtable> TieredCache<H> {
         true
     }
 
-    /// The value and remaining TTL of `key`'s item, for a read-modify-write.
+    /// The value, remaining TTL and CAS token of `key`'s item, read under
+    /// one guard, for a read-modify-write that publishes with [`Self::cas`].
     ///
-    /// Returns `KeyNotFound` if the key is absent, and `SegmentNotAccessible`
-    /// if the item is only on a committed io_uring disk segment, which this
-    /// synchronous read cannot reach. A caller that treated the second case
-    /// as absent would overwrite the item.
-    fn read_for_update(&self, key: &[u8]) -> CacheResult<(Vec<u8>, Duration)> {
-        loop {
-            if let Some(e) = crate::key_memo::refusal() {
-                return Err(e);
-            }
-            let verifier = self.create_key_verifier();
-            let Some((location, _freq)) = self.hashtable.lookup(key, &verifier) else {
-                return Err(self
-                    .unresolved(&verifier)
-                    .unwrap_or(CacheError::KeyNotFound));
-            };
-            let item_loc = ItemLocation::from_location(location);
-            let layer = self
-                .layer_for_pool(item_loc.pool_id())
-                .and_then(|idx| self.layers.get(idx))
-                .ok_or(CacheError::KeyNotFound)?;
-
-            let read = layer.with_item(item_loc, key, |guard| {
-                let value = guard.value().to_vec();
-                let remaining_ttl = layer
-                    .item_ttl(item_loc)
-                    .unwrap_or(Duration::from_secs(3600));
-                (value, remaining_ttl)
-            });
-            if let Some(read) = read {
-                return Ok(read);
-            }
-            if !self.retry_unreadable(key)? {
-                return Err(CacheError::KeyNotFound);
-            }
+    /// Returns `None` when the key is absent — and in the indexed states a
+    /// caller tells apart with [`Self::retry_unreadable`], as for
+    /// [`Self::with_value_cas`], which this is with the remaining TTL added.
+    fn read_for_cas_update(&self, key: &[u8]) -> Option<(Vec<u8>, Duration, CasToken)> {
+        if crate::key_memo::unresolved_location().is_some() {
+            return None;
         }
+        let verifier = self.create_key_verifier();
+
+        let (location, _freq) = self.hashtable.lookup(key, &verifier)?;
+        let item_loc = ItemLocation::from_location(location);
+
+        let layer_idx = self.layer_for_pool(item_loc.pool_id())?;
+        let layer = self.read_layer(layer_idx)?;
+
+        // The generation is read before the value, as `with_value_cas`
+        // reads it: a reuse of the segment between the two changes the
+        // generation, so the stale token fails the compare-and-swap.
+        let generation = layer.segment_generation(item_loc.segment_id(layer.layout()))?;
+
+        // The TTL is read inside the guard so it is the read item's own.
+        let read = layer.with_item(item_loc, key, |guard| {
+            let value = guard.value().to_vec();
+            let remaining_ttl = layer
+                .item_ttl(item_loc)
+                .unwrap_or(Duration::from_secs(3600));
+            (value, remaining_ttl)
+        })?;
+
+        let (value, ttl) = read;
+        Some((value, ttl, CasToken::new(location, generation)))
     }
 
     /// Decide what a read-modify-write loop does about a key it could not
@@ -2059,7 +2283,7 @@ impl<H: Hashtable> TieredCache<H> {
                     // with_value_cas returns None when the key is absent, and
                     // also for three states of a key the hashtable still
                     // indexes. Only a transient one is worth a retry.
-                    if self.retry_cas_read(key)? {
+                    if self.retry_unreadable(key)? {
                         continue;
                     }
                     match initial {
@@ -2082,49 +2306,85 @@ impl<H: Hashtable> TieredCache<H> {
     /// Append data to an existing value.
     ///
     /// Concatenates `data` to the end of the existing value for `key`.
-    /// If the key doesn't exist, returns `Err(CacheError::KeyNotFound)`.
+    /// The new item takes the time left of the item read; it is filed under
+    /// a TTL bucket no later than that, so it can expire somewhat sooner. If
+    /// the key doesn't exist, returns `Err(CacheError::KeyNotFound)`.
+    ///
+    /// Reads the current value with its CAS token and publishes the new
+    /// value via [`Self::cas`], retrying if a concurrent write lands in
+    /// between, as [`Self::increment`] does — concurrent appends cannot
+    /// lose updates. An item on a disk tier is read there and replaced in
+    /// RAM, as by a SET.
     ///
     /// # Returns
     /// * `Ok(new_length)` - The length of the value after appending
-    /// * `Err(CacheError::KeyNotFound)` - Key doesn't exist
+    /// * `Err(CacheError::KeyNotFound)` - The key is absent or has expired,
+    ///   or this call's own write evicted it from a full cache
     /// * `Err(CacheError::SegmentNotAccessible)` - The item is only on a
     ///   committed io_uring disk segment, which this call cannot read
     pub fn append(&self, key: &[u8], data: &[u8]) -> CacheResult<usize> {
-        let (current_value, ttl) = self.read_for_update(key)?;
-
-        // Create new value with appended data
-        let mut new_value = current_value;
-        new_value.extend_from_slice(data);
-        let new_len = new_value.len();
-
-        // Store the new value, preserving TTL
-        self.set(key, &new_value, &[], ttl)?;
-
-        Ok(new_len)
+        self.concat(key, data, false)
     }
 
     /// Prepend data to an existing value.
     ///
-    /// Concatenates `data` to the beginning of the existing value for `key`.
-    /// If the key doesn't exist, returns `Err(CacheError::KeyNotFound)`.
+    /// Concatenates `data` to the beginning of the existing value for
+    /// `key`. The new item takes the time left of the item read, as for
+    /// [`Self::append`]. If the key doesn't exist, returns
+    /// `Err(CacheError::KeyNotFound)`.
     ///
-    /// # Returns
-    /// * `Ok(new_length)` - The length of the value after prepending
-    /// * `Err(CacheError::KeyNotFound)` - Key doesn't exist
-    /// * `Err(CacheError::SegmentNotAccessible)` - The item is only on a
-    ///   committed io_uring disk segment, which this call cannot read
+    /// Publishes with a retried compare-and-swap exactly as
+    /// [`Self::append`] does; see there for the error cases.
     pub fn prepend(&self, key: &[u8], data: &[u8]) -> CacheResult<usize> {
-        let (current_value, ttl) = self.read_for_update(key)?;
+        self.concat(key, data, true)
+    }
 
-        // Create new value with prepended data
-        let mut new_value = data.to_vec();
-        new_value.extend_from_slice(&current_value);
-        let new_len = new_value.len();
-
-        // Store the new value, preserving TTL
-        self.set(key, &new_value, &[], ttl)?;
-
-        Ok(new_len)
+    /// Concatenate `data` onto `key`'s value — before it when `prepend`,
+    /// after it otherwise — and publish the result with [`Self::cas`],
+    /// retrying when another write changes the key in between.
+    ///
+    /// A caller that reruns the command after `KeyUnresolved` never applies
+    /// the concatenation twice. Before the swap, nothing is published. After
+    /// it, `KeyUnresolved` can come only from the SET that [`Self::cas`]
+    /// writes again when its segment was condemned before the publish. The
+    /// swap's entry was withdrawn then and the swap had superseded the item
+    /// read, so the rerun finds the key absent: the old value and the APPEND
+    /// are both lost, and nothing is applied twice.
+    fn concat(&self, key: &[u8], data: &[u8], prepend: bool) -> CacheResult<usize> {
+        loop {
+            match self.read_for_cas_update(key) {
+                Some((current, ttl, token)) => {
+                    let mut new_value = Vec::with_capacity(current.len() + data.len());
+                    let (first, second) = if prepend {
+                        (data, current.as_slice())
+                    } else {
+                        (current.as_slice(), data)
+                    };
+                    new_value.extend_from_slice(first);
+                    new_value.extend_from_slice(second);
+                    let new_len = new_value.len();
+                    match self.cas(key, &new_value, &[], ttl, token) {
+                        Ok(true) => return Ok(new_len),
+                        // Another write changed or removed the key; read
+                        // again.
+                        Ok(false) | Err(CacheError::KeyNotFound) => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+                None => {
+                    if let Some(e) = crate::key_memo::refusal() {
+                        return Err(e);
+                    }
+                    // The key is absent, or the hashtable still indexes it
+                    // in a state the read cannot reach; only a transient
+                    // one is worth a retry.
+                    if self.retry_unreadable(key)? {
+                        continue;
+                    }
+                    return Err(CacheError::KeyNotFound);
+                }
+            }
+        }
     }
 
     /// Background upkeep: expire what has expired, then evict until layer 0
@@ -2198,6 +2458,14 @@ impl<H: Hashtable> TieredCache<H> {
 
         // Check if we need to evict
         if layer.free_segment_count() > self.eviction_threshold {
+            return Ok(());
+        }
+
+        // Nothing to evict, and the item needs no segment: a pass would find
+        // nothing and still cost this write an expiry walk. It runs when a
+        // write next needs a segment. This is the steady state of a FIFO
+        // layer 0 with two of its segments unheld; see `write_layer0_pinned`.
+        if !layer.can_evict() && fits.is_some_and(|fits| fits()) {
             return Ok(());
         }
 
@@ -2308,6 +2576,20 @@ impl<H: Hashtable> TieredCache<H> {
         let disk_layer_idx = self.layers.iter().position(|l| l.is_disk());
 
         for _ in 0..self.max_eviction_attempts {
+            // Downstream evictions make room for this round's demotions.
+            // Each layer has its own pool, so they free no layer-0 segment
+            // themselves: when layer 0 has nothing to evict they are
+            // skipped. Otherwise a target that held segments put out of
+            // layer 0's reach would discard a layer-1 segment every round.
+            if !layer.can_evict() {
+                // A concurrent release (a reader dropping the last reference
+                // to a condemned segment) can still get layer 0 there.
+                if layer.free_segment_count() > target {
+                    return true;
+                }
+                continue;
+            }
+
             // Cascading: ensure downstream layers have space (bottom-up)
             // 1. Evict from disk if full (frees disk segments)
             if let Some(disk_idx) = disk_layer_idx
@@ -2341,14 +2623,7 @@ impl<H: Hashtable> TieredCache<H> {
             }
 
             // 3. Evict from Layer 0 (demotes to Layer 1)
-            let evicted = self.evict_from_layer(0);
-
-            if !evicted {
-                // Layer 0 eviction failed, try Layer 1 directly
-                if self.layers.len() > 1 {
-                    self.evict_from_layer(1);
-                }
-            }
+            self.evict_from_layer(0);
 
             if layer.free_segment_count() > target {
                 return true;
@@ -2374,6 +2649,7 @@ impl<H: Hashtable> TieredCache<H> {
             Some(l) => l,
             None => return false,
         };
+        let _evicting = (layer_idx == 1).then(|| InFlight::enter(&self.layer1_evictions));
 
         // Use the layer's configured next_layer as demotion target
         if let Some(next_idx) = layer.config().next_layer
@@ -3025,7 +3301,9 @@ impl<H: Hashtable> TieredCacheBuilder<H> {
             eviction_threshold: self.eviction_threshold,
             max_eviction_attempts: self.max_eviction_attempts,
             overwrite_reclaim: self.overwrite_reclaim,
+            add_locks: crate::KeyLocks::new(),
             stats: CacheStats::new(),
+            layer1_evictions: AtomicU64::new(0),
         }
     }
 }
@@ -6548,6 +6826,179 @@ mod tests {
                     .unwrap_or_else(|e| panic!("{key} fits the tail: {e:?}"));
                 assert_eq!(cache.get(key.as_bytes()).as_deref(), Some(&b"value"[..]));
             }
+        }
+
+        /// Under `s3fifo`, with every small-queue segment held, a SET is
+        /// written to the main cache; when that segment is sealed and
+        /// evicted between the write and the publish, the SET writes again
+        /// and stays readable.
+        #[test]
+        fn a_set_sent_to_the_main_cache_is_readable_when_its_segment_is_evicted_before_its_publish()
+        {
+            let cache = s3fifo_cache();
+            let layer = cache.layer(0).expect("layer 0");
+            let mut held = Vec::new();
+            for i in 0..4 {
+                let key = format!("fill{i}");
+                layer
+                    .write_item_pinned(key.as_bytes(), &[b'f'; SEGMENT - 8192], b"", TTL)
+                    .map(|(_, pin)| held.push(pin))
+                    .expect("fill");
+            }
+            assert_eq!(layer.free_segment_count(), 0);
+
+            let cache_ptr: *const TieredCache<MultiChoiceHashtable> = &cache;
+            let ran = Rc::new(Cell::new(false));
+            let r = Rc::clone(&ran);
+            let hook = interpose::install(Box::new(move |phase| {
+                if phase != interpose::SET_BEFORE_PUBLISH || r.replace(true) {
+                    return;
+                }
+                // SAFETY: `cache` outlives `hook`, which uninstalls this.
+                let cache = unsafe { &*cache_ptr };
+                // Each SET fills a main-cache segment of the same TTL, so the
+                // key's segment is sealed and, with the main cache's 8
+                // segments, evicted.
+                for i in 0..16 {
+                    let _ = cache.set(
+                        format!("big{i}").as_bytes(),
+                        &[b'b'; SEGMENT - 1024],
+                        b"",
+                        TTL,
+                    );
+                }
+            }));
+            // Larger than what the fills left in layer 0's write segment.
+            let value = [b'v'; 16384];
+            let result = cache.set(b"key", &value, b"", TTL);
+            drop(hook);
+            assert!(ran.get(), "the hook must have run");
+            assert!(result.is_ok(), "{result:?}");
+            assert!(
+                cache.stats.admission_bypasses.load(Ordering::Relaxed) > 0,
+                "the SET went to the main cache"
+            );
+            assert_eq!(cache.get(b"key").as_deref(), Some(&value[..]));
+            drop(held);
+        }
+
+        /// Under `s3fifo`, `maintain` with a target layer 0 cannot reach
+        /// evicts nothing from a full layer 1. Layer 1's evictions make room
+        /// for layer 0's demotions, and layer 0 has nothing to evict, so they
+        /// could only discard the main cache, a segment a round.
+        #[test]
+        fn maintain_toward_a_target_layer_0_cannot_reach_leaves_a_full_layer_1() {
+            let cache = s3fifo_cache();
+            let main = cache.layer(1).expect("layer 1");
+            let mut i = 0;
+            while main.free_segment_count() > 0 {
+                main.write_item(
+                    format!("main{i}").as_bytes(),
+                    &[b'm'; SEGMENT - 1024],
+                    b"",
+                    TTL,
+                )
+                .expect("fill layer 1");
+                i += 1;
+            }
+            let before = cache.stats().snapshot().evictions;
+            for _ in 0..10 {
+                // Layer 0 has 4 segments, so it can never have more than 4
+                // free.
+                cache.maintain(4);
+            }
+            assert_eq!(cache.stats().snapshot().evictions, before);
+            assert_eq!(main.free_segment_count(), 0);
+        }
+
+        /// As [`a_set_sent_to_the_main_cache_is_readable_when_its_segment_is_evicted_before_its_publish`],
+        /// with the key's main-cache segment numbered past the small queue's
+        /// segments, so the re-check must ask the layer that was written.
+        #[test]
+        fn a_set_sent_to_the_main_cache_is_rechecked_there_when_its_segment_id_is_not_layer_0s() {
+            let cache = s3fifo_cache();
+            let layer = cache.layer(0).expect("layer 0");
+            let mut held = Vec::new();
+            for i in 0..4 {
+                let key = format!("fill{i}");
+                layer
+                    .write_item_pinned(key.as_bytes(), &[b'f'; SEGMENT - 8192], b"", TTL)
+                    .map(|(_, pin)| held.push(pin))
+                    .expect("fill");
+            }
+            let main = cache.layer(1).expect("layer 1");
+            for i in 0..5 {
+                main.write_item(
+                    format!("m{i}").as_bytes(),
+                    &[b'm'; SEGMENT - 1024],
+                    b"",
+                    TTL,
+                )
+                .expect("fill layer 1");
+            }
+            let cache_ptr: *const TieredCache<MultiChoiceHashtable> = &cache;
+            let ran = Rc::new(Cell::new(false));
+            let r = Rc::clone(&ran);
+            let hook = interpose::install(Box::new(move |phase| {
+                if phase != interpose::SET_BEFORE_PUBLISH || r.replace(true) {
+                    return;
+                }
+                // SAFETY: `cache` outlives `hook`, which uninstalls this.
+                let cache = unsafe { &*cache_ptr };
+                for i in 0..16 {
+                    let _ = cache.set(
+                        format!("big{i}").as_bytes(),
+                        &[b'b'; SEGMENT - 1024],
+                        b"",
+                        TTL,
+                    );
+                }
+            }));
+            let value = [b'v'; 16384];
+            let result = cache.set(b"key", &value, b"", TTL);
+            drop(hook);
+            assert!(ran.get());
+            assert!(result.is_ok(), "{result:?}");
+            assert_eq!(cache.get(b"key").as_deref(), Some(&value[..]));
+            drop(held);
+        }
+
+        /// `maintain` over held small-queue segments: each is condemned
+        /// without freeing one, and layer 1 loses at most the segment that
+        /// makes room for demotions.
+        #[test]
+        fn maintain_over_held_segments_evicts_at_most_one_layer_1_segment() {
+            let cache = s3fifo_cache();
+            let layer = cache.layer(0).expect("layer 0");
+            let main = cache.layer(1).expect("layer 1");
+            let mut held = Vec::new();
+            for i in 0..4 {
+                layer
+                    .write_item_pinned(
+                        format!("fill{i}").as_bytes(),
+                        &[b'f'; SEGMENT - 8192],
+                        b"",
+                        TTL,
+                    )
+                    .map(|(_, pin)| held.push(pin))
+                    .expect("fill");
+            }
+            let mut i = 0;
+            while main.free_segment_count() > 0 {
+                main.write_item(
+                    format!("main{i}").as_bytes(),
+                    &[b'm'; SEGMENT - 1024],
+                    b"",
+                    TTL,
+                )
+                .expect("fill layer 1");
+                i += 1;
+            }
+            let before = cache.stats().snapshot().evictions;
+            cache.maintain(1);
+            let evictions = cache.stats().snapshot().evictions - before;
+            assert!(evictions <= 1, "{evictions} evictions");
+            drop(held);
         }
 
         /// Several writers on one TTL bucket that keeps evicting: no SET

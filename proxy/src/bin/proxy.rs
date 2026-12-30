@@ -82,16 +82,18 @@ pool_size = 2
 # Connection timeout in milliseconds
 connect_timeout_ms = 1000
 
-# Read timeout in milliseconds
+# How long a command may wait for its reply, in milliseconds (0 = no limit).
+# A command that outlives it is answered an error, and its connection is not
+# used again: closed at once for a read, and for a write or a flush when its
+# late reply arrives (up to 30 s later; at most 256 waited for per worker).
+# A close waits for a command still being sent, so a node that does not read
+# keeps such a connection open until it reads or closes.
 read_timeout_ms = 500
 
 [cache]
 # Enable local caching of GET responses. Values from a backend that does not
 # answer PTTL, such as crucible-server up to 0.5.1, are not kept.
 enabled = true
-
-# Maximum number of cached items
-max_items = 1000000
 
 # Longest time a value is kept, in milliseconds. A key that expires sooner at
 # the backend is dropped sooner.

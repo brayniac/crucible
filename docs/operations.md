@@ -320,6 +320,7 @@ Key metrics:
 | `bytes_sent_total` | Total bytes sent |
 | `send_failures` | Connections closed because the kernel refused a reply send for want of memory, `ENOMEM` or `ENOBUFS` (see [Locked Memory](#locked-memory-rlimit_memlock)) |
 | `zero_copy_fallbacks` | Replies sent by copy because the zero-copy memlock budget was spent |
+| `cache_admission_bypasses` | Segment backend, `policy = "s3fifo"`: SETs stored in the main cache because the small queue could make no space. Its segments are held while GETs still send from them and large SETs are still received into them, or other workers' writes and evictions have taken them. A count that keeps growing means the small queue is too small for that load: such items skip admission and can evict hot items from the main cache |
 
 ### Grafana Dashboard
 
