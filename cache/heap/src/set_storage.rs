@@ -25,6 +25,7 @@ use smallvec::SmallVec;
 use std::collections::HashSet;
 use std::time::Duration;
 
+use crate::location::Unlink;
 use crate::sync::{AtomicU16, AtomicU32, AtomicU64, Ordering, spin_loop};
 
 /// Threshold for switching from SmallVec to HashSet.
@@ -776,24 +777,6 @@ impl SetStorage {
         data.members.random_member()
     }
 
-    /// Whether the set at a slot has expired, or `None` if the slot no
-    /// longer holds generation `expected_gen`.
-    pub fn expired(&self, idx: u32, expected_gen: u16, key: &[u8]) -> Option<bool> {
-        let slot = self.get(idx)?;
-        if slot.generation() != expected_gen {
-            return None;
-        }
-        let guard = slot.data.read();
-        // Checked again under the lock: the slot may have been freed and
-        // reused since the check above. The key is checked too: the
-        // generation alone can match a slot reused 512 times since.
-        if slot.generation() != expected_gen || !holds_key(&guard, key) {
-            return None;
-        }
-        let data = guard.as_ref()?;
-        Some(data.expire_at != 0 && is_expired(data.expire_at))
-    }
-
     /// Set when the set at a slot expires: a deadline in unix seconds, or 0
     /// for no expiry. Returns `Some(false)` without writing if the set has
     /// already expired, and `None` if the slot no longer holds generation
@@ -907,6 +890,47 @@ impl SetStorage {
         }
         guard.take().map(|data| data.size())
     }
+
+    /// Remove the set at a slot if it has expired, with the check and
+    /// `unlink` one step under the slot's lock, as [`Self::remove_if_empty`]
+    /// removes an empty one. A command that finds the key's set expired
+    /// and then unlinks its entry as a second step can, through a location
+    /// whose generation has wrapped, unlink a newer set of the key that
+    /// has taken the slot since; under the lock, the set unlinked is the
+    /// one that has expired.
+    ///
+    /// [`Unlink::Live`], with nothing changed, if the set has not expired;
+    /// [`Unlink::Gone`] if the slot no longer holds `expected_gen` or any
+    /// data, or `unlink` fails.
+    pub fn remove_if_expired(
+        &self,
+        idx: u32,
+        expected_gen: u16,
+        key: &[u8],
+        unlink: impl FnOnce() -> bool,
+    ) -> Unlink {
+        let Some(slot) = self.get(idx) else {
+            return Unlink::Gone;
+        };
+        if slot.generation() != expected_gen {
+            return Unlink::Gone;
+        }
+
+        let mut guard = slot.data.write();
+        if slot.generation() != expected_gen || !holds_key(&guard, key) {
+            return Unlink::Gone;
+        }
+        let Some(data) = guard.as_ref() else {
+            return Unlink::Gone;
+        };
+        if !(data.expire_at != 0 && is_expired(data.expire_at)) {
+            return Unlink::Live;
+        }
+        if !unlink() {
+            return Unlink::Gone;
+        }
+        Unlink::Removed(guard.take().map_or(0, |data| data.size()))
+    }
 }
 
 /// Pack index and version into a u64 tagged pointer.
@@ -923,7 +947,6 @@ fn unpack_head(packed: u64) -> (u32, u32) {
     (index, version)
 }
 
-/// Calculate expiration timestamp from TTL.
 /// Whether a slot's data is the set stored under `key`.
 ///
 /// Every operation that names a slot by (index, generation) checks this
@@ -936,6 +959,7 @@ fn holds_key(data: &Option<SetSlotData>, key: &[u8]) -> bool {
     data.as_ref().is_some_and(|data| *data.key == *key)
 }
 
+/// Calculate expiration timestamp from TTL.
 fn expire_timestamp(ttl: Duration) -> u32 {
     use clocksource::coarse::UnixInstant;
     let now = UnixInstant::now();

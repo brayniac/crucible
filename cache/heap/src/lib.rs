@@ -75,6 +75,8 @@
 #[cfg(all(test, not(feature = "loom")))]
 mod collection_empty_tests;
 mod entry;
+#[cfg(all(test, not(feature = "loom")))]
+mod expired_wrap_tests;
 mod fifo_queue;
 #[cfg(all(test, not(feature = "loom")))]
 mod generation_wrap_tests;
@@ -98,6 +100,15 @@ pub use cache_core::SyncMode;
 
 use std::time::Duration;
 
+#[cfg(all(test, not(feature = "loom")))]
+thread_local! {
+    /// A test's pause point: run once, on this thread, where a command has
+    /// looked a key up and not yet checked and unlinked what the location
+    /// names (see [`HeapCache::pause`]).
+    static PAUSE: std::cell::Cell<Option<fn(&HeapCache)>> =
+        const { std::cell::Cell::new(None) };
+}
+
 // Use loom-compatible atomics for some fields, std for others
 use sync::{Arc, AtomicU32, AtomicU64, Ordering};
 
@@ -113,7 +124,7 @@ use cache_core::{
 use entry::HeapEntry;
 use hash_storage::HashStorage;
 use list_storage::ListStorage;
-use location::{SlotLocation, TypedLocation};
+use location::{SlotLocation, TypedLocation, Unlink};
 use set_storage::SetStorage;
 use storage::SlotStorage;
 use verifier::{HeapCacheVerifier, MultiTypeVerifier, StringCommandVerifier};
@@ -591,8 +602,8 @@ impl HeapCache {
     ///
     /// A lookup can return an entry whose slot another write frees before it
     /// is read. That is not an absent key: the entry has changed, and the
-    /// lookup runs again. An entry that still names an unreadable item is
-    /// stale (expired) and is removed, as `lookup_live` does.
+    /// lookup runs again. An entry that still names an expired item is
+    /// removed, as `lookup_live` does.
     fn read_for_update<R>(
         &self,
         key: &[u8],
@@ -606,14 +617,11 @@ impl HeapCache {
             };
             let slot_loc = SlotLocation::from_location(location);
             if slot_loc.value_type() != ValueType::String {
-                match self.collection_expired(key, slot_loc) {
-                    Some(false) => return Err(CacheError::WrongType),
-                    Some(true) if self.hashtable.remove(key, location) => {
-                        self.deallocate_typed_slot(slot_loc);
-                        return Ok(None);
-                    }
+                match self.unlink_if_expired(key, location) {
+                    Unlink::Live => return Err(CacheError::WrongType),
+                    Unlink::Removed(_) => return Ok(None),
                     // Removed by another write, or freed since the lookup.
-                    _ => {}
+                    Unlink::Gone => {}
                 }
                 continue;
             }
@@ -626,8 +634,9 @@ impl HeapCache {
                 slot.release_read();
                 return Ok(Some((location, token, result)));
             }
-            if self.hashtable.remove(key, location) {
-                self.deallocate_and_track(slot_loc);
+            // Live: the key's item took the slot after the read above
+            // missed. Gone: the entry changed. Either way, look again.
+            if let Unlink::Removed(_) = self.unlink_if_expired(key, location) {
                 return Ok(None);
             }
         }
@@ -868,17 +877,36 @@ impl HeapCache {
                 return false;
             };
             let typed_loc = TypedLocation::from_location(location);
-            // A string's liveness is read before the remove. A collection's
-            // is read when it is freed, under its slot's lock: an empty one
-            // that the command emptying it has not yet unlinked is absent,
-            // and an element written to it before the free counts.
-            let string_live =
-                typed_loc.value_type() == ValueType::String && self.is_live(typed_loc);
-
             before_remove();
-            if self.hashtable.remove(key, location) {
-                let collection_live = self.free_typed_slot(typed_loc);
-                return string_live || collection_live;
+            if typed_loc.value_type() != ValueType::String {
+                // A collection's liveness is read when it is freed, under its
+                // slot's lock: an empty one that the command emptying it has
+                // not yet unlinked is absent, and an element written to it
+                // before the free counts.
+                if self.hashtable.remove(key, location) {
+                    return self.free_typed_slot(typed_loc);
+                }
+                continue;
+            }
+            // A string's liveness is read while holding a read of its slot,
+            // and the remove is made before the hold is released: the slot
+            // cannot be freed and reused in between, so the item removed is
+            // the one read, even through a location whose generation has
+            // wrapped since the lookup.
+            let Some(slot) = self.storage.get(typed_loc.slot_index()) else {
+                continue;
+            };
+            let Some(entry) = slot.get_with_flags(typed_loc.generation(), true, true) else {
+                // The entry changed since the lookup.
+                continue;
+            };
+            let ours = entry.key() == key;
+            let live = !entry.is_expired() && !entry.is_deleted();
+            let removed = ours && self.hashtable.remove(key, location);
+            slot.release_read();
+            if removed {
+                self.deallocate_and_track(typed_loc);
+                return live;
             }
         }
     }
@@ -888,45 +916,96 @@ impl HeapCache {
         self.lookup_live(key).is_some()
     }
 
+    /// Where a test pauses a command between its lookup and the step that
+    /// checks and unlinks what the location names, to free and reuse the
+    /// slot meanwhile. Nothing outside tests.
+    #[inline(always)]
+    fn pause(&self) {
+        #[cfg(all(test, not(feature = "loom")))]
+        if let Some(f) = PAUSE.take() {
+            f(self);
+        }
+    }
+
     /// Look up `key`'s item, of any type, treating an expired item as
     /// absent.
     ///
     /// The hashtable indexes an expired item until it is evicted, deleted or
-    /// overwritten. This removes its entry, matched on its exact location so
-    /// a concurrent overwrite is not lost, and frees it. Returns `None` if the
-    /// key is not indexed, its item has expired, or its slot was reused since
-    /// the lookup.
+    /// overwritten. This removes its entry and frees it, checking the item
+    /// and unlinking the entry in one step (see [`Self::unlink_if_expired`]),
+    /// so a write that has replaced it is not lost. Returns `None` if the key
+    /// is not indexed or its item has expired.
     fn lookup_live(&self, key: &[u8]) -> Option<cache_core::Location> {
         let verifier = self.string_verifier();
-        let (location, _freq) = self.hashtable.lookup(key, &verifier)?;
-        let typed_loc = TypedLocation::from_location(location);
-        let live = match typed_loc.value_type() {
-            ValueType::String => self.is_live(typed_loc),
-            // `None`: freed since the lookup.
-            _ => !self.collection_expired(key, typed_loc)?,
-        };
-        if live {
-            return Some(location);
+        // Loops while the entry changes between the lookup and the check.
+        loop {
+            let (location, _freq) = self.hashtable.lookup(key, &verifier)?;
+            match self.unlink_if_expired(key, location) {
+                Unlink::Live => return Some(location),
+                Unlink::Removed(_) => return None,
+                Unlink::Gone => {}
+            }
         }
-        if self.hashtable.remove(key, location) {
-            self.deallocate_typed_slot(typed_loc);
-        }
-        None
     }
 
-    /// Whether `slot_loc` holds an item that has not expired or been deleted.
-    fn is_live(&self, slot_loc: SlotLocation) -> bool {
-        let Some(slot) = self.storage.get(slot_loc.slot_index()) else {
-            return false;
+    /// Unlink `key`'s entry at `location` if the item it names is dead
+    /// (expired, or a deleted string), and free the item.
+    ///
+    /// The check and the unlink are one step: a hash, list or set is checked
+    /// and unlinked under its slot's lock (`remove_if_expired`), a string
+    /// while holding a read of its slot. The slot cannot be freed meanwhile,
+    /// so the entry unlinked names the item that was checked. As two steps,
+    /// a location whose generation had wrapped could find the key's old item
+    /// dead and then unlink the key's live item that had taken the slot
+    /// since, losing an acknowledged write.
+    ///
+    /// [`Unlink::Gone`] if the slot no longer holds `key`'s item at that
+    /// generation, or another caller unlinked the entry first: the key's
+    /// entry has changed since the lookup, and the caller looks again.
+    fn unlink_if_expired(&self, key: &[u8], location: cache_core::Location) -> Unlink {
+        self.pause();
+        let typed_loc = TypedLocation::from_location(location);
+        let (idx, generation) = (typed_loc.slot_index(), typed_loc.generation());
+        let unlink = || self.hashtable.remove(key, location);
+        let unlinked = match typed_loc.value_type() {
+            ValueType::String => {
+                let Some(slot) = self.storage.get(idx) else {
+                    return Unlink::Gone;
+                };
+                let Some(entry) = slot.get_with_flags(generation, true, true) else {
+                    return Unlink::Gone;
+                };
+                let outcome = if entry.key() != key {
+                    Unlink::Gone
+                } else if !entry.is_expired() && !entry.is_deleted() {
+                    Unlink::Live
+                } else if unlink() {
+                    Unlink::Removed(0)
+                } else {
+                    Unlink::Gone
+                };
+                // Released before the free below, which waits for readers.
+                slot.release_read();
+                if outcome == Unlink::Removed(0) {
+                    self.deallocate_and_track(typed_loc);
+                }
+                return outcome;
+            }
+            ValueType::Hash => self
+                .hash_storage
+                .remove_if_expired(idx, generation, key, unlink),
+            ValueType::List => self
+                .list_storage
+                .remove_if_expired(idx, generation, key, unlink),
+            ValueType::Set => self
+                .set_storage
+                .remove_if_expired(idx, generation, key, unlink),
         };
-        if slot
-            .get_with_flags(slot_loc.generation(), false, false)
-            .is_none()
-        {
-            return false;
+        if let Unlink::Removed(bytes) = unlinked {
+            self.bytes_used.fetch_sub(bytes, Ordering::Relaxed);
+            self.deallocate_typed_slot(typed_loc);
         }
-        slot.release_read();
-        true
+        unlinked
     }
 
     /// Try to evict one entry to make room for a new one.
@@ -1317,14 +1396,6 @@ impl HeapCache {
         }
     }
 
-    /// Whether `key`'s hash, list or set at `typed_loc` has expired: `None`
-    /// if its slot no longer holds that generation and key, as when it has
-    /// been freed since the lookup that found it.
-    fn collection_expired(&self, key: &[u8], typed_loc: TypedLocation) -> Option<bool> {
-        let expire_at = self.collection_expire_at(key, typed_loc)?;
-        Some(expire_at != 0 && entry::current_time_secs() >= expire_at)
-    }
-
     /// The expiry deadline of `key`'s hash, list or set at `typed_loc`, 0
     /// for none: `None` if its slot no longer holds that generation and key,
     /// or `typed_loc` is a string.
@@ -1426,22 +1497,6 @@ impl HeapCache {
         }
     }
 
-    /// Whether the item at `typed_loc` has expired. A hash, list or set whose
-    /// slot no longer holds that generation and `key` counts as not expired: the
-    /// caller's write to it fails on the generation and is retried. A string
-    /// counts as expired once it is no longer live, as in
-    /// [`Self::lookup_live`].
-    fn typed_expired(&self, key: &[u8], typed_loc: TypedLocation) -> bool {
-        let (idx, generation) = (typed_loc.slot_index(), typed_loc.generation());
-        match typed_loc.value_type() {
-            ValueType::String => Some(!self.is_live(SlotLocation::new(idx, generation))),
-            ValueType::Hash => self.hash_storage.expired(idx, generation, key),
-            ValueType::List => self.list_storage.expired(idx, generation, key),
-            ValueType::Set => self.set_storage.expired(idx, generation, key),
-        }
-        .unwrap_or(false)
-    }
-
     /// Create or get a typed slot for a key.
     ///
     /// If the key exists with the correct type, returns its location.
@@ -1471,24 +1526,24 @@ impl HeapCache {
             let verifier = self.multi_type_verifier();
             if let Some((location, _freq)) = self.hashtable.lookup(key, &verifier) {
                 let typed_loc = TypedLocation::from_location(location);
-                if !self.typed_expired(key, typed_loc) {
-                    if typed_loc.value_type() != value_type {
+                // An expired item is unlinked and freed. The check and the
+                // unlink are one step and match the entry's exact location,
+                // so of writers that find the same expired item one unlinks
+                // and frees it, and an item that has replaced it is left
+                // alone. Every writer then creates, or joins the one created
+                // first. (With a TTL under a second, that one has expired
+                // when created, so the next writer replaces it in turn:
+                // concurrent writers of such a key need not land in one
+                // structure, which no reader sees anyway.)
+                match self.unlink_if_expired(key, typed_loc.to_location()) {
+                    Unlink::Live if typed_loc.value_type() != value_type => {
                         return Err(CacheError::WrongType);
                     }
-                    return Ok((typed_loc.slot_index(), typed_loc.generation(), false));
+                    Unlink::Live => {
+                        return Ok((typed_loc.slot_index(), typed_loc.generation(), false));
+                    }
+                    Unlink::Removed(_) | Unlink::Gone => continue,
                 }
-                // Expired. The remove matches the entry's exact location, so of
-                // writers that find the same expired item one unlinks and frees
-                // it, and an item that has replaced it is left alone. Every
-                // writer then creates, or joins the one created first. (With
-                // a TTL under a second, that one has expired when created, so
-                // the next writer replaces it in turn: concurrent writers of
-                // such a key need not land in one structure, which no reader
-                // sees anyway.)
-                if self.hashtable.remove(key, location) {
-                    self.deallocate_typed_slot(typed_loc);
-                }
-                continue;
             }
 
             // Allocate a new slot based on type
@@ -1727,17 +1782,8 @@ impl Cache for HeapCache {
                             slot.release_read();
                             Some(true)
                         }
-                        // Expired, or the slot was cleared since the lookup.
-                        // The remove below tells the two apart: it succeeds
-                        // only on the stale (expired) entry, and the string
-                        // path frees through `deallocate_and_track`.
-                        None => {
-                            if self.hashtable.remove(key, location) {
-                                self.deallocate_and_track(SlotLocation::new(idx, generation));
-                                return Ok(false);
-                            }
-                            None
-                        }
+                        // Expired, or the slot no longer holds the item.
+                        None => Some(false),
                     }
                 }
                 ValueType::Hash => self
@@ -1753,12 +1799,13 @@ impl Cache for HeapCache {
             match updated {
                 Some(true) => return Ok(true),
                 // The item has expired, so the key is absent. Remove the
-                // stale entry as a read would, if no write has replaced it.
+                // expired entry as a read would, if no write has replaced it;
+                // if one has, or the slot was freed since the lookup, look
+                // the key up again.
                 Some(false) => {
-                    if self.hashtable.remove(key, location) {
-                        self.deallocate_typed_slot(typed_loc);
+                    if let Unlink::Removed(_) = self.unlink_if_expired(key, location) {
+                        return Ok(false);
                     }
-                    return Ok(false);
                 }
                 // The slot was freed and reused since the lookup: the entry
                 // has changed, so look the key up again.

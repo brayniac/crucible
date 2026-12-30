@@ -212,6 +212,25 @@ impl TypedLocation {
 /// Provides backwards compatibility with code using the old SlotLocation name.
 pub type SlotLocation = TypedLocation;
 
+/// What a remove that checks an item and unlinks it in one step found: the
+/// check is made while the slot cannot be freed (under a collection slot's
+/// lock, or holding a read of a string slot), so the entry it unlinks names
+/// the item it checked, even through a location whose generation has wrapped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unlink {
+    /// The slot holds the key's item at that generation, and it is live: the
+    /// entry was left alone.
+    Live,
+    /// The item was dead and this call unlinked its entry. For a hash, list
+    /// or set, the bytes it was counted as holding; the caller subtracts
+    /// them and frees the slot.
+    Removed(usize),
+    /// The slot no longer holds the key's item at that generation, or
+    /// another caller unlinked the entry first. The key's entry has changed
+    /// since the lookup that found it.
+    Gone,
+}
+
 #[cfg(all(test, not(feature = "loom")))]
 mod tests {
     use super::*;
