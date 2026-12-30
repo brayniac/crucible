@@ -2476,9 +2476,9 @@ mod tests {
     /// than `MIN_UNPINNED_SEGMENTS` segments without a pin: each counts after
     /// taking its own pin, so of two racing for the last segments at least
     /// one sees the other's.
-    #[cfg(not(feature = "shuttle"))]
     ///
     /// Fewer rounds under Miri, where each takes about a second.
+    #[cfg(not(feature = "shuttle"))]
     #[test]
     fn racing_writes_leave_three_segments_without_a_pin() {
         use std::sync::{Arc, Barrier};
