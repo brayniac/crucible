@@ -275,7 +275,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - With `policy = "s3fifo"` and several workers, SETs failed with out-of-memory while the small
   queue's segments were taken by other workers' writes and evictions: with 8 writers at 64
   segments of 1 MB, 4,000 to 12,000 of 240,000 SETs failed in v0.2.18 to v0.5.1, and 23 in v0.2.0.
-  Such a SET is now stored in the main cache, waiting for the other workers' evictions there.
+  Such a SET is now stored in the main cache, waiting for the other workers' evictions there. On a
+  loaded machine a few in 100,000 can still fail.
   Affects v0.2.0 to v0.5.1
 - A RESP request the server refuses — the wrong number of arguments, an unknown command, or an
   argument that does not parse — discarded the commands pipelined after it in the same read: only

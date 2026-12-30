@@ -50,7 +50,7 @@ const LAYER1_WRITE_ATTEMPTS: usize = 64;
 /// other, and a SET that must fail holds its thread for all of them: tens of
 /// milliseconds, or hundreds on a loaded machine. Measured with 8 writers and
 /// 4 or 6 readers holding a small queue of 6: with 256 waits, up to 64 of
-/// 80,000 SETs failed; with 4096, none.
+/// 80,000 SETs failed; with 4096, none with 4 held and at most 12 with 6.
 const LAYER1_WRITE_WAITS: usize = 4096;
 
 /// Counts a running operation in `counter` until dropped.
@@ -6911,9 +6911,9 @@ mod tests {
             assert_eq!(main.free_segment_count(), 0);
         }
 
-        /// As the test before it, with the key's main-cache segment numbered
-        /// past the small queue's segments, so the re-check must ask the
-        /// layer that was written.
+        /// As [`a_set_sent_to_the_main_cache_is_readable_when_its_segment_is_evicted_before_its_publish`],
+        /// with the key's main-cache segment numbered past the small queue's
+        /// segments, so the re-check must ask the layer that was written.
         #[test]
         fn a_set_sent_to_the_main_cache_is_rechecked_there_when_its_segment_id_is_not_layer_0s() {
             let cache = s3fifo_cache();
@@ -6943,6 +6943,7 @@ mod tests {
                 if phase != interpose::SET_BEFORE_PUBLISH || r.replace(true) {
                     return;
                 }
+                // SAFETY: `cache` outlives `hook`, which uninstalls this.
                 let cache = unsafe { &*cache_ptr };
                 for i in 0..16 {
                     let _ = cache.set(
