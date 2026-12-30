@@ -26,6 +26,7 @@ Before deploying to production:
 - [ ] Set up monitoring (Prometheus endpoint)
 - [ ] Test with realistic workload using benchmark tool
 - [ ] Configure hugepages if cache > 1GB
+- [ ] Raise `RLIMIT_MEMLOCK` (see [Locked Memory](#locked-memory-rlimit_memlock)) if values are large
 
 ## Performance Tuning
 
@@ -182,6 +183,86 @@ sq_depth = 2048
 sqpoll = false
 ```
 
+### Locked Memory (`RLIMIT_MEMLOCK`)
+
+The server sends large values with io_uring zero-copy sends: the kernel
+sends straight from cache memory. It charges the pages of each such send to
+the locked-memory limit, `RLIMIT_MEMLOCK`, from when the send is submitted
+until the client has acknowledged the bytes. The io_uring rings are charged
+to the same limit. The usual soft limit for a process that is not root is
+8 MiB, and **all processes of the same user share one charge**. A process
+with `CAP_IPC_LOCK` in the initial user namespace (root, for one) is not
+charged. Root inside a user namespace or a rootless container is charged.
+
+At the limit a zero-copy send fails with `ENOMEM`. 50 connections each
+waiting for a 256 KiB value are 12.5 MiB in flight, so the limit is easy to
+reach. The server keeps below it in this way:
+
+- At startup it raises the soft limit to the hard limit and logs both
+  (`RLIMIT_MEMLOCK limits zero-copy sends ...`). It keeps a budget of
+  zero-copy bytes in flight. A reply that would take it past the budget is
+  sent by copy. The metric `zero_copy_fallbacks` counts these. With an
+  infinite limit or `CAP_IPC_LOCK` there is no budget.
+- Other processes of the same user can still use up the allowance. If a
+  send fails anyway, the server closes that connection: a lost reply would
+  make the later replies answer the wrong requests. The metric
+  `send_failures` counts the sends the kernel refused for want of memory
+  (`ENOMEM`, `ENOBUFS`). It does not count clients that disconnect in
+  mid-reply. Clients reconnect and retry.
+
+The budget is half of what the soft limit leaves after a reserve for the
+io_uring rings, and the reserve grows with the number of workers:
+
+```
+per_ring = round(sq_depth × 128) + round(sq_depth × 4 × 32 + sq_depth × 4 + page)
+         + round(recv_buffers × 16)          # round(b): up to whole pages, plus a page
+reserve  = (workers + 2) × per_ring + 1 MiB  # the acceptor and a disk ring count too
+budget   = (soft limit − reserve) / 2, and 0 when the reserve is larger
+```
+
+With the 8 MiB limit and the default `[uring]` settings the budget is
+3.05 MiB for 1 worker, 2.00 MiB for 8, 0.79 MiB for 16 and **0 for 32**:
+then every reply is sent by copy, and the startup warning says so. The
+startup log gives the budget as `zero_copy_budget`.
+
+Replies sent by copy go through each worker's send pool (8192 slots of
+16 KiB, 128 MiB). A reply sent by copy holds its slots until the kernel has
+taken all its bytes into the socket. So that clients which do not read
+cannot fill the pool, the sends of large replies (more than one slot) may
+hold at most half of it (64 MiB) per worker. A large reply is sent whole
+while that half has room for it, else one slot at a time; when the half is
+spent, the reply waits in a queue, first come first served, for room to come
+free. Clients that do not read keep their share until they disconnect: when
+they hold all of it, other clients' large replies on that worker wait until
+one of them reads or leaves. Pipelined small replies that add up to more than
+one slot count as a large reply. The other half of the pool stays for small
+replies, errors and PING. Each connection has one send in
+flight at most, so it would take 4096 clients that do not read on one worker
+to fill that half. A connection whose reply finds the pool full waits the
+same way.
+
+Copying costs CPU, so give the server room when values are large:
+
+```ini
+# systemd unit, [Service] section
+LimitMEMLOCK=infinity
+```
+
+```bash
+# shell, before starting the server (needs a hard limit that allows it)
+ulimit -l unlimited
+
+# /etc/security/limits.d/crucible.conf, for logins of the service user
+crucible  soft  memlock  unlimited
+crucible  hard  memlock  unlimited
+
+# Docker
+docker run --ulimit memlock=-1:-1 ...
+```
+
+To override the budget, set `CRUCIBLE_ZERO_COPY_BUDGET` to a number of bytes,
+or to `unlimited` for no budget. The default fits nearly every case.
+
 ### Hashtable Sizing
 
 The table has 2^`hashtable_power` buckets of 8 slots each, and each bucket is
@@ -240,6 +321,8 @@ Key metrics:
 | `connections_active` | Current active connections |
 | `bytes_received_total` | Total bytes received |
 | `bytes_sent_total` | Total bytes sent |
+| `send_failures` | Connections closed because the kernel refused a reply send for want of memory, `ENOMEM` or `ENOBUFS` (see [Locked Memory](#locked-memory-rlimit_memlock)) |
+| `zero_copy_fallbacks` | Replies sent by copy because the zero-copy memlock budget was spent |
 | `cache_admission_bypasses` | Segment backend, `policy = "s3fifo"`: SETs stored in the main cache because the small queue could make no space. Its segments are held while GETs still send from them and large SETs are still received into them, or other workers' writes and evictions have taken them. A count that keeps growing means the small queue is too small for that load: such items skip admission and can evict hot items from the main cache |
 
 ### Grafana Dashboard
@@ -381,6 +464,7 @@ CMD ["crucible-server", "/etc/crucible/config.toml"]
 - Or allow io_uring syscalls in seccomp profile
 - Mount hugepages if using: `-v /dev/hugepages:/dev/hugepages`
 - Set CPU affinity via cgroups or `--cpuset-cpus`
+- Raise the locked-memory limit: `--ulimit memlock=-1:-1` (see [Locked Memory](#locked-memory-rlimit_memlock))
 
 ### Kubernetes
 

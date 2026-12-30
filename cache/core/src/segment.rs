@@ -371,6 +371,11 @@ pub(crate) mod interpose {
     /// `TtlBucket::remove_locked`: between the check of the segment's state
     /// and the check of its bucket id.
     pub(crate) const REMOVE_BETWEEN_CHECKS: u8 = 14;
+    /// `TieredCache::unpublish_if_condemned`: after the segment's state and
+    /// incarnation were read and the entry unlinked, before the item is
+    /// marked deleted. A disk segment, which the writer does not pin, can be
+    /// swept, freed and reused here (CRUCIBLE-138).
+    pub(crate) const UNPUBLISH_BEFORE_MARK: u8 = 18;
     /// The RAM and mmap layers' `get_item` and `TieredCache`'s zero-copy
     /// read: after the location was unpacked and the segment's state checked,
     /// before the segment is pinned. Also `layer::read_if_current`, before
@@ -384,11 +389,6 @@ pub(crate) mod interpose {
     /// published the new item as an ADD; before it checks for a DELETE or
     /// a flush since.
     pub(crate) const CAS_AFTER_FALLBACK: u8 = 17;
-    /// `TieredCache::unpublish_if_condemned`: after the segment's state and
-    /// incarnation were read and the entry unlinked, before the item is
-    /// marked deleted. A disk segment, which the writer does not pin, can be
-    /// swept, freed and reused here (CRUCIBLE-138).
-    pub(crate) const UNPUBLISH_BEFORE_MARK: u8 = 18;
 
     /// What a test installs: called with the phase.
     pub(crate) type Hook = Box<dyn FnMut(u8)>;

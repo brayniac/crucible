@@ -3,6 +3,15 @@
 //! Provides per-slot RwLock protected set storage with efficient small/large
 //! encoding for members.
 //!
+//! # Naming a slot
+//!
+//! An operation on a set names its slot by index, generation and key.
+//! The generation has 9 bits, so it matches again once the slot has been
+//! freed 512 times; the key, compared under the slot's lock, keeps a stale
+//! location from reaching another key's set. Where an operation's doc
+//! says the slot no longer holds `expected_gen`, it means this pair. See
+//! `MAX_GENERATION` in `location.rs`.
+//!
 //! # Design
 //!
 //! - Each slot holds a set (collection of unique members)
@@ -16,6 +25,7 @@ use smallvec::SmallVec;
 use std::collections::HashSet;
 use std::time::Duration;
 
+use crate::location::Unlink;
 use crate::sync::{AtomicU16, AtomicU32, AtomicU64, Ordering, spin_loop};
 
 /// Threshold for switching from SmallVec to HashSet.
@@ -496,6 +506,7 @@ impl SetStorage {
         &self,
         idx: u32,
         expected_gen: u16,
+        key: &[u8],
         members: &[&[u8]],
         write_expired: bool,
     ) -> Option<(usize, usize)> {
@@ -506,8 +517,9 @@ impl SetStorage {
 
         let mut guard = slot.data.write();
         // Checked again under the lock: the slot may have been freed and
-        // reused for another key since the check above.
-        if slot.generation() != expected_gen {
+        // reused since the check above. The key is checked too: the
+        // generation alone can match a slot reused 512 times since.
+        if slot.generation() != expected_gen || !holds_key(&guard, key) {
             return None;
         }
         let data = guard.as_mut()?;
@@ -531,7 +543,13 @@ impl SetStorage {
     /// Remove members from a set.
     ///
     /// Returns (members_removed, bytes_freed), or None if slot invalid.
-    pub fn srem(&self, idx: u32, expected_gen: u16, members: &[&[u8]]) -> Option<(usize, usize)> {
+    pub fn srem(
+        &self,
+        idx: u32,
+        expected_gen: u16,
+        key: &[u8],
+        members: &[&[u8]],
+    ) -> Option<(usize, usize)> {
         let slot = self.get(idx)?;
         if slot.generation() != expected_gen {
             return None;
@@ -539,8 +557,9 @@ impl SetStorage {
 
         let mut guard = slot.data.write();
         // Checked again under the lock: the slot may have been freed and
-        // reused for another key since the check above.
-        if slot.generation() != expected_gen {
+        // reused since the check above. The key is checked too: the
+        // generation alone can match a slot reused 512 times since.
+        if slot.generation() != expected_gen || !holds_key(&guard, key) {
             return None;
         }
         let data = guard.as_mut()?;
@@ -558,7 +577,7 @@ impl SetStorage {
     }
 
     /// Get all members of a set.
-    pub fn smembers(&self, idx: u32, expected_gen: u16) -> Option<Vec<Vec<u8>>> {
+    pub fn smembers(&self, idx: u32, expected_gen: u16, key: &[u8]) -> Option<Vec<Vec<u8>>> {
         let slot = self.get(idx)?;
         if slot.generation() != expected_gen {
             return None;
@@ -566,8 +585,9 @@ impl SetStorage {
 
         let guard = slot.data.read();
         // Checked again under the lock: the slot may have been freed and
-        // reused for another key since the check above.
-        if slot.generation() != expected_gen {
+        // reused since the check above. The key is checked too: the
+        // generation alone can match a slot reused 512 times since.
+        if slot.generation() != expected_gen || !holds_key(&guard, key) {
             return None;
         }
         let data = guard.as_ref()?;
@@ -581,7 +601,13 @@ impl SetStorage {
     }
 
     /// Check if a member exists in a set.
-    pub fn sismember(&self, idx: u32, expected_gen: u16, member: &[u8]) -> Option<bool> {
+    pub fn sismember(
+        &self,
+        idx: u32,
+        expected_gen: u16,
+        key: &[u8],
+        member: &[u8],
+    ) -> Option<bool> {
         let slot = self.get(idx)?;
         if slot.generation() != expected_gen {
             return None;
@@ -589,8 +615,9 @@ impl SetStorage {
 
         let guard = slot.data.read();
         // Checked again under the lock: the slot may have been freed and
-        // reused for another key since the check above.
-        if slot.generation() != expected_gen {
+        // reused since the check above. The key is checked too: the
+        // generation alone can match a slot reused 512 times since.
+        if slot.generation() != expected_gen || !holds_key(&guard, key) {
             return None;
         }
         let data = guard.as_ref()?;
@@ -604,7 +631,13 @@ impl SetStorage {
     }
 
     /// Check if multiple members exist in a set.
-    pub fn smismember(&self, idx: u32, expected_gen: u16, members: &[&[u8]]) -> Option<Vec<bool>> {
+    pub fn smismember(
+        &self,
+        idx: u32,
+        expected_gen: u16,
+        key: &[u8],
+        members: &[&[u8]],
+    ) -> Option<Vec<bool>> {
         let slot = self.get(idx)?;
         if slot.generation() != expected_gen {
             return None;
@@ -612,8 +645,9 @@ impl SetStorage {
 
         let guard = slot.data.read();
         // Checked again under the lock: the slot may have been freed and
-        // reused for another key since the check above.
-        if slot.generation() != expected_gen {
+        // reused since the check above. The key is checked too: the
+        // generation alone can match a slot reused 512 times since.
+        if slot.generation() != expected_gen || !holds_key(&guard, key) {
             return None;
         }
         let data = guard.as_ref()?;
@@ -627,7 +661,7 @@ impl SetStorage {
     }
 
     /// Get the number of members in a set.
-    pub fn scard(&self, idx: u32, expected_gen: u16) -> Option<usize> {
+    pub fn scard(&self, idx: u32, expected_gen: u16, key: &[u8]) -> Option<usize> {
         let slot = self.get(idx)?;
         if slot.generation() != expected_gen {
             return None;
@@ -635,8 +669,9 @@ impl SetStorage {
 
         let guard = slot.data.read();
         // Checked again under the lock: the slot may have been freed and
-        // reused for another key since the check above.
-        if slot.generation() != expected_gen {
+        // reused since the check above. The key is checked too: the
+        // generation alone can match a slot reused 512 times since.
+        if slot.generation() != expected_gen || !holds_key(&guard, key) {
             return None;
         }
         let data = guard.as_ref()?;
@@ -652,7 +687,7 @@ impl SetStorage {
     /// Pop a random member from a set.
     ///
     /// Returns (member, bytes_freed), or None if empty/invalid.
-    pub fn spop(&self, idx: u32, expected_gen: u16) -> Option<(Vec<u8>, usize)> {
+    pub fn spop(&self, idx: u32, expected_gen: u16, key: &[u8]) -> Option<(Vec<u8>, usize)> {
         let slot = self.get(idx)?;
         if slot.generation() != expected_gen {
             return None;
@@ -660,8 +695,9 @@ impl SetStorage {
 
         let mut guard = slot.data.write();
         // Checked again under the lock: the slot may have been freed and
-        // reused for another key since the check above.
-        if slot.generation() != expected_gen {
+        // reused since the check above. The key is checked too: the
+        // generation alone can match a slot reused 512 times since.
+        if slot.generation() != expected_gen || !holds_key(&guard, key) {
             return None;
         }
         let data = guard.as_mut()?;
@@ -681,6 +717,7 @@ impl SetStorage {
         &self,
         idx: u32,
         expected_gen: u16,
+        key: &[u8],
         count: usize,
     ) -> Option<(Vec<Vec<u8>>, usize)> {
         let slot = self.get(idx)?;
@@ -690,8 +727,9 @@ impl SetStorage {
 
         let mut guard = slot.data.write();
         // Checked again under the lock: the slot may have been freed and
-        // reused for another key since the check above.
-        if slot.generation() != expected_gen {
+        // reused since the check above. The key is checked too: the
+        // generation alone can match a slot reused 512 times since.
+        if slot.generation() != expected_gen || !holds_key(&guard, key) {
             return None;
         }
         let data = guard.as_mut()?;
@@ -716,7 +754,7 @@ impl SetStorage {
     }
 
     /// Get a random member without removing.
-    pub fn srandmember(&self, idx: u32, expected_gen: u16) -> Option<Vec<u8>> {
+    pub fn srandmember(&self, idx: u32, expected_gen: u16, key: &[u8]) -> Option<Vec<u8>> {
         let slot = self.get(idx)?;
         if slot.generation() != expected_gen {
             return None;
@@ -724,8 +762,9 @@ impl SetStorage {
 
         let guard = slot.data.read();
         // Checked again under the lock: the slot may have been freed and
-        // reused for another key since the check above.
-        if slot.generation() != expected_gen {
+        // reused since the check above. The key is checked too: the
+        // generation alone can match a slot reused 512 times since.
+        if slot.generation() != expected_gen || !holds_key(&guard, key) {
             return None;
         }
         let data = guard.as_ref()?;
@@ -738,36 +777,26 @@ impl SetStorage {
         data.members.random_member()
     }
 
-    /// Whether the set at a slot has expired, or `None` if the slot no
-    /// longer holds generation `expected_gen`.
-    pub fn expired(&self, idx: u32, expected_gen: u16) -> Option<bool> {
-        let slot = self.get(idx)?;
-        if slot.generation() != expected_gen {
-            return None;
-        }
-        let guard = slot.data.read();
-        // Checked again under the lock: the slot may have been freed and
-        // reused for another key since the check above.
-        if slot.generation() != expected_gen {
-            return None;
-        }
-        let data = guard.as_ref()?;
-        Some(data.expire_at != 0 && is_expired(data.expire_at))
-    }
-
     /// Set when the set at a slot expires: a deadline in unix seconds, or 0
     /// for no expiry. Returns `Some(false)` without writing if the set has
     /// already expired, and `None` if the slot no longer holds generation
     /// `expected_gen`.
-    pub fn set_expire_at(&self, idx: u32, expected_gen: u16, expire_at: u32) -> Option<bool> {
+    pub fn set_expire_at(
+        &self,
+        idx: u32,
+        expected_gen: u16,
+        key: &[u8],
+        expire_at: u32,
+    ) -> Option<bool> {
         let slot = self.get(idx)?;
         if slot.generation() != expected_gen {
             return None;
         }
         let mut guard = slot.data.write();
         // Checked again under the lock: the slot may have been freed and
-        // reused for another key since the check above.
-        if slot.generation() != expected_gen {
+        // reused since the check above. The key is checked too: the
+        // generation alone can match a slot reused 512 times since.
+        if slot.generation() != expected_gen || !holds_key(&guard, key) {
             return None;
         }
         let data = guard.as_mut()?;
@@ -781,15 +810,16 @@ impl SetStorage {
 
     /// The expiry deadline of the set at a slot (0 for none), or `None` if the slot no
     /// longer holds generation `expected_gen`.
-    pub fn expire_at(&self, idx: u32, expected_gen: u16) -> Option<u32> {
+    pub fn expire_at(&self, idx: u32, expected_gen: u16, key: &[u8]) -> Option<u32> {
         let slot = self.get(idx)?;
         if slot.generation() != expected_gen {
             return None;
         }
         let guard = slot.data.read();
         // Checked again under the lock: the slot may have been freed and
-        // reused for another key since the check above.
-        if slot.generation() != expected_gen {
+        // reused since the check above. The key is checked too: the
+        // generation alone can match a slot reused 512 times since.
+        if slot.generation() != expected_gen || !holds_key(&guard, key) {
             return None;
         }
         let data = guard.as_ref()?;
@@ -837,6 +867,7 @@ impl SetStorage {
         &self,
         idx: u32,
         expected_gen: u16,
+        key: &[u8],
         unlink: impl FnOnce() -> bool,
     ) -> Option<usize> {
         let slot = self.get(idx)?;
@@ -846,8 +877,9 @@ impl SetStorage {
 
         let mut guard = slot.data.write();
         // Checked again under the lock: the slot may have been freed and
-        // reused for another key since the check above.
-        if slot.generation() != expected_gen {
+        // reused since the check above. The key is checked too: the
+        // generation alone can match a slot reused 512 times since.
+        if slot.generation() != expected_gen || !holds_key(&guard, key) {
             return None;
         }
         if !guard.as_ref()?.members.is_empty() {
@@ -857,6 +889,47 @@ impl SetStorage {
             return None;
         }
         guard.take().map(|data| data.size())
+    }
+
+    /// Remove the set at a slot if it has expired, with the check and
+    /// `unlink` one step under the slot's lock, as [`Self::remove_if_empty`]
+    /// removes an empty one. A command that finds the key's set expired
+    /// and then unlinks its entry as a second step can, through a location
+    /// whose generation has wrapped, unlink a newer set of the key that
+    /// has taken the slot since; under the lock, the set unlinked is the
+    /// one that has expired.
+    ///
+    /// [`Unlink::Live`], with nothing changed, if the set has not expired;
+    /// [`Unlink::Gone`] if the slot no longer holds `expected_gen` or any
+    /// data, or `unlink` fails.
+    pub fn remove_if_expired(
+        &self,
+        idx: u32,
+        expected_gen: u16,
+        key: &[u8],
+        unlink: impl FnOnce() -> bool,
+    ) -> Unlink {
+        let Some(slot) = self.get(idx) else {
+            return Unlink::Gone;
+        };
+        if slot.generation() != expected_gen {
+            return Unlink::Gone;
+        }
+
+        let mut guard = slot.data.write();
+        if slot.generation() != expected_gen || !holds_key(&guard, key) {
+            return Unlink::Gone;
+        }
+        let Some(data) = guard.as_ref() else {
+            return Unlink::Gone;
+        };
+        if !(data.expire_at != 0 && is_expired(data.expire_at)) {
+            return Unlink::Live;
+        }
+        if !unlink() {
+            return Unlink::Gone;
+        }
+        Unlink::Removed(guard.take().map_or(0, |data| data.size()))
     }
 }
 
@@ -872,6 +945,18 @@ fn unpack_head(packed: u64) -> (u32, u32) {
     let index = packed as u32;
     let version = (packed >> 32) as u32;
     (index, version)
+}
+
+/// Whether a slot's data is the set stored under `key`.
+///
+/// Every operation that names a slot by (index, generation) checks this
+/// under the slot's lock as well as the generation, which has 9 bits and so
+/// matches again once the slot has been freed 512 times. With the key
+/// checked too, a stale location can reach only a set of the same key;
+/// see `MAX_GENERATION` in `location.rs`.
+#[inline]
+fn holds_key(data: &Option<SetSlotData>, key: &[u8]) -> bool {
+    data.as_ref().is_some_and(|data| *data.key == *key)
 }
 
 /// Calculate expiration timestamp from TTL.
@@ -908,14 +993,14 @@ mod tests {
         let slot = storage.get(idx).unwrap();
         let guard = slot.data.write();
         std::thread::scope(|s| {
-            let setter = s.spawn(|| storage.set_expire_at(idx, generation, 12345));
+            let setter = s.spawn(|| storage.set_expire_at(idx, generation, b"k", 12345));
             // Let the setter pass its first check and wait on the lock.
             std::thread::sleep(std::time::Duration::from_millis(100));
             slot.increment_generation();
             drop(guard);
             assert_eq!(setter.join().unwrap(), None);
         });
-        assert_eq!(storage.expire_at(idx, slot.generation()), Some(0));
+        assert_eq!(storage.expire_at(idx, slot.generation(), b"k"), Some(0));
     }
 
     #[test]
@@ -972,30 +1057,33 @@ mod tests {
         // Add members - returns (added_count, bytes_added)
         assert_eq!(
             storage
-                .sadd(idx, generation, &[b"a", b"b", b"c"], false)
+                .sadd(idx, generation, b"myset", &[b"a", b"b", b"c"], false)
                 .unwrap()
                 .0,
             3
         );
         assert_eq!(
             storage
-                .sadd(idx, generation, &[b"a", b"d"], false)
+                .sadd(idx, generation, b"myset", &[b"a", b"d"], false)
                 .unwrap()
                 .0,
             1
         ); // a already exists
 
         // Check cardinality
-        assert_eq!(storage.scard(idx, generation).unwrap(), 4);
+        assert_eq!(storage.scard(idx, generation, b"myset").unwrap(), 4);
 
         // Check membership
-        assert!(storage.sismember(idx, generation, b"a").unwrap());
-        assert!(storage.sismember(idx, generation, b"d").unwrap());
-        assert!(!storage.sismember(idx, generation, b"z").unwrap());
+        assert!(storage.sismember(idx, generation, b"myset", b"a").unwrap());
+        assert!(storage.sismember(idx, generation, b"myset", b"d").unwrap());
+        assert!(!storage.sismember(idx, generation, b"myset", b"z").unwrap());
 
         // Remove member - returns (removed_count, bytes_freed)
-        assert_eq!(storage.srem(idx, generation, &[b"a"]).unwrap().0, 1);
-        assert_eq!(storage.scard(idx, generation).unwrap(), 3);
+        assert_eq!(
+            storage.srem(idx, generation, b"myset", &[b"a"]).unwrap().0,
+            1
+        );
+        assert_eq!(storage.scard(idx, generation, b"myset").unwrap(), 3);
 
         // Deallocate
         storage.deallocate(idx);
@@ -1009,10 +1097,10 @@ mod tests {
         let generation = storage.init_slot(idx, b"myset", None, 1).unwrap();
 
         storage
-            .sadd(idx, generation, &[b"x", b"y", b"z"], false)
+            .sadd(idx, generation, b"myset", &[b"x", b"y", b"z"], false)
             .unwrap();
 
-        let members = storage.smembers(idx, generation).unwrap();
+        let members = storage.smembers(idx, generation, b"myset").unwrap();
         assert_eq!(members.len(), 3);
         // Note: order is sorted in small set
     }
@@ -1023,10 +1111,12 @@ mod tests {
         let (idx, _) = storage.allocate().unwrap();
         let generation = storage.init_slot(idx, b"myset", None, 1).unwrap();
 
-        storage.sadd(idx, generation, &[b"a", b"b"], false).unwrap();
+        storage
+            .sadd(idx, generation, b"myset", &[b"a", b"b"], false)
+            .unwrap();
 
         let results = storage
-            .smismember(idx, generation, &[b"a", b"b", b"c"])
+            .smismember(idx, generation, b"myset", &[b"a", b"b", b"c"])
             .unwrap();
         assert_eq!(results, vec![true, true, false]);
     }
@@ -1038,17 +1128,17 @@ mod tests {
         let generation = storage.init_slot(idx, b"myset", None, 1).unwrap();
 
         storage
-            .sadd(idx, generation, &[b"a", b"b", b"c"], false)
+            .sadd(idx, generation, b"myset", &[b"a", b"b", b"c"], false)
             .unwrap();
 
         // Pop one - returns (member, bytes_freed)
-        let (popped, _bytes) = storage.spop(idx, generation).unwrap();
+        let (popped, _bytes) = storage.spop(idx, generation, b"myset").unwrap();
         assert!([b"a".to_vec(), b"b".to_vec(), b"c".to_vec()].contains(&popped));
-        assert_eq!(storage.scard(idx, generation).unwrap(), 2);
+        assert_eq!(storage.scard(idx, generation, b"myset").unwrap(), 2);
 
         // Pop multiple - returns (members, bytes_freed)
-        let (popped, _bytes) = storage.spop_count(idx, generation, 5).unwrap();
+        let (popped, _bytes) = storage.spop_count(idx, generation, b"myset", 5).unwrap();
         assert_eq!(popped.len(), 2); // Only 2 left
-        assert_eq!(storage.scard(idx, generation).unwrap(), 0);
+        assert_eq!(storage.scard(idx, generation, b"myset").unwrap(), 0);
     }
 }

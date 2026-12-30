@@ -3,6 +3,15 @@
 //! Provides per-slot Mutex protected list storage using VecDeque for O(1)
 //! push/pop from both ends.
 //!
+//! # Naming a slot
+//!
+//! An operation on a list names its slot by index, generation and key.
+//! The generation has 9 bits, so it matches again once the slot has been
+//! freed 512 times; the key, compared under the slot's lock, keeps a stale
+//! location from reaching another key's list. Where an operation's doc
+//! says the slot no longer holds `expected_gen`, it means this pair. See
+//! `MAX_GENERATION` in `location.rs`.
+//!
 //! # Design
 //!
 //! - Each slot holds a list (ordered collection of elements)
@@ -14,6 +23,7 @@ use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::time::Duration;
 
+use crate::location::Unlink;
 use crate::sync::{AtomicU16, AtomicU32, AtomicU64, Ordering, spin_loop};
 
 /// Sentinel value indicating an empty free list.
@@ -341,6 +351,7 @@ impl ListStorage {
         &self,
         idx: u32,
         expected_gen: u16,
+        key: &[u8],
         values: &[&[u8]],
         write_expired: bool,
     ) -> Option<(usize, usize)> {
@@ -351,8 +362,9 @@ impl ListStorage {
 
         let mut guard = slot.data.lock();
         // Checked again under the lock: the slot may have been freed and
-        // reused for another key since the check above.
-        if slot.generation() != expected_gen {
+        // reused since the check above. The key is checked too: the
+        // generation alone can match a slot reused 512 times since.
+        if slot.generation() != expected_gen || !holds_key(&guard, key) {
             return None;
         }
         let data = guard.as_mut()?;
@@ -383,6 +395,7 @@ impl ListStorage {
         &self,
         idx: u32,
         expected_gen: u16,
+        key: &[u8],
         values: &[&[u8]],
         write_expired: bool,
     ) -> Option<(usize, usize)> {
@@ -393,8 +406,9 @@ impl ListStorage {
 
         let mut guard = slot.data.lock();
         // Checked again under the lock: the slot may have been freed and
-        // reused for another key since the check above.
-        if slot.generation() != expected_gen {
+        // reused since the check above. The key is checked too: the
+        // generation alone can match a slot reused 512 times since.
+        if slot.generation() != expected_gen || !holds_key(&guard, key) {
             return None;
         }
         let data = guard.as_mut()?;
@@ -415,7 +429,7 @@ impl ListStorage {
     /// Pop an element from the left (head) of a list.
     ///
     /// Returns (value, bytes_freed), or None if empty/invalid.
-    pub fn lpop(&self, idx: u32, expected_gen: u16) -> Option<(Vec<u8>, usize)> {
+    pub fn lpop(&self, idx: u32, expected_gen: u16, key: &[u8]) -> Option<(Vec<u8>, usize)> {
         let slot = self.get(idx)?;
         if slot.generation() != expected_gen {
             return None;
@@ -423,8 +437,9 @@ impl ListStorage {
 
         let mut guard = slot.data.lock();
         // Checked again under the lock: the slot may have been freed and
-        // reused for another key since the check above.
-        if slot.generation() != expected_gen {
+        // reused since the check above. The key is checked too: the
+        // generation alone can match a slot reused 512 times since.
+        if slot.generation() != expected_gen || !holds_key(&guard, key) {
             return None;
         }
         let data = guard.as_mut()?;
@@ -443,7 +458,7 @@ impl ListStorage {
     /// Pop an element from the right (tail) of a list.
     ///
     /// Returns (value, bytes_freed), or None if empty/invalid.
-    pub fn rpop(&self, idx: u32, expected_gen: u16) -> Option<(Vec<u8>, usize)> {
+    pub fn rpop(&self, idx: u32, expected_gen: u16, key: &[u8]) -> Option<(Vec<u8>, usize)> {
         let slot = self.get(idx)?;
         if slot.generation() != expected_gen {
             return None;
@@ -451,8 +466,9 @@ impl ListStorage {
 
         let mut guard = slot.data.lock();
         // Checked again under the lock: the slot may have been freed and
-        // reused for another key since the check above.
-        if slot.generation() != expected_gen {
+        // reused since the check above. The key is checked too: the
+        // generation alone can match a slot reused 512 times since.
+        if slot.generation() != expected_gen || !holds_key(&guard, key) {
             return None;
         }
         let data = guard.as_mut()?;
@@ -475,6 +491,7 @@ impl ListStorage {
         &self,
         idx: u32,
         expected_gen: u16,
+        key: &[u8],
         count: usize,
     ) -> Option<(Vec<Vec<u8>>, usize)> {
         let slot = self.get(idx)?;
@@ -484,8 +501,9 @@ impl ListStorage {
 
         let mut guard = slot.data.lock();
         // Checked again under the lock: the slot may have been freed and
-        // reused for another key since the check above.
-        if slot.generation() != expected_gen {
+        // reused since the check above. The key is checked too: the
+        // generation alone can match a slot reused 512 times since.
+        if slot.generation() != expected_gen || !holds_key(&guard, key) {
             return None;
         }
         let data = guard.as_mut()?;
@@ -516,6 +534,7 @@ impl ListStorage {
         &self,
         idx: u32,
         expected_gen: u16,
+        key: &[u8],
         count: usize,
     ) -> Option<(Vec<Vec<u8>>, usize)> {
         let slot = self.get(idx)?;
@@ -525,8 +544,9 @@ impl ListStorage {
 
         let mut guard = slot.data.lock();
         // Checked again under the lock: the slot may have been freed and
-        // reused for another key since the check above.
-        if slot.generation() != expected_gen {
+        // reused since the check above. The key is checked too: the
+        // generation alone can match a slot reused 512 times since.
+        if slot.generation() != expected_gen || !holds_key(&guard, key) {
             return None;
         }
         let data = guard.as_mut()?;
@@ -557,6 +577,7 @@ impl ListStorage {
         &self,
         idx: u32,
         expected_gen: u16,
+        key: &[u8],
         start: i64,
         stop: i64,
     ) -> Option<Vec<Vec<u8>>> {
@@ -567,8 +588,9 @@ impl ListStorage {
 
         let guard = slot.data.lock();
         // Checked again under the lock: the slot may have been freed and
-        // reused for another key since the check above.
-        if slot.generation() != expected_gen {
+        // reused since the check above. The key is checked too: the
+        // generation alone can match a slot reused 512 times since.
+        if slot.generation() != expected_gen || !holds_key(&guard, key) {
             return None;
         }
         let data = guard.as_ref()?;
@@ -604,7 +626,7 @@ impl ListStorage {
     }
 
     /// Get the length of a list.
-    pub fn llen(&self, idx: u32, expected_gen: u16) -> Option<usize> {
+    pub fn llen(&self, idx: u32, expected_gen: u16, key: &[u8]) -> Option<usize> {
         let slot = self.get(idx)?;
         if slot.generation() != expected_gen {
             return None;
@@ -612,8 +634,9 @@ impl ListStorage {
 
         let guard = slot.data.lock();
         // Checked again under the lock: the slot may have been freed and
-        // reused for another key since the check above.
-        if slot.generation() != expected_gen {
+        // reused since the check above. The key is checked too: the
+        // generation alone can match a slot reused 512 times since.
+        if slot.generation() != expected_gen || !holds_key(&guard, key) {
             return None;
         }
         let data = guard.as_ref()?;
@@ -629,7 +652,7 @@ impl ListStorage {
     /// Get an element at a specific index.
     ///
     /// Negative indices count from the end.
-    pub fn lindex(&self, idx: u32, expected_gen: u16, index: i64) -> Option<Vec<u8>> {
+    pub fn lindex(&self, idx: u32, expected_gen: u16, key: &[u8], index: i64) -> Option<Vec<u8>> {
         let slot = self.get(idx)?;
         if slot.generation() != expected_gen {
             return None;
@@ -637,8 +660,9 @@ impl ListStorage {
 
         let guard = slot.data.lock();
         // Checked again under the lock: the slot may have been freed and
-        // reused for another key since the check above.
-        if slot.generation() != expected_gen {
+        // reused since the check above. The key is checked too: the
+        // generation alone can match a slot reused 512 times since.
+        if slot.generation() != expected_gen || !holds_key(&guard, key) {
             return None;
         }
         let data = guard.as_ref()?;
@@ -664,7 +688,14 @@ impl ListStorage {
     /// Set the value at a specific index.
     ///
     /// Returns true if successful, false if index out of range.
-    pub fn lset(&self, idx: u32, expected_gen: u16, index: i64, value: &[u8]) -> Option<bool> {
+    pub fn lset(
+        &self,
+        idx: u32,
+        expected_gen: u16,
+        key: &[u8],
+        index: i64,
+        value: &[u8],
+    ) -> Option<bool> {
         let slot = self.get(idx)?;
         if slot.generation() != expected_gen {
             return None;
@@ -672,8 +703,9 @@ impl ListStorage {
 
         let mut guard = slot.data.lock();
         // Checked again under the lock: the slot may have been freed and
-        // reused for another key since the check above.
-        if slot.generation() != expected_gen {
+        // reused since the check above. The key is checked too: the
+        // generation alone can match a slot reused 512 times since.
+        if slot.generation() != expected_gen || !holds_key(&guard, key) {
             return None;
         }
         let data = guard.as_mut()?;
@@ -696,7 +728,14 @@ impl ListStorage {
     ///
     /// Returns the bytes the removed elements were counted as, as `lpop`
     /// does, or `None` if the slot is invalid.
-    pub fn ltrim(&self, idx: u32, expected_gen: u16, start: i64, stop: i64) -> Option<usize> {
+    pub fn ltrim(
+        &self,
+        idx: u32,
+        expected_gen: u16,
+        key: &[u8],
+        start: i64,
+        stop: i64,
+    ) -> Option<usize> {
         let slot = self.get(idx)?;
         if slot.generation() != expected_gen {
             return None;
@@ -704,8 +743,9 @@ impl ListStorage {
 
         let mut guard = slot.data.lock();
         // Checked again under the lock: the slot may have been freed and
-        // reused for another key since the check above.
-        if slot.generation() != expected_gen {
+        // reused since the check above. The key is checked too: the
+        // generation alone can match a slot reused 512 times since.
+        if slot.generation() != expected_gen || !holds_key(&guard, key) {
             return None;
         }
         let data = guard.as_mut()?;
@@ -734,36 +774,26 @@ impl ListStorage {
         Some(freed)
     }
 
-    /// Whether the list at a slot has expired, or `None` if the slot no
-    /// longer holds generation `expected_gen`.
-    pub fn expired(&self, idx: u32, expected_gen: u16) -> Option<bool> {
-        let slot = self.get(idx)?;
-        if slot.generation() != expected_gen {
-            return None;
-        }
-        let guard = slot.data.lock();
-        // Checked again under the lock: the slot may have been freed and
-        // reused for another key since the check above.
-        if slot.generation() != expected_gen {
-            return None;
-        }
-        let data = guard.as_ref()?;
-        Some(data.expire_at != 0 && is_expired(data.expire_at))
-    }
-
     /// Set when the list at a slot expires: a deadline in unix seconds, or 0
     /// for no expiry. Returns `Some(false)` without writing if the list has
     /// already expired, and `None` if the slot no longer holds generation
     /// `expected_gen`.
-    pub fn set_expire_at(&self, idx: u32, expected_gen: u16, expire_at: u32) -> Option<bool> {
+    pub fn set_expire_at(
+        &self,
+        idx: u32,
+        expected_gen: u16,
+        key: &[u8],
+        expire_at: u32,
+    ) -> Option<bool> {
         let slot = self.get(idx)?;
         if slot.generation() != expected_gen {
             return None;
         }
         let mut guard = slot.data.lock();
         // Checked again under the lock: the slot may have been freed and
-        // reused for another key since the check above.
-        if slot.generation() != expected_gen {
+        // reused since the check above. The key is checked too: the
+        // generation alone can match a slot reused 512 times since.
+        if slot.generation() != expected_gen || !holds_key(&guard, key) {
             return None;
         }
         let data = guard.as_mut()?;
@@ -777,15 +807,16 @@ impl ListStorage {
 
     /// The expiry deadline of the list at a slot (0 for none), or `None` if the slot no
     /// longer holds generation `expected_gen`.
-    pub fn expire_at(&self, idx: u32, expected_gen: u16) -> Option<u32> {
+    pub fn expire_at(&self, idx: u32, expected_gen: u16, key: &[u8]) -> Option<u32> {
         let slot = self.get(idx)?;
         if slot.generation() != expected_gen {
             return None;
         }
         let guard = slot.data.lock();
         // Checked again under the lock: the slot may have been freed and
-        // reused for another key since the check above.
-        if slot.generation() != expected_gen {
+        // reused since the check above. The key is checked too: the
+        // generation alone can match a slot reused 512 times since.
+        if slot.generation() != expected_gen || !holds_key(&guard, key) {
             return None;
         }
         let data = guard.as_ref()?;
@@ -833,6 +864,7 @@ impl ListStorage {
         &self,
         idx: u32,
         expected_gen: u16,
+        key: &[u8],
         unlink: impl FnOnce() -> bool,
     ) -> Option<usize> {
         let slot = self.get(idx)?;
@@ -842,8 +874,9 @@ impl ListStorage {
 
         let mut guard = slot.data.lock();
         // Checked again under the lock: the slot may have been freed and
-        // reused for another key since the check above.
-        if slot.generation() != expected_gen {
+        // reused since the check above. The key is checked too: the
+        // generation alone can match a slot reused 512 times since.
+        if slot.generation() != expected_gen || !holds_key(&guard, key) {
             return None;
         }
         if !guard.as_ref()?.items.is_empty() {
@@ -853,6 +886,47 @@ impl ListStorage {
             return None;
         }
         guard.take().map(|data| data.size())
+    }
+
+    /// Remove the list at a slot if it has expired, with the check and
+    /// `unlink` one step under the slot's lock, as [`Self::remove_if_empty`]
+    /// removes an empty one. A command that finds the key's list expired
+    /// and then unlinks its entry as a second step can, through a location
+    /// whose generation has wrapped, unlink a newer list of the key that
+    /// has taken the slot since; under the lock, the list unlinked is the
+    /// one that has expired.
+    ///
+    /// [`Unlink::Live`], with nothing changed, if the list has not expired;
+    /// [`Unlink::Gone`] if the slot no longer holds `expected_gen` or any
+    /// data, or `unlink` fails.
+    pub fn remove_if_expired(
+        &self,
+        idx: u32,
+        expected_gen: u16,
+        key: &[u8],
+        unlink: impl FnOnce() -> bool,
+    ) -> Unlink {
+        let Some(slot) = self.get(idx) else {
+            return Unlink::Gone;
+        };
+        if slot.generation() != expected_gen {
+            return Unlink::Gone;
+        }
+
+        let mut guard = slot.data.lock();
+        if slot.generation() != expected_gen || !holds_key(&guard, key) {
+            return Unlink::Gone;
+        }
+        let Some(data) = guard.as_ref() else {
+            return Unlink::Gone;
+        };
+        if !(data.expire_at != 0 && is_expired(data.expire_at)) {
+            return Unlink::Live;
+        }
+        if !unlink() {
+            return Unlink::Gone;
+        }
+        Unlink::Removed(guard.take().map_or(0, |data| data.size()))
     }
 }
 
@@ -868,6 +942,18 @@ fn unpack_head(packed: u64) -> (u32, u32) {
     let index = packed as u32;
     let version = (packed >> 32) as u32;
     (index, version)
+}
+
+/// Whether a slot's data is the list stored under `key`.
+///
+/// Every operation that names a slot by (index, generation) checks this
+/// under the slot's lock as well as the generation, which has 9 bits and so
+/// matches again once the slot has been freed 512 times. With the key
+/// checked too, a stale location can reach only a list of the same key;
+/// see `MAX_GENERATION` in `location.rs`.
+#[inline]
+fn holds_key(data: &Option<ListSlotData>, key: &[u8]) -> bool {
+    data.as_ref().is_some_and(|data| *data.key == *key)
 }
 
 /// Calculate expiration timestamp from TTL.
@@ -920,14 +1006,14 @@ mod tests {
         let slot = storage.get(idx).unwrap();
         let guard = slot.data.lock();
         std::thread::scope(|s| {
-            let setter = s.spawn(|| storage.set_expire_at(idx, generation, 12345));
+            let setter = s.spawn(|| storage.set_expire_at(idx, generation, b"k", 12345));
             // Let the setter pass its first check and wait on the lock.
             std::thread::sleep(std::time::Duration::from_millis(100));
             slot.increment_generation();
             drop(guard);
             assert_eq!(setter.join().unwrap(), None);
         });
-        assert_eq!(storage.expire_at(idx, slot.generation()), Some(0));
+        assert_eq!(storage.expire_at(idx, slot.generation(), b"k"), Some(0));
     }
 
     #[test]
@@ -944,25 +1030,34 @@ mod tests {
         // Push elements - returns (new_length, bytes_added)
         assert_eq!(
             storage
-                .rpush(idx, generation, &[b"a", b"b", b"c"], false)
+                .rpush(idx, generation, b"mylist", &[b"a", b"b", b"c"], false)
                 .unwrap()
                 .0,
             3
         );
-        assert_eq!(storage.lpush(idx, generation, &[b"z"], false).unwrap().0, 4);
+        assert_eq!(
+            storage
+                .lpush(idx, generation, b"mylist", &[b"z"], false)
+                .unwrap()
+                .0,
+            4
+        );
 
         // Check length
-        assert_eq!(storage.llen(idx, generation).unwrap(), 4);
+        assert_eq!(storage.llen(idx, generation, b"mylist").unwrap(), 4);
 
         // Check order: z, a, b, c
-        assert_eq!(storage.lindex(idx, generation, 0).unwrap(), b"z");
-        assert_eq!(storage.lindex(idx, generation, 1).unwrap(), b"a");
-        assert_eq!(storage.lindex(idx, generation, -1).unwrap(), b"c");
+        assert_eq!(storage.lindex(idx, generation, b"mylist", 0).unwrap(), b"z");
+        assert_eq!(storage.lindex(idx, generation, b"mylist", 1).unwrap(), b"a");
+        assert_eq!(
+            storage.lindex(idx, generation, b"mylist", -1).unwrap(),
+            b"c"
+        );
 
         // Pop elements - returns (value, bytes_freed)
-        assert_eq!(storage.lpop(idx, generation).unwrap().0, b"z");
-        assert_eq!(storage.rpop(idx, generation).unwrap().0, b"c");
-        assert_eq!(storage.llen(idx, generation).unwrap(), 2);
+        assert_eq!(storage.lpop(idx, generation, b"mylist").unwrap().0, b"z");
+        assert_eq!(storage.rpop(idx, generation, b"mylist").unwrap().0, b"c");
+        assert_eq!(storage.llen(idx, generation, b"mylist").unwrap(), 2);
 
         // Deallocate
         storage.deallocate(idx);
@@ -976,19 +1071,25 @@ mod tests {
         let generation = storage.init_slot(idx, b"mylist", None, 1).unwrap();
 
         storage
-            .rpush(idx, generation, &[b"a", b"b", b"c", b"d", b"e"], false)
+            .rpush(
+                idx,
+                generation,
+                b"mylist",
+                &[b"a", b"b", b"c", b"d", b"e"],
+                false,
+            )
             .unwrap();
 
         // Full range
-        let all = storage.lrange(idx, generation, 0, -1).unwrap();
+        let all = storage.lrange(idx, generation, b"mylist", 0, -1).unwrap();
         assert_eq!(all.len(), 5);
 
         // Partial range
-        let partial = storage.lrange(idx, generation, 1, 3).unwrap();
+        let partial = storage.lrange(idx, generation, b"mylist", 1, 3).unwrap();
         assert_eq!(partial, vec![b"b".to_vec(), b"c".to_vec(), b"d".to_vec()]);
 
         // Negative indices
-        let last_two = storage.lrange(idx, generation, -2, -1).unwrap();
+        let last_two = storage.lrange(idx, generation, b"mylist", -2, -1).unwrap();
         assert_eq!(last_two, vec![b"d".to_vec(), b"e".to_vec()]);
     }
 
@@ -999,17 +1100,23 @@ mod tests {
         let generation = storage.init_slot(idx, b"mylist", None, 1).unwrap();
 
         storage
-            .rpush(idx, generation, &[b"a", b"b", b"c", b"d", b"e"], false)
+            .rpush(
+                idx,
+                generation,
+                b"mylist",
+                &[b"a", b"b", b"c", b"d", b"e"],
+                false,
+            )
             .unwrap();
 
         // Set element
-        assert!(storage.lset(idx, generation, 2, b"X").unwrap());
-        assert_eq!(storage.lindex(idx, generation, 2).unwrap(), b"X");
+        assert!(storage.lset(idx, generation, b"mylist", 2, b"X").unwrap());
+        assert_eq!(storage.lindex(idx, generation, b"mylist", 2).unwrap(), b"X");
 
         // Trim
-        storage.ltrim(idx, generation, 1, 3).unwrap();
-        assert_eq!(storage.llen(idx, generation).unwrap(), 3);
-        assert_eq!(storage.lindex(idx, generation, 0).unwrap(), b"b");
+        storage.ltrim(idx, generation, b"mylist", 1, 3).unwrap();
+        assert_eq!(storage.llen(idx, generation, b"mylist").unwrap(), 3);
+        assert_eq!(storage.lindex(idx, generation, b"mylist", 0).unwrap(), b"b");
     }
 
     #[test]

@@ -4,6 +4,7 @@
 //! `Connection::process_from()` for protocol parsing and command execution.
 
 mod handler;
+mod send_pool;
 
 pub use server::{run, run_shared};
 
@@ -92,8 +93,21 @@ mod server {
             None
         };
 
+        // Before the rings are created: they are charged to the same limit.
+        crate::memlock::configure(
+            num_workers,
+            config.uring.sq_depth,
+            u32::from(config.uring.buffer_count).next_power_of_two(),
+        );
+
         let send_copy_slot_size = 16384u32;
-        let send_copy_count = 8192u16;
+        // `CRUCIBLE_SEND_POOL_SLOTS`: slots in each worker's send copy pool.
+        // A test hook, so that tests can fill the pool with a few clients.
+        let send_copy_count = std::env::var("CRUCIBLE_SEND_POOL_SLOTS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u16>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(8192u16);
 
         // Determine disk I/O backend
         let disk_io_backend = config.worker_disk_io_backend();
@@ -209,6 +223,7 @@ mod server {
                     max_value_size: config.cache.max_value_size,
                     allow_flush,
                     send_copy_slot_size: send_copy_slot_size as usize,
+                    send_copy_count: send_copy_count as usize,
                     set_retry_timeout_us: config.cache.set_retry_timeout_us,
                     disk_io_config: disk_io_worker_config.as_ref().map(|c| DiskIoWorkerConfig {
                         backend: c.backend.clone(),

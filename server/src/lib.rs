@@ -12,6 +12,7 @@ pub mod connection;
 pub mod disk_io;
 pub mod execute;
 pub mod logging;
+pub mod memlock;
 pub mod metrics;
 pub mod tls;
 

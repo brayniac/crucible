@@ -12,13 +12,20 @@ use std::sync::atomic::{AtomicU32, Ordering};
 /// Queue entry stored in the ring buffer.
 ///
 /// Layout: 16 bytes
-/// - `bucket_index`: u64 - Index into the hashtable bucket
+/// - `bucket_index`: u32 - Index into the hashtable bucket. The largest
+///   `hashtable_power` that builds a heap cache is 28: at most 2^28 buckets,
+///   of 8 slots each, so 2^31 slots.
+/// - `stamp`: u32 - The full generation of the item's slot when it was
+///   queued (see `Slot::stamp`)
 /// - `item_info`: u64 - Packed item info from hashtable [TAG:12][FREQ:8][LOCATION:44]
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct QueueEntry {
     /// Index into the hashtable bucket where this item resides.
-    pub bucket_index: u64,
+    bucket_index: u32,
+    /// The full generation of the item's slot, of which the location in
+    /// `item_info` carries only the low 9 bits.
+    pub stamp: u32,
     /// Packed item info from the hashtable (tag, frequency, location).
     pub item_info: u64,
 }
@@ -26,11 +33,22 @@ pub struct QueueEntry {
 impl QueueEntry {
     /// Create a new queue entry.
     #[inline]
-    pub fn new(bucket_index: u64, item_info: u64) -> Self {
+    pub fn new(bucket_index: u64, item_info: u64, stamp: u32) -> Self {
+        debug_assert!(
+            bucket_index <= u64::from(u32::MAX),
+            "bucket index exceeds 32 bits"
+        );
         Self {
-            bucket_index,
+            bucket_index: bucket_index as u32,
+            stamp,
             item_info,
         }
+    }
+
+    /// Index into the hashtable bucket where this item resides.
+    #[inline]
+    pub fn bucket_index(&self) -> u64 {
+        u64::from(self.bucket_index)
     }
 
     /// Get the location from the item info (lower 44 bits).
@@ -332,11 +350,11 @@ mod tests {
     fn test_push_pop() {
         let queue = FifoQueue::new(8);
 
-        let entry = QueueEntry::new(42, 0x1234_5678_9ABC_DEF0);
+        let entry = QueueEntry::new(42, 0x1234_5678_9ABC_DEF0, 0);
         assert!(queue.push(entry));
 
         let popped = queue.pop().unwrap();
-        assert_eq!(popped.bucket_index, 42);
+        assert_eq!(popped.bucket_index(), 42);
         assert_eq!(popped.item_info, 0x1234_5678_9ABC_DEF0);
     }
 
@@ -344,11 +362,11 @@ mod tests {
     fn test_queue_full() {
         let queue = FifoQueue::new(4);
 
-        assert!(queue.push(QueueEntry::new(1, 1)));
-        assert!(queue.push(QueueEntry::new(2, 2)));
-        assert!(queue.push(QueueEntry::new(3, 3)));
-        assert!(queue.push(QueueEntry::new(4, 4)));
-        assert!(!queue.push(QueueEntry::new(5, 5))); // Should fail - full
+        assert!(queue.push(QueueEntry::new(1, 1, 0)));
+        assert!(queue.push(QueueEntry::new(2, 2, 0)));
+        assert!(queue.push(QueueEntry::new(3, 3, 0)));
+        assert!(queue.push(QueueEntry::new(4, 4, 0)));
+        assert!(!queue.push(QueueEntry::new(5, 5, 0))); // Should fail - full
 
         assert!(queue.is_full());
     }
@@ -360,11 +378,11 @@ mod tests {
         // Fill and empty multiple times
         for round in 0u64..3 {
             for i in 0u64..4 {
-                assert!(queue.push(QueueEntry::new(round * 10 + i, i)));
+                assert!(queue.push(QueueEntry::new(round * 10 + i, i, 0)));
             }
             for i in 0u64..4 {
                 let entry = queue.pop().unwrap();
-                assert_eq!(entry.bucket_index, round * 10 + i);
+                assert_eq!(entry.bucket_index(), round * 10 + i);
             }
             assert!(queue.is_empty());
         }
@@ -377,7 +395,7 @@ mod tests {
         // Freq = 0x5F (bits 44-51)
         // Location = 0x123_4567_89AB (bits 0-43)
         let item_info = (0xABC_u64 << 52) | (0x5F_u64 << 44) | 0x123_4567_89AB_u64;
-        let entry = QueueEntry::new(99, item_info);
+        let entry = QueueEntry::new(99, item_info, 0);
 
         assert_eq!(entry.tag(), 0xABC);
         assert_eq!(entry.frequency(), 0x5F);
@@ -390,23 +408,23 @@ mod tests {
 
         assert!(queue.peek().is_none());
 
-        queue.push(QueueEntry::new(1, 100));
-        queue.push(QueueEntry::new(2, 200));
+        queue.push(QueueEntry::new(1, 100, 0));
+        queue.push(QueueEntry::new(2, 200, 0));
 
         let peeked = queue.peek().unwrap();
-        assert_eq!(peeked.bucket_index, 1);
+        assert_eq!(peeked.bucket_index(), 1);
 
         // Peek doesn't remove
         let peeked2 = queue.peek().unwrap();
-        assert_eq!(peeked2.bucket_index, 1);
+        assert_eq!(peeked2.bucket_index(), 1);
 
         // Pop removes
         let popped = queue.pop().unwrap();
-        assert_eq!(popped.bucket_index, 1);
+        assert_eq!(popped.bucket_index(), 1);
 
         // Now peek returns second item
         let peeked3 = queue.peek().unwrap();
-        assert_eq!(peeked3.bucket_index, 2);
+        assert_eq!(peeked3.bucket_index(), 2);
     }
 
     #[test]
@@ -415,11 +433,11 @@ mod tests {
 
         assert_eq!(queue.len(), 0);
 
-        queue.push(QueueEntry::new(1, 1));
+        queue.push(QueueEntry::new(1, 1, 0));
         assert_eq!(queue.len(), 1);
 
-        queue.push(QueueEntry::new(2, 2));
-        queue.push(QueueEntry::new(3, 3));
+        queue.push(QueueEntry::new(2, 2, 0));
+        queue.push(QueueEntry::new(3, 3, 0));
         assert_eq!(queue.len(), 3);
 
         queue.pop();
@@ -442,7 +460,7 @@ mod tests {
             handles.push(thread::spawn(move || {
                 let mut pushed = 0u64;
                 for i in 0..items_per_thread {
-                    let entry = QueueEntry::new(t * items_per_thread + i, i);
+                    let entry = QueueEntry::new(t * items_per_thread + i, i, 0);
                     while !q.push(entry) {
                         std::thread::yield_now();
                     }
@@ -490,7 +508,7 @@ mod tests {
         use std::sync::atomic::AtomicU64;
         let queue = FifoQueue::new(capacity);
         for i in 0..tokens {
-            assert!(queue.push(QueueEntry::new(i, i)));
+            assert!(queue.push(QueueEntry::new(i, i, 0)));
         }
         let false_empty = AtomicU64::new(0);
         let false_full = AtomicU64::new(0);
