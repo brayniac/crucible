@@ -371,6 +371,11 @@ pub(crate) mod interpose {
     /// `TtlBucket::remove_locked`: between the check of the segment's state
     /// and the check of its bucket id.
     pub(crate) const REMOVE_BETWEEN_CHECKS: u8 = 14;
+    /// `TieredCache::unpublish_if_condemned`: after the segment's state and
+    /// incarnation were read and the entry unlinked, before the item is
+    /// marked deleted. A disk segment, which the writer does not pin, can be
+    /// swept, freed and reused here (CRUCIBLE-138).
+    pub(crate) const UNPUBLISH_BEFORE_MARK: u8 = 18;
     /// The RAM and mmap layers' `get_item` and `TieredCache`'s zero-copy
     /// read: after the location was unpacked and the segment's state checked,
     /// before the segment is pinned. Also `layer::read_if_current`, before
@@ -723,6 +728,19 @@ pub trait Segment: SegmentKeyVerify + Send + Sync {
     /// over-counts and never under-counts.
     fn append_pins_seqcst(&self) -> u32 {
         self.ref_count_seqcst()
+    }
+
+    /// The order this segment last entered service: a ticket drawn when it
+    /// is reserved, from one counter shared by every pool, and compared with
+    /// wrapping arithmetic (the lower of two tickets drawn within 2^31 of
+    /// each other is the older). 0 for a segment never reserved.
+    ///
+    /// Eviction of a segment that is its TTL bucket's only one takes the
+    /// oldest by this ticket. The default returns 0, which makes every
+    /// segment equally old: such an eviction then takes the one of the
+    /// lowest TTL bucket.
+    fn create_seq(&self) -> u32 {
+        0
     }
 
     // ========== State Machine ==========

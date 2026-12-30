@@ -307,7 +307,11 @@ impl TtlLayer {
         }
 
         // Reserve a segment from the pool
-        let segment_id = self.pool.reserve().ok_or(CacheError::OutOfMemory)?;
+        let Some(segment_id) = self.pool.reserve() else {
+            // Lets an eviction take a segment that is its bucket's only one.
+            self.buckets.note_refused();
+            return Err(CacheError::OutOfMemory);
+        };
 
         let segment = self.pool.get(segment_id).ok_or(CacheError::OutOfMemory)?;
 
@@ -1168,45 +1172,16 @@ impl TtlLayer {
     }
 
     /// Detach the oldest segment that is its bucket's only one, if no bucket
-    /// holds two or more.
-    ///
-    /// Every strategy picks only from buckets holding at least two segments.
-    /// When each segment in use is the only one of a different TTL bucket,
-    /// they find nothing, and a write that needs a segment fails with
-    /// `OutOfMemory` until one of those segments expires. A segment of items
-    /// with no TTL never does.
-    ///
-    /// A segment with an append pin is skipped: its writer has not yet
-    /// published its item, and a sweep before the publish would leave the
-    /// entry naming a freed segment. [`TtlBucket::evict_sole_segment`]
-    /// checks again after sealing.
+    /// holds two or more. See [`TtlBuckets::evict_oldest_sole_segment`].
     fn detach_sole_segment(&self) -> Option<u32> {
-        let mut oldest: Option<(u32, usize, u32)> = None;
-        for (index, bucket) in self.buckets.iter().enumerate() {
-            match bucket.segment_count() {
-                0 => continue,
-                1 => {}
-                _ => return None,
-            }
-            let Some(head) = bucket.head() else {
-                continue;
-            };
-            let Some(segment) = self.pool.get(head) else {
-                continue;
-            };
-            if segment.append_pins_seqcst() > 0 {
-                continue;
-            }
-            let seq = segment.create_seq();
-            if oldest.is_none_or(|(best, _, _)| crate::slice_segment::is_older(seq, best)) {
-                oldest = Some((seq, index, head));
-            }
-        }
-        let (_, index, head) = oldest?;
-        self.buckets
-            .get_bucket_by_index(index)
-            .evict_sole_segment(&self.pool, head)
-            .ok()
+        self.buckets.evict_oldest_sole_segment(&self.pool)
+    }
+
+    /// Whether a write into this layer found its bucket's tail full and the
+    /// pool empty since a sole segment was last evicted. See
+    /// [`TtlBuckets::evict_oldest_sole_segment_if_refused`].
+    pub fn write_refused(&self) -> bool {
+        self.buckets.refused()
     }
 
     /// Evict the oldest segment that is its bucket's only one, when no
