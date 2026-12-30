@@ -255,3 +255,131 @@ fn a_main_cache_that_takes_promotions_keeps_its_hot_items() {
         }
     }
 }
+
+/// An io_uring tier of 256 segments and 16 write buffers, below a main
+/// cache that promotes each key.
+fn io_uring_cache(segments: usize, buffers: usize) -> SegCache {
+    SegCacheBuilder::new()
+        .heap_size(16 * MB)
+        .segment_size(MB)
+        .hashtable_power(16)
+        .eviction_policy(EvictionPolicy::S3Fifo {
+            small_queue_percent: 25,
+            demotion_threshold: 1,
+        })
+        .io_uring_disk_tier(IoUringDiskTierConfig {
+            segment_count: segments,
+            block_size: 4096,
+            promotion_threshold: 2,
+            write_buffer_count: buffers,
+            demotion_threshold: 0,
+        })
+        .build()
+        .expect("build")
+}
+
+fn io_uring_layer(cache: &SegCache) -> (usize, &cache_core::IoUringDiskLayer) {
+    (0..cache.layer_count())
+        .find_map(|i| match cache.layer(i) {
+            Some(segcache::CacheLayer::IoUringDisk(disk)) => Some((i, disk)),
+            _ => None,
+        })
+        .expect("no io_uring disk layer")
+}
+
+/// A disk slower than the writes: each flush completes `lag` SETs after it
+/// is queued, so every write buffer can be held by a flush in flight. A
+/// demotion that then finds no buffer must not evict: the tier has free
+/// segments, and the segments a strategy evicts are flushed and hold no
+/// buffer. Before, each such refusal evicted, and with one TTL range and a
+/// lag of 1,700 SETs, 173 segments in use became 17 (CRUCIBLE-138).
+#[test]
+fn a_slow_disk_does_not_empty_an_io_uring_tier_with_room() {
+    const SEGMENTS: usize = 256;
+    let value = vec![b'v'; VALUE];
+    for lag in [1_000usize, 1_700, 3_200, usize::MAX / 2] {
+        let cache = io_uring_cache(SEGMENTS, 16);
+        let (index, disk) = io_uring_layer(&cache);
+        let used = || SEGMENTS - cache.layer(index).unwrap().free_segment_count();
+        let mut queue = std::collections::VecDeque::new();
+        let mut most = 0;
+        for i in 0..12_000usize {
+            let key = format!("k{i}");
+            let _ = cache.set(key.as_bytes(), &value, Duration::from_secs(30_000));
+            for _ in 0..2 {
+                let _ = cache.get(key.as_bytes());
+            }
+            for request in disk.take_flush_queue() {
+                queue.push_back((i.saturating_add(lag), request.segment_id));
+            }
+            while queue.front().is_some_and(|&(due, _)| due <= i) {
+                disk.complete_flush(queue.pop_front().unwrap().1);
+            }
+            most = most.max(used());
+            assert!(
+                used() == most,
+                "lag {lag}, SET {i}: {} disk segments in use, down from {most}: {:?}",
+                used(),
+                stats(&cache)
+            );
+        }
+        let s = stats(&cache);
+        eprintln!("lag {lag}: {most} disk segments in use: {s:?}");
+        assert!(most < SEGMENTS, "lag {lag}: the tier filled");
+        assert_eq!(s.evictions, 0, "lag {lag}: evicted with free segments");
+        for (_, id) in queue {
+            disk.complete_flush(id);
+        }
+    }
+}
+
+/// More TTL ranges than write buffers: each buffer is held by a Live tail
+/// that, written no more, is never flushed. A demotion that finds no buffer
+/// seals the oldest tail and queues its flush, and the next goes on once it
+/// completes. Nothing is evicted while the tier has free segments
+/// (CRUCIBLE-138).
+#[test]
+fn more_ttl_ranges_than_write_buffers_keep_demoting_into_an_io_uring_tier() {
+    const SEGMENTS: usize = 256;
+    let cache = io_uring_cache(SEGMENTS, 8);
+    let (index, disk) = io_uring_layer(&cache);
+    let used = || SEGMENTS - cache.layer(index).unwrap().free_segment_count();
+    let value = vec![b'v'; VALUE];
+    let mut windows = Vec::new();
+    let mut most = 0;
+    for i in 0..12_000usize {
+        let key = format!("k{i}");
+        let ttl = Duration::from_secs(2048 + 128 * (i % 40) as u64 + 64);
+        let _ = cache.set(key.as_bytes(), &value, ttl);
+        for _ in 0..2 {
+            let _ = cache.get(key.as_bytes());
+        }
+        for request in disk.take_flush_queue() {
+            disk.complete_flush(request.segment_id);
+        }
+        most = most.max(used());
+        assert!(
+            used() == most,
+            "SET {i}: {} disk segments in use, down from {most}",
+            used()
+        );
+        if (i + 1) % 2_000 == 0 {
+            windows.push(used());
+        }
+    }
+    eprintln!(
+        "disk segments in use by window: {windows:?}: {:?}",
+        stats(&cache)
+    );
+    assert!(most < SEGMENTS, "the tier filled");
+    assert_eq!(stats(&cache).evictions, 0, "evicted with free segments");
+    // The demotions into the disk tier go on: its segments in use grow in
+    // every window. Before, the first window's 8 buffers stayed held.
+    for (w, pair) in windows.windows(2).enumerate() {
+        assert!(
+            pair[1] > pair[0],
+            "window {}: no new disk segment: {windows:?}",
+            w + 2
+        );
+    }
+}

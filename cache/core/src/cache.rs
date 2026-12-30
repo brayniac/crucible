@@ -1209,7 +1209,7 @@ impl<H: Hashtable> TieredCache<H> {
                 }
             }
             if let Some((disk_idx, disk)) = disk
-                && (disk.free_segment_count() == 0 || disk.write_refused())
+                && disk.free_segment_count() == 0
             {
                 self.evict_from_layer(disk_idx);
             }
@@ -2646,12 +2646,9 @@ impl<H: Hashtable> TieredCache<H> {
 
             // Cascading: ensure downstream layers have space (bottom-up)
             // 1. Evict from disk if full (frees disk segments)
-            //    Or when it refused a write while it had free segments: every
-            //    write buffer of the io_uring tier held by a segment that is
-            //    its bucket's only one, and is not flushed until it fills.
             if let Some(disk_idx) = disk_layer_idx
                 && let Some(disk) = self.layers.get(disk_idx)
-                && (disk.free_segment_count() == 0 || disk.write_refused())
+                && disk.free_segment_count() == 0
             {
                 self.evict_from_layer(disk_idx);
             }
