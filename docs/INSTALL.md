@@ -35,7 +35,7 @@ sudo apt install "./$PACKAGE"
 sudo dnf install "./$PACKAGE"
 ```
 
-The package installs `/usr/bin/crucible-server` and an example configuration, `/etc/crucible/server.toml.example`. It does not install a systemd unit.
+The package installs `/usr/bin/crucible-server` and an example configuration, `/etc/crucible/server.toml.example`. It does not install a systemd unit. If you write one, set `LimitMEMLOCK=infinity` in its `[Service]` section: zero-copy sends of large values are charged to the locked-memory limit (see [operations.md](operations.md#locked-memory-rlimit_memlock)).
 
 ## Building from source
 

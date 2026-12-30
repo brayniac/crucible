@@ -314,6 +314,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `SegmentGuard::get_item_verified` is replaced by `SegmentGuard::get_item_at`, which takes the
   incarnation of the item's location, and `SliceSegment::get_value_ref_raw` and
   `FileSegment::get_value_ref_raw` take it as a third argument
+- **A reply lost at the locked-memory limit no longer makes later replies answer the wrong
+  requests.** The kernel charges a zero-copy send to `RLIMIT_MEMLOCK` until the client has
+  acknowledged the bytes, and at the limit the send fails with `ENOMEM`. The limit is often 8 MiB,
+  shared by all processes of the user. The server lost such a reply without a sign and left the
+  connection open: the client waited for ever, or read the replies after the hole as the answers
+  to its earlier requests; a send cut short left the hole inside a value. It needs no pipelining
+  and no slow reader: 50 clients each with one GET of a 256 KiB value outstanding, 0.5 ms from the
+  server, hung 19 connections in 5 s. Every backend had it. Affected: v0.3.4 through v0.5.1
+  (built and run: v0.3.4, v0.3.5, v0.4.1, v0.5.1; the others between them send the same way).
+  v0.3.0 to v0.3.3 waited for each send and closed the connection when one failed; v0.2.18 does not
+  stall. Now the server keeps one send in flight per connection and closes the connection when a
+  send fails for want of memory (metric `send_failures`, `ENOMEM` or `ENOBUFS`). It also keeps
+  the bytes of its zero-copy sends under a budget derived from the limit, which it raises from the
+  soft to the hard limit at startup and logs, and sends a reply by copy past the budget (metric
+  `zero_copy_fallbacks`). The budget is half of what the limit leaves after a reserve for the
+  io_uring rings, which grows with the workers: at 8 MiB, 3.05 MiB for 1 worker, 2.00 MiB for 8,
+  and **0 for 32 or more**, when every reply goes by copy and the startup warning says so. What
+  operators can do: raise the limit (`LimitMEMLOCK=infinity` in a systemd unit,
+  `--ulimit memlock=-1:-1` in Docker, `ulimit -l unlimited`) so large values keep being sent
+  without a copy, and on a release before this one, raise it to avoid the hang. See `docs/operations.md`, "Locked Memory"
+- A reply that found the worker's send copy pool full was not sent until the client sent another
+  request, which a client waiting for that reply never does. Since replies past the zero-copy
+  budget now go by copy, a few hundred slow clients of large values could fill the pool and stall
+  other clients' small GETs. Such a reply now waits for a send of its worker to complete and is
+  then sent. The sends of replies larger than one slot of the pool (16 KiB) may hold at most half
+  of it (64 MiB per worker), so clients that do not read cannot keep small replies, errors and
+  PING from being sent; past that, a large reply is sent a slot at a time or waits its turn, first
+  come first served. While clients that do not read hold all of that half, the large replies of
+  other clients on that worker wait until one of them reads or leaves
 - Proxy: with several backend nodes, FLUSHALL and FLUSHDB were sent to the first node only and
   answered `+OK`, so the other nodes kept their data; CONFIG SET, CONFIG RESETSTAT and CONFIG
   REWRITE changed the first node only. They now go to every node, one after the other. When every
