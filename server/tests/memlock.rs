@@ -78,18 +78,28 @@ impl Drop for Server {
 /// Start the server with soft and hard `RLIMIT_MEMLOCK` of `memlock` bytes,
 /// and `budget` as `CRUCIBLE_ZERO_COPY_BUDGET` when given.
 fn start(memlock: u64, budget: Option<&str>) -> Server {
+    let env: Vec<_> = budget
+        .map(|b| ("CRUCIBLE_ZERO_COPY_BUDGET", b))
+        .into_iter()
+        .collect();
+    start_with(Some(memlock), &env)
+}
+
+/// Start the server with `env` set, and soft and hard `RLIMIT_MEMLOCK` of
+/// `memlock` bytes when given.
+fn start_with(memlock: Option<u64>, env: &[(&str, &str)]) -> Server {
     // A connection attempt before the server listens can connect to itself
     // when the kernel picks the server's port as the source port, and the
     // server then cannot bind. Start again on other ports when it exits.
     for _ in 0..5 {
-        if let Some(server) = try_start(memlock, budget) {
+        if let Some(server) = try_start(memlock, env) {
             return server;
         }
     }
     panic!("server did not come up");
 }
 
-fn try_start(memlock: u64, budget: Option<&str>) -> Option<Server> {
+fn try_start(memlock: Option<u64>, env: &[(&str, &str)]) -> Option<Server> {
     let port = free_port();
     let metrics = free_port();
     let config = std::env::temp_dir().join(format!(
@@ -123,22 +133,25 @@ address = "127.0.0.1:{metrics}"
     .unwrap();
     let mut cmd = Command::new(SERVER);
     cmd.arg(&config).stdout(Stdio::null()).stderr(Stdio::null());
-    match budget {
-        Some(b) => cmd.env("CRUCIBLE_ZERO_COPY_BUDGET", b),
-        None => cmd.env_remove("CRUCIBLE_ZERO_COPY_BUDGET"),
-    };
+    cmd.env_remove("CRUCIBLE_ZERO_COPY_BUDGET")
+        .env_remove("CRUCIBLE_SEND_POOL_SLOTS");
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
     // SAFETY: setrlimit is async-signal-safe.
-    unsafe {
-        cmd.pre_exec(move || {
-            let rl = libc::rlimit {
-                rlim_cur: memlock as libc::rlim_t,
-                rlim_max: memlock as libc::rlim_t,
-            };
-            if libc::setrlimit(libc::RLIMIT_MEMLOCK, &rl) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
+    if let Some(memlock) = memlock {
+        unsafe {
+            cmd.pre_exec(move || {
+                let rl = libc::rlimit {
+                    rlim_cur: memlock as libc::rlim_t,
+                    rlim_max: memlock as libc::rlim_t,
+                };
+                if libc::setrlimit(libc::RLIMIT_MEMLOCK, &rl) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
     }
     let child = cmd.spawn().expect("server starts");
     let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
@@ -314,4 +327,270 @@ fn a_failed_send_closes_the_connection_and_nothing_follows_it() {
     let mut b = [0u8; 7];
     p.read_exact(&mut b).unwrap();
     assert_eq!(&b, b"+PONG\r\n");
+}
+
+// ── The send pool ───────────────────────────────────────────────────────
+//
+// Replies sent by copy go through the worker's send pool. These tests make
+// the pool small (`CRUCIBLE_SEND_POOL_SLOTS`) and send every reply by copy
+// (`CRUCIBLE_ZERO_COPY_BUDGET=0`), so they do not depend on the memlock
+// limit and need not skip under `CAP_IPC_LOCK`.
+
+/// Slots of 16 KiB: 1 MiB, of which the sends of large replies may hold
+/// half, 32 slots.
+const POOL_SLOTS: &str = "64";
+const POOL_ENV: &[(&str, &str)] = &[
+    ("CRUCIBLE_ZERO_COPY_BUDGET", "0"),
+    ("CRUCIBLE_SEND_POOL_SLOTS", POOL_SLOTS),
+];
+/// A reply of this value takes 32 slots: two sent whole fill the pool.
+const MID: usize = 510_000;
+const MID_KEYS: usize = 4;
+
+fn mid_body(i: usize) -> Vec<u8> {
+    format!("{i:04}").repeat(MID / 4).into_bytes()
+}
+
+fn mid_reply(i: usize) -> Vec<u8> {
+    let b = mid_body(i);
+    let mut v = format!("${}\r\n", b.len()).into_bytes();
+    v.extend_from_slice(&b);
+    v.extend_from_slice(b"\r\n");
+    v
+}
+
+fn load_mid(addr: SocketAddr) {
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    for i in 0..MID_KEYS {
+        s.write_all(&cmd(&[b"SET", format!("m{i}").as_bytes(), &mid_body(i)]))
+            .unwrap();
+        let mut ok = [0u8; 5];
+        s.read_exact(&mut ok).unwrap();
+        assert_eq!(&ok, b"+OK\r\n");
+    }
+    s.write_all(&cmd(&[b"SET", b"small", b"v"])).unwrap();
+    let mut ok = [0u8; 5];
+    s.read_exact(&mut ok).unwrap();
+}
+
+/// A connection with a small receive buffer, so that a large reply stays
+/// in the server's send path until the client reads. Not smaller: on
+/// loopback, with its 64 KiB MSS, a 4 KiB buffer drops segments, and the
+/// server's kernel then backs off for seconds before it sends again.
+fn small_rcvbuf_conn(addr: SocketAddr) -> TcpStream {
+    use std::os::fd::FromRawFd;
+    let SocketAddr::V4(v4) = addr else {
+        unreachable!()
+    };
+    // SAFETY: plain socket calls on a descriptor this function owns.
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+        assert!(fd >= 0);
+        let n: libc::c_int = 16384;
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            &n as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        let sa = libc::sockaddr_in {
+            sin_family: libc::AF_INET as libc::sa_family_t,
+            sin_port: v4.port().to_be(),
+            sin_addr: libc::in_addr {
+                s_addr: u32::from(*v4.ip()).to_be(),
+            },
+            sin_zero: [0; 8],
+        };
+        let r = libc::connect(
+            fd,
+            &sa as *const _ as *const libc::sockaddr,
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        );
+        assert_eq!(r, 0, "connect: {}", std::io::Error::last_os_error());
+        TcpStream::from_raw_fd(fd)
+    }
+}
+
+/// Clients that each GET a large value and do not read yet.
+fn blocked_readers(addr: SocketAddr, n: usize) -> Vec<(usize, TcpStream)> {
+    (0..n)
+        .map(|c| {
+            let mut s = small_rcvbuf_conn(addr);
+            let i = c % MID_KEYS;
+            s.write_all(&cmd(&[b"GET", format!("m{i}").as_bytes()]))
+                .unwrap();
+            (i, s)
+        })
+        .collect()
+}
+
+/// Read the reply to `GET m{i}` in full, with `timeout` between reads.
+fn read_mid(s: &mut TcpStream, i: usize, timeout: Duration) -> Result<(), String> {
+    s.set_read_timeout(Some(timeout)).unwrap();
+    let want = mid_reply(i);
+    let mut got = Vec::with_capacity(want.len());
+    let mut buf = vec![0u8; 65536];
+    while got.len() < want.len() {
+        match s.read(&mut buf) {
+            Ok(0) => return Err(format!("closed after {} bytes", got.len())),
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+            Err(e) => return Err(format!("{e} after {} bytes", got.len())),
+        }
+    }
+    if got != want {
+        return Err("wrong bytes".into());
+    }
+    Ok(())
+}
+
+/// Small GETs and a PING, each on a connection of its own, are all
+/// answered within a second.
+fn small_requests_answered(addr: SocketAddr, n: usize) {
+    for k in 0..n {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let (req, want): (Vec<u8>, &[u8]) = if k % 2 == 0 {
+            (cmd(&[b"GET", b"small"]), b"$1\r\nv\r\n")
+        } else {
+            (cmd(&[b"PING"]), b"+PONG\r\n")
+        };
+        s.write_all(&req).unwrap();
+        let mut b = vec![0u8; want.len()];
+        s.read_exact(&mut b)
+            .unwrap_or_else(|e| panic!("small request {k} was not answered: {e}"));
+        assert_eq!(b, want);
+    }
+}
+
+/// Slow readers fill the part of the pool large replies may use, so the
+/// replies of later ones find no room and wait. They must be sent once
+/// room comes free, and the small requests of other clients are answered
+/// meanwhile.
+#[test]
+#[serial]
+fn replies_that_find_the_pool_full_are_sent_when_it_has_room() {
+    let server = start_with(None, POOL_ENV);
+    load_mid(server.addr);
+    let mut readers = blocked_readers(server.addr, 40);
+    std::thread::sleep(Duration::from_millis(500));
+    small_requests_answered(server.addr, 20);
+    let failed: Vec<_> = readers
+        .iter_mut()
+        .enumerate()
+        .filter_map(|(c, (i, s))| {
+            read_mid(s, *i, Duration::from_secs(10))
+                .err()
+                .map(|e| format!("reader {c}: {e}"))
+        })
+        .collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// Clients that never read hold their replies' slots for as long as they
+/// stay connected. Small replies and PING on other connections are still
+/// answered.
+#[test]
+#[serial]
+fn clients_that_never_read_leave_room_for_small_replies() {
+    let server = start_with(None, POOL_ENV);
+    load_mid(server.addr);
+    let _never = blocked_readers(server.addr, 40);
+    std::thread::sleep(Duration::from_millis(500));
+    small_requests_answered(server.addr, 40);
+}
+
+/// More connections park than a worker has timer slots (256), and some
+/// disconnect while parked. The worker goes on answering, and the
+/// connections that stayed get their replies when they read.
+#[test]
+#[serial]
+fn many_parked_connections_some_of_which_go_away() {
+    let server = start_with(None, POOL_ENV);
+    load_mid(server.addr);
+    let mut readers = blocked_readers(server.addr, 300);
+    std::thread::sleep(Duration::from_millis(500));
+    // Close every other one, while parked.
+    let mut c = 0;
+    readers.retain(|_| {
+        c += 1;
+        c % 2 == 0
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    small_requests_answered(server.addr, 10);
+    let failed: Vec<_> = readers
+        .iter_mut()
+        .enumerate()
+        .filter_map(|(c, (i, s))| {
+            read_mid(s, *i, Duration::from_secs(10))
+                .err()
+                .map(|e| format!("reader {c}: {e}"))
+        })
+        .collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    small_requests_answered(server.addr, 4);
+}
+
+/// The ordinary case without a budget: many connections, each with one GET
+/// of a large value and nothing more. At the limit some sends fail, while
+/// their connections wait for a request and not for the send. Each
+/// connection must get its whole reply or EOF; none may stall.
+#[test]
+#[serial]
+fn a_send_that_fails_while_the_connection_waits_for_a_request_closes_it() {
+    if skip() {
+        return;
+    }
+    let server = start(MEMLOCK, Some("unlimited"));
+    load(server.addr);
+    let mut conns: Vec<_> = (0..20)
+        .map(|c| {
+            let mut s = small_rcvbuf_conn(server.addr);
+            let i = c % KEYS;
+            s.write_all(&cmd(&[b"GET", format!("k{i}").as_bytes()]))
+                .unwrap();
+            (i, s)
+        })
+        .collect();
+    // Let the sends pile up against the limit before anyone reads.
+    std::thread::sleep(Duration::from_millis(500));
+    let mut closed = 0;
+    let mut stalled = Vec::new();
+    for (c, (i, s)) in conns.iter_mut().enumerate() {
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let want = reply(*i);
+        let mut got = Vec::with_capacity(want.len());
+        let mut buf = vec![0u8; 65536];
+        let end = loop {
+            if got.len() >= want.len() {
+                break End::Full;
+            }
+            match s.read(&mut buf) {
+                Ok(0) => break End::Closed,
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    break End::Stalled;
+                }
+                Err(_) => break End::Closed,
+            }
+        };
+        assert!(
+            got == want[..got.len().min(want.len())],
+            "connection {c}: wrong bytes"
+        );
+        match end {
+            End::Full => {}
+            End::Closed => closed += 1,
+            End::Stalled => stalled.push((c, got.len())),
+        }
+    }
+    assert!(
+        stalled.is_empty(),
+        "stalled (connection, bytes): {stalled:?}"
+    );
+    assert!(
+        closed > 0,
+        "every send succeeded: the limit did not bite, so the test tested nothing"
+    );
 }
