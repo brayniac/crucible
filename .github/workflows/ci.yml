@@ -371,6 +371,12 @@ jobs:
     #    `cfg(miri)` routes to the scalar fallback, which computes the same
     #    mask, and drops the prefetches, which have no semantic effect. So the
     #    vectorised load itself is not what is checked here.
+    #
+    # Tests in which threads contend a lock DO run. parking_lot_core 0.9 (in
+    # parking_lot 0.12) passed `&AtomicI32` to `syscall(SYS_futex, ...)`, which
+    # Miri on Linux rejects as UB whenever a thread parks: such tests were
+    # skipped, and tests that only sometimes contend failed at random. 0.10 (in
+    # parking_lot 0.13) passes a pointer. Do not let cache-core pull in 0.12.
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
