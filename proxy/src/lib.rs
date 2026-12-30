@@ -6,6 +6,7 @@
 pub mod async_worker;
 pub mod cache;
 pub mod config;
+mod framing;
 pub mod metrics;
 mod pttl;
 

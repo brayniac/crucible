@@ -267,6 +267,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   answered `:0`) was in no release. Affects v0.5.0 and v0.5.1 for INCR, DECR, INCRBY, DECRBY, incr
   and decr; memcache cas answered `NOT_FOUND` in this case from v0.2.0 to v0.4.1, and `EXISTS` in
   v0.5.0 and v0.5.1
+- Proxy: an unknown command, or a known one with a number of arguments the proxy does not accept
+  (such as `PING message` or `DEL k1 k2`), was answered `-ERR protocol error` and the client was
+  disconnected, with the commands pipelined after it lost. It is now answered with an error,
+  `-ERR unknown command 'NAME'`, `-ERR wrong number of arguments for 'name' command`, or one that
+  names the bad argument, and the commands after it run in order, as in Redis. Only a request whose
+  RESP framing is broken still disconnects.
+  `FLUSHALL` and `FLUSHDB` with `ASYNC` or `SYNC` flushed, answered `+OK`, then answered the
+  argument `-ERR protocol error` and disconnected, because `resp-proto` returns a flush without
+  reading its arguments; they are now answered once, and the nodes are sent a plain flush. A flush
+  with any other argument, or more than one, is answered `-ERR syntax error` and flushes nothing.
+  Affects v0.2.10 to v0.5.1; the flushes, v0.4.0 to v0.5.1
+- Proxy: `QUIT` was refused and the client disconnected. It is now answered `+OK` after the
+  replies before it, and the connection is then closed, as in Redis. Affects v0.2.10 to v0.5.1
+- Proxy: replies could be lost in a long pipeline, and the replies after a lost one then answered
+  the requests before them, so a client could read one key's value as another's. A pipeline the
+  proxy answers without a backend, such as GETs the local cache answers, or PINGs, could use up the
+  worker's 1024 send slots in one read, and a reply refused for want of a slot was dropped; 3000
+  cached GETs in one write got about 1025 replies. Replies are now kept in order and sent in
+  pieces of up to 64 KB, each once the one before it has been taken by the socket, so a client
+  that reads slowly sets its own pace, and one that does not read holds 64 KB of the pool and not
+  all of it: the other clients of its worker are still answered. The replies of a pipeline go out
+  together: they are sent when 64 KB are waiting, before a request waits for a backend, when no
+  complete request is left in what the client sent, and before a close; a request runs only while
+  less than 64 KB of replies wait. A piece that finds no room in the pool for 5 seconds closes the
+  connection: the 5 seconds are a wait for a send slot, not a limit on how long the client takes to
+  read. A reply longer than the whole send pool (16 MB), such as a value that long, was never sent;
+  it is now sent in pieces. Affects v0.4.0 to v0.5.1, and v0.3.5 to v0.3.8 run with `--async`
+- Proxy: PING was answered only after a connection to node 0 was made, so with node 0 down a
+  health check got `-ERR backend unavailable` and was disconnected. PING is now answered without a
+  backend. Affects v0.4.0 to v0.5.1, and v0.3.5 to v0.3.8 run with `--async`
 - Proxy: a GET that missed the local cache could cache the value it read before a write of the
   key, or a flush, and keep it for up to `cache.ttl_ms` (5 minutes by default) or until the next
   write of the key. This happened when the GET's reply was handled after the write's reply: for

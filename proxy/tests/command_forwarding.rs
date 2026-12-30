@@ -1721,3 +1721,533 @@ fn a_flush_of_two_nodes_applied_after_its_timeout_leaves_no_old_value() {
         setup.get(&key) == "$-1\r\n"
     });
 }
+
+// ── Requests the proxy refuses, and PING ────────────────────────────
+
+/// The RESP request for `args`.
+fn request(args: &[&[u8]]) -> Vec<u8> {
+    let mut req = format!("*{}\r\n", args.len()).into_bytes();
+    for arg in args {
+        req.extend_from_slice(&bulk(arg));
+    }
+    req
+}
+
+/// Write `requests` to the proxy in one write, and read one reply for each.
+fn pipeline(stream: &mut TcpStream, requests: &[&[&[u8]]]) -> Vec<String> {
+    let bytes: Vec<u8> = requests.iter().flat_map(|args| request(args)).collect();
+    stream.write_all(&bytes).unwrap();
+    read_replies(stream, requests.len())
+}
+
+/// Read `n` complete replies, which may arrive in one read.
+fn read_replies(stream: &mut TcpStream, n: usize) -> Vec<String> {
+    let mut data = Vec::new();
+    let mut buf = [0u8; 4096];
+    let mut replies = Vec::new();
+    while replies.len() < n {
+        match reply_len(&data) {
+            Some(len) if len <= data.len() => {
+                let rest = data.split_off(len);
+                replies.push(String::from_utf8(std::mem::replace(&mut data, rest)).unwrap());
+            }
+            _ => {
+                let got = stream.read(&mut buf).unwrap();
+                assert!(got > 0, "proxy closed the connection after {replies:?}");
+                data.extend_from_slice(&buf[..got]);
+            }
+        }
+    }
+    assert!(data.is_empty(), "more replies than requests: {data:?}");
+    replies
+}
+
+/// Read until the proxy closes the connection, and return what it sent.
+fn read_until_closed(stream: &mut TcpStream) -> String {
+    let mut got = Vec::new();
+    stream.read_to_end(&mut got).unwrap();
+    String::from_utf8(got).unwrap()
+}
+
+/// FLUSHALL and FLUSHDB with `ASYNC` or `SYNC` flush, are answered once, and
+/// the commands pipelined after them run, on one node and on two. The nodes
+/// are sent a plain flush.
+#[test]
+fn a_flush_with_async_or_sync_flushes_and_keeps_the_connection() {
+    for nodes in [1, 2] {
+        for flush in [b"FLUSHALL".as_slice(), b"FLUSHDB".as_slice()] {
+            for modifier in [b"ASYNC".as_slice(), b"SYNC", b"async"] {
+                let what = format!(
+                    "{} {} on {nodes} node(s)",
+                    String::from_utf8_lossy(flush),
+                    String::from_utf8_lossy(modifier)
+                );
+                let mut setup = Setup::new(true, nodes);
+                let replies = pipeline(
+                    &mut setup.stream,
+                    &[
+                        &[b"SET", b"key", b"value"],
+                        &[flush, modifier],
+                        &[b"GET", b"key"],
+                        &[b"PING"],
+                    ],
+                );
+                assert_eq!(
+                    replies,
+                    ["+OK\r\n", "+OK\r\n", "$-1\r\n", "+PONG\r\n"],
+                    "{what}"
+                );
+                for idx in 0..nodes {
+                    assert_eq!(
+                        got(&setup, idx, flush),
+                        [[String::from_utf8_lossy(flush)]],
+                        "{what}: node {idx}"
+                    );
+                }
+                assert_eq!(setup.send(&[b"PING"]), "+PONG\r\n", "{what}");
+            }
+        }
+    }
+}
+
+/// A flush whose argument is not `ASYNC` or `SYNC`, or with more than one, is
+/// answered with Redis's syntax error and flushes nothing; the connection
+/// stays open.
+#[test]
+fn a_flush_with_other_arguments_is_a_syntax_error() {
+    let mut setup = Setup::new(false, 1);
+    let replies = pipeline(
+        &mut setup.stream,
+        &[
+            &[b"SET", b"key", b"value"],
+            &[b"FLUSHALL", b"LATER"],
+            &[b"FLUSHDB", b"ASYNC", b"SYNC"],
+            &[b"GET", b"key"],
+        ],
+    );
+    assert_eq!(
+        replies,
+        [
+            "+OK\r\n",
+            "-ERR syntax error\r\n",
+            "-ERR syntax error\r\n",
+            "$5\r\nvalue\r\n"
+        ]
+    );
+    assert!(got(&setup, 0, b"FLUSHALL").is_empty());
+    assert!(got(&setup, 0, b"FLUSHDB").is_empty());
+    assert_eq!(setup.send(&[b"PING"]), "+PONG\r\n");
+}
+
+/// An unknown command, and a known one with the wrong number of arguments,
+/// are answered with an error in their place in a pipeline, and the
+/// commands after them run in order, as in Redis; the connection stays open.
+/// Neither reaches the backend.
+#[test]
+fn an_unknown_command_is_an_error_and_keeps_the_connection() {
+    let mut setup = Setup::new(false, 1);
+    let replies = pipeline(
+        &mut setup.stream,
+        &[
+            &[b"SET", b"key", b"1"],
+            &[b"NOSUCHCMD", b"a", b"b"],
+            &[b"GET", b"key"],
+            &[b"GET", b"key", b"extra"],
+            &[b"PING", b"hello"],
+            &[b"INCR", b"key"],
+        ],
+    );
+    assert_eq!(
+        replies,
+        [
+            "+OK\r\n",
+            "-ERR unknown command 'NOSUCHCMD'\r\n",
+            "$1\r\n1\r\n",
+            "-ERR wrong number of arguments for 'get' command\r\n",
+            "-ERR wrong number of arguments for 'ping' command\r\n",
+            ":2\r\n",
+        ]
+    );
+    assert!(got(&setup, 0, b"NOSUCHCMD").is_empty());
+    assert_eq!(got(&setup, 0, b"GET").len(), 1);
+    assert_eq!(setup.send(&[b"PING"]), "+PONG\r\n");
+}
+
+/// An unknown command that arrives in pieces is answered once, when the
+/// whole of it has arrived, and an empty array gets no reply, as in Redis.
+#[test]
+fn an_unknown_command_in_pieces_is_answered_once() {
+    let mut setup = Setup::new(false, 1);
+    let req = request(&[b"NOSUCHCMD", b"an argument that arrives later"]);
+    let (first, rest) = req.split_at(20);
+    setup.stream.write_all(first).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    setup.stream.write_all(rest).unwrap();
+    setup.stream.write_all(b"*0\r\n").unwrap();
+    setup.stream.write_all(&request(&[b"PING"])).unwrap();
+    assert_eq!(
+        read_replies(&mut setup.stream, 2),
+        ["-ERR unknown command 'NOSUCHCMD'\r\n", "+PONG\r\n"]
+    );
+}
+
+/// A request whose framing is not RESP is answered with a protocol error and
+/// the connection is closed: where it ends is unknown.
+#[test]
+fn broken_framing_closes_the_connection() {
+    let mut setup = Setup::new(false, 1);
+    for bytes in [b"*1\r\n:1\r\n".as_slice(), b"*1\r\n$4\r\nPINGxx\r\n"] {
+        let mut stream = setup.connect();
+        stream.write_all(bytes).unwrap();
+        stream.write_all(&request(&[b"PING"])).unwrap();
+        assert_eq!(
+            read_until_closed(&mut stream),
+            "-ERR protocol error\r\n",
+            "{}",
+            String::from_utf8_lossy(bytes)
+        );
+    }
+    assert_eq!(setup.send(&[b"PING"]), "+PONG\r\n");
+}
+
+/// PING is answered without a backend connection: with node 0, or every
+/// node, down, it is answered and the connection stays open.
+#[test]
+fn ping_is_answered_with_the_backends_down() {
+    for down in [&[0][..], &[0, 1]] {
+        let setup = Setup::new(false, 2);
+        for &idx in down {
+            setup.nodes[idx].down.store(true, Ordering::SeqCst);
+            let addr = setup.node_addrs[idx];
+            wait_until("the node to refuse connections", || {
+                TcpStream::connect(addr).is_err()
+            });
+        }
+        let mut client = setup.connect();
+        let replies = pipeline(&mut client, &[&[b"PING"], &[b"PING"]]);
+        assert_eq!(replies, ["+PONG\r\n", "+PONG\r\n"], "nodes {down:?} down");
+        assert_eq!(send(&mut client, &[b"PING"]), "+PONG\r\n");
+    }
+}
+
+/// Write `bytes` from a thread of its own, so that a long pipeline cannot
+/// fill both directions of the socket, and read `n` replies.
+fn pipeline_bytes(stream: &mut TcpStream, bytes: Vec<u8>, n: usize) -> Vec<String> {
+    let mut writer = stream.try_clone().unwrap();
+    let write = std::thread::spawn(move || writer.write_all(&bytes).unwrap());
+    let replies = read_replies(stream, n);
+    write.join().unwrap();
+    replies
+}
+
+/// A pipeline of requests the proxy answers itself, longer than the worker's
+/// send slots, gets every reply, in order, and the connection stays open.
+#[test]
+fn a_long_pipeline_of_refused_commands_is_answered_in_full() {
+    for (args, reply) in [
+        (
+            &[b"EXPIRE".as_slice(), b"key", b"100"][..],
+            "-ERR unknown command 'EXPIRE'\r\n",
+        ),
+        (&[b"FLUSHALL", b"LATER"], "-ERR syntax error\r\n"),
+        (&[b"PING"], "+PONG\r\n"),
+    ] {
+        let mut setup = Setup::new(false, 1);
+        let mut bytes = request(args).repeat(5000);
+        bytes.extend(request(&[b"GET", b"key"]));
+        let replies = pipeline_bytes(&mut setup.stream, bytes, 5001);
+        assert!(replies[..5000].iter().all(|r| r == reply), "{reply}");
+        assert_eq!(replies[5000], "$-1\r\n");
+        assert_eq!(setup.send(&[b"PING"]), "+PONG\r\n");
+    }
+}
+
+/// A pipeline of GETs the local cache answers, longer than the worker's send
+/// slots, gets every value, in order: none is lost, and none answers another
+/// request.
+#[test]
+fn a_long_pipeline_of_cached_gets_is_answered_in_full() {
+    let mut setup = Setup::new(true, 1);
+    assert_eq!(setup.send(&[b"SET", b"key", b"value"]), "+OK\r\n");
+    get_until_kept(&mut setup, "key", "$5\r\nvalue\r\n");
+    let gets = setup.commands_named(b"GET").len();
+    let mut bytes = request(&[b"GET", b"key"]).repeat(6000);
+    bytes.extend(request(&[b"GET", b"other"]));
+    let replies = pipeline_bytes(&mut setup.stream, bytes, 6001);
+    assert!(replies[..6000].iter().all(|r| r == "$5\r\nvalue\r\n"));
+    assert_eq!(replies[6000], "$-1\r\n");
+    assert_eq!(setup.commands_named(b"GET").len(), gets + 1);
+    assert_eq!(setup.send(&[b"PING"]), "+PONG\r\n");
+}
+
+/// A value longer than the worker's whole send pool (16 MB) is answered in
+/// full, and the connection stays open.
+#[test]
+fn a_value_longer_than_the_send_pool_is_answered() {
+    let mut setup = Setup::new(false, 1);
+    let value = vec![b'v'; 20 << 20];
+    // Put in the node's store: the proxy cannot forward a SET this long.
+    setup.nodes[0]
+        .store
+        .lock()
+        .unwrap()
+        .strings
+        .insert(b"key".to_vec(), value.clone());
+    let replies = pipeline(&mut setup.stream, &[&[b"GET", b"key"], &[b"PING"]]);
+    assert_eq!(replies[0].len(), value.len() + 13);
+    assert!(replies[0].starts_with("$20971520\r\nvvv"));
+    assert_eq!(replies[1], "+PONG\r\n");
+}
+
+/// A `FLUSHALL ASYNC` whose argument arrives in a second write is answered
+/// once, when it has all arrived, and flushes once.
+#[test]
+fn a_flush_whose_argument_arrives_later_is_answered_once() {
+    let mut setup = Setup::new(false, 1);
+    let req = request(&[b"FLUSHALL", b"ASYNC"]);
+    let split = req.len() - b"$5\r\nASYNC\r\n".len();
+    setup.stream.write_all(&req[..split]).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    setup.stream.write_all(&req[split..]).unwrap();
+    setup.stream.write_all(&request(&[b"PING"])).unwrap();
+    assert_eq!(read_replies(&mut setup.stream, 2), ["+OK\r\n", "+PONG\r\n"]);
+    assert_eq!(got(&setup, 0, b"FLUSHALL"), [["FLUSHALL"]]);
+}
+
+/// A flush whose argument is not a bulk string is a protocol error: the
+/// connection is closed and nothing is flushed.
+#[test]
+fn a_flush_with_broken_framing_closes_the_connection() {
+    let mut setup = Setup::new(false, 1);
+    let mut stream = setup.connect();
+    stream.write_all(b"*2\r\n$8\r\nFLUSHALL\r\n:1\r\n").unwrap();
+    stream.write_all(&request(&[b"PING"])).unwrap();
+    assert_eq!(read_until_closed(&mut stream), "-ERR protocol error\r\n");
+    assert!(got(&setup, 0, b"FLUSHALL").is_empty());
+    assert_eq!(setup.send(&[b"PING"]), "+PONG\r\n");
+}
+
+/// An unknown command with a long name is answered with one short error.
+#[test]
+fn a_long_unknown_name_gets_a_short_error() {
+    let mut setup = Setup::new(false, 1);
+    let name = vec![b'N'; 100 * 1024];
+    let replies = pipeline(&mut setup.stream, &[&[&name], &[b"PING"]]);
+    assert_eq!(
+        replies,
+        [
+            format!("-ERR unknown command '{}'\r\n", "N".repeat(128)),
+            "+PONG\r\n".to_string()
+        ]
+    );
+}
+
+/// An argument the parser refuses is named in the error, and the connection
+/// stays open.
+#[test]
+fn a_bad_argument_is_named_in_the_error() {
+    let mut setup = Setup::new(false, 1);
+    let replies = pipeline(&mut setup.stream, &[&[b"INCRBY", b"k", b"z"], &[b"PING"]]);
+    assert_eq!(replies, ["-ERR invalid delta value\r\n", "+PONG\r\n"]);
+    assert!(got(&setup, 0, b"INCRBY").is_empty());
+}
+
+/// QUIT is answered with `+OK` after the replies before it, and the
+/// connection is closed: the requests after it are not run.
+#[test]
+fn quit_answers_and_closes_the_connection() {
+    let mut setup = Setup::new(false, 1);
+    for quit in [&[b"QUIT".as_slice()][..], &[b"quit"]] {
+        let mut stream = setup.connect();
+        let bytes: Vec<u8> = [
+            &[b"SET".as_slice(), b"key", b"value"][..],
+            &[b"GET", b"key"],
+            quit,
+            &[b"SET", b"key", b"later"],
+        ]
+        .iter()
+        .flat_map(|args| request(args))
+        .collect();
+        stream.write_all(&bytes).unwrap();
+        assert_eq!(
+            read_until_closed(&mut stream),
+            "+OK\r\n$5\r\nvalue\r\n+OK\r\n"
+        );
+    }
+    assert_eq!(setup.get("key"), "$5\r\nvalue\r\n");
+}
+
+// ── Replies to a client that reads slowly, or not at all ────────────
+
+/// A client that sends 5000 GETs of a 16 KB value the local cache answers,
+/// 80 MB of replies, and does not read them, does not keep the other clients
+/// of its worker from being answered, past the 5 s the proxy waits for room
+/// in the send pool; once it reads, it gets every reply, in order.
+#[test]
+fn a_client_that_does_not_read_leaves_the_others_answered() {
+    let mut setup = Setup::new(true, 1);
+    let value = vec![b'v'; 16_000];
+    assert_eq!(setup.send(&[b"SET", b"key", &value]), "+OK\r\n");
+    let reply = format!("$16000\r\n{}\r\n", "v".repeat(16_000));
+    get_until_kept(&mut setup, "key", &reply);
+
+    let mut stalled = setup.connect();
+    let mut writer = stalled.try_clone().unwrap();
+    let bytes = request(&[b"GET", b"key"]).repeat(5000);
+    let write = std::thread::spawn(move || writer.write_all(&bytes).unwrap());
+
+    let mut other = setup.connect();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(7) {
+        assert_eq!(
+            send(&mut other, &[b"PING"]),
+            "+PONG\r\n",
+            "after {:?}",
+            start.elapsed()
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    // A new client too.
+    assert_eq!(send(&mut setup.connect(), &[b"PING"]), "+PONG\r\n");
+
+    let want = 5000 * reply.len();
+    let mut got = 0;
+    let mut buf = vec![0u8; 1 << 16];
+    let mut head = Vec::new();
+    while got < want {
+        let n = stalled.read(&mut buf).unwrap();
+        assert!(n > 0, "closed after {got} of {want} bytes");
+        if head.len() < reply.len() * 2 {
+            head.extend_from_slice(&buf[..n]);
+        }
+        // Each reply is the value: check that the stream holds whole
+        // replies back to back where it can be checked cheaply.
+        assert!(buf[..n].iter().all(|&b| b"$16000\r\nv".contains(&b)));
+        got += n;
+    }
+    assert_eq!(got, want);
+    assert!(head.starts_with(format!("{reply}{reply}").as_bytes()));
+    write.join().unwrap();
+    assert_eq!(send(&mut stalled, &[b"PING"]), "+PONG\r\n");
+}
+
+/// A client that reads a 20 MB value, longer than the worker's send pool,
+/// over more than 5 s gets all of it: the 5 s are a wait for room in the
+/// pool, not a limit on how long the client takes to read.
+#[test]
+fn a_slow_reader_of_a_long_value_gets_all_of_it() {
+    let mut setup = Setup::new(false, 1);
+    let value = vec![b'v'; 20 << 20];
+    setup.nodes[0]
+        .store
+        .lock()
+        .unwrap()
+        .strings
+        .insert(b"key".to_vec(), value.clone());
+    write_command(&mut setup.stream, &[b"GET", b"key"]);
+    let want = value.len() + b"$20971520\r\n\r\n".len();
+    let start = Instant::now();
+    let mut got = 0;
+    let mut buf = vec![0u8; 64 * 1024];
+    while got < want {
+        let n = setup
+            .stream
+            .read(&mut buf[..(want - got).min(64 * 1024)])
+            .unwrap();
+        assert!(
+            n > 0,
+            "closed after {got} of {want} bytes, {:?}",
+            start.elapsed()
+        );
+        got += n;
+        // About 3 MB/s: some 7 s for the value.
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(start.elapsed() > Duration::from_secs(5), "read too fast");
+    assert_eq!(setup.send(&[b"PING"]), "+PONG\r\n");
+}
+
+/// The replies before a request that closes the connection are sent before
+/// the close: 1000 PINGs and a request with broken framing get 1000 PONGs
+/// and the protocol error, and 1000 PINGs and QUIT get 1000 PONGs and `+OK`.
+#[test]
+fn the_replies_before_a_close_are_sent() {
+    let setup = Setup::new(false, 1);
+    for (end, last) in [
+        (b"*1\r\n:1\r\n".to_vec(), "-ERR protocol error\r\n"),
+        (request(&[b"QUIT"]), "+OK\r\n"),
+    ] {
+        let mut stream = setup.connect();
+        let mut bytes = request(&[b"PING"]).repeat(1000);
+        bytes.extend(end);
+        bytes.extend(request(&[b"PING"]));
+        stream.write_all(&bytes).unwrap();
+        assert_eq!(
+            read_until_closed(&mut stream),
+            format!("{}{last}", "+PONG\r\n".repeat(1000))
+        );
+    }
+}
+
+/// A request with an argument longer than the parser takes (1 MiB) is a
+/// protocol error and closes the connection, after the replies before it,
+/// as soon as its length is read: where it ends is not known without reading
+/// it all. (Only the start of the argument is sent: the rest would be unread
+/// at the close, which would then reset the connection.)
+#[test]
+fn an_argument_over_the_limit_closes_the_connection() {
+    let setup = Setup::new(false, 1);
+    let mut stream = setup.connect();
+    let mut bytes = request(&[b"PING"]);
+    bytes.extend(format!("*2\r\n$3\r\nFOO\r\n${}\r\naaaa", (1 << 20) + 1).as_bytes());
+    stream.write_all(&bytes).unwrap();
+    assert_eq!(
+        read_until_closed(&mut stream),
+        "+PONG\r\n-ERR protocol error\r\n"
+    );
+    assert!(got(&setup, 0, b"FOO").is_empty());
+}
+
+/// A pipeline that mixes GETs the local cache answers, commands forwarded
+/// to the backend and commands the proxy refuses gets every reply in the
+/// order of its requests, over replies longer than a piece of the send.
+#[test]
+fn a_mixed_pipeline_is_answered_in_order() {
+    let mut setup = Setup::new(true, 1);
+    let value = vec![b'v'; 16_000];
+    assert_eq!(setup.send(&[b"SET", b"cached", &value]), "+OK\r\n");
+    let cached = format!("$16000\r\n{}\r\n", "v".repeat(16_000));
+    get_until_kept(&mut setup, "cached", &cached);
+
+    let rounds = 300;
+    let mut bytes = Vec::new();
+    let mut want = Vec::new();
+    for i in 0..rounds {
+        let n = i.to_string();
+        let counter = format!("counter{}", i % 7);
+        for (args, reply) in [
+            (vec![&b"GET"[..], b"cached"], cached.clone()),
+            (vec![b"SET", b"k", n.as_bytes()], "+OK\r\n".into()),
+            (
+                vec![b"NOSUCHCMD"],
+                "-ERR unknown command 'NOSUCHCMD'\r\n".into(),
+            ),
+            (vec![b"GET", b"k"], format!("${}\r\n{n}\r\n", n.len())),
+            (vec![b"PING"], "+PONG\r\n".into()),
+            (vec![b"FLUSHALL", b"LATER"], "-ERR syntax error\r\n".into()),
+            (
+                vec![b"INCR", counter.as_bytes()],
+                format!(":{}\r\n", i / 7 + 1),
+            ),
+            (vec![b"GET", b"cached"], cached.clone()),
+        ] {
+            bytes.extend(request(&args));
+            want.push(reply);
+        }
+    }
+    let replies = pipeline_bytes(&mut setup.stream, bytes, want.len());
+    for (i, (got, want)) in replies.iter().zip(&want).enumerate() {
+        assert_eq!(got, want, "reply {i}");
+    }
+    assert_eq!(setup.send(&[b"PING"]), "+PONG\r\n");
+}
