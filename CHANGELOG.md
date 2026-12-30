@@ -747,8 +747,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   larger item that did not fit, filled it, could still append after the segment's flush to disk was
   sized, so the item was not written to disk and was a miss once the flush completed: about 2 in
   100,000 items, measured with 4 threads writing values of mixed sizes, and none with values of one
-  size. And a segment filled, evicted and reused by another TTL range before its flush took hold
-  of it had the flush taken of the new segment, whose items written after it were then lost too.
+  size. And when a filled segment was evicted and reused by another TTL range before its flush
+  began, the flush was made of the reused segment instead, and that segment's items written after
+  it were lost too.
   A demotion now appends only to a segment not yet filled, and a flush only to the segment it
   filled. Affects v0.3.6 to v0.5.1
 
