@@ -100,6 +100,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the cache was built
 
 ### Changed
+- Building from source needs Rust 1.95 or later: the workspace now uses `parking_lot` 0.13 (was
+  0.12), whose minimum that is. The README said 1.85, but dependencies had already raised it to 1.88
 - `cache-core` library: `TieredCache::begin_segment_set`, and so `SegCache`'s, answer
   `Unsupported` instead of `OutOfMemory` when layer 0 cannot make space for the reservation, under
   any segment policy. `Unsupported` is the answer for a reservation layer 0 must refuse: receive
