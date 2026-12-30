@@ -54,8 +54,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - On the segment backend's direct-I/O or NVMe disk tier, a key whose item is already written
     to disk answers `-ERR cache error`, as `INCR` does, and keeps its TTL. A key on the mmap tier,
     or not yet written to disk, gets its new TTL and moves to RAM.
-  - On the segment backend, with the cache full, the write of the value can evict the key's own
-    segment; the key is then gone and EXPIRE answers `:0`
 - `cache-core` library: `Cache::expire`, a new TTL for a stored key, as Redis `EXPIRE` gives one,
   and `TieredCache::expire_key`, which the segment backend's uses: the value is written again
   with a compare-and-swap on the item read, retried as `increment` retries. The slab backend's
@@ -258,6 +256,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that memory and not the small queue's size limits what it holds. The default of 26 is unchanged
 
 ### Fixed
+- With the segment backend and the cache full, INCR, DECR, INCRBY and DECRBY (RESP) and incr,
+  decr and cas (memcache) could lose the key when the write of the new value evicted the segment
+  holding it, most often under `policy = "fifo"`, where the segment evicted is the oldest. INCR
+  then started the counter again from 0 and answered 1 (memcache incr answered `NOT_FOUND`), and a
+  memcache cas answered `EXISTS` without storing. The write now reports when its own eviction took
+  the item read, and the new value is stored; a DEL, flush or expiry of the key by another client
+  in between still wins. The same fault in APPEND and PREPEND (which answered `NOT_STORED` over
+  memcache, while RESP APPEND created the key with only the appended bytes) and in EXPIRE (which
+  answered `:0`) was in no release. Affects v0.5.0 and v0.5.1 for INCR, DECR, INCRBY, DECRBY, incr
+  and decr; memcache cas answered `NOT_FOUND` in this case from v0.2.0 to v0.4.1, and `EXISTS` in
+  v0.5.0 and v0.5.1
 - Proxy: an unknown command, or a known one with a number of arguments the proxy does not accept
   (such as `PING message` or `DEL k1 k2`), was answered `-ERR protocol error` and the client was
   disconnected, with the commands pipelined after it lost. It is now answered with an error,
@@ -528,9 +537,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of the item read, retried when the entry changed, as INCR does since v0.5.0. As before, the new
   value takes the time left of the item read. An item on the disk tier can still be appended to
   on the mmap tier, and on the direct-I/O or NVMe tier until it is written to disk; one already
-  written there answers an error, as before. Unlike before, with the cache full, the write of the
-  new value can evict the key's own item; the APPEND then finds the key absent, and a RESP APPEND
-  creates it with only the appended bytes. Affects v0.2.0 to v0.5.1
+  written there answers an error, as before. Affects v0.2.0 to v0.5.1
 - With the segment backend's disk tier, a memcache `gets` of a key whose item was on the mmap
   tier, or on the direct-I/O or NVMe tier but not yet written to disk, answered as for an absent
   key, and a `cas` of such a key answered `NOT_FOUND`. They now find the item, with a token that

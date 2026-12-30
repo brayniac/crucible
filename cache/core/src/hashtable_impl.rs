@@ -1845,6 +1845,7 @@ impl MultiChoiceHashtable {
 
         let bucket = self.bucket(bucket_index);
         let target_location = Location::from_raw(location);
+        crate::own_eviction::before_remove(location);
 
         for slot in bucket.items.iter().take(Hashbucket::NUM_ITEM_SLOTS) {
             loop {
@@ -1864,6 +1865,7 @@ impl MultiChoiceHashtable {
                     )
                     .is_ok()
                 {
+                    crate::own_eviction::note_removed(target_location.as_raw());
                     return true;
                 }
                 spin_loop();
@@ -2843,12 +2845,14 @@ impl Hashtable for MultiChoiceHashtable {
     }
 
     fn remove(&self, key: &[u8], expected: Location) -> bool {
+        crate::own_eviction::before_remove(expected.as_raw());
         let hash = self.hash_key(key);
         let tag = Self::tag_from_hash(hash);
         let buckets = self.bucket_indices(hash);
 
         for &bucket_index in &buckets[..self.num_choices as usize] {
             if self.try_unlink_in_bucket(bucket_index, tag, expected) {
+                crate::own_eviction::note_removed(expected.as_raw());
                 return true;
             }
         }
@@ -2857,12 +2861,14 @@ impl Hashtable for MultiChoiceHashtable {
     }
 
     fn convert_to_ghost(&self, key: &[u8], expected: Location) -> bool {
+        crate::own_eviction::before_remove(expected.as_raw());
         let hash = self.hash_key(key);
         let tag = Self::tag_from_hash(hash);
         let buckets = self.bucket_indices(hash);
 
         for &bucket_index in &buckets[..self.num_choices as usize] {
             if self.try_to_ghost_in_bucket(bucket_index, tag, expected) {
+                crate::own_eviction::note_removed(expected.as_raw());
                 return true;
             }
         }
@@ -2884,6 +2890,7 @@ impl Hashtable for MultiChoiceHashtable {
         for &bucket_index in &buckets[..self.num_choices as usize] {
             if self.try_cas_in_bucket(bucket_index, tag, old_location, new_location, preserve_freq)
             {
+                crate::own_eviction::note_moved(old_location.as_raw(), new_location.as_raw());
                 return true;
             }
         }

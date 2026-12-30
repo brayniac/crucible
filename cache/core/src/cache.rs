@@ -727,6 +727,9 @@ pub struct TieredCache<H: Hashtable> {
     /// Serialises ADDs of one key around their hashtable insert; see
     /// [`crate::KeyLocks`].
     add_locks: crate::KeyLocks,
+    /// Where a read-modify-write whose own write evicted the item it read
+    /// meets a DELETE or a flush; see `own_eviction`.
+    fallbacks: crate::own_eviction::Fallbacks,
 
     /// Atomic counters for demotion and eviction events.
     stats: CacheStats,
@@ -930,6 +933,17 @@ impl<H: Hashtable> TieredCache<H> {
     /// when inserting. This implements "second chance" semantics where
     /// recently-evicted items get a higher initial frequency.
     pub fn set(&self, key: &[u8], value: &[u8], optional: &[u8], ttl: Duration) -> CacheResult<()> {
+        self.set_at(key, value, optional, ttl).map(|_| ())
+    }
+
+    /// [`Self::set`], returning where the item was published.
+    fn set_at(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        optional: &[u8],
+        ttl: Duration,
+    ) -> CacheResult<Location> {
         if let Some(e) = crate::key_memo::refusal() {
             return Err(e);
         }
@@ -957,7 +971,7 @@ impl<H: Hashtable> TieredCache<H> {
                 drop(pin);
                 self.retire_displaced(key, &displaced);
                 if condemned {
-                    return self.set(key, value, optional, ttl);
+                    return self.set_at(key, value, optional, ttl);
                 }
             }
             Err(e) => {
@@ -970,7 +984,7 @@ impl<H: Hashtable> TieredCache<H> {
             }
         }
 
-        Ok(())
+        Ok(location.to_location())
     }
 
     /// After a write published `key` at `location`, with the segment's
@@ -1085,6 +1099,73 @@ impl<H: Hashtable> TieredCache<H> {
             Ok((location, pin)) => Ok((layer, location, pin)),
             Err(CacheError::OutOfMemory) => self.write_layer1_pinned(key, value, optional, ttl),
             Err(e) => Err(e),
+        }
+    }
+
+    /// Publish the item written at `location` if `key` is absent, as an
+    /// ADD does, holding `pin` until the entry has settled; the second half
+    /// of [`Self::add`].
+    ///
+    /// Returns where the item was published: `location`, or where it was
+    /// written again if its segment was taken before the publish.
+    ///
+    /// On an error the item is not indexed and is marked deleted, unless a
+    /// racing write took it over.
+    #[allow(clippy::too_many_arguments)]
+    fn publish_if_absent(
+        &self,
+        layer: &CacheLayer,
+        key: &[u8],
+        value: &[u8],
+        optional: &[u8],
+        ttl: Duration,
+        location: ItemLocation,
+        pin: Option<crate::cache_trait::ValueRef>,
+        verifier: &impl KeyVerifier,
+    ) -> CacheResult<Location> {
+        // Taken only around the insert, so that the presence check above and
+        // the item write run without it: the insert checks for the key
+        // again. Two unserialised ADDs can both return Ok with one value
+        // kept; see `KeyLocks`. Dropped before any call that can return
+        // `KeyUnresolved` to the caller, so a suspended ADD holds no lock
+        // while its key is read from disk.
+        let add_lock = self.add_locks.lock(key);
+
+        // Insert into hashtable (ADD semantics). Every entry the ADD
+        // unlinked to make room is released here whatever its result. `pin`
+        // is held until the entry is published; see `set`.
+        let (result, displaced) =
+            self.hashtable
+                .insert_if_absent_pinned(key, location.to_location(), verifier, |_| Some(()));
+        drop(add_lock);
+        // The ADD stored the key; if its segment was taken before the
+        // publish, it is written again as a SET, which keeps that outcome.
+        let condemned = result.is_ok() && self.unpublish_if_condemned(layer, key, location);
+        drop(pin);
+        for old_location in displaced.locations() {
+            self.supersede_at(old_location);
+        }
+        if displaced.evicted().is_some() {
+            self.stats
+                .hashtable_evictions
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        match result {
+            Ok(()) => {
+                crate::key_memo::clear_unresolved_after_publish();
+                if condemned {
+                    return self.set_at(key, value, optional, ttl);
+                }
+                Ok(location.to_location())
+            }
+            Err(e) => {
+                // Not indexed. Unless another write unlinked the published
+                // entry and retires the item itself, mark it deleted.
+                if !displaced.own_taken() {
+                    layer.mark_deleted(location);
+                }
+                Err(e)
+            }
         }
     }
 
@@ -1445,50 +1526,8 @@ impl<H: Hashtable> TieredCache<H> {
         #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
         crate::segment::interpose::fire(crate::segment::interpose::SET_BEFORE_PUBLISH);
 
-        // Taken only around the insert, so that the presence check above and
-        // the item write run without it: the insert checks for the key
-        // again. Two unserialised ADDs can both return Ok with one value
-        // kept; see `KeyLocks`. Dropped before any call that can return
-        // `KeyUnresolved` to the caller, so a suspended ADD holds no lock
-        // while its key is read from disk.
-        let add_lock = self.add_locks.lock(key);
-
-        // Insert into hashtable (ADD semantics). Every entry the ADD
-        // unlinked to make room is released here whatever its result. `pin`
-        // is held until the entry is published; see `set`.
-        let (result, displaced) =
-            self.hashtable
-                .insert_if_absent_pinned(key, location.to_location(), &verifier, |_| Some(()));
-        drop(add_lock);
-        // The ADD stored the key; if its segment was taken before the
-        // publish, it is written again as a SET, which keeps that outcome.
-        let condemned = result.is_ok() && self.unpublish_if_condemned(layer, key, location);
-        drop(pin);
-        for old_location in displaced.locations() {
-            self.supersede_at(old_location);
-        }
-        if displaced.evicted().is_some() {
-            self.stats
-                .hashtable_evictions
-                .fetch_add(1, Ordering::Relaxed);
-        }
-        match result {
-            Ok(()) => {
-                crate::key_memo::clear_unresolved_after_publish();
-                if condemned {
-                    return self.set(key, value, optional, ttl);
-                }
-                Ok(())
-            }
-            Err(e) => {
-                // Not indexed. Unless another write unlinked the published
-                // entry and retires the item itself, mark it deleted.
-                if !displaced.own_taken() {
-                    layer.mark_deleted(location);
-                }
-                Err(e)
-            }
-        }
+        self.publish_if_absent(layer, key, value, optional, ttl, location, pin, &verifier)
+            .map(|_| ())
     }
 
     /// Update an existing item (REPLACE semantics).
@@ -1800,7 +1839,10 @@ impl<H: Hashtable> TieredCache<H> {
     /// This implements memcached CAS semantics:
     /// - If the key doesn't exist, returns `Err(CacheError::KeyNotFound)`
     /// - If the CAS token doesn't match (item was modified), returns `Ok(false)`
-    /// - If the CAS token matches, updates the item and returns `Ok(true)`
+    /// - If the CAS token matches, updates the item and returns `Ok(true)`,
+    ///   also when making space for the new value evicted the item the token
+    ///   names: the new value is then stored if the key is still absent
+    ///   (see the `own_eviction` module)
     ///
     /// # Arguments
     /// * `key` - The key to update
@@ -1819,6 +1861,10 @@ impl<H: Hashtable> TieredCache<H> {
         if let Some(e) = crate::key_memo::refusal() {
             return Err(e);
         }
+
+        // Before the lookup: a flush that has not ended by now may clear the
+        // key after this call's own write unlinks it; see `own_eviction`.
+        let flushes_seen = self.fallbacks.flushes_finished();
 
         // A token taken while the item was live still matches after it
         // expires, and CAS never reads the item; storing would bring it back.
@@ -1855,10 +1901,18 @@ impl<H: Hashtable> TieredCache<H> {
             return Ok(false);
         }
 
+        #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+        crate::segment::interpose::fire(crate::segment::interpose::CAS_BEFORE_WRITE);
+
         // CAS matches - perform the update (same as replace but we've already verified)
-        // Write to Layer 0
-        let (write_layer, new_location, pin) =
-            self.write_layer0_pinned(key, value, optional, ttl)?;
+        // Write to Layer 0. On a full cache the write evicts, and the watch
+        // tells whether that eviction took the item read, or moved it; see
+        // `own_eviction`.
+        let watch =
+            crate::own_eviction::watch(current_location, key, &self.fallbacks, flushes_seen);
+        let written = self.write_layer0_pinned(key, value, optional, ttl);
+        let ended = watch.end();
+        let (write_layer, new_location, pin) = written?;
         #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
         crate::segment::interpose::fire(crate::segment::interpose::SET_BEFORE_PUBLISH);
 
@@ -1866,24 +1920,71 @@ impl<H: Hashtable> TieredCache<H> {
         // checked the token against — this is the linearization point. A
         // plain replace (update_if_present) would overwrite whatever entry is
         // current, silently losing a write that raced in between the token
-        // check and the publish.
+        // check and the publish. If the write's own space-making moved the
+        // item (a demotion or a compaction), it is the same version, now
+        // there.
         // `pin` is held until the entry has settled, which can publish it
         // again; see `set`.
+        let read_location = ended.location.unwrap_or(current_location);
         let published =
             self.hashtable
-                .cas_location(key, current_location, new_location.to_location(), true);
+                .cas_location(key, read_location, new_location.to_location(), true);
         if published {
             let displaced = self
                 .hashtable
                 .settle(key, new_location.to_location(), &verifier);
             let condemned = self.unpublish_if_condemned(write_layer, key, new_location);
             drop(pin);
-            self.supersede_at(current_location);
+            self.supersede_at(read_location);
             self.retire_displaced(key, &displaced);
             if condemned {
                 // The CAS won; its segment was taken before the publish, so
                 // the value is written again as a SET.
                 self.set(key, value, optional, ttl)?;
+            }
+            return Ok(true);
+        }
+
+        if ended.taken {
+            // Making room for the new item evicted the item read: the entry
+            // the swap was to replace is gone, though no other client removed
+            // it. Without this the update failed as if the key had been
+            // deleted, and the caller's retry found it absent. Store the new
+            // item as an ADD: if another write created the key since the
+            // eviction, it ran after this update and keeps its value, and
+            // the update answers that it stored (it is ordered before that
+            // write).
+            //
+            // An item that expired since it was read, and that this write's
+            // own space-making reclaimed, is stored too: had the write found
+            // room, the swap would have replaced it all the same, and the
+            // update is ordered at its read, when the item was live.
+            let pending = ended
+                .pending
+                .expect("the hashtable announces an unlink before it");
+            let published = match self.publish_if_absent(
+                write_layer,
+                key,
+                value,
+                optional,
+                ttl,
+                new_location,
+                pin,
+                &verifier,
+            ) {
+                Ok(location) => location,
+                Err(CacheError::KeyExists) => return Ok(true),
+                Err(e) => return Err(e),
+            };
+            #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+            crate::segment::interpose::fire(crate::segment::interpose::CAS_AFTER_FALLBACK);
+            // While the key was absent, between this call's unlink and the
+            // ADD, a DELETE or a flush found nothing to remove. It wins: take
+            // the entry out again, and answer as a swap that lost to it. The
+            // caller's retry then finds the key absent, as after a DELETE.
+            if pending.removed_meanwhile() {
+                self.take_back(key, value, published, &verifier);
+                return Ok(false);
             }
             return Ok(true);
         }
@@ -1899,6 +2000,39 @@ impl<H: Hashtable> TieredCache<H> {
         Ok(false)
     }
 
+    /// Remove the entry this thread published for `key` at `published`, whose
+    /// item holds `value`. A compaction, a merge or a demotion can have moved
+    /// the item since the publish; it is then removed where it is now.
+    ///
+    /// An entry that holds another value is a later write's, and stays. One
+    /// that holds the same value cannot be told from this thread's own, and
+    /// one whose item is only on disk cannot be read here: both are removed,
+    /// which an eviction could have done too.
+    fn take_back(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        published: Location,
+        verifier: &impl KeyVerifier,
+    ) {
+        let mut at = published;
+        while !self.hashtable.remove(key, at) {
+            let Some((now_at, _freq)) = self.hashtable.lookup(key, verifier) else {
+                return;
+            };
+            let item = ItemLocation::from_location(now_at);
+            let ours = self
+                .layer_for_pool(item.pool_id())
+                .and_then(|i| self.layers.get(i))
+                .and_then(|layer| layer.with_item(item, key, |guard| guard.value() == value));
+            if now_at == at || ours == Some(false) {
+                return;
+            }
+            at = now_at;
+        }
+        self.mark_deleted_at(at);
+    }
+
     /// Delete an item from the cache.
     ///
     /// Returns true if the item was found and deleted.
@@ -1908,11 +2042,32 @@ impl<H: Hashtable> TieredCache<H> {
         }
         let verifier = self.create_key_verifier();
 
+        // A read-modify-write whose own write evicted the item it read can be
+        // about to publish the key again; this makes it, or the second
+        // removal, take that out. See `own_eviction`.
+        let begun = self.fallbacks.delete_begin();
+        let mut removed = self.remove_entry(key, &verifier);
+        if self.fallbacks.delete_must_look_again(begun, key) {
+            if self.remove_entry(key, &verifier) {
+                removed = true;
+            } else if removed {
+                // The key is removed. An entry the second lookup could not
+                // tell without a disk read must not have the caller run the
+                // DELETE again: it would then answer that there was no key.
+                crate::key_memo::clear_unresolved_after_publish();
+            }
+        }
+        removed
+    }
+
+    /// Unlink `key`'s entry and mark its item deleted, returning whether
+    /// there was one.
+    fn remove_entry(&self, key: &[u8], verifier: &impl KeyVerifier) -> bool {
         // Loops while another write moves the entry between the lookup and
         // the remove: EXPIRE, INCR or a merge relink can rewrite a key in
         // place, and a DEL that then answered false would leave it.
         loop {
-            let Some((location, _freq)) = self.hashtable.lookup(key, &verifier) else {
+            let Some((location, _freq)) = self.hashtable.lookup(key, verifier) else {
                 return false;
             };
 
@@ -2107,8 +2262,7 @@ impl<H: Hashtable> TieredCache<H> {
     ///
     /// # Returns
     /// * `Ok(true)` - The key's TTL was set
-    /// * `Ok(false)` - The key is absent or has expired, or this call's own
-    ///   write evicted it from a full cache
+    /// * `Ok(false)` - The key is absent or has expired
     /// * `Err(CacheError::SegmentNotAccessible)` - The item is only on a
     ///   committed io_uring disk segment, which this call cannot read
     pub fn expire_key(&self, key: &[u8], ttl: Duration) -> CacheResult<bool> {
@@ -2340,8 +2494,7 @@ impl<H: Hashtable> TieredCache<H> {
     ///
     /// # Returns
     /// * `Ok(new_length)` - The length of the value after appending
-    /// * `Err(CacheError::KeyNotFound)` - The key is absent or has expired,
-    ///   or this call's own write evicted it from a full cache
+    /// * `Err(CacheError::KeyNotFound)` - The key is absent or has expired
     /// * `Err(CacheError::SegmentNotAccessible)` - The item is only on a
     ///   committed io_uring disk segment, which this call cannot read
     pub fn append(&self, key: &[u8], data: &[u8]) -> CacheResult<usize> {
@@ -2367,11 +2520,19 @@ impl<H: Hashtable> TieredCache<H> {
     ///
     /// A caller that reruns the command after `KeyUnresolved` never applies
     /// the concatenation twice. Before the swap, nothing is published. After
-    /// it, `KeyUnresolved` can come only from the SET that [`Self::cas`]
-    /// writes again when its segment was condemned before the publish. The
-    /// swap's entry was withdrawn then and the swap had superseded the item
-    /// read, so the rerun finds the key absent: the old value and the APPEND
-    /// are both lost, and nothing is applied twice.
+    /// it, `KeyUnresolved` can come from the SET that [`Self::cas`] writes
+    /// again when its segment was condemned before the publish: the swap's
+    /// entry was withdrawn then and the swap had superseded the item read,
+    /// so the rerun finds the key absent. It can also come from the ADD that
+    /// [`Self::cas`] publishes when its own write evicted the item read
+    /// (see `own_eviction`), if another key's entry on a committed io_uring
+    /// segment shares the key's tag: the ADD is not published, and the item
+    /// read is gone, so here too the rerun finds the key absent. Either way
+    /// the old value and the APPEND are both lost, and nothing is applied
+    /// twice; an INCR or EXPIRE rerun the same way finds the key absent too,
+    /// and an INCR starts again from its initial value. Both need a write
+    /// whose segment is taken, or whose own eviction takes the item read,
+    /// at the moment it publishes.
     fn concat(&self, key: &[u8], data: &[u8], prepend: bool) -> CacheResult<usize> {
         loop {
             match self.read_for_cas_update(key) {
@@ -2965,7 +3126,12 @@ impl<H: Hashtable> TieredCache<H> {
     /// is still counted by the residency stats (`resident_items`,
     /// `live_bytes`, `occupancy_deciles`).
     pub fn flush(&self) {
+        // A read-modify-write whose own write evicted the item it read, and
+        // that this clear could miss, takes its publish out; see
+        // `own_eviction`.
+        self.fallbacks.flush_begin();
         self.hashtable.clear();
+        self.fallbacks.flush_end();
     }
 
     /// Reset the cache to its freshly built state: an empty hashtable, and
@@ -3324,6 +3490,7 @@ impl<H: Hashtable> TieredCacheBuilder<H> {
             max_eviction_attempts: self.max_eviction_attempts,
             overwrite_reclaim: self.overwrite_reclaim,
             add_locks: crate::KeyLocks::new(),
+            fallbacks: crate::own_eviction::Fallbacks::new(),
             stats: CacheStats::new(),
             layer1_evictions: AtomicU64::new(0),
         }
@@ -6635,6 +6802,515 @@ mod tests {
         let value = cache.get(b"counter").unwrap();
         let value: u64 = std::str::from_utf8(&value).unwrap().parse().unwrap();
         assert_eq!(value, THREADS as u64 * PER_THREAD);
+    }
+
+    /// A read-modify-write whose own write evicts the item it read keeps
+    /// the key, and a DELETE or an expiry between the read and the write
+    /// still wins (CRUCIBLE-115). segcache's `own_eviction_tests` cover each
+    /// command keeping its value; these drive the races by hand.
+    #[cfg(not(feature = "shuttle"))]
+    mod own_eviction_races {
+        use super::*;
+        use crate::config::EvictionStrategy;
+        use crate::segment::interpose;
+
+        const SEGMENT: usize = 16 * 1024;
+        const FILLER: usize = 1500;
+        const TTL: Duration = Duration::from_secs(3600);
+        const KEY: &[u8] = b"target";
+
+        /// segcache's `fifo`: one TTL layer evicting its oldest segment.
+        fn fifo_cache() -> TieredCache<MultiChoiceHashtable> {
+            let ttl = TtlLayerBuilder::new()
+                .layer_id(0)
+                .pool_id(0)
+                .segment_size(SEGMENT)
+                .heap_size(8 * SEGMENT)
+                .config(LayerConfig::new().with_eviction_strategy(EvictionStrategy::Fifo))
+                .build()
+                .expect("ttl layer");
+            // A small table: Miri takes seconds to make a large one.
+            TieredCacheBuilder::new(Arc::new(MultiChoiceHashtable::new(8)))
+                .with_ttl_layer(ttl)
+                .build()
+        }
+
+        fn evictions(cache: &TieredCache<MultiChoiceHashtable>) -> u64 {
+            cache.stats().evictions.load(Ordering::Relaxed)
+        }
+
+        /// As segcache's `fill_behind`: fill `KEY`'s segment, then open
+        /// `opened` segments more, filling each but the last, with items as
+        /// large as the command's, of `new_len` bytes, last. Returns `false`
+        /// once filling evicted something.
+        fn fill_behind(
+            cache: &TieredCache<MultiChoiceHashtable>,
+            opened: usize,
+            new_len: usize,
+        ) -> bool {
+            let layer = &cache.layers[0];
+            let mut i = 0;
+            let mut set = |len: usize| {
+                let key = format!("f{i:05}");
+                cache
+                    .set(key.as_bytes(), &vec![b'x'; len], b"", TTL)
+                    .unwrap();
+                i += 1;
+            };
+            for round in 0..=opened {
+                if round > 0 {
+                    set(new_len);
+                    if round == opened {
+                        break;
+                    }
+                }
+                // Falling sizes, so that few items fill the segment: Miri, which
+                // runs these tests too, is slow at each write.
+                for len in [FILLER, FILLER / 8] {
+                    while layer.write_segment_has_room(TTL, KEY.len(), len, 0) {
+                        set(len);
+                    }
+                }
+                while layer.write_segment_has_room(TTL, KEY.len(), new_len, 0) {
+                    set(new_len);
+                }
+            }
+            evictions(cache) == 0 && cache.contains(KEY)
+        }
+
+        /// For each fill of a fresh cache holding `KEY`, run `race` at
+        /// `CAS_BEFORE_WRITE` of the first compare-and-swap, then `command`,
+        /// and check what it did with `check`. Asserts that the command's
+        /// write evicted for some fill if `writes_evict`, else for none.
+        fn on_full_caches(
+            new_len: usize,
+            writes_evict: bool,
+            race: impl Fn(&TieredCache<MultiChoiceHashtable>) + Clone + 'static,
+            command: impl Fn(&TieredCache<MultiChoiceHashtable>),
+            check: impl Fn(&TieredCache<MultiChoiceHashtable>),
+        ) {
+            let own_evictions = on_full_caches_at(
+                interpose::CAS_BEFORE_WRITE,
+                new_len,
+                race,
+                command,
+                |cache, _| check(cache),
+            )
+            .0;
+            assert_eq!(
+                own_evictions > 0,
+                writes_evict,
+                "{own_evictions} writes evicted"
+            );
+        }
+
+        /// As [`on_full_caches`], with `race` run at `phase`, and `check`
+        /// told whether the command's own write evicted the item read, so
+        /// that it fell back to an ADD. Returns how many commands' writes
+        /// evicted, and how many fell back.
+        fn on_full_caches_at(
+            phase: u8,
+            new_len: usize,
+            race: impl Fn(&TieredCache<MultiChoiceHashtable>) + Clone + 'static,
+            command: impl Fn(&TieredCache<MultiChoiceHashtable>),
+            check: impl Fn(&TieredCache<MultiChoiceHashtable>, bool),
+        ) -> (usize, usize) {
+            let (mut own_evictions, mut fallbacks) = (0, 0);
+            for opened in 0..16 {
+                let cache = fifo_cache();
+                cache.set(KEY, b"41", b"", TTL).unwrap();
+                if !fill_behind(&cache, opened, new_len) {
+                    break;
+                }
+                let before = evictions(&cache);
+                let started = cache.fallbacks.started_count();
+                let cache_ptr: *const TieredCache<MultiChoiceHashtable> = &cache;
+                let race = race.clone();
+                let mut ran = false;
+                let hook = interpose::install(Box::new(move |fired| {
+                    if fired == phase && !ran {
+                        ran = true;
+                        // SAFETY: `cache` outlives `hook`, which uninstalls this.
+                        race(unsafe { &*cache_ptr });
+                    }
+                }));
+                command(&cache);
+                drop(hook);
+                if evictions(&cache) > before {
+                    own_evictions += 1;
+                }
+                let fell_back = cache.fallbacks.started_count() > started;
+                fallbacks += usize::from(fell_back);
+                check(&cache, fell_back);
+            }
+            (own_evictions, fallbacks)
+        }
+
+        /// One step of a test, run on its cache.
+        type Step = fn(&TieredCache<MultiChoiceHashtable>);
+
+        /// The commands, each with what it must do once a DELETE or flush
+        /// removed `KEY` before its publish: run as on an absent key.
+        fn after_a_removal() -> [(&'static str, Step, Step); 3] {
+            [
+                (
+                    "INCR",
+                    |cache| assert_eq!(cache.increment(KEY, 1, Some(0), TTL), Ok(1)),
+                    |cache| assert_eq!(cache.get(KEY).as_deref(), Some(&b"1"[..])),
+                ),
+                (
+                    "EXPIRE",
+                    |cache| assert_eq!(cache.expire_key(KEY, TTL), Ok(false)),
+                    |cache| assert_eq!(cache.get(KEY), None),
+                ),
+                (
+                    "APPEND",
+                    |cache| assert_eq!(cache.append(KEY, b"x"), Err(CacheError::KeyNotFound)),
+                    |cache| assert_eq!(cache.get(KEY), None),
+                ),
+            ]
+        }
+
+        /// The removals, run where the command's own write has evicted
+        /// the item read and its ADD has not yet published: the key is
+        /// absent, so a DELETE finds nothing, or a SET's value, and a flush
+        /// clears nothing of it. The removal still wins.
+        fn removals() -> [(&'static str, Step); 3] {
+            [
+                ("DEL", |cache| {
+                    cache.delete(KEY);
+                }),
+                ("SET then DEL", |cache| {
+                    cache.set(KEY, b"7", b"", TTL).unwrap();
+                    assert!(cache.delete(KEY));
+                }),
+                ("flush", |cache| cache.flush()),
+            ]
+        }
+
+        #[test]
+        fn a_removal_between_the_own_eviction_and_the_publish_wins() {
+            for (removal, remove) in removals() {
+                for (name, command, check) in after_a_removal() {
+                    // An APPEND's item is longer than the counter's.
+                    let new_len = if name == "APPEND" { 3 } else { 2 };
+                    let (_, fallbacks) = on_full_caches_at(
+                        interpose::SET_BEFORE_PUBLISH,
+                        new_len,
+                        remove,
+                        command,
+                        |cache, _| check(cache),
+                    );
+                    assert!(fallbacks > 0, "{name} after {removal}: no fallback ran");
+                }
+            }
+        }
+
+        /// A write that creates the key again after the command's own
+        /// eviction keeps its value: the command is ordered before it, and
+        /// answers that it stored.
+        #[test]
+        fn a_set_between_the_own_eviction_and_the_publish_is_kept() {
+            let answers = std::cell::RefCell::new(Vec::new());
+            let (_, fallbacks) = on_full_caches_at(
+                interpose::SET_BEFORE_PUBLISH,
+                2,
+                |cache| cache.set(KEY, b"100", b"", TTL).unwrap(),
+                |cache| {
+                    answers
+                        .borrow_mut()
+                        .push(cache.increment(KEY, 1, Some(0), TTL))
+                },
+                |cache, fell_back| {
+                    let answer = answers.borrow_mut().pop().unwrap();
+                    if fell_back {
+                        assert_eq!(answer, Ok(42));
+                        assert_eq!(cache.get(KEY).as_deref(), Some(&b"100"[..]));
+                    } else {
+                        // The swap lost to the SET; the retry reads it.
+                        assert_eq!(answer, Ok(101));
+                        assert_eq!(cache.get(KEY).as_deref(), Some(&b"101"[..]));
+                    }
+                },
+            );
+            assert!(fallbacks > 0);
+        }
+
+        /// A DELETE of another key that shares the key's kill word, run
+        /// after the fallback published, does not make the command take its
+        /// entry out: the counter keeps its count.
+        #[test]
+        fn a_delete_of_another_key_in_the_window_keeps_the_count() {
+            let (_, fallbacks) = on_full_caches_at(
+                interpose::CAS_AFTER_FALLBACK,
+                2,
+                |cache| {
+                    cache.delete(&crate::own_eviction::same_stripe(KEY));
+                },
+                |cache| assert_eq!(cache.increment(KEY, 1, Some(0), TTL), Ok(42)),
+                |cache, _| assert_eq!(cache.get(KEY).as_deref(), Some(&b"42"[..])),
+            );
+            assert!(fallbacks > 0);
+        }
+
+        /// One command against one DELETE of the same key, on a full cache,
+        /// round after round for about two seconds: an EXPIRE or APPEND
+        /// leaves the key absent, an INCR absent or created again from its
+        /// initial value. Each round fills a fresh cache behind the key as
+        /// [`fill_behind`] does, cycling through the fills, so that the
+        /// command's write evicts the key in some of them, and delays the
+        /// DELETE by a time that varies by round, so that it lands at every
+        /// point of the command.
+        #[test]
+        fn a_delete_racing_a_command_whose_write_evicts_wins() {
+            use std::sync::atomic::AtomicBool;
+            use std::sync::{Barrier, Mutex};
+
+            type Shared = Arc<TieredCache<MultiChoiceHashtable>>;
+            let current: Arc<Mutex<Option<Shared>>> = Arc::new(Mutex::new(None));
+            let barrier = Arc::new(Barrier::new(2));
+            let stop = Arc::new(AtomicBool::new(false));
+            let deleter = {
+                let (current, barrier, stop) = (current.clone(), barrier.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    for r in 0u64.. {
+                        barrier.wait();
+                        if stop.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let cache = current.lock().unwrap().clone().unwrap();
+                        for _ in 0..(r.wrapping_mul(0x9e37_79b9) >> 7) % 16384 {
+                            std::hint::spin_loop();
+                        }
+                        cache.delete(KEY);
+                        drop(cache);
+                        barrier.wait();
+                    }
+                })
+            };
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            let (mut rounds, mut fallbacks) = (0u64, 0u64);
+            let mut opened = 0;
+            // On a loaded machine two seconds may bring no fallback: go on
+            // until one ran, for a minute at most.
+            let last = deadline + Duration::from_secs(60);
+            while std::time::Instant::now() < deadline
+                || (fallbacks == 0 && !cfg!(miri) && std::time::Instant::now() < last)
+            {
+                let command = rounds % 3;
+                let cache: Shared = Arc::new(fifo_cache());
+                cache.set(KEY, b"41", b"", TTL).unwrap();
+                opened = (opened + 1) % 16;
+                if !fill_behind(&cache, opened, if command == 2 { 3 } else { 2 }) {
+                    opened = 0;
+                    continue;
+                }
+                *current.lock().unwrap() = Some(cache.clone());
+                barrier.wait();
+                match command {
+                    0 => {
+                        let _ = cache.expire_key(KEY, TTL);
+                    }
+                    1 => {
+                        let _ = cache.increment(KEY, 1, Some(0), TTL);
+                    }
+                    _ => {
+                        let _ = cache.append(KEY, b"x");
+                    }
+                }
+                barrier.wait();
+                let after = cache.get(KEY);
+                if command == 1 {
+                    assert!(
+                        matches!(after.as_deref(), None | Some(b"1")),
+                        "round {rounds}: INCR left {after:?}"
+                    );
+                } else {
+                    assert_eq!(after, None, "round {rounds}, command {command}");
+                }
+                fallbacks += cache.fallbacks.started_count();
+                rounds += 1;
+            }
+            stop.store(true, Ordering::Release);
+            barrier.wait();
+            deleter.join().unwrap();
+            eprintln!("{rounds} rounds, {fallbacks} fallbacks");
+            assert!(
+                fallbacks > 0 || cfg!(miri),
+                "no command's own write evicted its key"
+            );
+        }
+
+        /// A DELETE in the fallback's window, and then another client's
+        /// writes and DELETEs that compact the segment the fallback published
+        /// into, so that its item moves before the fallback checks for
+        /// removals: it takes the item out where it is now.
+        #[test]
+        fn a_delete_wins_though_the_published_item_moved_before_the_check() {
+            let mut moves = 0;
+            // The item moves at 21 in the present layout. Miri, slow at each
+            // write, runs that count and its neighbours.
+            let counts = if cfg!(miri) { 20..23u32 } else { 12..32 };
+            for others in counts {
+                let cache = fifo_cache();
+                cache.set(KEY, b"41", b"", TTL).unwrap();
+                assert!(fill_behind(&cache, 2, 2));
+                let started = cache.fallbacks.started_count();
+                let cache_ptr: *const TieredCache<MultiChoiceHashtable> = &cache;
+                let moved = std::rc::Rc::new(std::cell::Cell::new(false));
+                let (mut deleted, mut ran, flag) = (false, false, moved.clone());
+                let hook = interpose::install(Box::new(move |phase| {
+                    // SAFETY: the cache outlives the hook, dropped below.
+                    let cache = unsafe { &*cache_ptr };
+                    if phase == interpose::SET_BEFORE_PUBLISH && !deleted {
+                        deleted = true;
+                        cache.delete(KEY);
+                    }
+                    if phase != interpose::CAS_AFTER_FALLBACK || ran {
+                        return;
+                    }
+                    ran = true;
+                    let verifier = cache.create_key_verifier();
+                    let location = || cache.hashtable.lookup(KEY, &verifier).map(|found| found.0);
+                    let published = location();
+                    let other = |i: u32| format!("g{i:05}");
+                    for i in 0..others {
+                        cache
+                            .set(other(i).as_bytes(), &[b'y'; FILLER], b"", TTL)
+                            .unwrap();
+                    }
+                    for i in 0..others {
+                        cache.delete(other(i).as_bytes());
+                        let now = location();
+                        if now != published {
+                            flag.set(now.is_some());
+                            break;
+                        }
+                    }
+                }));
+                let answer = cache.expire_key(KEY, TTL);
+                drop(hook);
+                if cache.fallbacks.started_count() > started && moved.get() {
+                    moves += 1;
+                    assert_eq!(answer, Ok(false), "{others} others");
+                    assert_eq!(cache.get(KEY), None, "{others} others");
+                }
+            }
+            assert!(moves > 0, "the published item never moved");
+        }
+
+        /// A flush that ended before the command read its key is no reason to
+        /// take the entry out again: the counter keeps its count.
+        #[test]
+        fn a_flush_before_the_command_does_not_restart_the_count() {
+            let mut fallbacks = 0;
+            for opened in 0..16 {
+                let cache = fifo_cache();
+                cache.flush();
+                cache.set(KEY, b"41", b"", TTL).unwrap();
+                if !fill_behind(&cache, opened, 2) {
+                    break;
+                }
+                let started = cache.fallbacks.started_count();
+                assert_eq!(cache.increment(KEY, 1, Some(0), TTL), Ok(42));
+                fallbacks += cache.fallbacks.started_count() - started;
+            }
+            assert!(fallbacks > 0, "no command's own write evicted its key");
+        }
+
+        /// A DELETE of the key after the fallback published, before it
+        /// checks: removed by the DELETE, and the command, told of it,
+        /// answers as after it. (Without a fallback the race does not run.)
+        #[test]
+        fn a_delete_of_the_key_after_the_fallback_published_wins() {
+            let answers = std::cell::RefCell::new(Vec::new());
+            let (_, fallbacks) = on_full_caches_at(
+                interpose::CAS_AFTER_FALLBACK,
+                2,
+                |cache| assert!(cache.delete(KEY)),
+                |cache| {
+                    answers
+                        .borrow_mut()
+                        .push(cache.increment(KEY, 1, Some(0), TTL))
+                },
+                |cache, fell_back| {
+                    let (answer, value) = if fell_back {
+                        (1, &b"1"[..])
+                    } else {
+                        (42, &b"42"[..])
+                    };
+                    assert_eq!(answers.borrow_mut().pop().unwrap(), Ok(answer));
+                    assert_eq!(cache.get(KEY).as_deref(), Some(value));
+                },
+            );
+            assert!(fallbacks > 0);
+        }
+
+        #[test]
+        fn an_incr_whose_write_evicts_the_counter_keeps_the_count() {
+            on_full_caches(
+                2,
+                true,
+                |_| {},
+                |cache| assert_eq!(cache.increment(KEY, 1, Some(0), TTL), Ok(42)),
+                |cache| assert_eq!(cache.get(KEY).as_deref(), Some(&b"42"[..])),
+            );
+        }
+
+        /// memcache `cas`: the token is the client's, and the swap stores.
+        #[test]
+        fn a_cas_whose_write_evicts_the_item_stores() {
+            on_full_caches(
+                2,
+                true,
+                |_| {},
+                |cache| {
+                    let ((), token) = cache.with_value_cas(KEY, |_| ()).expect("read");
+                    assert_eq!(cache.cas(KEY, b"43", b"", TTL, token), Ok(true));
+                },
+                |cache| assert_eq!(cache.get(KEY).as_deref(), Some(&b"43"[..])),
+            );
+        }
+
+        #[test]
+        fn a_delete_between_the_read_and_the_write_still_wins() {
+            let delete = |cache: &TieredCache<MultiChoiceHashtable>| assert!(cache.delete(KEY));
+            on_full_caches(
+                2,
+                true,
+                delete,
+                |cache| assert_eq!(cache.expire_key(KEY, TTL), Ok(false)),
+                |cache| assert_eq!(cache.get(KEY), None),
+            );
+            on_full_caches(
+                3,
+                true,
+                delete,
+                |cache| assert_eq!(cache.append(KEY, b"x"), Err(CacheError::KeyNotFound)),
+                |cache| assert_eq!(cache.get(KEY), None),
+            );
+        }
+
+        /// An expiry pass run by another caller between the read and the
+        /// write reclaims the key, and the command finds it absent.
+        #[test]
+        fn a_key_expired_by_another_caller_between_the_read_and_the_write_stays_expired() {
+            let clock = crate::clock::TestClock::start();
+            let now = clock.now();
+            on_full_caches(
+                2,
+                false,
+                move |cache| {
+                    crate::clock::set_virtual_now(now + 2 * TTL.as_secs() as u32);
+                    assert!(cache.expire() > 0);
+                },
+                |cache| assert_eq!(cache.expire_key(KEY, TTL), Ok(false)),
+                |cache| {
+                    assert_eq!(cache.get(KEY), None);
+                    crate::clock::set_virtual_now(now);
+                },
+            );
+        }
     }
 
     /// Races between a writer and a compaction pass, driven by hand through
