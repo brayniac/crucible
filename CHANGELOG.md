@@ -242,6 +242,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that memory and not the small queue's size limits what it holds. The default of 26 is unchanged
 
 ### Fixed
+- **Heap backend: a slot freed and reused 512 times let a stale location reach another key's item.**
+  A location carries 9 bits of its slot's generation, so a command that looked a key up, then
+  was delayed while the slot was freed and reused a multiple of 512 times, matched the slot again.
+  Three effects, all fixed:
+  - With `policy = "s3fifo"`, the heap backend's default, a key overwritten often could be evicted
+    while the cache was far below its memory limit. The free list is last in, first out, so the
+    overwrites of one key reuse one or two slots, and a small-queue entry queued for an old value
+    named the key's current one and evicted it. Each queue entry now keeps the slot's full 32-bit
+    generation, and eviction acts on it only while holding the slot. Affects every `crucible-server`
+    and `heap-cache` release with the heap backend: v0.2.7 to v0.5.1, and v0.2.0 to v0.2.6 after
+    1024 reuses (their generation had 10 bits).
+  - A GET, or a read of a key's TTL, whose lookup was delayed that long could answer the value of
+    the key that had since taken the slot, and an EXPIRE set that key's deadline. A string read now
+    checks the key of the entry it reads. Affects v0.2.7 to v0.5.1 (1024 reuses before v0.2.7),
+    with the heap backend.
+  - `heap-cache` library, with `data_structures(true)`: a hash, list or set command could read or
+    write another key's collection, so an HSET could land its field in another key's hash. Every
+    hash, list and set operation now checks the key under the slot's lock as well as the
+    generation. Affects the `heap-cache` library in v0.2.7 to v0.5.1 (1024 reuses before v0.2.7);
+    `crucible-server` v0.5.1 and earlier created no hash, list or set, so its users are affected
+    only by the two effects above.
+  A stale location can still reach a newer item of the same key; a command acting on it then acts
+  on the key's current item, as it would have had it run a moment later.
 - A RESP request the server refuses — the wrong number of arguments, an unknown command, or an
   argument that does not parse — discarded the commands pipelined after it in the same read: only
   the error was answered, the client got fewer replies than requests, and the bytes of the dropped

@@ -1317,17 +1317,17 @@ impl HeapCache {
         }
     }
 
-    /// Whether the hash, list or set at `typed_loc` has expired: `None` if
-    /// its slot no longer holds that generation, as when it has been freed
-    /// since the lookup that found it.
+    /// Whether `key`'s hash, list or set at `typed_loc` has expired: `None`
+    /// if its slot no longer holds that generation and key, as when it has
+    /// been freed since the lookup that found it.
     fn collection_expired(&self, key: &[u8], typed_loc: TypedLocation) -> Option<bool> {
         let expire_at = self.collection_expire_at(key, typed_loc)?;
         Some(expire_at != 0 && entry::current_time_secs() >= expire_at)
     }
 
-    /// The expiry deadline of the hash, list or set at `typed_loc`, 0 for
-    /// none: `None` if its slot no longer holds that generation, or
-    /// `typed_loc` is a string.
+    /// The expiry deadline of `key`'s hash, list or set at `typed_loc`, 0
+    /// for none: `None` if its slot no longer holds that generation and key,
+    /// or `typed_loc` is a string.
     fn collection_expire_at(&self, key: &[u8], typed_loc: TypedLocation) -> Option<u32> {
         let (idx, generation) = (typed_loc.slot_index(), typed_loc.generation());
         match typed_loc.value_type() {
@@ -1427,7 +1427,7 @@ impl HeapCache {
     }
 
     /// Whether the item at `typed_loc` has expired. A hash, list or set whose
-    /// slot no longer holds that generation counts as not expired: the
+    /// slot no longer holds that generation and `key` counts as not expired: the
     /// caller's write to it fails on the generation and is retried. A string
     /// counts as expired once it is no longer live, as in
     /// [`Self::lookup_live`].

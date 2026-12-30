@@ -3,6 +3,15 @@
 //! Provides per-slot RwLock protected set storage with efficient small/large
 //! encoding for members.
 //!
+//! # Naming a slot
+//!
+//! An operation on a set names its slot by index, generation and key.
+//! The generation has 9 bits, so it matches again once the slot has been
+//! freed 512 times; the key, compared under the slot's lock, keeps a stale
+//! location from reaching another key's set. Where an operation's doc
+//! says the slot no longer holds `expected_gen`, it means this pair. See
+//! `MAX_GENERATION` in `location.rs`.
+//!
 //! # Design
 //!
 //! - Each slot holds a set (collection of unique members)

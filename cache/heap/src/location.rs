@@ -10,7 +10,8 @@
 //! ```
 //!
 //! - type: Value type (0=String, 1=Hash, 2=List, 3=Set, 4-7=Reserved)
-//! - generation: Provides ABA protection when slots are reused
+//! - generation: Provides ABA protection when slots are reused, for 512
+//!   reuses only; see [`MAX_GENERATION`] for what else confirms an item
 //! - slot_index: Index into the type-specific storage array
 //!
 //! # No pool id
@@ -74,6 +75,35 @@ impl ValueType {
 }
 
 /// Maximum generation value (9 bits = 0-511).
+///
+/// # What a generation guarantees
+///
+/// A slot's generation counter goes up by one each time the slot is freed,
+/// and a location carries its low 9 bits. So a location names the item it
+/// was read for only until the slot has been freed 512 times: after that it
+/// can name whatever item the slot then holds, of any key. The free lists are
+/// last in, first out, so one key deleted and created again, or overwritten,
+/// in a loop reuses one or two slots, and 512 frees take as few as 512
+/// commands. The slot index needs all 32 bits (the string slot table holds
+/// up to 2^32 slots), so the generation cannot be wider.
+///
+/// Every use of a location that may be stale therefore confirms the item
+/// some other way, under the lock or read hold that keeps the slot from
+/// being freed meanwhile:
+///
+/// - a hash, list or set operation compares the key stored in the slot with
+///   the key it looked up (`holds_key` in each storage);
+/// - a string read compares the entry's key (`Slot::get_for`);
+/// - an S3-FIFO queue entry keeps the slot's full 32-bit generation, its
+///   stamp, read before the item was published, and the policy acts on the
+///   entry only while holding a read of the slot whose full generation is
+///   still that stamp (`ItemHolder`);
+/// - a read-modify-write compares the CAS token of the item it read
+///   (`HeapCache::replace_at`).
+///
+/// A location confirmed by its key alone can still name a newer item of the
+/// same key. An operation on it then acts on the key's current item, as it
+/// would have had it started a moment later.
 pub const MAX_GENERATION: u16 = 0x1FF;
 
 /// Maximum type ID (3 bits = 0-7).

@@ -3,6 +3,15 @@
 //! Provides per-slot Mutex protected list storage using VecDeque for O(1)
 //! push/pop from both ends.
 //!
+//! # Naming a slot
+//!
+//! An operation on a list names its slot by index, generation and key.
+//! The generation has 9 bits, so it matches again once the slot has been
+//! freed 512 times; the key, compared under the slot's lock, keeps a stale
+//! location from reaching another key's list. Where an operation's doc
+//! says the slot no longer holds `expected_gen`, it means this pair. See
+//! `MAX_GENERATION` in `location.rs`.
+//!
 //! # Design
 //!
 //! - Each slot holds a list (ordered collection of elements)

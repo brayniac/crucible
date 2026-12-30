@@ -3,6 +3,15 @@
 //! Provides per-slot RwLock protected hash storage with efficient small/large
 //! encoding for fields.
 //!
+//! # Naming a slot
+//!
+//! An operation on a hash names its slot by index, generation and key.
+//! The generation has 9 bits, so it matches again once the slot has been
+//! freed 512 times; the key, compared under the slot's lock, keeps a stale
+//! location from reaching another key's hash. Where an operation's doc
+//! says the slot no longer holds `expected_gen`, it means this pair. See
+//! `MAX_GENERATION` in `location.rs`.
+//!
 //! # Design
 //!
 //! - Each slot holds a hash (field -> value mapping)
@@ -1176,8 +1185,9 @@ mod tests {
     ///
     /// The generation has 9 bits, so the 513th hash in a slot has the 1st
     /// one's generation again (see
-    /// `a_generation_512_hashes_old_names_the_slot_again`). A writer
-    /// preempted for 512 rounds would then set its field legitimately. Each
+    /// `a_generation_512_hashes_old_names_the_slot_again`), and these hashes
+    /// all have the key the writers name, so a writer preempted for 512
+    /// rounds would then set its field legitimately. Each
     /// storage is therefore used for fewer than 512 hashes, so no two hashes
     /// a writer can see share a generation.
     #[test]
@@ -1252,8 +1262,9 @@ mod tests {
 
     /// The limit `a_stale_generation_does_not_change_the_next_hash` stays
     /// under: a slot's generation has 9 bits, so after 512 hashes in a slot a
-    /// generation read from the first one names the slot again and its write
-    /// lands.
+    /// generation read from the first one names the slot again. Its write
+    /// lands only if the hash there is of the same key: a stale location of
+    /// one key cannot reach another key's hash.
     #[test]
     fn a_generation_512_hashes_old_names_the_slot_again() {
         let storage = HashStorage::new(1);
@@ -1273,6 +1284,22 @@ mod tests {
             storage.deallocate(idx);
         }
 
+        let (idx, _) = storage.allocate().unwrap();
+        let generation = storage.init_slot(idx, b"other", None, 1).unwrap();
+        assert_eq!(generation, old);
+        assert!(
+            storage
+                .hset(idx, old, b"k", b"stale", b"v", false)
+                .is_none()
+        );
+        storage.deallocate(idx);
+
+        // 512 more, and the slot holds the same key again.
+        for _ in 0..511 {
+            let (idx, _) = storage.allocate().unwrap();
+            storage.init_slot(idx, b"k", None, 1).unwrap();
+            storage.deallocate(idx);
+        }
         let (idx, _) = storage.allocate().unwrap();
         let generation = storage.init_slot(idx, b"k", None, 1).unwrap();
         assert_eq!(generation, old);

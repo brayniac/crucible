@@ -12,9 +12,13 @@
 //! The threads run in rounds, each on a new cache. A slot's generation has 9
 //! bits and a freed slot is the next one allocated, so a key emptied and
 //! created again in a loop reuses one slot, and after 512 frees a location
-//! read before them names the slot again. In a round each thread creates
-//! the collection at most `ROUND` times, so fewer than 512 slots are freed
-//! and no location is reused.
+//! read before them names the slot again (see `MAX_GENERATION`): it then
+//! reaches the key's collection of that moment, so B's write would land and
+//! not be lost. A round is short enough that no slot is freed 512 times:
+//! each thread runs `ROUND` commands that can unlink the collection, so at
+//! most `2 * ROUND` collections are unlinked. A create that loses to the
+//! other thread's also frees the slot it took, which is not the slot the key
+//! names.
 
 use super::*;
 use std::sync::Arc;
@@ -30,9 +34,10 @@ const ITERATIONS: u64 = if cfg!(debug_assertions) {
     2_000_000
 };
 
-/// Iterations of each thread in one round. Each creates the collection at
-/// most once per iteration, so a round frees at most `2 * ROUND` slots,
-/// below the 512 generations a slot has.
+/// Iterations of each thread in one round. Each runs at most one command
+/// per iteration that can unlink the collection, so a round unlinks at most
+/// `2 * ROUND` collections; see the module doc for why no slot is freed 512
+/// times.
 const ROUND: u64 = 200;
 
 fn new_cache() -> HeapCache {
@@ -353,25 +358,57 @@ fn a_write_before_the_unlink_keeps_the_collection() {
 
 /// A DEL that frees a collection emptied but not yet unlinked answers that
 /// the key was absent, as `collection_type` reports it, and the slot is
-/// freed once.
+/// freed once. For a hash, a list and a set: each storage's `deallocate`
+/// reads the emptiness itself.
 #[test]
 fn del_of_an_emptied_collection_answers_absent() {
-    let cache = new_cache();
-    cache.hset(b"k", b"f", b"v", None).unwrap();
-    let (idx, generation) = cache.lookup_typed(b"k", ValueType::Hash).unwrap().unwrap();
-    let loc = TypedLocation::with_type(ValueType::Hash, idx, generation);
-    let (_, freed) = cache
-        .hash_storage
-        .hdel(idx, generation, b"k", &[b"f"])
-        .unwrap();
-    cache.bytes_used.fetch_sub(freed, Ordering::Relaxed);
-    assert_eq!(cache.collection_type(b"k"), None);
+    /// Store one element under `k`, and remove it through the storage, not
+    /// the cache, so the collection is empty and still linked. Returns its
+    /// location.
+    type Empty = fn(&HeapCache) -> TypedLocation;
+    let kinds: [(&str, Empty); 3] = [
+        ("hash", |cache| {
+            cache.hset(b"k", b"f", b"v", None).unwrap();
+            let (idx, generation) = cache.lookup_typed(b"k", ValueType::Hash).unwrap().unwrap();
+            let (_, freed) = cache
+                .hash_storage
+                .hdel(idx, generation, b"k", &[b"f"])
+                .unwrap();
+            cache.bytes_used.fetch_sub(freed, Ordering::Relaxed);
+            TypedLocation::with_type(ValueType::Hash, idx, generation)
+        }),
+        ("list", |cache| {
+            cache.rpush(b"k", &[b"v"], None).unwrap();
+            let (idx, generation) = cache.lookup_typed(b"k", ValueType::List).unwrap().unwrap();
+            let (_, freed) = cache.list_storage.lpop(idx, generation, b"k").unwrap();
+            cache.bytes_used.fetch_sub(freed, Ordering::Relaxed);
+            TypedLocation::with_type(ValueType::List, idx, generation)
+        }),
+        ("set", |cache| {
+            cache.sadd(b"k", &[b"v"], None).unwrap();
+            let (idx, generation) = cache.lookup_typed(b"k", ValueType::Set).unwrap().unwrap();
+            let (_, freed) = cache
+                .set_storage
+                .srem(idx, generation, b"k", &[b"v"])
+                .unwrap();
+            cache.bytes_used.fetch_sub(freed, Ordering::Relaxed);
+            TypedLocation::with_type(ValueType::Set, idx, generation)
+        }),
+    ];
+    for (name, empty) in kinds {
+        let cache = new_cache();
+        let loc = empty(&cache);
+        assert_eq!(cache.collection_type(b"k"), None, "{name}");
 
-    assert!(!cache.delete_item(b"k"), "DEL of an empty hash answered 1");
-    // The HDEL's unlink then finds nothing to free.
-    cache.unlink_if_empty(b"k", loc);
-    assert_eq!(cache.len(), 0);
-    assert_eq!(cache.bytes_used(), 0);
+        assert!(
+            !cache.delete_item(b"k"),
+            "DEL of an empty {name} answered 1"
+        );
+        // The removal's unlink then finds nothing to free.
+        cache.unlink_if_empty(b"k", loc);
+        assert_eq!(cache.len(), 0, "{name}");
+        assert_eq!(cache.bytes_used(), 0, "{name}");
+    }
 }
 
 /// LTRIM subtracts the bytes of the elements it removes, so a list trimmed
