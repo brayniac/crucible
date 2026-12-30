@@ -271,16 +271,26 @@ jobs:
     needs: changes
     if: needs.changes.outputs.cache-core == 'true'
     runs-on: ubuntu-latest
-    # Sharded because one job does not fit. On a passing run in October 2026
-    # `cache::tests` took 60 minutes and the rest ~31; runners have been up
-    # to 45% slower than that, so `cache::tests` is split again: the four
-    # `every_` tests and the streamed-set eviction test (~31 minutes of the
-    # 60) run in `cache-slow`. The filters
-    # are exact complements -- each substring selected in one shard is
-    # skipped in the others -- so every test runs exactly once whatever it
-    # is named; a name that happens to match a filter elsewhere only moves
-    # it between shards. Rebalance if any shard approaches the timeout,
-    # which has headroom over the largest shard, not slack for doubling it.
+    # Sharded because one job does not fit. Summed per-test times from the
+    # passing run of main 227d83a (December 2026, a slow runner): cache-slow
+    # 35, cache-races 35, cache 38, ttl-eviction 23, rest 24 minutes. On that
+    # runner the old `cache` shard took 73 of its 75 minutes, and a run of
+    # the same tree was canceled at the limit. The shards are:
+    #
+    #   cache-slow    the four `every_` tests and the streamed-set eviction test
+    #   cache-races   `cache::tests::compaction_races` and three demotion tests
+    #   cache         the rest of `cache::tests`
+    #   ttl-eviction  `layer::ttl_layer::eviction_strategy_selection`
+    #   rest          everything else
+    #
+    # The filters are exact complements: each shard skips every substring an
+    # earlier shard selects (every `cache-slow` and `cache-races` substring
+    # contains `cache::tests::`, so `--skip cache::tests::` covers all three
+    # `cache` shards), and `rest` selects nothing and skips them all. So every
+    # test runs exactly once whatever it is named, a new test lands in some
+    # shard, and a name that happens to match a filter elsewhere only moves it
+    # between shards. Rebalance if any shard approaches the timeout, which has
+    # headroom over the largest shard, not slack for doubling it.
     timeout-minutes: 75
     strategy:
       fail-fast: false
@@ -290,12 +300,31 @@ jobs:
             filter: >-
               cache::tests::every_
               cache::tests::a_streamed_set_survives_its_segment_being_evicted
+          - name: cache-races
+            filter: >-
+              cache::tests::compaction_races::
+              cache::tests::resident_items_stay_reachable_after_eviction_and_demotion
+              cache::tests::a_two_layer_cache_evicts_from_its_main_layer_once_that_layer_fills
+              cache::tests::most_items_chosen_for_demotion_reach_the_main_layer
+              --skip cache::tests::every_
+              --skip cache::tests::a_streamed_set_survives_its_segment_being_evicted
           - name: cache
             filter: >-
               cache::tests::
               --skip cache::tests::every_
               --skip cache::tests::a_streamed_set_survives_its_segment_being_evicted
-          - { name: rest, filter: "--skip cache::tests::" }
+              --skip cache::tests::compaction_races::
+              --skip cache::tests::resident_items_stay_reachable_after_eviction_and_demotion
+              --skip cache::tests::a_two_layer_cache_evicts_from_its_main_layer_once_that_layer_fills
+              --skip cache::tests::most_items_chosen_for_demotion_reach_the_main_layer
+          - name: ttl-eviction
+            filter: >-
+              layer::ttl_layer::eviction_strategy_selection::
+              --skip cache::tests::
+          - name: rest
+            filter: >-
+              --skip cache::tests::
+              --skip layer::ttl_layer::eviction_strategy_selection::
     # Miri under Stacked Borrows, over nearly all of cache-core.
     #
     # This checks two things TSan structurally cannot. First, the ALIASING
