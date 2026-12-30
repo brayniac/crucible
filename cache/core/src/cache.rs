@@ -727,6 +727,9 @@ pub struct TieredCache<H: Hashtable> {
     /// Serialises ADDs of one key around their hashtable insert; see
     /// [`crate::KeyLocks`].
     add_locks: crate::KeyLocks,
+    /// Where a read-modify-write whose own write evicted the item it read
+    /// meets a DELETE or a flush; see `own_eviction`.
+    fallbacks: crate::own_eviction::Fallbacks,
 
     /// Atomic counters for demotion and eviction events.
     stats: CacheStats,
@@ -930,6 +933,17 @@ impl<H: Hashtable> TieredCache<H> {
     /// when inserting. This implements "second chance" semantics where
     /// recently-evicted items get a higher initial frequency.
     pub fn set(&self, key: &[u8], value: &[u8], optional: &[u8], ttl: Duration) -> CacheResult<()> {
+        self.set_at(key, value, optional, ttl).map(|_| ())
+    }
+
+    /// [`Self::set`], returning where the item was published.
+    fn set_at(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        optional: &[u8],
+        ttl: Duration,
+    ) -> CacheResult<Location> {
         if let Some(e) = crate::key_memo::refusal() {
             return Err(e);
         }
@@ -957,7 +971,7 @@ impl<H: Hashtable> TieredCache<H> {
                 drop(pin);
                 self.retire_displaced(key, &displaced);
                 if condemned {
-                    return self.set(key, value, optional, ttl);
+                    return self.set_at(key, value, optional, ttl);
                 }
             }
             Err(e) => {
@@ -970,7 +984,7 @@ impl<H: Hashtable> TieredCache<H> {
             }
         }
 
-        Ok(())
+        Ok(location.to_location())
     }
 
     /// After a write published `key` at `location`, with the segment's
@@ -1092,6 +1106,9 @@ impl<H: Hashtable> TieredCache<H> {
     /// ADD does, holding `pin` until the entry has settled; the second half
     /// of [`Self::add`].
     ///
+    /// Returns where the item was published: `location`, or where it was
+    /// written again if its segment was taken before the publish.
+    ///
     /// On an error the item is not indexed and is marked deleted, unless a
     /// racing write took it over.
     #[allow(clippy::too_many_arguments)]
@@ -1105,7 +1122,7 @@ impl<H: Hashtable> TieredCache<H> {
         location: ItemLocation,
         pin: Option<crate::cache_trait::ValueRef>,
         verifier: &impl KeyVerifier,
-    ) -> CacheResult<()> {
+    ) -> CacheResult<Location> {
         // Taken only around the insert, so that the presence check above and
         // the item write run without it: the insert checks for the key
         // again. Two unserialised ADDs can both return Ok with one value
@@ -1137,9 +1154,9 @@ impl<H: Hashtable> TieredCache<H> {
             Ok(()) => {
                 crate::key_memo::clear_unresolved_after_publish();
                 if condemned {
-                    return self.set(key, value, optional, ttl);
+                    return self.set_at(key, value, optional, ttl);
                 }
-                Ok(())
+                Ok(location.to_location())
             }
             Err(e) => {
                 // Not indexed. Unless another write unlinked the published
@@ -1510,6 +1527,7 @@ impl<H: Hashtable> TieredCache<H> {
         crate::segment::interpose::fire(crate::segment::interpose::SET_BEFORE_PUBLISH);
 
         self.publish_if_absent(layer, key, value, optional, ttl, location, pin, &verifier)
+            .map(|_| ())
     }
 
     /// Update an existing item (REPLACE semantics).
@@ -1844,6 +1862,10 @@ impl<H: Hashtable> TieredCache<H> {
             return Err(e);
         }
 
+        // Before the lookup: a flush that has not ended by now may clear the
+        // key after this call's own write unlinks it; see `own_eviction`.
+        let flushes_seen = self.fallbacks.flushes_finished();
+
         // A token taken while the item was live still matches after it
         // expires, and CAS never reads the item; storing would bring it back.
         if self.remove_if_expired(key) {
@@ -1884,12 +1906,13 @@ impl<H: Hashtable> TieredCache<H> {
 
         // CAS matches - perform the update (same as replace but we've already verified)
         // Write to Layer 0. On a full cache the write evicts, and the watch
-        // tells whether that eviction took the item read; see `own_eviction`.
-        let watch = crate::own_eviction::watch(current_location);
-        let (write_layer, new_location, pin) =
-            self.write_layer0_pinned(key, value, optional, ttl)?;
-        let evicted_read = watch.taken();
-        drop(watch);
+        // tells whether that eviction took the item read, or moved it; see
+        // `own_eviction`.
+        let watch =
+            crate::own_eviction::watch(current_location, key, &self.fallbacks, flushes_seen);
+        let written = self.write_layer0_pinned(key, value, optional, ttl);
+        let ended = watch.end();
+        let (write_layer, new_location, pin) = written?;
         #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
         crate::segment::interpose::fire(crate::segment::interpose::SET_BEFORE_PUBLISH);
 
@@ -1897,19 +1920,22 @@ impl<H: Hashtable> TieredCache<H> {
         // checked the token against — this is the linearization point. A
         // plain replace (update_if_present) would overwrite whatever entry is
         // current, silently losing a write that raced in between the token
-        // check and the publish.
+        // check and the publish. If the write's own space-making moved the
+        // item (a demotion or a compaction), it is the same version, now
+        // there.
         // `pin` is held until the entry has settled, which can publish it
         // again; see `set`.
+        let read_location = ended.location.unwrap_or(current_location);
         let published =
             self.hashtable
-                .cas_location(key, current_location, new_location.to_location(), true);
+                .cas_location(key, read_location, new_location.to_location(), true);
         if published {
             let displaced = self
                 .hashtable
                 .settle(key, new_location.to_location(), &verifier);
             let condemned = self.unpublish_if_condemned(write_layer, key, new_location);
             drop(pin);
-            self.supersede_at(current_location);
+            self.supersede_at(read_location);
             self.retire_displaced(key, &displaced);
             if condemned {
                 // The CAS won; its segment was taken before the publish, so
@@ -1919,19 +1945,24 @@ impl<H: Hashtable> TieredCache<H> {
             return Ok(true);
         }
 
-        if evicted_read {
+        if ended.taken {
             // Making room for the new item evicted the item read: the entry
             // the swap was to replace is gone, though no other client removed
             // it. Without this the update failed as if the key had been
             // deleted, and the caller's retry found it absent. Store the new
             // item as an ADD: if another write created the key since the
-            // eviction, it ran after this update and keeps its value.
+            // eviction, it ran after this update and keeps its value, and
+            // the update answers that it stored (it is ordered before that
+            // write).
             //
             // An item that expired since it was read, and that this write's
             // own space-making reclaimed, is stored too: had the write found
             // room, the swap would have replaced it all the same, and the
             // update is ordered at its read, when the item was live.
-            return match self.publish_if_absent(
+            let pending = ended
+                .pending
+                .expect("the hashtable announces an unlink before it");
+            let published = match self.publish_if_absent(
                 write_layer,
                 key,
                 value,
@@ -1941,9 +1972,23 @@ impl<H: Hashtable> TieredCache<H> {
                 pin,
                 &verifier,
             ) {
-                Ok(()) | Err(CacheError::KeyExists) => Ok(true),
-                Err(e) => Err(e),
+                Ok(location) => location,
+                Err(CacheError::KeyExists) => return Ok(true),
+                Err(e) => return Err(e),
             };
+            #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+            crate::segment::interpose::fire(crate::segment::interpose::CAS_AFTER_FALLBACK);
+            // While the key was absent, between this call's unlink and the
+            // ADD, a DELETE or a flush found nothing to remove. It wins: take
+            // the entry out again, and answer as a swap that lost to it. The
+            // caller's retry then finds the key absent, as after a DELETE.
+            if pending.removed_meanwhile() {
+                if self.hashtable.remove(key, published) {
+                    self.mark_deleted_at(published);
+                }
+                return Ok(false);
+            }
+            return Ok(true);
         }
         drop(pin);
 
@@ -1966,11 +2011,25 @@ impl<H: Hashtable> TieredCache<H> {
         }
         let verifier = self.create_key_verifier();
 
+        // A read-modify-write whose own write evicted the item it read can be
+        // about to publish the key again; this makes it, or the second
+        // removal, take that out. See `own_eviction`.
+        let begun = self.fallbacks.delete_begin();
+        let mut removed = self.remove_entry(key, &verifier);
+        if self.fallbacks.delete_must_look_again(begun, key) {
+            removed |= self.remove_entry(key, &verifier);
+        }
+        removed
+    }
+
+    /// Unlink `key`'s entry and mark its item deleted, returning whether
+    /// there was one.
+    fn remove_entry(&self, key: &[u8], verifier: &impl KeyVerifier) -> bool {
         // Loops while another write moves the entry between the lookup and
         // the remove: EXPIRE, INCR or a merge relink can rewrite a key in
         // place, and a DEL that then answered false would leave it.
         loop {
-            let Some((location, _freq)) = self.hashtable.lookup(key, &verifier) else {
+            let Some((location, _freq)) = self.hashtable.lookup(key, verifier) else {
                 return false;
             };
 
@@ -2423,11 +2482,19 @@ impl<H: Hashtable> TieredCache<H> {
     ///
     /// A caller that reruns the command after `KeyUnresolved` never applies
     /// the concatenation twice. Before the swap, nothing is published. After
-    /// it, `KeyUnresolved` can come only from the SET that [`Self::cas`]
-    /// writes again when its segment was condemned before the publish. The
-    /// swap's entry was withdrawn then and the swap had superseded the item
-    /// read, so the rerun finds the key absent: the old value and the APPEND
-    /// are both lost, and nothing is applied twice.
+    /// it, `KeyUnresolved` can come from the SET that [`Self::cas`] writes
+    /// again when its segment was condemned before the publish: the swap's
+    /// entry was withdrawn then and the swap had superseded the item read,
+    /// so the rerun finds the key absent. It can also come from the ADD that
+    /// [`Self::cas`] publishes when its own write evicted the item read
+    /// (see `own_eviction`), if another key's entry on a committed io_uring
+    /// segment shares the key's tag: the ADD is not published, and the item
+    /// read is gone, so here too the rerun finds the key absent. Either way
+    /// the old value and the APPEND are both lost, and nothing is applied
+    /// twice; an INCR or EXPIRE rerun the same way finds the key absent too,
+    /// and an INCR starts again from its initial value. Both need a write
+    /// whose segment is taken, or whose own eviction takes the item read,
+    /// at the moment it publishes.
     fn concat(&self, key: &[u8], data: &[u8], prepend: bool) -> CacheResult<usize> {
         loop {
             match self.read_for_cas_update(key) {
@@ -3021,7 +3088,12 @@ impl<H: Hashtable> TieredCache<H> {
     /// is still counted by the residency stats (`resident_items`,
     /// `live_bytes`, `occupancy_deciles`).
     pub fn flush(&self) {
+        // A read-modify-write whose own write evicted the item it read, and
+        // that this clear could miss, takes its publish out; see
+        // `own_eviction`.
+        self.fallbacks.flush_begin();
         self.hashtable.clear();
+        self.fallbacks.flush_end();
     }
 
     /// Reset the cache to its freshly built state: an empty hashtable, and
@@ -3380,6 +3452,7 @@ impl<H: Hashtable> TieredCacheBuilder<H> {
             max_eviction_attempts: self.max_eviction_attempts,
             overwrite_reclaim: self.overwrite_reclaim,
             add_locks: crate::KeyLocks::new(),
+            fallbacks: crate::own_eviction::Fallbacks::new(),
             stats: CacheStats::new(),
             layer1_evictions: AtomicU64::new(0),
         }

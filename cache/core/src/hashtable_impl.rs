@@ -1845,6 +1845,7 @@ impl MultiChoiceHashtable {
 
         let bucket = self.bucket(bucket_index);
         let target_location = Location::from_raw(location);
+        crate::own_eviction::before_remove(location);
 
         for slot in bucket.items.iter().take(Hashbucket::NUM_ITEM_SLOTS) {
             loop {
@@ -2844,6 +2845,7 @@ impl Hashtable for MultiChoiceHashtable {
     }
 
     fn remove(&self, key: &[u8], expected: Location) -> bool {
+        crate::own_eviction::before_remove(expected.as_raw());
         let hash = self.hash_key(key);
         let tag = Self::tag_from_hash(hash);
         let buckets = self.bucket_indices(hash);
@@ -2859,6 +2861,7 @@ impl Hashtable for MultiChoiceHashtable {
     }
 
     fn convert_to_ghost(&self, key: &[u8], expected: Location) -> bool {
+        crate::own_eviction::before_remove(expected.as_raw());
         let hash = self.hash_key(key);
         let tag = Self::tag_from_hash(hash);
         let buckets = self.bucket_indices(hash);
