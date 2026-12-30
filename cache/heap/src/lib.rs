@@ -1294,10 +1294,6 @@ impl HeapCache {
             return false;
         }
 
-        // Whether any item other than `keep` was found: one that another
-        // write removed first, or whose create has not published it yet, is
-        // still an item the caller can evict on a later try.
-        let mut found = false;
         // Try to find an occupied slot across all storage types
         for i in 0..total_occupied {
             let sample_idx = (start.wrapping_mul(2654435761).wrapping_add(i)) % total_occupied;
@@ -1315,7 +1311,6 @@ impl HeapCache {
             };
 
             if let Some(key) = key {
-                found = true;
                 let verifier = self.multi_type_verifier();
 
                 if let Some((location, _)) = self.hashtable.lookup(&key, &verifier)
@@ -1328,7 +1323,7 @@ impl HeapCache {
             }
         }
 
-        found
+        false
     }
 
     /// Sample a random occupied slot from string storage, returning its key
