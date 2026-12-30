@@ -912,6 +912,16 @@ pub struct CacheInternalStats {
     /// frequency, so while this count grows, items reach segment eviction
     /// with lower frequencies than their reads alone would give them.
     pub hashtable_evictions: u64,
+    /// Writes stored in the main cache (layer 1) because the admission
+    /// queue (layer 0) could make no space for them.
+    ///
+    /// Segments held by readers mid-send or by streamed SETs mid-receive are
+    /// condemned by eviction but not freed until the hold ends. With enough
+    /// of them, or enough writers at once, layer 0 has nothing it can free,
+    /// and a write goes to layer 1 instead. Such an item skips admission
+    /// filtering and can evict items layer 1 holds, so a count that keeps
+    /// growing means the admission queue is too small for the holds on it.
+    pub admission_bypasses: u64,
     /// Segments reclaimed by expiry rather than eviction.
     ///
     /// Read beside [`evictions`](Self::evictions): reclaiming space by

@@ -29,6 +29,39 @@ use std::time::Duration;
 /// again and retries. See `TieredCache::write_layer0_pinned`.
 const WRITE_RETRIES: usize = 3;
 
+/// How many times [`TieredCache::write_layer1_pinned`] makes space in layer 1
+/// for one write before failing it with `OutOfMemory`.
+///
+/// More than [`WRITE_RETRIES`]: these writes are the ones layer 0 could not
+/// take, and with several writers in the fallback at once an eviction
+/// attempt often finds its candidates taken by another. Measured with 4
+/// readers holding a small queue of 6 and 8 writers, 3 attempts failed
+/// about half of all SETs.
+const LAYER1_WRITE_ATTEMPTS: usize = 64;
+
+/// How many times [`TieredCache::write_layer1_pinned`] yields, for one write,
+/// to another thread's eviction of layer 1 without counting an attempt.
+///
+/// A backstop: each wait lasts while some eviction is in flight, and every
+/// eviction ends, but new ones can start as old ones end.
+const LAYER1_WRITE_WAITS: usize = 4096;
+
+/// Counts a running operation in `counter` until dropped.
+struct InFlight<'a>(&'a AtomicU64);
+
+impl<'a> InFlight<'a> {
+    fn enter(counter: &'a AtomicU64) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter)
+    }
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Cache layer type enumeration.
 ///
 /// Since the Layer trait has GAT (not object-safe), we use an enum
@@ -553,6 +586,8 @@ pub struct CacheStats {
     pub background_eviction_passes: AtomicU64,
     /// See [`CacheInternalStats::hashtable_evictions`].
     pub hashtable_evictions: AtomicU64,
+    /// See [`CacheInternalStats::admission_bypasses`].
+    pub admission_bypasses: AtomicU64,
 }
 
 impl CacheStats {
@@ -569,6 +604,7 @@ impl CacheStats {
             demoted_bytes: AtomicU64::new(0),
             background_eviction_passes: AtomicU64::new(0),
             hashtable_evictions: AtomicU64::new(0),
+            admission_bypasses: AtomicU64::new(0),
         }
     }
 
@@ -591,6 +627,7 @@ impl CacheStats {
             demoted_bytes: self.demoted_bytes.load(Ordering::Relaxed),
             background_eviction_passes: self.background_eviction_passes.load(Ordering::Relaxed),
             hashtable_evictions: self.hashtable_evictions.load(Ordering::Relaxed),
+            admission_bypasses: self.admission_bypasses.load(Ordering::Relaxed),
             ..Default::default()
         }
     }
@@ -663,6 +700,9 @@ pub struct TieredCache<H: Hashtable> {
 
     /// Atomic counters for demotion and eviction events.
     stats: CacheStats,
+
+    /// Evictions of layer 1 running now. See [`Self::write_layer1_pinned`].
+    layer1_evictions: AtomicU64,
 }
 
 impl<H: Hashtable> TieredCache<H> {
@@ -1001,7 +1041,27 @@ impl<H: Hashtable> TieredCache<H> {
     /// is full. The fallback for a layer 0 that cannot make space; see
     /// [`Self::write_layer0_pinned`]. Only a RAM layer takes such writes: a
     /// disk layer 1 (a single RAM layer with a disk tier) stays
-    /// demotion-only, and the write fails as it used to.
+    /// demotion-only, and the write fails with `OutOfMemory`.
+    ///
+    /// Each failed write makes space once and tries again, at most
+    /// [`LAYER1_WRITE_ATTEMPTS`] times:
+    ///
+    /// - a full disk tier is evicted first, so that layer 1's demotions
+    ///   have somewhere to land, as [`Self::evict_until`] does;
+    /// - then layer 1 is evicted by its strategy;
+    /// - when that finds nothing and layer 1 has no free segment, a
+    ///   segment that is its TTL bucket's only one is evicted, as
+    ///   [`Self::evict_sole_segments`] does for layer 0. Every strategy
+    ///   takes only from buckets holding two or more segments, so with
+    ///   items spread over as many TTL ranges as layer 1 has segments,
+    ///   nothing else is evictable;
+    /// - when that finds nothing either, the thread yields. With several
+    ///   writers, an eviction finds nothing while other threads hold its
+    ///   candidates (a merge in progress, a head another evictor took), and
+    ///   the segments they free can be taken before this write retries.
+    ///
+    /// The wait ends after the last attempt even if no thread ever frees a
+    /// segment: each attempt runs one bounded eviction or one yield.
     fn write_layer1_pinned(
         &self,
         key: &[u8],
@@ -1019,17 +1079,46 @@ impl<H: Hashtable> TieredCache<H> {
             .filter(|layer| !layer.is_disk())
             .ok_or(CacheError::OutOfMemory)?;
         layer.check_item_fits(key.len(), value.len(), optional.len())?;
-        let mut retries = 0;
+        let disk = self
+            .layers
+            .iter()
+            .enumerate()
+            .find(|(_, layer)| layer.is_disk());
+        let mut attempts = 0;
+        let mut waits: usize = 0;
         loop {
             match layer.write_item_pinned(key, value, optional, ttl) {
-                Err(CacheError::OutOfMemory) if retries < WRITE_RETRIES => {
-                    retries += 1;
-                    if !self.evict_from_layer(1) {
-                        return Err(CacheError::OutOfMemory);
+                Err(CacheError::OutOfMemory) if attempts < LAYER1_WRITE_ATTEMPTS => {}
+                result => {
+                    if result.is_ok() {
+                        self.stats
+                            .admission_bypasses
+                            .fetch_add(1, Ordering::Relaxed);
                     }
+                    return result.map(|(location, pin)| (layer, location, pin));
                 }
-                result => return result.map(|(location, pin)| (layer, location, pin)),
             }
+            if let Some((disk_idx, disk)) = disk
+                && disk.free_segment_count() == 0
+            {
+                self.evict_from_layer(disk_idx);
+            }
+            if self.evict_from_layer(1)
+                || layer.free_segment_count() > 0
+                || self.evict_from_layer_by(1, true)
+            {
+                attempts += 1;
+                continue;
+            }
+            // Nothing this thread could evict. While another thread's
+            // eviction of layer 1 runs, its candidates are taken, and its end
+            // frees segments: wait for it without spending an attempt.
+            if waits < LAYER1_WRITE_WAITS && self.layer1_evictions.load(Ordering::Acquire) > 0 {
+                waits += 1;
+            } else {
+                attempts += 1;
+            }
+            crate::sync::yield_now();
         }
     }
 
@@ -2468,6 +2557,7 @@ impl<H: Hashtable> TieredCache<H> {
             Some(l) => l,
             None => return false,
         };
+        let _evicting = (layer_idx == 1).then(|| InFlight::enter(&self.layer1_evictions));
 
         // Use the layer's configured next_layer as demotion target
         if let Some(next_idx) = layer.config().next_layer
@@ -3120,6 +3210,7 @@ impl<H: Hashtable> TieredCacheBuilder<H> {
             max_eviction_attempts: self.max_eviction_attempts,
             overwrite_reclaim: self.overwrite_reclaim,
             stats: CacheStats::new(),
+            layer1_evictions: AtomicU64::new(0),
         }
     }
 }
