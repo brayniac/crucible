@@ -79,10 +79,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   off by default, and refused at startup with another backend, because the storage is allocated
   when the server starts: about 68 bytes per hashtable slot (`2^hashtable_power * 8` slots), so
   about 570 MB at `hashtable_power = 20` and 9 GB at 24. A hash, list or set never expires, as
-  Redis's do, and `TTL` answers -1 for it, until `EXPIRE` or `PEXPIRE` gives it a deadline. Under
-  `policy = "s3fifo"`, the heap backend's default, collections are not evicted to free memory
-  either, so one stays until `DEL`, and once the storage for a kind is full a new hash, list or set of that kind
-  is refused (CRUCIBLE-109).
+  Redis's do, and `TTL` answers -1 for it, until `EXPIRE` or `PEXPIRE` gives it a deadline. Collections
+  are evicted as strings are, under every heap policy: each write makes room under `memory_limit`
+  for what it adds, so a collection that grows evicts other items, and `s3fifo` queues a collection
+  from its create. Each kind has a quarter of the hashtable's slots; once a kind's are all taken, a
+  new hash, list or set evicts one of its kind, the least read of 5 sampled (under `random`, the
+  first sampled).
   The string commands see a hash, list or set under their key, as Redis's do: `GET`, `APPEND`,
   `INCR`, `DECR`, `INCRBY` and `DECRBY` answer WRONGTYPE, `SET` (with or without `XX`) replaces it
   and frees its memory, `SET NX` does not store, `MGET` answers nil for it, and `TTL` and `PTTL`
