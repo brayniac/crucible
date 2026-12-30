@@ -6817,6 +6817,7 @@ mod tests {
         /// offset. Before, `DiskLayer::cancel_write_item` set its deleted
         /// flag, a bit of that key's header, unchecked (CRUCIBLE-138).
         #[test]
+        #[cfg_attr(miri, ignore = "file-backed mmap is unsupported under Miri")]
         fn a_demotion_unpublished_after_a_reuse_marks_no_other_item() {
             let dir = tempfile::tempdir().unwrap();
             let main = TtlLayerBuilder::new()
@@ -6992,6 +6993,7 @@ mod tests {
         }
 
         #[test]
+        #[cfg_attr(miri, ignore = "file-backed mmap is unsupported under Miri")]
         fn a_demotion_into_an_mmap_segment_freed_before_its_publish_is_unlinked() {
             a_demotion_into_a_segment_freed_before_its_publish_is_unlinked(false);
         }

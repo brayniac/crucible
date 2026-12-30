@@ -359,7 +359,7 @@ impl TtlBuckets {
     /// is: without the eviction every later one is refused too. The record
     /// is not cleared by an ordinary eviction or an expiry (see the field
     /// `refused`), so it can allow one sole eviction more than the refusals
-    /// since need.
+    /// since need, or one per thread when several evict at once.
     pub fn evict_oldest_sole_segment_if_refused<P: RamPool>(&self, pool: &P) -> Option<u32>
     where
         P::Segment: Segment,

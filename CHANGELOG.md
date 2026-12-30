@@ -267,22 +267,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - With the segment backend and `policy = "s3fifo"`, the main cache could stop evicting for good once
-  each of its segments held items of a different TTL range. Every item the small queue promoted
-  was then discarded (counted in `demotion_failures`), nothing reached the disk tier, whose
-  `evictions` counter froze, and the hit rate fell to what the small queue holds. A disk tier, mmap
-  or io_uring, whose segments were spread the same way refused every demotion into it. Many TTLs
-  lead there, and so do APPENDs, which file each item they rewrite one TTL range lower. Now, when
-  a write into the main cache or a disk tier is refused for want of a segment and no TTL range has
-  two segments, the oldest segment that is its range's only one is evicted. Only then: a main
-  cache that is full but whose segments still have room keeps its items. With 16 MiB of RAM over
-  a 64 MiB mmap tier, 10 KB values, and random GETs with an APPEND on each hit and a SET on each
-  miss, 15 of 20 runs of 300,000 operations stopped evicting, with 45,104 to 139,735 hits (median
-  80,778); now none of 20 do, with 133,075 to 146,116 (median 140,126). The io_uring tier also
-  refused writes while it had free segments when each of its write buffers (16 by default) was held
-  by a Live segment, which is flushed only once it fills, and a bucket no longer written to never
-  fills its own. Such a refusal, when no flush is in flight, now seals the oldest Live segment that
-  holds a buffer and queues its flush, which returns the buffer when it completes; it evicts
-  nothing, and loses no item. Affects v0.2.0 to v0.5.1 (the io_uring tier since v0.3.6)
+  each of its segments held items of a different TTL range. Every item the small queue promoted was
+  then discarded (counted in `demotion_failures`), nothing reached the disk tier, whose `evictions`
+  counter froze, and the hit rate fell to what the small queue holds. A disk tier, mmap or io_uring,
+  whose segments were spread the same way refused every demotion into it. Many TTLs lead there, and
+  so do APPENDs, which file each item they rewrite one TTL range lower. Now, when a write into the
+  main cache or a disk tier is refused for want of a segment and no TTL range has two segments, the
+  oldest segment that is its range's only one is evicted. Only then: a main cache that is full but
+  whose segments still have room keeps its items. With 16 MiB of RAM over a 64 MiB mmap tier, 10 KB
+  values, and random GETs with an APPEND on each hit and a SET on each miss, 15 of 20 runs of
+  300,000 operations stopped evicting, with 45,104 to 139,735 hits (median 80,778); now none of 20
+  do, with 133,075 to 146,116 (median 140,126). Affects v0.2.0 to v0.5.1 (the io_uring tier since
+  v0.3.6)
 - Proxy: a GET that missed the local cache could cache the value it read before a write of the
   key, or a flush, and keep it for up to `cache.ttl_ms` (5 minutes by default) or until the next
   write of the key. This happened when the GET's reply was handled after the write's reply: for

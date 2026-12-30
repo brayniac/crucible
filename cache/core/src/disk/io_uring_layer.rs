@@ -110,12 +110,6 @@ pub struct IoUringDiskLayer {
     /// Queue of sealed segments pending flush to disk.
     flush_queue: Mutex<Vec<FlushRequest>>,
 
-    /// Flush requests queued and not yet completed or cancelled: each holds
-    /// a write buffer it returns when it ends. A write that finds no buffer
-    /// free seals a Live tail only when this is zero (see
-    /// [`Self::seal_oldest_live_tail`]).
-    flushes_in_flight: AtomicU32,
-
     /// Pool of page-aligned write buffers for staging segment data. Shared
     /// with every segment, which returns its buffer here when the last pin on
     /// a detached buffer is released.
@@ -508,7 +502,6 @@ impl IoUringDiskLayer {
     /// buffer pin and segment reference the request held.
     pub fn complete_flush(&self, segment_id: u32) {
         if let Some(segment) = self.pool.get(segment_id) {
-            self.end_flush();
             segment.detach_write_buffer();
             segment.unpin_write_buffer();
             self.release_segment_ref(segment);
@@ -519,16 +512,9 @@ impl IoUringDiskLayer {
     /// that will not be submitted.
     fn cancel_flush(&self, request: &FlushRequest) {
         if let Some(segment) = self.pool.get(request.segment_id) {
-            self.end_flush();
             segment.unpin_write_buffer();
             self.release_segment_ref(segment);
         }
-    }
-
-    /// Count a flush request ended, completed or cancelled.
-    fn end_flush(&self) {
-        let previous = self.flushes_in_flight.fetch_sub(1, Ordering::Relaxed);
-        debug_assert!(previous > 0, "a flush ended that was never queued");
     }
 
     /// Pin a segment against eviction for a read, re-validating the state
@@ -735,7 +721,6 @@ impl IoUringDiskLayer {
             };
 
             let mut queue = self.flush_queue.lock().unwrap();
-            self.flushes_in_flight.fetch_add(1, Ordering::Relaxed);
             queue.push(request);
         }
     }
@@ -802,18 +787,9 @@ impl IoUringDiskLayer {
             None => {
                 self.pool.release(segment_id);
                 // Every buffer is held by a segment not yet flushed. This is
-                // no want of a segment, so no eviction may answer it: the
-                // segments a strategy evicts are the oldest, flushed and
-                // holding no buffer. A Live tail is flushed only when it
-                // fills, which the tail of a bucket written no more never
-                // does: seal the oldest and queue its flush, which returns
-                // its buffer once it completes and loses no item. Only when
-                // no flush is in flight: one will return a buffer, and a
-                // writer refused for the tail just sealed would otherwise
-                // seal another, and so on through every bucket's tail.
-                if self.flushes_in_flight.load(Ordering::Relaxed) == 0 {
-                    self.seal_oldest_live_tail(now);
-                }
+                // no want of a segment, so it does not raise the flag: the
+                // segments an eviction takes are the oldest, flushed and
+                // holding no buffer.
                 return Err(CacheError::OutOfMemory);
             }
         };
@@ -858,51 +834,6 @@ impl IoUringDiskLayer {
                 Err(CacheError::OutOfMemory)
             }
         }
-    }
-
-    /// Seal the oldest unexpired `Live` tail that holds a write buffer and
-    /// queue its flush, for a write that found no buffer free while no flush
-    /// was in flight. Returns whether one was sealed. Two writers refused at
-    /// once can each seal one.
-    ///
-    /// A writer that chose the segment before the seal can still append to
-    /// it: an append whose reservation the flush's snapshot
-    /// (`settled_write_offset`) missed lies past `flushed_len`, and is a
-    /// miss once the flush completes, as with a tail sealed by
-    /// [`Self::allocate_segment_for_bucket`]'s link. An expired tail is left
-    /// to expiry, which frees it and its buffer.
-    fn seal_oldest_live_tail(&self, now: u32) -> bool {
-        let mut oldest: Option<(u32, u32)> = None;
-        for bucket in self.buckets.iter() {
-            let Some(tail) = bucket.tail() else {
-                continue;
-            };
-            let Some(segment) = self.pool.get(tail) else {
-                continue;
-            };
-            let expire_at = segment.expire_at();
-            if segment.state() != State::Live
-                || !segment.has_write_buffer()
-                || (expire_at != 0 && now >= expire_at)
-            {
-                continue;
-            }
-            let seq = segment.create_seq();
-            if oldest.is_none_or(|(best, _)| crate::slice_segment::is_older(seq, best)) {
-                oldest = Some((seq, tail));
-            }
-        }
-        let Some((_, segment_id)) = oldest else {
-            return false;
-        };
-        let Some(segment) = self.pool.get(segment_id) else {
-            return false;
-        };
-        if !segment.cas_metadata(State::Live, State::Sealed, None, None) {
-            return false;
-        }
-        self.queue_flush(segment_id, segment);
-        true
     }
 
     /// Get or allocate the write segment for a TTL.
@@ -1531,7 +1462,6 @@ impl IoUringDiskLayerBuilder {
             buckets,
             current_write_segments,
             flush_queue: Mutex::new(Vec::new()),
-            flushes_in_flight: AtomicU32::new(0),
             buffer_pool,
         }
     }
@@ -2039,92 +1969,10 @@ mod tests {
         assert!(!layer.evict(&hashtable), "one refusal evicted twice");
     }
 
-    /// With fewer write buffers than segments, buffers held by Live tails
-    /// refuse a write into another bucket while the tier has free segments.
-    /// A Live tail is flushed only when it fills, which one written no more
-    /// never does. The refusal seals the oldest and queues its flush, and
-    /// evicts nothing: the write goes on once the flush completes, and every
-    /// item stays (CRUCIBLE-138). Before, the refusal let eviction take
-    /// segments that were already flushed, which freed no buffer.
-    #[test]
-    fn a_write_that_finds_no_buffer_seals_the_oldest_live_tail() {
-        let layer = IoUringDiskLayerBuilder::new()
-            .pool_id(2)
-            .segment_size(64 * 1024)
-            .segment_count(32)
-            .write_buffer_count(4)
-            .build();
-        let hashtable = MultiChoiceHashtable::new(12);
-        let buffers = layer.write_buffers_available();
-
-        let mut segments = Vec::new();
-        for bucket in 0..buffers {
-            let key = format!("k_{bucket}");
-            let location = layer
-                .write_item_with_buffers(key.as_bytes(), b"v", b"", ttl_of_bucket(bucket))
-                .expect("write");
-            segments.push(location.segment_id(layer.pool.layout()));
-        }
-        assert_eq!(layer.write_buffers_available(), 0);
-
-        for round in 0..3 * buffers {
-            let key = format!("new_{round}");
-            let ttl = ttl_of_bucket(buffers + round);
-            let free = layer.free_segment_count();
-            assert!(
-                matches!(
-                    layer.write_item_with_buffers(key.as_bytes(), b"v", b"", ttl),
-                    Err(CacheError::OutOfMemory)
-                ),
-                "round {round}: a write found a buffer"
-            );
-            assert!(!layer.write_refused(), "round {round}: raised the flag");
-            assert!(
-                !layer.evict(&hashtable),
-                "round {round}: evicted from a tier with {free} free segments"
-            );
-            assert_eq!(layer.free_segment_count(), free);
-            let flushes = layer.take_flush_queue();
-            assert_eq!(
-                flushes.iter().map(|r| r.segment_id).collect::<Vec<_>>(),
-                [segments[round]],
-                "round {round}: the oldest Live tail was not sealed"
-            );
-            let sealed = layer.pool.get(segments[round]).unwrap();
-            assert_eq!(sealed.state(), State::Sealed);
-            // While that flush is in flight, a refused write seals no other
-            // tail: the flush returns a buffer.
-            let other = ttl_of_bucket(100 + round);
-            assert!(matches!(
-                layer.write_item_with_buffers(b"other", b"v", b"", other),
-                Err(CacheError::OutOfMemory)
-            ));
-            assert!(
-                layer.take_flush_queue().is_empty(),
-                "round {round}: sealed a second tail with a flush in flight"
-            );
-            layer.complete_flush(segments[round]);
-            let location = layer
-                .write_item_with_buffers(key.as_bytes(), b"v", b"", ttl)
-                .expect("the write after the flush");
-            segments.push(location.segment_id(layer.pool.layout()));
-        }
-        // Every segment written is still held: nothing was evicted.
-        for &id in &segments {
-            assert!(
-                matches!(
-                    layer.pool.get(id).unwrap().state(),
-                    State::Live | State::Sealed
-                ),
-                "segment {id} was freed"
-            );
-        }
-    }
-
     /// One TTL range with every flush held back: each sealed segment holds
     /// its buffer until its flush completes. A write that then finds no
     /// buffer is refused without raising the flag that lets a sole segment
-    /// be evicted, seals nothing, and writes go on once the flushes complete
+    /// be evicted, and writes go on once the flushes complete
     /// (CRUCIBLE-138). `TieredCache` evicts a disk tier only when it has no
     /// free segment, so it evicts nothing here
     /// (`ttl_spread_tests::a_slow_disk_does_not_empty_an_io_uring_tier_with_room`).
