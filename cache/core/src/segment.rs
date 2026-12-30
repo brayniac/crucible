@@ -288,8 +288,8 @@ pub(crate) mod interpose {
     /// expired, before the bucket re-checks it under its chain mutex and
     /// evicts it.
     pub(crate) const EXPIRE_BEFORE_EVICT: u8 = 6;
-    /// The disk and TTL layers' plain writes: after the write segment was
-    /// chosen, before it is pinned and appended to.
+    /// The disk, TTL and FIFO layers' plain writes: after the write segment
+    /// was chosen, before it is pinned and appended to.
     pub(crate) const WRITE_BEFORE_APPEND: u8 = 7;
     /// `SliceSegment::append_with_header` and `DiskSegmentMeta::append_item`:
     /// after the space was reserved (`write_offset` already covers it),
@@ -306,7 +306,8 @@ pub(crate) mod interpose {
     /// `TtlLayer::try_compact_segment` and `try_merge_eviction`: after the
     /// sources were chosen, before the first is moved to `Relinking`.
     pub(crate) const RELOCATE_BEFORE_CLAIM: u8 = 11;
-    /// `SliceSegment::cas_metadata`: after the word was read, before the CAS.
+    /// `SliceSegment::cas_metadata` and `DiskSegmentMeta::cas_metadata`:
+    /// after the word was read, before the CAS.
     pub(crate) const CAS_AFTER_LOAD: u8 = 12;
     /// `TtlLayer::try_compact_segment`: after the claimed sources' append pins
     /// were read, before their live bytes are.

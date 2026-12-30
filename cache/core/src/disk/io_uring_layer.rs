@@ -1795,6 +1795,51 @@ mod tests {
         );
     }
 
+    /// A full segment whose `prev` link is rewritten between the seal's read
+    /// of its metadata and its CAS -- the bucket's head being evicted under
+    /// the chain mutex, say -- is still sealed and queued for flush. A seal
+    /// that gave up on the changed word would leave the segment to be sealed
+    /// by the next append, which queues no flush, so its items would never
+    /// reach the disk.
+    #[test]
+    #[cfg(not(feature = "shuttle"))]
+    fn a_seal_racing_a_chain_pointer_rewrite_still_queues_the_flush() {
+        use crate::segment::interpose;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let layer = test_layer();
+        let location = layer
+            .write_item(b"key", b"value", b"", Duration::from_secs(60))
+            .expect("write");
+        let segment_id = location.segment_id(layer.pool.layout());
+        let segment = layer.pool.get(segment_id).expect("segment");
+        assert_eq!(segment.state(), State::Live);
+        assert_eq!(segment.prev(), None);
+
+        let ran = Rc::new(Cell::new(false));
+        {
+            let flag = Rc::clone(&ran);
+            let ptr: *const DiskSegmentMeta = segment;
+            let _hook = interpose::install(Box::new(move |phase| {
+                if phase == interpose::CAS_AFTER_LOAD && !flag.replace(true) {
+                    // SAFETY: the layer outlives the hook.
+                    unsafe { &*ptr }.set_chain_ids(None, Some(3));
+                }
+            }));
+            layer.seal_and_queue_flush(segment_id);
+        }
+        assert!(ran.get(), "the chain pointer must have been rewritten");
+        assert_eq!((segment.state(), segment.prev()), (State::Sealed, Some(3)));
+        let requests = layer.take_flush_queue();
+        assert_eq!(
+            requests.iter().map(|r| r.segment_id).collect::<Vec<_>>(),
+            vec![segment_id],
+            "the sealed segment was not queued for flush"
+        );
+        layer.complete_flush(segment_id);
+    }
+
     /// A write whose chosen segment expires, is freed and is given to another
     /// bucket before the append does not append into it.
     #[test]

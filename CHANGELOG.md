@@ -253,6 +253,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   broken. Before, the connection stayed open with the rest of the read discarded, so later bytes of
   the same request could run as commands. An empty array (`*0`) gets no reply, as in Redis; it was
   answered with an error. Affects v0.2.0 to v0.5.1
+- With the segment backend, `policy = "s3fifo"` and several workers, a SET into the admission
+  queue that stalled between choosing its segment and copying the item in could write into that
+  segment after eviction had freed it and another worker had reused it: the stalled copy landed
+  over items of the segment's new use, so a GET of one of those keys could answer the stalled
+  key's bytes or a torn mix, and the eviction that later scanned them could misread where each
+  item starts. The write now holds the segment, as a two-phase SET does, so eviction leaves a
+  segment a SET is copying into unreused until the copy ends, and a SET whose segment was freed
+  while it was choosing takes another. Affects v0.2.0 to v0.5.1
+- With the segment backend and `policy = "s3fifo"`, a SET was refused with an out-of-memory error
+  when eviction could free no segment of the admission queue, even though the item fit in the
+  queue's current segment and needed none. Such a SET is now stored. Affects v0.2.0 to v0.5.1
 - With the segment backend and several workers, evicting a segment could read an item that a SET
   on another worker was still copying into it. The eviction could then misread that item's length,
   and with it where every later item in the segment starts: an item it skipped or misread kept its
@@ -260,9 +271,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Compaction, the `merge` policy and the disk tier's eviction and flush read segments the same way;
   a flush could write a half-copied item to disk. Each now waits for the copies in progress in the
   segment, which take no longer than copying the item; a large SET still being received is not
-  waited for. With `policy = "s3fifo"`, one older window stays open: a SET into the admission
-  queue that stalls between choosing a segment and copying into it can write into that segment
-  after it is freed and reused. Affects v0.2.0 to v0.5.1
+  waited for. Affects v0.2.0 to v0.5.1
 - With the segment backend and several workers, removing a segment could corrupt the segment lists
   of two TTL ranges until restart. This happened when the segment was freed and reused for another
   TTL range while the removal was waiting. The range it had moved to kept a count one too high, and
@@ -288,6 +297,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that was never absent answer `:0` (`NOT_FOUND`) while it stayed readable. The delete looks the
   key up again; a key holding a hash, list or set takes the same path. In every release from
   v0.2.0 to v0.5.1
+- With the segment backend's disk tier (io_uring), a full segment could be left in RAM and never
+  written to disk: its seal failed when another thread changed the segment's chain link at the
+  same moment (the bucket's head being evicted, for one), and the write then sealed the segment, on
+  appending a new one, without queueing its flush. Its items stayed served from the write buffer,
+  never reached the disk, and kept a write buffer from the pool until the segment was evicted. The
+  seal now retries while the segment is still live. Affects v0.4.0 to v0.5.1
 - With the segment backend's disk tier, an `INCR`, `DECR`, `INCRBY` or `DECRBY`, or a memcache
   `incr` or `decr`, of a key whose item was on the disk tier could stop the worker that ran it: on
   the mmap tier for any such item, on the direct-I/O tier for one not yet written to disk. It now
