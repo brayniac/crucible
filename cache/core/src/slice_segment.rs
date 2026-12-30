@@ -704,16 +704,26 @@ impl<'a> SliceSegment<'a> {
     /// If this method returns `Ok`, the ref_count has been incremented and
     /// the caller must ensure it is decremented when done (typically by
     /// constructing a `ValueRef` from the returned pointers).
-    pub fn get_value_ref_raw(&self, offset: u32, key: &[u8]) -> Result<ValueRefRaw, CacheError> {
+    ///
+    /// The pin admits only the incarnation `incarnation` -- the one the
+    /// caller's location names -- and the key is checked under it. See
+    /// [`SegmentGuard::get_item_at`] for why that is the only correct order
+    /// (CRUCIBLE-129).
+    pub fn get_value_ref_raw(
+        &self,
+        offset: u32,
+        key: &[u8],
+        incarnation: u8,
+    ) -> Result<ValueRefRaw, CacheError> {
         // The two-phase pin, with the guard predicate: a condemned segment is
         // readable only for a reference already held, so a fresh acquire here
-        // is a stale location and must miss (#127). One body for every acquire
-        // site in the crate -- see `segment::try_acquire_pin` for why the
-        // post-increment re-check is the load-bearing half and how a test
-        // reaches the window between the two (#134).
-        if !crate::segment::try_acquire_pin(
+        // is a stale location and must miss (#127). See
+        // `segment::try_acquire_pin` for why the post-increment re-check is
+        // the load-bearing half (#134), and `try_acquire_pin_at` for the tag.
+        if !crate::segment::try_acquire_pin_at(
             &self.ref_count,
             &self.metadata,
+            incarnation,
             State::admits_guard_reader,
             || self.release_ref(),
         ) {
@@ -1860,20 +1870,19 @@ impl SegmentGuard for SliceSegment<'_> {
         }
     }
 
-    fn get_item_verified(
+    fn get_item_at(
         &self,
         offset: u32,
-        header_info: (u8, u8, u32),
+        key: &[u8],
+        incarnation: u8,
     ) -> Result<Self::Guard<'_>, CacheError> {
-        // The two-phase pin, with the guard predicate: a condemned segment is
-        // readable only for a reference already held, so a fresh acquire here
-        // is a stale location and must miss (#127). One body for every acquire
-        // site in the crate -- see `segment::try_acquire_pin` for why the
-        // post-increment re-check is the load-bearing half and how a test
-        // reaches the window between the two (#134).
-        if !crate::segment::try_acquire_pin(
+        // The two-phase pin, admitting only the location's incarnation; the
+        // key is checked under it (CRUCIBLE-129). See
+        // `segment::try_acquire_pin_at`.
+        if !crate::segment::try_acquire_pin_at(
             &self.ref_count,
             &self.metadata,
+            incarnation,
             State::admits_guard_reader,
             || self.release_ref(),
         ) {
@@ -1882,54 +1891,11 @@ impl SegmentGuard for SliceSegment<'_> {
 
         fence(Ordering::Acquire);
 
-        let (key_len, optional_len, value_len) = header_info;
-        let header_size = if self.is_per_item_ttl() {
-            TtlHeader::SIZE
+        if self.is_per_item_ttl() {
+            self.get_item_guard_ttl(offset, key)
         } else {
-            BasicHeader::SIZE
-        };
-
-        // Compute padded item size
-        let item_size =
-            (header_size + optional_len as usize + key_len as usize + value_len as usize + 7) & !7;
-
-        // Validate offset bounds
-        if offset as usize + item_size > self.capacity as usize {
-            self.release_ref();
-            return Err(CacheError::InvalidOffset);
+            self.get_item_guard_basic(offset, key)
         }
-
-        let data_ptr = unsafe { self.data.as_ptr().add(offset as usize) };
-
-        // Compute slice boundaries from header info
-        let optional_start = header_size;
-        let optional_end = optional_start + optional_len as usize;
-        let key_start = optional_end;
-        let key_end = key_start + key_len as usize;
-        let value_start = key_end;
-        let value_end = value_start + value_len as usize;
-
-        // Body only -- see the note in `get_item`: a slice spanning the header
-        // would include the flags byte that `mark_deleted` writes after
-        // publication, and creating it races that write.
-        let stored_key =
-            unsafe { std::slice::from_raw_parts(data_ptr.add(key_start), key_end - key_start) };
-        let stored_value = unsafe {
-            std::slice::from_raw_parts(data_ptr.add(value_start), value_end - value_start)
-        };
-        let stored_optional = unsafe {
-            std::slice::from_raw_parts(data_ptr.add(optional_start), optional_end - optional_start)
-        };
-
-        Ok(BasicItemGuard::new(
-            &self.ref_count,
-            stored_key,
-            stored_value,
-            stored_optional,
-            &self.metadata,
-            self.free_queue,
-            self.id(),
-        ))
     }
 }
 
@@ -2266,14 +2232,14 @@ mod tests {
             #[derive(Clone, Copy, Debug)]
             enum Entry {
                 GetItem,
-                GetItemVerified,
+                GetItemAt,
                 GetValueRefRaw,
                 TryAcquireRead,
             }
 
             for entry in [
                 Entry::GetItem,
-                Entry::GetItemVerified,
+                Entry::GetItemAt,
                 Entry::GetValueRefRaw,
                 Entry::TryAcquireRead,
             ] {
@@ -2303,8 +2269,12 @@ mod tests {
                     let admitted = match entry {
                         Entry::GetItem => segment.get_item(0, b"key").is_ok(),
                         // key_len 3, optional_len 0, value_len 5 -- "key"/"value".
-                        Entry::GetItemVerified => segment.get_item_verified(0, (3, 0, 5)).is_ok(),
-                        Entry::GetValueRefRaw => segment.get_value_ref_raw(0, b"key").is_ok(),
+                        Entry::GetItemAt => segment
+                            .get_item_at(0, b"key", segment.incarnation())
+                            .is_ok(),
+                        Entry::GetValueRefRaw => segment
+                            .get_value_ref_raw(0, b"key", segment.incarnation())
+                            .is_ok(),
                         Entry::TryAcquireRead => segment.try_acquire_read(),
                     };
                     assert!(
@@ -2416,7 +2386,9 @@ mod tests {
         let (segment, ptr, layout) = condemned_segment_with_one_item(10);
 
         assert!(
-            segment.get_value_ref_raw(0, b"key").is_err(),
+            segment
+                .get_value_ref_raw(0, b"key", segment.incarnation())
+                .is_err(),
             "a fresh zero-copy read must not resolve against a condemned segment"
         );
         assert_eq!(
@@ -2457,26 +2429,28 @@ mod tests {
         unsafe { free_test_segment(ptr, layout) };
     }
 
-    /// `get_item_verified` must miss on a condemned segment (#127).
+    /// `get_item_at` must miss on a condemned segment (#127).
     ///
-    /// This is the layers' hot path: they parse the header themselves and then
-    /// ask for the guard, so the gate has to be here too and not only in
-    /// `get_item`.
+    /// This is the layers' hot path, so the gate has to be here too and not
+    /// only in `get_item`.
     #[test]
-    fn test_condemned_segment_refuses_get_item_verified() {
+    fn test_condemned_segment_refuses_get_item_at() {
         let (segment, ptr, layout) = create_test_segment(0, false, 12, 64 * 1024);
         assert!(segment.try_reserve());
         assert!(segment.cas_metadata(State::Reserved, State::Live, None, None));
         segment.append_item(b"key", b"value", &[]).expect("append");
-        let header_info = segment
-            .verify_key_with_header(0, b"key", false)
-            .expect("header parses while the segment is live");
+        let incarnation = segment.incarnation();
         assert!(segment.cas_metadata(State::Live, State::Sealed, None, None));
         assert!(segment.cas_metadata(State::Sealed, State::AwaitingRelease, None, None));
+        assert_eq!(
+            segment.incarnation(),
+            incarnation,
+            "the refusal below must come from the state, not the tag"
+        );
 
         assert!(
-            segment.get_item_verified(0, header_info).is_err(),
-            "a pre-verified read must not resolve against a condemned segment"
+            segment.get_item_at(0, b"key", incarnation).is_err(),
+            "a location's read must not resolve against a condemned segment"
         );
         assert_eq!(segment.ref_count(), 0);
         assert_eq!(

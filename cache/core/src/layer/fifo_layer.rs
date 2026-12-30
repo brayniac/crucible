@@ -525,7 +525,7 @@ impl Layer for FifoLayer {
             return None;
         }
 
-        let (_, segment_id, _, offset) = location.unpack(self.pool.layout());
+        let (_, segment_id, incarnation, offset) = location.unpack(self.pool.layout());
         let segment = self.pool.get(segment_id)?;
 
         // Check segment state. Condemned is excluded: the hashtable entries are
@@ -535,15 +535,14 @@ impl Layer for FifoLayer {
             return None;
         }
 
-        // Verify key matches and check expiration in one parse (before acquiring ref count)
-        let now = Self::now_secs();
-        let header_info = segment.verify_key_unexpired(offset, key, now)?;
-
         #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
         crate::segment::interpose::fire(crate::segment::interpose::GET_BEFORE_PIN);
 
-        // Get item using pre-verified header info (single parse path)
-        segment.get_item_verified(offset, header_info).ok()
+        // Pin the location's incarnation, then check the key, deletion and
+        // expiry under the pin. Checking the key first left a window in which
+        // the segment could be evicted and reused, and the guard then served
+        // the next incarnation's bytes at `offset` (CRUCIBLE-129).
+        segment.get_item_at(offset, key, incarnation).ok()
     }
 
     fn mark_deleted(&self, location: ItemLocation) {
@@ -573,10 +572,10 @@ impl Layer for FifoLayer {
             return None;
         }
 
-        let (_, segment_id, _, offset) = location.unpack(self.pool.layout());
+        let (_, segment_id, incarnation, offset) = location.unpack(self.pool.layout());
         let segment = self.pool.get(segment_id)?;
         let now = Self::now_secs();
-        segment.item_ttl(offset, now)
+        super::read_if_current(segment, incarnation, || segment.item_ttl(offset, now))
     }
 
     fn item_expiry(&self, location: ItemLocation) -> Option<crate::KeyExpiry> {
@@ -584,9 +583,11 @@ impl Layer for FifoLayer {
             return None;
         }
 
-        let (_, segment_id, _, offset) = location.unpack(self.pool.layout());
+        let (_, segment_id, incarnation, offset) = location.unpack(self.pool.layout());
         let segment = self.pool.get(segment_id)?;
-        segment.item_expiry(offset, Self::now_secs())
+        super::read_if_current(segment, incarnation, || {
+            segment.item_expiry(offset, Self::now_secs())
+        })
     }
 
     fn evict<H: Hashtable>(&self, hashtable: &H) -> bool {

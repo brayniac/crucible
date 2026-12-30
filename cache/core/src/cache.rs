@@ -157,7 +157,7 @@ impl CacheLayer {
                 if location.pool_id() != pool.pool_id() {
                     return None;
                 }
-                let (_, segment_id, _, offset) = location.unpack(pool.layout());
+                let (_, segment_id, incarnation, offset) = location.unpack(pool.layout());
                 let segment = pool.get(segment_id)?;
                 let state = segment.state();
                 // Condemned: hashtable entries are gone, so this location is
@@ -165,7 +165,11 @@ impl CacheLayer {
                 if !state.is_readable() || state.is_condemned() {
                     return None;
                 }
-                segment.get_value_ref_raw(offset, key).ok()
+                #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+                crate::segment::interpose::fire(crate::segment::interpose::GET_BEFORE_PIN);
+                // Pinned at the location's incarnation, the key checked under
+                // the pin (CRUCIBLE-129).
+                segment.get_value_ref_raw(offset, key, incarnation).ok()
             }};
         }
 

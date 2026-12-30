@@ -1910,7 +1910,7 @@ impl Layer for TtlLayer {
             return None;
         }
 
-        let (_, segment_id, _, offset) = location.unpack(self.pool.layout());
+        let (_, segment_id, incarnation, offset) = location.unpack(self.pool.layout());
         let segment = self.pool.get(segment_id)?;
 
         // Check segment state. Condemned is excluded: the hashtable entries are
@@ -1920,21 +1920,15 @@ impl Layer for TtlLayer {
             return None;
         }
 
-        // Check segment-level TTL first (cheap atomic read)
-        let now = Self::now_secs();
-        let expire_at = segment.expire_at();
-        if expire_at > 0 && now >= expire_at {
-            return None;
-        }
-
-        // Verify key matches (before acquiring ref count)
-        let header_info = segment.verify_key_unexpired(offset, key, now)?;
-
         #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
         crate::segment::interpose::fire(crate::segment::interpose::GET_BEFORE_PIN);
 
-        // Get item using pre-verified header info (single parse path)
-        segment.get_item_verified(offset, header_info).ok()
+        // Pin the location's incarnation, then check the segment's TTL, the
+        // key and deletion under the pin. Checking the key first left a
+        // window in which the segment could be evicted and reused, and the
+        // guard then served the next incarnation's bytes at `offset`
+        // (CRUCIBLE-129).
+        segment.get_item_at(offset, key, incarnation).ok()
     }
 
     fn mark_deleted(&self, location: ItemLocation) {
@@ -1946,9 +1940,12 @@ impl Layer for TtlLayer {
             return None;
         }
 
-        let segment = self.pool.get(location.segment_id(self.pool.layout()))?;
+        let (_, segment_id, incarnation, _) = location.unpack(self.pool.layout());
+        let segment = self.pool.get(segment_id)?;
         let now = Self::now_secs();
-        segment.segment_ttl(now)
+        // Under a pin of the location's incarnation: a reused segment's
+        // deadline is another item's (CRUCIBLE-129).
+        crate::layer::read_if_current(segment, incarnation, || segment.segment_ttl(now))
     }
 
     fn item_expiry(&self, location: ItemLocation) -> Option<crate::KeyExpiry> {
@@ -1956,12 +1953,15 @@ impl Layer for TtlLayer {
             return None;
         }
 
-        let segment = self.pool.get(location.segment_id(self.pool.layout()))?;
+        let (_, segment_id, incarnation, _) = location.unpack(self.pool.layout());
+        let segment = self.pool.get(segment_id)?;
         // Reads treat a segment deadline of 0 as none.
-        Some(crate::KeyExpiry::from_deadline(
-            segment.expire_at(),
-            Self::now_secs(),
-        ))
+        crate::layer::read_if_current(segment, incarnation, || {
+            Some(crate::KeyExpiry::from_deadline(
+                segment.expire_at(),
+                Self::now_secs(),
+            ))
+        })
     }
 
     fn evict<H: Hashtable>(&self, hashtable: &H) -> bool {

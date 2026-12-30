@@ -226,6 +226,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that memory and not the small queue's size limits what it holds. The default of 26 is unchanged
 
 ### Fixed
+- With the segment backend, a read could answer another key's value. It checked the key at the
+  item's place in its segment, and only then held the segment against eviction; a read delayed
+  between the two, while the segment was evicted and filled again, was served whatever item was now
+  at that place. It happened under eviction load with any policy, more often with
+  `policy = "s3fifo"`. A read now holds the segment first, checks under the hold that the segment
+  has not been reused since the key was found, and then checks the key; otherwise it is a miss.
+  Affected: `SegCache::get` and `with_item`, and in `crucible-server` every read that copies the
+  value -- MGET, GET with a CAS token (`gets`), and the reads of APPEND, PREPEND,
+  INCR, DECR and EXPIRE. `TTL` and `PTTL` could answer the time left of another key or another
+  segment. The server's zero-copy single-key GET already checked the key under the hold and could
+  not answer another key, but did not check for a reuse: a key written again at the same place
+  while the read was delayed could be answered half written. Every release from v0.2.0 to v0.5.1
+  has the fault. **`crucible-proxy`'s local cache is affected**: it reads the segment backend with
+  `with_item`, so a local hit could answer another key's value. `cache-core` library:
+  `SegmentGuard::get_item_verified` is replaced by `SegmentGuard::get_item_at`, which takes the
+  incarnation of the item's location, and `SliceSegment::get_value_ref_raw` and
+  `FileSegment::get_value_ref_raw` take it as a third argument
 - A RESP request the server refuses — the wrong number of arguments, an unknown command, or an
   argument that does not parse — discarded the commands pipelined after it in the same read: only
   the error was answered, the client got fewer replies than requests, and the bytes of the dropped
