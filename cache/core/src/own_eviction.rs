@@ -80,10 +80,13 @@
 //!
 //! # Cost
 //!
-//! Outside a watch the hooks cost one thread-local load and a compare per
-//! entry an eviction removes. A DELETE adds two loads of a line written
-//! only by fallbacks, and a fence. A flush adds two increments. A SET and
-//! a GET add nothing.
+//! Outside a watch the hooks cost two thread-local loads and compares per
+//! entry the hashtable removes (one before, one after), and one per entry
+//! it moves; a SET pays them only for what its eviction removes or moves.
+//! A DELETE adds two loads of lines written only by fallbacks, and a fence:
+//! measured at about 5 ns of 210 for a DELETE that finds its key and 10 ns
+//! of 175 for one that does not. A flush adds two increments. A GET adds
+//! nothing.
 
 use std::cell::Cell;
 
