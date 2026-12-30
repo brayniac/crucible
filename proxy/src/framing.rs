@@ -118,8 +118,8 @@ pub(crate) fn elements(request: &[u8]) -> impl Iterator<Item = &[u8]> {
 /// The commands after it are run in order, as in Redis, though Redis accepts
 /// some requests refused here, such as `PING message` and `DEL k1 k2`, and
 /// its unknown-command error goes on to list the arguments. Text from the
-/// client is cut to 128 bytes and has its line breaks replaced, so that the
-/// reply is one line.
+/// client is cut to 128 bytes and has its control characters replaced, so
+/// that the reply is one line.
 pub(crate) fn error_reply(request: &[u8], e: &ParseError) -> Vec<u8> {
     let name = elements(request).next().unwrap_or_default();
     let msg = match e {
@@ -154,12 +154,14 @@ pub(crate) fn flush_args_valid(request: &[u8]) -> bool {
     }
 }
 
-/// `text` from a client, made safe to put in a one-line reply.
+/// `text` from a client, made safe to put in a one-line reply: cut to 128
+/// bytes, and each control character, CR and LF among them, replaced by a
+/// space. `client_text` in `crucible-server`'s `connection.rs` does the same.
 fn client_text(text: &[u8]) -> String {
     const MAX: usize = 128;
     String::from_utf8_lossy(&text[..text.len().min(MAX)])
         .chars()
-        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+        .map(|c| if c.is_control() { ' ' } else { c })
         .collect()
 }
 
@@ -251,6 +253,10 @@ mod tests {
         let data = request(&[b"FO\r\nO", b"x"]);
         let e = resp_proto::Command::parse(&data).unwrap_err();
         assert_eq!(error_reply(&data, &e), b"-ERR unknown command 'FO  O'\r\n");
+        // Other control characters are replaced too.
+        let data = request(&[b"F\x00O\x1bO\x7f", b"x"]);
+        let e = resp_proto::Command::parse(&data).unwrap_err();
+        assert_eq!(error_reply(&data, &e), b"-ERR unknown command 'F O O '\r\n");
     }
 
     #[test]
