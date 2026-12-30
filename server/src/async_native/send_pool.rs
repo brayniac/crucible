@@ -276,8 +276,8 @@ mod tests {
         // Neither fits; both queue, b first.
         assert!(try_take_fair(1000, &mut b).is_none());
         assert!(try_take_fair(1000, &mut c).is_none());
-        let mut wait_b = Box::pin(queued(b.as_ref().unwrap()));
-        let mut wait_c = Box::pin(queued(c.as_ref().unwrap()));
+        let mut wait_b = std::pin::pin!(queued(b.as_ref().unwrap()));
+        let mut wait_c = std::pin::pin!(queued(c.as_ref().unwrap()));
         assert!(wait_b.as_mut().poll(&mut cx).is_pending());
         assert!(wait_c.as_mut().poll(&mut cx).is_pending());
         // A newcomer does not jump the queue, though there is room now.
@@ -314,7 +314,7 @@ mod tests {
         }
 
         // The tick wakes only after a quiet millisecond.
-        let mut f = Box::pin(parked());
+        let mut f = std::pin::pin!(parked());
         assert!(f.as_mut().poll(&mut cx).is_pending());
         LAST_TICK_WAKE.with(|t| t.set(Some(Instant::now())));
         tick();
