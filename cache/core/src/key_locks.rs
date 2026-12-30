@@ -66,19 +66,18 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// Threads that lock one key never hold the lock at the same time.
+    ///
+    /// Fewer iterations under Miri, which runs this far slower.
     #[test]
-    #[cfg_attr(
-        miri,
-        ignore = "Miri rejects parking_lot's futex call when a lock is contended"
-    )]
     fn one_key_is_locked_by_one_thread_at_a_time() {
+        let iterations = if cfg!(miri) { 200 } else { 10_000 };
         let locks = KeyLocks::new();
         let inside = AtomicUsize::new(0);
         let overlaps = AtomicUsize::new(0);
         std::thread::scope(|s| {
             for _ in 0..4 {
                 s.spawn(|| {
-                    for _ in 0..10_000 {
+                    for _ in 0..iterations {
                         let _guard = locks.lock(b"key");
                         if inside.fetch_add(1, Ordering::SeqCst) != 0 {
                             overlaps.fetch_add(1, Ordering::SeqCst);
