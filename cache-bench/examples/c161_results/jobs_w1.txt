@@ -1,0 +1,108 @@
+$C161_DIR/w1a_64_0.9.bin oraclegeneral 64MB s3fifo 17 A0 1 277682 w1a_64_0.9_p17_A0_s1
+$C161_DIR/w1a_64_0.9.bin oraclegeneral 64MB s3fifo 17 A1 1 277682 w1a_64_0.9_p17_A1_s1
+$C161_DIR/w1a_64_0.9.bin oraclegeneral 64MB merge 17 M 1 277682 w1a_64_0.9_p17_M_s1
+$C161_DIR/w1a_64_0.6.bin oraclegeneral 64MB s3fifo 17 A0 1 277682 w1a_64_0.6_p17_A0_s1
+$C161_DIR/w1a_64_0.6.bin oraclegeneral 64MB s3fifo 17 A1 1 277682 w1a_64_0.6_p17_A1_s1
+$C161_DIR/w1a_64_0.6.bin oraclegeneral 64MB merge 17 M 1 277682 w1a_64_0.6_p17_M_s1
+$C161_DIR/w1b_64_0.9.bin oraclegeneral 64MB s3fifo 17 A0 1 277682 w1b_64_0.9_p17_A0_s1
+$C161_DIR/w1b_64_0.9.bin oraclegeneral 64MB s3fifo 17 A1 1 277682 w1b_64_0.9_p17_A1_s1
+$C161_DIR/w1b_64_0.9.bin oraclegeneral 64MB merge 17 M 1 277682 w1b_64_0.9_p17_M_s1
+$C161_DIR/w1b_64_0.6.bin oraclegeneral 64MB s3fifo 17 A0 1 277682 w1b_64_0.6_p17_A0_s1
+$C161_DIR/w1b_64_0.6.bin oraclegeneral 64MB s3fifo 17 A1 1 277682 w1b_64_0.6_p17_A1_s1
+$C161_DIR/w1b_64_0.6.bin oraclegeneral 64MB merge 17 M 1 277682 w1b_64_0.6_p17_M_s1
+$C161_DIR/w1a_64_0.9.bin oraclegeneral 64MB s3fifo 15 A0 1 277682 w1a_64_0.9_p15_A0_s1
+$C161_DIR/w1a_64_0.9.bin oraclegeneral 64MB s3fifo 15 A1 1 277682 w1a_64_0.9_p15_A1_s1
+$C161_DIR/w1a_64_0.9.bin oraclegeneral 64MB merge 15 M 1 277682 w1a_64_0.9_p15_M_s1
+$C161_DIR/w1a_1024_0.9.bin oraclegeneral 1GB s3fifo 21 A0 1 4615341 w1a_1024_0.9_p21_A0_s1
+$C161_DIR/w1a_1024_0.9.bin oraclegeneral 1GB s3fifo 21 A1 1 4615341 w1a_1024_0.9_p21_A1_s1
+$C161_DIR/w1a_1024_0.9.bin oraclegeneral 1GB merge 21 M 1 4615341 w1a_1024_0.9_p21_M_s1
+$C161_DIR/w1a_1024_0.6.bin oraclegeneral 1GB s3fifo 21 A0 1 4615341 w1a_1024_0.6_p21_A0_s1
+$C161_DIR/w1a_1024_0.6.bin oraclegeneral 1GB s3fifo 21 A1 1 4615341 w1a_1024_0.6_p21_A1_s1
+$C161_DIR/w1a_1024_0.6.bin oraclegeneral 1GB merge 21 M 1 4615341 w1a_1024_0.6_p21_M_s1
+$C161_DIR/w1b_1024_0.9.bin oraclegeneral 1GB s3fifo 21 A0 1 4615341 w1b_1024_0.9_p21_A0_s1
+$C161_DIR/w1b_1024_0.9.bin oraclegeneral 1GB s3fifo 21 A1 1 4615341 w1b_1024_0.9_p21_A1_s1
+$C161_DIR/w1b_1024_0.9.bin oraclegeneral 1GB merge 21 M 1 4615341 w1b_1024_0.9_p21_M_s1
+$C161_DIR/w1b_1024_0.6.bin oraclegeneral 1GB s3fifo 21 A0 1 4615341 w1b_1024_0.6_p21_A0_s1
+$C161_DIR/w1b_1024_0.6.bin oraclegeneral 1GB s3fifo 21 A1 1 4615341 w1b_1024_0.6_p21_A1_s1
+$C161_DIR/w1b_1024_0.6.bin oraclegeneral 1GB merge 21 M 1 4615341 w1b_1024_0.6_p21_M_s1
+$C161_DIR/w1a_64_0.9.bin oraclegeneral 64MB s3fifo 17 A0 2 277682 w1a_64_0.9_p17_A0_s2
+$C161_DIR/w1a_64_0.9.bin oraclegeneral 64MB s3fifo 17 A1 2 277682 w1a_64_0.9_p17_A1_s2
+$C161_DIR/w1a_64_0.9.bin oraclegeneral 64MB merge 17 M 2 277682 w1a_64_0.9_p17_M_s2
+$C161_DIR/w1a_64_0.6.bin oraclegeneral 64MB s3fifo 17 A0 2 277682 w1a_64_0.6_p17_A0_s2
+$C161_DIR/w1a_64_0.6.bin oraclegeneral 64MB s3fifo 17 A1 2 277682 w1a_64_0.6_p17_A1_s2
+$C161_DIR/w1a_64_0.6.bin oraclegeneral 64MB merge 17 M 2 277682 w1a_64_0.6_p17_M_s2
+$C161_DIR/w1b_64_0.9.bin oraclegeneral 64MB s3fifo 17 A0 2 277682 w1b_64_0.9_p17_A0_s2
+$C161_DIR/w1b_64_0.9.bin oraclegeneral 64MB s3fifo 17 A1 2 277682 w1b_64_0.9_p17_A1_s2
+$C161_DIR/w1b_64_0.9.bin oraclegeneral 64MB merge 17 M 2 277682 w1b_64_0.9_p17_M_s2
+$C161_DIR/w1b_64_0.6.bin oraclegeneral 64MB s3fifo 17 A0 2 277682 w1b_64_0.6_p17_A0_s2
+$C161_DIR/w1b_64_0.6.bin oraclegeneral 64MB s3fifo 17 A1 2 277682 w1b_64_0.6_p17_A1_s2
+$C161_DIR/w1b_64_0.6.bin oraclegeneral 64MB merge 17 M 2 277682 w1b_64_0.6_p17_M_s2
+$C161_DIR/w1a_64_0.9.bin oraclegeneral 64MB s3fifo 15 A0 2 277682 w1a_64_0.9_p15_A0_s2
+$C161_DIR/w1a_64_0.9.bin oraclegeneral 64MB s3fifo 15 A1 2 277682 w1a_64_0.9_p15_A1_s2
+$C161_DIR/w1a_64_0.9.bin oraclegeneral 64MB merge 15 M 2 277682 w1a_64_0.9_p15_M_s2
+$C161_DIR/w1a_1024_0.9.bin oraclegeneral 1GB s3fifo 21 A0 2 4615341 w1a_1024_0.9_p21_A0_s2
+$C161_DIR/w1a_1024_0.9.bin oraclegeneral 1GB s3fifo 21 A1 2 4615341 w1a_1024_0.9_p21_A1_s2
+$C161_DIR/w1a_1024_0.9.bin oraclegeneral 1GB merge 21 M 2 4615341 w1a_1024_0.9_p21_M_s2
+$C161_DIR/w1a_1024_0.6.bin oraclegeneral 1GB s3fifo 21 A0 2 4615341 w1a_1024_0.6_p21_A0_s2
+$C161_DIR/w1a_1024_0.6.bin oraclegeneral 1GB s3fifo 21 A1 2 4615341 w1a_1024_0.6_p21_A1_s2
+$C161_DIR/w1a_1024_0.6.bin oraclegeneral 1GB merge 21 M 2 4615341 w1a_1024_0.6_p21_M_s2
+$C161_DIR/w1b_1024_0.9.bin oraclegeneral 1GB s3fifo 21 A0 2 4615341 w1b_1024_0.9_p21_A0_s2
+$C161_DIR/w1b_1024_0.9.bin oraclegeneral 1GB s3fifo 21 A1 2 4615341 w1b_1024_0.9_p21_A1_s2
+$C161_DIR/w1b_1024_0.9.bin oraclegeneral 1GB merge 21 M 2 4615341 w1b_1024_0.9_p21_M_s2
+$C161_DIR/w1b_1024_0.6.bin oraclegeneral 1GB s3fifo 21 A0 2 4615341 w1b_1024_0.6_p21_A0_s2
+$C161_DIR/w1b_1024_0.6.bin oraclegeneral 1GB s3fifo 21 A1 2 4615341 w1b_1024_0.6_p21_A1_s2
+$C161_DIR/w1b_1024_0.6.bin oraclegeneral 1GB merge 21 M 2 4615341 w1b_1024_0.6_p21_M_s2
+$C161_DIR/w1a_64_0.9.bin oraclegeneral 64MB s3fifo 17 A0 3 277682 w1a_64_0.9_p17_A0_s3
+$C161_DIR/w1a_64_0.9.bin oraclegeneral 64MB s3fifo 17 A1 3 277682 w1a_64_0.9_p17_A1_s3
+$C161_DIR/w1a_64_0.9.bin oraclegeneral 64MB merge 17 M 3 277682 w1a_64_0.9_p17_M_s3
+$C161_DIR/w1a_64_0.6.bin oraclegeneral 64MB s3fifo 17 A0 3 277682 w1a_64_0.6_p17_A0_s3
+$C161_DIR/w1a_64_0.6.bin oraclegeneral 64MB s3fifo 17 A1 3 277682 w1a_64_0.6_p17_A1_s3
+$C161_DIR/w1a_64_0.6.bin oraclegeneral 64MB merge 17 M 3 277682 w1a_64_0.6_p17_M_s3
+$C161_DIR/w1b_64_0.9.bin oraclegeneral 64MB s3fifo 17 A0 3 277682 w1b_64_0.9_p17_A0_s3
+$C161_DIR/w1b_64_0.9.bin oraclegeneral 64MB s3fifo 17 A1 3 277682 w1b_64_0.9_p17_A1_s3
+$C161_DIR/w1b_64_0.9.bin oraclegeneral 64MB merge 17 M 3 277682 w1b_64_0.9_p17_M_s3
+$C161_DIR/w1b_64_0.6.bin oraclegeneral 64MB s3fifo 17 A0 3 277682 w1b_64_0.6_p17_A0_s3
+$C161_DIR/w1b_64_0.6.bin oraclegeneral 64MB s3fifo 17 A1 3 277682 w1b_64_0.6_p17_A1_s3
+$C161_DIR/w1b_64_0.6.bin oraclegeneral 64MB merge 17 M 3 277682 w1b_64_0.6_p17_M_s3
+$C161_DIR/w1a_64_0.9.bin oraclegeneral 64MB s3fifo 15 A0 3 277682 w1a_64_0.9_p15_A0_s3
+$C161_DIR/w1a_64_0.9.bin oraclegeneral 64MB s3fifo 15 A1 3 277682 w1a_64_0.9_p15_A1_s3
+$C161_DIR/w1a_64_0.9.bin oraclegeneral 64MB merge 15 M 3 277682 w1a_64_0.9_p15_M_s3
+$C161_DIR/w1a_1024_0.9.bin oraclegeneral 1GB s3fifo 21 A0 3 4615341 w1a_1024_0.9_p21_A0_s3
+$C161_DIR/w1a_1024_0.9.bin oraclegeneral 1GB s3fifo 21 A1 3 4615341 w1a_1024_0.9_p21_A1_s3
+$C161_DIR/w1a_1024_0.9.bin oraclegeneral 1GB merge 21 M 3 4615341 w1a_1024_0.9_p21_M_s3
+$C161_DIR/w1a_1024_0.6.bin oraclegeneral 1GB s3fifo 21 A0 3 4615341 w1a_1024_0.6_p21_A0_s3
+$C161_DIR/w1a_1024_0.6.bin oraclegeneral 1GB s3fifo 21 A1 3 4615341 w1a_1024_0.6_p21_A1_s3
+$C161_DIR/w1a_1024_0.6.bin oraclegeneral 1GB merge 21 M 3 4615341 w1a_1024_0.6_p21_M_s3
+$C161_DIR/w1b_1024_0.9.bin oraclegeneral 1GB s3fifo 21 A0 3 4615341 w1b_1024_0.9_p21_A0_s3
+$C161_DIR/w1b_1024_0.9.bin oraclegeneral 1GB s3fifo 21 A1 3 4615341 w1b_1024_0.9_p21_A1_s3
+$C161_DIR/w1b_1024_0.9.bin oraclegeneral 1GB merge 21 M 3 4615341 w1b_1024_0.9_p21_M_s3
+$C161_DIR/w1b_1024_0.6.bin oraclegeneral 1GB s3fifo 21 A0 3 4615341 w1b_1024_0.6_p21_A0_s3
+$C161_DIR/w1b_1024_0.6.bin oraclegeneral 1GB s3fifo 21 A1 3 4615341 w1b_1024_0.6_p21_A1_s3
+$C161_DIR/w1b_1024_0.6.bin oraclegeneral 1GB merge 21 M 3 4615341 w1b_1024_0.6_p21_M_s3
+$C161_DIR/w1a_64_0.9.bin oraclegeneral 64MB s3fifo 17 A0 1 0 fill_w1a_64_0.9_p17_A0_s1 277682
+$C161_DIR/w1a_64_0.9.bin oraclegeneral 64MB s3fifo 17 A1 1 0 fill_w1a_64_0.9_p17_A1_s1 277682
+$C161_DIR/w1a_64_0.9.bin oraclegeneral 64MB merge 17 M 1 0 fill_w1a_64_0.9_p17_M_s1 277682
+$C161_DIR/w1a_64_0.6.bin oraclegeneral 64MB s3fifo 17 A0 1 0 fill_w1a_64_0.6_p17_A0_s1 277682
+$C161_DIR/w1a_64_0.6.bin oraclegeneral 64MB s3fifo 17 A1 1 0 fill_w1a_64_0.6_p17_A1_s1 277682
+$C161_DIR/w1a_64_0.6.bin oraclegeneral 64MB merge 17 M 1 0 fill_w1a_64_0.6_p17_M_s1 277682
+$C161_DIR/w1b_64_0.9.bin oraclegeneral 64MB s3fifo 17 A0 1 0 fill_w1b_64_0.9_p17_A0_s1 277682
+$C161_DIR/w1b_64_0.9.bin oraclegeneral 64MB s3fifo 17 A1 1 0 fill_w1b_64_0.9_p17_A1_s1 277682
+$C161_DIR/w1b_64_0.9.bin oraclegeneral 64MB merge 17 M 1 0 fill_w1b_64_0.9_p17_M_s1 277682
+$C161_DIR/w1b_64_0.6.bin oraclegeneral 64MB s3fifo 17 A0 1 0 fill_w1b_64_0.6_p17_A0_s1 277682
+$C161_DIR/w1b_64_0.6.bin oraclegeneral 64MB s3fifo 17 A1 1 0 fill_w1b_64_0.6_p17_A1_s1 277682
+$C161_DIR/w1b_64_0.6.bin oraclegeneral 64MB merge 17 M 1 0 fill_w1b_64_0.6_p17_M_s1 277682
+$C161_DIR/w1a_64_0.9.bin oraclegeneral 64MB s3fifo 15 A0 1 0 fill_w1a_64_0.9_p15_A0_s1 277682
+$C161_DIR/w1a_64_0.9.bin oraclegeneral 64MB s3fifo 15 A1 1 0 fill_w1a_64_0.9_p15_A1_s1 277682
+$C161_DIR/w1a_64_0.9.bin oraclegeneral 64MB merge 15 M 1 0 fill_w1a_64_0.9_p15_M_s1 277682
+$C161_DIR/w1a_1024_0.9.bin oraclegeneral 1GB s3fifo 21 A0 1 0 fill_w1a_1024_0.9_p21_A0_s1 4615341
+$C161_DIR/w1a_1024_0.9.bin oraclegeneral 1GB s3fifo 21 A1 1 0 fill_w1a_1024_0.9_p21_A1_s1 4615341
+$C161_DIR/w1a_1024_0.9.bin oraclegeneral 1GB merge 21 M 1 0 fill_w1a_1024_0.9_p21_M_s1 4615341
+$C161_DIR/w1a_1024_0.6.bin oraclegeneral 1GB s3fifo 21 A0 1 0 fill_w1a_1024_0.6_p21_A0_s1 4615341
+$C161_DIR/w1a_1024_0.6.bin oraclegeneral 1GB s3fifo 21 A1 1 0 fill_w1a_1024_0.6_p21_A1_s1 4615341
+$C161_DIR/w1a_1024_0.6.bin oraclegeneral 1GB merge 21 M 1 0 fill_w1a_1024_0.6_p21_M_s1 4615341
+$C161_DIR/w1b_1024_0.9.bin oraclegeneral 1GB s3fifo 21 A0 1 0 fill_w1b_1024_0.9_p21_A0_s1 4615341
+$C161_DIR/w1b_1024_0.9.bin oraclegeneral 1GB s3fifo 21 A1 1 0 fill_w1b_1024_0.9_p21_A1_s1 4615341
+$C161_DIR/w1b_1024_0.9.bin oraclegeneral 1GB merge 21 M 1 0 fill_w1b_1024_0.9_p21_M_s1 4615341
+$C161_DIR/w1b_1024_0.6.bin oraclegeneral 1GB s3fifo 21 A0 1 0 fill_w1b_1024_0.6_p21_A0_s1 4615341
+$C161_DIR/w1b_1024_0.6.bin oraclegeneral 1GB s3fifo 21 A1 1 0 fill_w1b_1024_0.6_p21_A1_s1 4615341
+$C161_DIR/w1b_1024_0.6.bin oraclegeneral 1GB merge 21 M 1 0 fill_w1b_1024_0.6_p21_M_s1 4615341

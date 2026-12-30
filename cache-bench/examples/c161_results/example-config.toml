@@ -1,0 +1,19 @@
+[general]
+duration = "60s"
+warmup = "0s"
+threads = 1
+[cache]
+backend = "segment"
+policy = "s3fifo"
+heap_size = "64MB"
+segment_size = "1MB"
+hashtable_power = 17
+hashtable_seed = [1, 2, 3, 4]
+[workload]
+rate_limit = 0
+[workload.trace]
+path = "/home/brian/.local/state/autobahn/jobs/6b34f6d1-1544540-14-70a0f3f7/c161/w1a_64_0.9.bin"
+format = "oraclegeneral"
+warmup_records = 277682
+report_interval_records = 100000
+
