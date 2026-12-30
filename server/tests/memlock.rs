@@ -85,6 +85,31 @@ fn start(memlock: u64, budget: Option<&str>) -> Server {
     start_with(Some(memlock), &env, SMALL_SEGMENTS)
 }
 
+/// The soft and hard limits that `memlock` stands for: both of `memlock`
+/// bytes, or, with [`SOFT_BELOW_HARD`], half of this process's hard limit
+/// and that hard limit.
+fn limits(memlock: u64) -> (libc::rlim_t, libc::rlim_t) {
+    if memlock == SOFT_BELOW_HARD {
+        let mut rl = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `rl` is a valid out pointer.
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut rl) }, 0);
+        let soft = if rl.rlim_max == libc::RLIM_INFINITY {
+            4 << 20
+        } else {
+            rl.rlim_max / 2
+        };
+        (soft, rl.rlim_max)
+    } else {
+        (memlock as libc::rlim_t, memlock as libc::rlim_t)
+    }
+}
+
+/// A `memlock` that asks for a soft limit below the hard one.
+const SOFT_BELOW_HARD: u64 = u64::MAX;
+
 /// `heap_size`, `segment_size` and `max_value_size` of the cache.
 type Sizes = (&'static str, &'static str, &'static str);
 const SMALL_SEGMENTS: Sizes = ("64MB", "1MB", "900KB");
@@ -144,12 +169,12 @@ address = "127.0.0.1:{metrics}"
         cmd.env(k, v);
     }
     // SAFETY: setrlimit is async-signal-safe.
-    if let Some(memlock) = memlock {
+    if let Some((soft, hard)) = memlock.map(limits) {
         unsafe {
             cmd.pre_exec(move || {
                 let rl = libc::rlimit {
-                    rlim_cur: memlock as libc::rlim_t,
-                    rlim_max: memlock as libc::rlim_t,
+                    rlim_cur: soft,
+                    rlim_max: hard,
                 };
                 if libc::setrlimit(libc::RLIMIT_MEMLOCK, &rl) != 0 {
                     return Err(std::io::Error::last_os_error());
@@ -644,4 +669,22 @@ fn a_send_that_fails_while_the_connection_waits_for_a_request_closes_it() {
         closed > 0,
         "every send succeeded: the limit did not bite, so the test tested nothing"
     );
+}
+
+/// At startup the server raises its soft limit to the hard limit.
+#[test]
+#[serial]
+fn the_soft_limit_is_raised_to_the_hard_limit() {
+    let (soft, hard) = limits(SOFT_BELOW_HARD);
+    assert!(soft < hard);
+    let server = start_with(Some(SOFT_BELOW_HARD), &[], SMALL_SEGMENTS);
+    let limits = std::fs::read_to_string(format!("/proc/{}/limits", server.child.id())).unwrap();
+    let line = limits
+        .lines()
+        .find(|l| l.starts_with("Max locked memory"))
+        .expect("a locked-memory line");
+    let fields: Vec<_> = line.split_whitespace().collect();
+    // "Max locked memory <soft> <hard> bytes"
+    let (now_soft, now_hard) = (fields[3], fields[4]);
+    assert_eq!(now_soft, now_hard, "{line}");
 }
