@@ -159,6 +159,28 @@ fn the_oldest_sole_segment_is_evicted() {
     }
 }
 
+/// How long a read that missed waits for an eviction to be counted.
+const EVICTION_COUNT_WAIT: Duration = Duration::from_secs(5);
+/// How many times a SET is tried before it counts as failed.
+const SET_TRIES: u32 = 10;
+/// The sleep between tries of a SET.
+const SET_RETRY_SLEEP: Duration = Duration::from_millis(1);
+
+/// Whether the eviction count rises above `before` within
+/// [`EVICTION_COUNT_WAIT`].
+fn eviction_counted_after(cache: &SegCache, before: u64) -> bool {
+    let deadline = std::time::Instant::now() + EVICTION_COUNT_WAIT;
+    loop {
+        if evictions(cache) > before {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// With several writers on a heap where each segment is the only one of
 /// its bucket: a SET answered OK is readable right after it, unless an
 /// eviction was counted in between, and no read returns another value than
@@ -168,6 +190,15 @@ fn the_oldest_sole_segment_is_evicted() {
 /// does not detect an eviction that sweeps a segment before a SET publishes
 /// into it: that eviction is counted. The interpose tests in `cache-core`
 /// cover that race.
+///
+/// An eviction is counted after its sweep, so a read can miss before the
+/// count of the eviction that swept it: a miss waits up to
+/// [`EVICTION_COUNT_WAIT`] for the count. And a SET fails when every
+/// segment it could take is held by a writer that is not running, which on
+/// a loaded machine can last a scheduler time slice or more: a failed SET is
+/// retried, after a sleep, up to [`SET_TRIES`] times, and only a SET that
+/// fails every try counts against the limit. A cache that cannot evict a
+/// sole segment fails every try.
 #[test]
 fn concurrent_sets_are_readable_or_counted_as_evicted() {
     const THREADS: u64 = 4;
@@ -183,20 +214,31 @@ fn concurrent_sets_are_readable_or_counted_as_evicted() {
                 for i in 0..SETS {
                     let key = format!("t{t}k{}", i % 500);
                     value[..8].copy_from_slice(&i.to_le_bytes());
-                    let before = evictions(&cache);
-                    if Cache::set(&*cache, key.as_bytes(), &value, ttl((i + t) % 3)).is_err() {
+                    let mut tries = 0;
+                    let before = loop {
+                        let before = evictions(&cache);
+                        if Cache::set(&*cache, key.as_bytes(), &value, ttl((i + t) % 3)).is_ok() {
+                            break Some(before);
+                        }
+                        tries += 1;
+                        if tries == SET_TRIES {
+                            break None;
+                        }
+                        std::thread::sleep(SET_RETRY_SLEEP);
+                    };
+                    let Some(before) = before else {
                         failed.fetch_add(1, Ordering::Relaxed);
                         continue;
-                    }
+                    };
                     let read = cache.with_value(key.as_bytes(), |v| {
                         u64::from_le_bytes(v[..8].try_into().unwrap())
                     });
                     match read {
                         Some(x) => assert_eq!(x, i, "{key}: read another value than the last SET"),
                         None => assert!(
-                            evictions(&cache) > before,
-                            "{key}: SET {i} answered OK, and no eviction was counted before \
-                             its read missed"
+                            eviction_counted_after(&cache, before),
+                            "{key}: SET {i} answered OK, and no eviction was counted within \
+                             {EVICTION_COUNT_WAIT:?} of its read missing"
                         ),
                     }
                 }
