@@ -273,8 +273,8 @@ jobs:
     runs-on: ubuntu-latest
     # Sharded because one job does not fit. Slowest minutes per shard, summed
     # from the per-test times of six runs in December 2026: cache-slow 36,
-    # cache-races 37, cache 38, eviction 39, rest 25. Each shard runs on its
-    # own runner, and runners differ in speed by up to about 1.7x, so compare
+    # cache-races 37, cache 40, eviction 39, rest 25. Each shard runs on its
+    # own runner, and runners differ in speed by up to about 1.9x, so compare
     # a shard across several runs. The shards are:
     #
     #   cache-slow    the four `every_` tests of `cache::tests`
