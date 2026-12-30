@@ -2429,6 +2429,36 @@ mod tests {
         unsafe { free_test_segment(ptr, layout) };
     }
 
+    /// A location's readers refuse a location of another incarnation, and
+    /// hold no reference after refusing (CRUCIBLE-129). The key matches:
+    /// only the tag tells the item at `offset` is not the location's.
+    #[test]
+    fn location_readers_refuse_another_incarnation() {
+        let (segment, ptr, layout) = create_test_segment(0, false, 12, 64 * 1024);
+        assert!(segment.try_reserve());
+        assert!(segment.cas_metadata(State::Reserved, State::Live, None, None));
+        segment.append_item(b"key", b"value", &[]).expect("append");
+        let current = segment.incarnation();
+        let other = current.wrapping_add(1) & crate::location_layout::TAG_MASK;
+
+        assert!(segment.get_item_at(0, b"key", other).is_err());
+        assert!(segment.get_value_ref_raw(0, b"key", other).is_err());
+        assert_eq!(
+            segment.ref_count(),
+            0,
+            "a refused read must not keep its pin"
+        );
+
+        let guard = segment
+            .get_item_at(0, b"key", current)
+            .expect("current tag");
+        assert_eq!(guard.value(), b"value");
+        drop(guard);
+        assert_eq!(segment.ref_count(), 0);
+
+        unsafe { free_test_segment(ptr, layout) };
+    }
+
     /// `get_item_at` must miss on a condemned segment (#127).
     ///
     /// This is the layers' hot path, so the gate has to be here too and not
@@ -4983,7 +5013,7 @@ mod shuttle_tests {
     // ---- mirrors of the production protocol ------------------------------
 
     /// Mirror of the fresh-acquire gate the guard paths use
-    /// (`get_item`, `get_item_verified`, `get_value_ref_raw`).
+    /// (`get_item`, `get_item_at`, `get_value_ref_raw`).
     fn admits_guard_reader(state: State) -> bool {
         state.is_readable() && !state.is_condemned()
     }

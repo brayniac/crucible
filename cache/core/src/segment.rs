@@ -157,7 +157,7 @@ pub(crate) unsafe fn try_free_condemned<F: FnOnce()>(
 ///
 /// # One body, five call sites
 ///
-/// `SliceSegment::{get_item, get_item_verified, get_value_ref_raw,
+/// `SliceSegment::{get_item, get_item_at, get_value_ref_raw,
 /// try_acquire_read}` and `DiskSegmentMeta::try_acquire_read` each used to
 /// carry their own copy of this sequence, which is why #134 could delete any
 /// one of them and watch the whole suite stay green: there was no single
