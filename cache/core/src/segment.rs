@@ -377,11 +377,18 @@ pub(crate) mod interpose {
     /// its pin. A reader stalled here holds a location whose
     /// segment may be evicted and reused before the pin (CRUCIBLE-129).
     pub(crate) const GET_BEFORE_PIN: u8 = 15;
+    /// `TieredCache::cas`: after the token matched, before the new value is
+    /// written (and the write makes space).
+    pub(crate) const CAS_BEFORE_WRITE: u8 = 16;
+    /// `TieredCache::cas`: its own write evicted the item read, and it has
+    /// published the new item as an ADD; before it checks for a DELETE or
+    /// a flush since.
+    pub(crate) const CAS_AFTER_FALLBACK: u8 = 17;
     /// `TieredCache::unpublish_if_condemned`: after the segment's state and
     /// incarnation were read and the entry unlinked, before the item is
     /// marked deleted. A disk segment, which the writer does not pin, can be
     /// swept, freed and reused here (CRUCIBLE-138).
-    pub(crate) const UNPUBLISH_BEFORE_MARK: u8 = 16;
+    pub(crate) const UNPUBLISH_BEFORE_MARK: u8 = 18;
 
     /// What a test installs: called with the phase.
     pub(crate) type Hook = Box<dyn FnMut(u8)>;

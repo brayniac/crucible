@@ -196,6 +196,7 @@ pub use reservation::{SegmentReservation, SetReservation};
 
 // CAS (Compare-And-Swap) token
 mod cas;
+mod own_eviction;
 pub use cas::CasToken;
 
 // Numeric utilities for efficient storage of numeric values

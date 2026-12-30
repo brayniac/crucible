@@ -303,8 +303,8 @@ fn io_uring_layer(cache: &SegCache) -> (usize, &cache_core::IoUringDiskLayer) {
 /// is queued, so every write buffer can be held by a flush in flight. A
 /// demotion that then finds no buffer must not evict: the tier has free
 /// segments, and the segments a strategy evicts are flushed and hold no
-/// buffer. Before, each such refusal evicted, and with one TTL range and a
-/// lag of 1,700 SETs, 173 segments in use became 17 (CRUCIBLE-138).
+/// buffer. With an eviction for each such refusal, one TTL range and a lag
+/// of 1,700 SETs, 173 segments in use became 17 (CRUCIBLE-138).
 #[test]
 fn a_slow_disk_does_not_empty_an_io_uring_tier_with_room() {
     const SEGMENTS: usize = 256;
