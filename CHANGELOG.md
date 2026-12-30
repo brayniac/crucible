@@ -82,7 +82,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for what it adds, so a collection that grows evicts other items, and `s3fifo` queues a collection
   from its create. Each kind has a quarter of the hashtable's slots; once a kind's are all taken, a
   new hash, list or set evicts one of its kind, the least read of 5 sampled (under `random`, the
-  first sampled).
+  first sampled). Under `s3fifo` a collection that is not read or written again is evicted, as a
+  string is, once newer inserts have filled the small queue's `small_queue_percent` of the
+  hashtable's slots, even with memory free. `memory_limit` counts much less than small collections
+  use: 524,288 collections of one element are counted as 24 to 29 MiB, while the process's
+  resident memory grows by about 192 MiB for hashes, 176 MiB for sets and 72 MiB for lists.
   The string commands see a hash, list or set under their key, as Redis's do: `GET`, `APPEND`,
   `INCR`, `DECR`, `INCRBY` and `DECRBY` answer WRONGTYPE, `SET` (with or without `XX`) replaces it
   and frees its memory, `SET NX` does not store, `MGET` answers nil for it, and `TTL` and `PTTL`
@@ -266,6 +270,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that memory and not the small queue's size limits what it holds. The default of 26 is unchanged
 
 ### Fixed
+- `heap-cache` library: with `data_structures(true)`, hashes, lists and sets passed `memory_limit`
+  and could not all be evicted. Their writes never made room, so HSET, HMSET, HSETNX, HINCRBY,
+  LPUSH, RPUSH, LPUSHX, RPUSHX, LSET and SADD stored past the limit; under `EvictionPolicy::S3Fifo`,
+  the default, a collection was never queued, so it was never evicted, and a cache full of them
+  evicted nothing to make room for a string; and once a type's quarter of the hashtable's slots was
+  taken, a new hash, list or set of that type returned `CacheError::OutOfMemory`. LSET also never
+  counted the change in its element's size, so a list grown by LSET and then deleted left
+  `bytes_used` below zero, wrapped, and every later string write failed with `OutOfMemory`. Now
+  every collection write evicts to make room for what it adds, as a string's does, and returns
+  `CacheError::ValueTooLong` when that is more than the limit, without evicting; `S3Fifo` queues a
+  collection from its create and evicts it as a string; a create that finds its type's slots all
+  taken evicts one of that type, the least read of 5 sampled (the first sampled under `Random`),
+  evicting up to 9 times before it returns `OutOfMemory`; and LSET counts its change, smaller or
+  larger. `Lfu` and `Random` never evict the collection being written, so a write that would need to
+  returns `OutOfMemory`; `S3Fifo` can, and the write then creates it again with only what it writes.
+  Affects v0.3.0 to v0.5.1
 - With the segment backend and the cache full, INCR, DECR, INCRBY and DECRBY (RESP) and incr,
   decr and cas (memcache) could lose the key when the write of the new value evicted the segment
   holding it, most often under `policy = "fifo"`, where the segment evicted is the oldest. INCR
