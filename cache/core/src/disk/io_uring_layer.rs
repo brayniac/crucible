@@ -1806,6 +1806,82 @@ mod tests {
         );
     }
 
+    /// Writes spread over more TTL buckets than the layer has segments leave
+    /// every segment the only one of its bucket, its Live write segment.
+    /// Eviction then evicts the oldest of them, write buffer and all, so
+    /// each write that finds the layer full makes room (CRUCIBLE-138).
+    #[test]
+    fn writes_spread_over_more_ttl_buckets_than_segments_keep_evicting() {
+        let layer = test_layer();
+        let hashtable = MultiChoiceHashtable::new(12);
+        let verifier = IoUringPoolVerifier { pool: &layer.pool };
+        let segments = layer.pool.segment_count();
+        let buckets = 2 * segments;
+        let value = vec![b'v'; 4096];
+        let buffers = layer.write_buffers_available();
+
+        let mut evictions = 0;
+        let mut written = Vec::new();
+        for i in 0..40 * buckets {
+            let key = format!("key_{i:05}");
+            // Range 1 of the TTL buckets is 128 s wide.
+            let ttl = Duration::from_secs(2048 + 128 * (i % buckets) as u64 + 64);
+            let location = loop {
+                match layer.write_item_with_buffers(key.as_bytes(), &value, b"", ttl) {
+                    Ok(location) => break location,
+                    Err(CacheError::OutOfMemory) => {
+                        for request in layer.take_flush_queue() {
+                            layer.complete_flush(request.segment_id);
+                        }
+                        let counts: Vec<usize> =
+                            layer.buckets.iter().map(|b| b.segment_count()).collect();
+                        assert!(
+                            counts.iter().all(|&n| n <= 1),
+                            "write {i}: a bucket holds two segments: {counts:?}"
+                        );
+                        assert!(
+                            layer.evict(&hashtable),
+                            "write {i}: the layer is full, every segment is its TTL \
+                             bucket's only one, and eviction found nothing after \
+                             {evictions} evictions"
+                        );
+                        evictions += 1;
+                    }
+                    Err(e) => panic!("write {i}: {e:?}"),
+                }
+            };
+            let _ = hashtable
+                .insert(key.as_bytes(), location.to_location(), &verifier)
+                .expect("insert");
+            written.push((key, location));
+        }
+        assert!(
+            evictions >= 4 * segments,
+            "the test must evict many times: {evictions}"
+        );
+
+        // The newest writes, in the segments evicted last, are readable
+        // from their write buffers.
+        for (key, location) in &written[written.len() - (segments - 1)..] {
+            assert!(
+                layer.read_from_buffer(*location, key.as_bytes()).is_some(),
+                "{key}, one of the newest writes, is gone"
+            );
+        }
+
+        // Every evicted segment returned its write buffer.
+        for request in layer.take_flush_queue() {
+            layer.complete_flush(request.segment_id);
+        }
+        layer.evict(&hashtable);
+        while layer.evict(&hashtable) {}
+        assert_eq!(
+            layer.write_buffers_available(),
+            buffers,
+            "an evicted sole segment kept its write buffer"
+        );
+    }
+
     /// A reset cancels queued flushes, dropping the segment reference each
     /// holds. A reference left behind keeps the segment from ever reaching
     /// `ref_count == 0`, so its next eviction condemns it and nothing frees it.

@@ -1638,6 +1638,87 @@ mod tests {
         assert_eq!(layer.pool().pool_id(), 3);
     }
 
+    /// A TTL in range 1 of the TTL buckets (128 s wide), one bucket per
+    /// `bucket`.
+    fn ttl_of_bucket(bucket: usize) -> Duration {
+        Duration::from_secs(2048 + 128 * bucket as u64 + 64)
+    }
+
+    /// Writes spread over more TTL buckets than the layer has segments leave
+    /// every segment the only one of its bucket. Eviction then evicts the
+    /// oldest of them, so each write that finds the layer full makes room,
+    /// and an evicted item's entry is gone from the hashtable while every
+    /// other entry still resolves (CRUCIBLE-138).
+    #[test]
+    fn writes_spread_over_more_ttl_buckets_than_segments_keep_evicting() {
+        let (_dir, layer) = create_test_layer();
+        let hashtable = MultiChoiceHashtable::new(12);
+        let verifier = SinglePoolVerifier { pool: &layer.pool };
+        let segments = layer.pool.segment_count();
+        let buckets = 2 * segments;
+        let value = vec![b'v'; 4096];
+
+        let mut evictions = 0;
+        let mut written = Vec::new();
+        for i in 0..40 * buckets {
+            let key = format!("key_{i:05}");
+            let ttl = ttl_of_bucket(i % buckets);
+            let location = loop {
+                match layer.write_item(key.as_bytes(), &value, b"", ttl) {
+                    Ok(location) => break location,
+                    Err(CacheError::OutOfMemory) => {
+                        let counts: Vec<usize> =
+                            layer.buckets.iter().map(|b| b.segment_count()).collect();
+                        assert!(
+                            counts.iter().all(|&n| n <= 1),
+                            "write {i}: a bucket holds two segments: {counts:?}"
+                        );
+                        assert!(
+                            layer.evict(&hashtable),
+                            "write {i}: the layer is full, every segment is its TTL \
+                             bucket's only one, and eviction found nothing after \
+                             {evictions} evictions"
+                        );
+                        evictions += 1;
+                    }
+                    Err(e) => panic!("write {i}: {e:?}"),
+                }
+            };
+            let _ = hashtable
+                .insert(key.as_bytes(), location.to_location(), &verifier)
+                .expect("insert");
+            written.push((key, location));
+        }
+        assert!(
+            evictions >= 4 * segments,
+            "the test must evict many times: {evictions}"
+        );
+
+        // Every entry left in the hashtable names an item this layer can
+        // still read, and the newest writes, in the segments evicted last,
+        // are readable.
+        let mut indexed = 0;
+        for (key, location) in &written {
+            if hashtable
+                .get_item_frequency(key.as_bytes(), location.to_location())
+                .is_some()
+            {
+                indexed += 1;
+                assert!(
+                    layer.get_item(*location, key.as_bytes()).is_some(),
+                    "{key} is indexed at an evicted location"
+                );
+            }
+        }
+        for (key, location) in &written[written.len() - (segments - 1)..] {
+            assert!(
+                layer.get_item(*location, key.as_bytes()).is_some(),
+                "{key}, one of the newest writes, is gone"
+            );
+        }
+        assert!(indexed < written.len(), "nothing was evicted");
+    }
+
     #[test]
     fn test_evict_empty_layer() {
         use crate::hashtable_impl::MultiChoiceHashtable;
