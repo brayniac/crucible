@@ -242,6 +242,7 @@ impl FifoLayer {
         }
 
         crate::sync::fence(std::sync::atomic::Ordering::SeqCst);
+        crate::c161::L0_EVICTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
         let now = Self::now_secs();
         let mut offset = 0u32;
@@ -286,6 +287,8 @@ impl FifoLayer {
                     match determine_item_fate(freq, &self.config) {
                         ItemFate::Ghost => {
                             hashtable.convert_to_ghost(key, location);
+                            crate::c161::GHOSTED
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
                         ItemFate::Demote => match demoter.as_mut() {
                             Some(demoter) => {
@@ -305,6 +308,8 @@ impl FifoLayer {
                         },
                         ItemFate::Discard => {
                             hashtable.remove(key, location);
+                            crate::c161::L0_DISCARDED
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
                     }
                 }

@@ -939,7 +939,13 @@ impl<H: Hashtable> TieredCache<H> {
         // `pin` is held until the entry is published, which keeps a
         // compaction or merge pass from relocating the segment's items before
         // the entry exists (see `Layer::write_item_pinned`).
-        let (layer, location, pin) = self.write_layer0_pinned(key, value, optional, ttl)?;
+        // CRUCIBLE-161 arm A1: while layer 1 has a free segment beyond its
+        // spares, write there; the first time it has none, stop for good
+        // (until a flush).
+        let (layer, location, pin) = match self.cold_fill_write(key, value, optional, ttl) {
+            Some(written) => written,
+            None => self.write_layer0_pinned(key, value, optional, ttl)?,
+        };
 
         #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
         crate::segment::interpose::fire(crate::segment::interpose::SET_BEFORE_PUBLISH);
@@ -971,6 +977,43 @@ impl<H: Hashtable> TieredCache<H> {
         }
 
         Ok(())
+    }
+
+    /// CRUCIBLE-161 prototype (arm A1), buffered `set` only: write to layer
+    /// 1 while it is RAM, the arm is on, the cold-fill window is open and
+    /// layer 1 has more free segments than `c161::A1_SPARES`. Closes the
+    /// window for good the first time it has no more than that.
+    fn cold_fill_write(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        optional: &[u8],
+        ttl: Duration,
+    ) -> Option<(
+        &CacheLayer,
+        ItemLocation,
+        Option<crate::cache_trait::ValueRef>,
+    )> {
+        use crate::c161;
+        if !c161::A1_ENABLED.load(Ordering::Relaxed)
+            || !c161::COLD_FILL_OPEN.load(Ordering::Relaxed)
+        {
+            return None;
+        }
+        let layer = self.layers.get(1).filter(|layer| !layer.is_disk())?;
+        if layer.free_segment_count() as u64 <= c161::A1_SPARES.load(Ordering::Relaxed) {
+            if c161::COLD_FILL_OPEN.swap(false, Ordering::Relaxed) {
+                c161::COLD_FILL_CLOSED.fetch_add(1, Ordering::Relaxed);
+            }
+            return None;
+        }
+        match layer.write_item_pinned(key, value, optional, ttl) {
+            Ok((location, pin)) => {
+                c161::COLD_FILL_WRITES.fetch_add(1, Ordering::Relaxed);
+                Some((layer, location, pin))
+            }
+            Err(_) => None,
+        }
     }
 
     /// After a write published `key` at `location`, with the segment's
@@ -2966,6 +3009,7 @@ impl<H: Hashtable> TieredCache<H> {
     /// `live_bytes`, `occupancy_deciles`).
     pub fn flush(&self) {
         self.hashtable.clear();
+        crate::c161::COLD_FILL_OPEN.store(true, Ordering::Relaxed);
     }
 
     /// Reset the cache to its freshly built state: an empty hashtable, and
@@ -2978,6 +3022,7 @@ impl<H: Hashtable> TieredCache<H> {
     /// traffic, use [`Self::flush`].
     pub fn reset(&self) {
         self.hashtable.clear();
+        crate::c161::COLD_FILL_OPEN.store(true, Ordering::Relaxed);
 
         // Reset each layer completely -- organization state and pool both, or
         // the chains keep naming segments the pool has just recycled.

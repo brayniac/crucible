@@ -1036,6 +1036,12 @@ impl Cache for SegCache {
 
     fn internal_stats(&self) -> Option<CacheInternalStats> {
         let (live_bytes, written_bytes, capacity_bytes) = self.inner.resident_bytes();
+        {
+            use std::sync::atomic::Ordering;
+            let (live, ghost) = self.inner.hashtable().slot_census();
+            cache_core::c161::LIVE_SLOTS.store(live, Ordering::Relaxed);
+            cache_core::c161::GHOST_SLOTS.store(ghost, Ordering::Relaxed);
+        }
         Some(CacheInternalStats {
             resident_items: self.inner.resident_items(),
             free_segments: self.inner.ram_free_segment_count(),

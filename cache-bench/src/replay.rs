@@ -460,6 +460,8 @@ pub fn run_replay<C: Cache>(
     let value_pool = vec![0xA5u8; opts.max_value_bytes];
     let mut oracle = opts.oracle.then(Oracle::default);
     let mut measured_records = 0u64;
+    let mut fill_reported = false;
+    let mut interval_counts: Vec<(u64, u64)> = Vec::new();
     // The latest stamp read.
     let mut clock_hwm = 0u32;
 
@@ -505,6 +507,10 @@ pub fn run_replay<C: Cache>(
         }
 
         let in_warmup = reader.records_read() <= opts.warmup_records;
+        if !in_warmup && !fill_reported {
+            fill_reported = true;
+            c161_report("FILL", cache, &warmup);
+        }
         let stats = if in_warmup {
             &mut warmup
         } else {
@@ -570,6 +576,7 @@ pub fn run_replay<C: Cache>(
             && let Some(ratio) = interval.miss_ratio()
         {
             intervals.push(ratio);
+            interval_counts.push((interval.hits + interval.misses, interval.misses));
             interval = ReplayStats::default();
         }
 
@@ -582,6 +589,14 @@ pub fn run_replay<C: Cache>(
     // which is exactly where flatness is judged.
     if let Some(ratio) = interval.miss_ratio() {
         intervals.push(ratio);
+        interval_counts.push((interval.hits + interval.misses, interval.misses));
+    }
+    if !fill_reported {
+        c161_report("FILL", cache, &warmup);
+    }
+    c161_report("END", cache, &measured);
+    for (i, (gets, misses)) in interval_counts.iter().enumerate() {
+        println!("C161 INTERVAL {i} {gets} {misses}");
     }
 
     // Probe after the window closes, so the probing itself cannot change
@@ -616,6 +631,39 @@ pub fn run_replay<C: Cache>(
         intervals,
         retained_sizes,
     })
+}
+
+/// CRUCIBLE-161: one machine-readable line of cache state.
+fn c161_report<C: Cache>(tag: &str, cache: &C, stats: &ReplayStats) {
+    let i = cache.internal_stats().unwrap_or_default();
+    let [ghosted, l0_discarded, l0_evictions, cold_writes, cold_closed] =
+        cache_core::c161::snapshot();
+    let live_slots = cache_core::c161::LIVE_SLOTS.load(std::sync::atomic::Ordering::Relaxed);
+    let ghost_slots = cache_core::c161::GHOST_SLOTS.load(std::sync::atomic::Ordering::Relaxed);
+    println!(
+        "C161 {tag} resident_items={} live_bytes={} written_bytes={} capacity_bytes={} \
+         free_segments={} total_segments={} l1_evictions={} l0_evictions={l0_evictions} \
+         demotions={} demotion_failures={} ghosted={ghosted} l0_discarded={l0_discarded} \
+         admission_bypasses={} hashtable_evictions={} expirations={} cold_writes={cold_writes} \
+         cold_closed={cold_closed} live_slots={live_slots} ghost_slots={ghost_slots} \
+         gets={} misses={} sets={} set_errors={}",
+        i.resident_items,
+        i.live_bytes,
+        i.written_bytes,
+        i.capacity_bytes,
+        i.free_segments,
+        i.total_segments,
+        i.evictions,
+        i.demotions,
+        i.demotion_failures,
+        i.admission_bypasses,
+        i.hashtable_evictions,
+        i.expirations,
+        stats.hits + stats.misses,
+        stats.misses,
+        stats.sets,
+        stats.set_errors,
+    );
 }
 
 /// Check the oracle's hit invariants: no expired item may be served as a hit,

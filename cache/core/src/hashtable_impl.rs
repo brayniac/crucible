@@ -227,6 +227,27 @@ pub struct MultiChoiceHashtable {
 }
 
 impl MultiChoiceHashtable {
+    /// CRUCIBLE-161 probe: count (live, ghost) slots by scanning every
+    /// bucket. Not for production paths.
+    pub fn slot_census(&self) -> (u64, u64) {
+        const GHOST_LOCATION: u64 = 0x0000_0FFF_FFFF_FFFF;
+        let (mut live, mut ghost) = (0u64, 0u64);
+        for bucket in self.buckets.iter() {
+            for slot in bucket.items.iter() {
+                let packed = slot.load(Ordering::Relaxed);
+                if packed == 0 {
+                    continue;
+                }
+                if packed & GHOST_LOCATION == GHOST_LOCATION {
+                    ghost += 1;
+                } else {
+                    live += 1;
+                }
+            }
+        }
+        (live, ghost)
+    }
+
     fn default_hash_builder() -> RandomState {
         // Use fixed seeds in tests for deterministic behavior
         #[cfg(test)]

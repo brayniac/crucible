@@ -867,6 +867,16 @@ fn s3fifo_policy(cache: &crate::config::CacheConfig) -> segcache::EvictionPolicy
 fn create_segment(config: &Config) -> Result<impl Cache, Box<dyn std::error::Error>> {
     use segcache::{DiskTierConfig, EvictionPolicy as SegEvictionPolicy, MergeConfig, SegCache};
 
+    // CRUCIBLE-161 prototype: arm A1 by environment, so the config files of
+    // the arms differ in nothing else.
+    if std::env::var("C161_A1").is_ok_and(|v| v == "1") {
+        cache_core::c161::A1_ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+        eprintln!("C161: arm A1 (cold-fill writes to layer 1) ON");
+    }
+    if let Some(n) = std::env::var("C161_SPARES").ok().and_then(|v| v.parse().ok()) {
+        cache_core::c161::A1_SPARES.store(n, std::sync::atomic::Ordering::Relaxed);
+    }
+
     let mut builder = SegCache::builder()
         .heap_size(config.cache.heap_size)
         .segment_size(config.cache.segment_size)
