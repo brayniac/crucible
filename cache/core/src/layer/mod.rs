@@ -69,6 +69,8 @@ pub(crate) fn read_if_current<S: SegmentKeyVerify, R>(
     incarnation: u8,
     read: impl FnOnce() -> Option<R>,
 ) -> Option<R> {
+    #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+    crate::segment::interpose::fire(crate::segment::interpose::GET_BEFORE_PIN);
     if !segment.try_acquire_read() {
         return None;
     }

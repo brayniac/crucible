@@ -512,6 +512,9 @@ impl Layer for DiskLayer {
             return None;
         }
 
+        #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+        crate::segment::interpose::fire(crate::segment::interpose::GET_BEFORE_PIN);
+
         // Pin the location's incarnation, then check the segment's TTL, the
         // key and deletion under the pin (CRUCIBLE-129): see
         // `FifoLayer::get_item`.
@@ -1097,6 +1100,72 @@ mod tests {
         use crate::segment::interpose;
         use std::cell::Cell;
         use std::rc::Rc;
+
+        /// A GET stalled before its pin, while its segment is evicted and
+        /// reused, does not answer the item now at its offset.
+        #[test]
+        fn a_get_stalled_before_its_pin_does_not_read_a_reused_segment() {
+            const SEGMENT: usize = 64 * 1024;
+            let ttl = Duration::from_secs(3600);
+            let (_dir, layer) = create_test_layer();
+            let hashtable = MultiChoiceHashtable::new(10);
+            // One item fills each segment (8-byte keys).
+            let full_len = (SEGMENT - BasicHeader::SIZE - 8) & !7;
+            let victim = layer
+                .write_item(b"victim..", &vec![b'v'; full_len], b"", ttl)
+                .expect("victim");
+            for i in 0..layer.pool.segment_count() - 1 {
+                let key = format!("fill{i:04}");
+                layer
+                    .write_item(key.as_bytes(), &vec![b'f'; full_len], b"", ttl)
+                    .expect("fill");
+            }
+            assert_eq!(layer.free_segment_count(), 0);
+
+            let reused = Rc::new(Cell::new(None));
+            let value = {
+                let reused = Rc::clone(&reused);
+                let layer_ptr: *const DiskLayer = &layer;
+                let hashtable_ptr: *const MultiChoiceHashtable = &hashtable;
+                let _hook = interpose::install(Box::new(move |phase| {
+                    if phase != interpose::GET_BEFORE_PIN || reused.get().is_some() {
+                        return;
+                    }
+                    // SAFETY: both outlive the hook guard.
+                    let (layer, hashtable) = unsafe { (&*layer_ptr, &*hashtable_ptr) };
+                    assert!(layer.evict(hashtable), "the victim's segment is the oldest");
+                    let location = layer
+                        .write_item(b"other...", &vec![b'o'; full_len], b"", ttl)
+                        .expect("reuse");
+                    reused.set(Some(location));
+                }));
+                layer
+                    .get_item(victim, b"victim..")
+                    .map(|guard| guard.value().to_vec())
+            };
+
+            let layout = layer.pool.layout();
+            let (_, victim_segment, _, victim_offset) = victim.unpack(layout);
+            let (_, reused_segment, _, reused_offset) =
+                reused.get().expect("the hook must run").unpack(layout);
+            assert_eq!(
+                (reused_segment, reused_offset),
+                (victim_segment, victim_offset),
+                "the replacement must land where the victim was; the test is vacuous"
+            );
+            if let Some(value) = value {
+                assert!(
+                    value.iter().all(|&b| b == b'v'),
+                    "a stale GET answered bytes of the reused segment"
+                );
+            }
+            assert_eq!(layer.item_ttl(victim), None, "the TTL of another item");
+            assert_eq!(
+                layer.item_expiry(victim),
+                None,
+                "the expiry of another item"
+            );
+        }
 
         /// A segment pinned during the evictor's claim window must not be
         /// recycled -- the disk tier's copy of #133.

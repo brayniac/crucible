@@ -224,7 +224,12 @@ where
 /// ending: the evictor's claim, which every incarnation-ending transition
 /// follows, waits for `ref_count` to reach zero. Bytes read under such a pin
 /// are the location's item's bytes -- unless the 6-bit tag wrapped while the
-/// reader stalled, which is why the caller still checks the key under it.
+/// reader stalled: the segment was reused a multiple of 64 times. The caller
+/// still checks the key under the pin, which refuses another item that lies
+/// at the offset by then. It does not close the wrap entirely: a reuse does
+/// not clear the segment, so the old item's bytes can still lie past the
+/// write offset, pass the check, and be overwritten by an append while the
+/// guard is held.
 ///
 /// A reader that checks the key before the pin, or pins without checking the
 /// tag, can be handed the bytes of a later incarnation's item at the same
@@ -366,9 +371,10 @@ pub(crate) mod interpose {
     /// `TtlBucket::remove_locked`: between the check of the segment's state
     /// and the check of its bucket id.
     pub(crate) const REMOVE_BETWEEN_CHECKS: u8 = 14;
-    /// The RAM layers' `get_item` and `TieredCache`'s zero-copy read: after
-    /// the location was unpacked and the segment's state checked, before the
-    /// segment is pinned. A reader stalled here holds a location whose
+    /// The RAM and mmap layers' `get_item` and `TieredCache`'s zero-copy
+    /// read: after the location was unpacked and the segment's state checked,
+    /// before the segment is pinned. Also `layer::read_if_current`, before
+    /// its pin. A reader stalled here holds a location whose
     /// segment may be evicted and reused before the pin (CRUCIBLE-129).
     pub(crate) const GET_BEFORE_PIN: u8 = 15;
 

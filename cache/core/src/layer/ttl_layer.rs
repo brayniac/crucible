@@ -3291,6 +3291,12 @@ mod tests {
                 "a stale GET answered bytes of the reused segment (CRUCIBLE-129)"
             );
         }
+        assert_eq!(layer.item_ttl(victim), None, "the TTL of another item");
+        assert_eq!(
+            layer.item_expiry(victim),
+            None,
+            "the expiry of another item"
+        );
     }
 
     /// A bucket's cached write segment, expired, freed and then given to

@@ -263,13 +263,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `policy = "s3fifo"`. A read now holds the segment first, checks under the hold that the segment
   has not been reused since the key was found, and then checks the key; otherwise it is a miss.
   Affected: `SegCache::get` and `with_item`, and in `crucible-server` every read that copies the
-  value -- MGET, GET with a CAS token (`gets`), and the reads of APPEND, PREPEND,
-  INCR, DECR and EXPIRE. `TTL` and `PTTL` could answer the time left of another key or another
-  segment. The server's zero-copy single-key GET already checked the key under the hold and could
-  not answer another key, but did not check for a reuse: a key written again at the same place
-  while the read was delayed could be answered half written. Every release from v0.2.0 to v0.5.1
-  has the fault. **`crucible-proxy`'s local cache is affected**: it reads the segment backend with
-  `with_item`, so a local hit could answer another key's value. `cache-core` library:
+  value -- MGET, GET with a CAS token (`gets`), and the reads of APPEND, PREPEND, INCR and DECR.
+  `SegCache::ttl` could answer the time left of another key or another segment. The server's
+  zero-copy single-key GET already checked the key under the hold and could not answer another key,
+  but did not check for a reuse: a key written again at the same place while the read was delayed
+  could be answered half written. Every release from v0.2.0 to v0.5.1
+  has the fault. **`crucible-proxy`'s local cache is affected, from v0.2.10**: it reads the segment
+  backend with `with_item`, so a local hit could answer another key's value. `cache-core` library:
   `SegmentGuard::get_item_verified` is replaced by `SegmentGuard::get_item_at`, which takes the
   incarnation of the item's location, and `SliceSegment::get_value_ref_raw` and
   `FileSegment::get_value_ref_raw` take it as a third argument

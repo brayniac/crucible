@@ -1537,6 +1537,12 @@ mod tests {
                     "a stale GET answered bytes of the reused segment (CRUCIBLE-129)"
                 );
             }
+            assert_eq!(layer.item_ttl(victim), None, "the TTL of another item");
+            assert_eq!(
+                layer.item_expiry(victim),
+                None,
+                "the expiry of another item"
+            );
         }
 
         /// A writer stalled after choosing its write segment must not damage

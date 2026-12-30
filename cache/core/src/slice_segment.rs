@@ -2459,6 +2459,53 @@ mod tests {
         unsafe { free_test_segment(ptr, layout) };
     }
 
+    /// A segment reused between a pin's two checks is refused by the second:
+    /// the new incarnation holds the same key at the same offset, so only the
+    /// tag tells them apart.
+    #[test]
+    #[cfg(all(not(feature = "loom"), not(feature = "shuttle")))]
+    fn a_reuse_between_the_two_checks_of_a_pin_is_refused() {
+        use crate::segment::interpose;
+
+        let (segment, ptr, layout) = create_test_segment(0, false, 12, 64 * 1024);
+        assert!(segment.try_reserve());
+        assert!(segment.cas_metadata(State::Reserved, State::Live, None, None));
+        segment.append_item(b"key", b"value", &[]).expect("append");
+        let incarnation = segment.incarnation();
+
+        let ran = std::rc::Rc::new(std::cell::Cell::new(false));
+        let refused = {
+            let ran = std::rc::Rc::clone(&ran);
+            let segment_ptr: *const SliceSegment<'_> = &segment;
+            let _hook = interpose::install(Box::new(move |phase| {
+                if phase != interpose::ACQUIRE_AFTER_INCREMENT || ran.replace(true) {
+                    return;
+                }
+                // SAFETY: `segment` outlives the hook guard.
+                let segment = unsafe { &*segment_ptr };
+                for (from, to) in [
+                    (State::Live, State::Sealed),
+                    (State::Sealed, State::Draining),
+                    (State::Draining, State::Locked),
+                    (State::Locked, State::Reserved),
+                ] {
+                    assert!(segment.cas_metadata(from, to, None, None));
+                }
+                assert!(segment.try_release());
+                assert!(segment.try_reserve());
+                assert!(segment.cas_metadata(State::Reserved, State::Live, None, None));
+                segment.append_item(b"key", b"VALUE", &[]).expect("append");
+            }));
+            segment.get_item_at(0, b"key", incarnation).is_err()
+        };
+        assert!(ran.get());
+        assert_ne!(segment.incarnation(), incarnation);
+        assert!(refused, "a pin on the next incarnation");
+        assert_eq!(segment.ref_count(), 0);
+
+        unsafe { free_test_segment(ptr, layout) };
+    }
+
     /// `get_item_at` must miss on a condemned segment (#127).
     ///
     /// This is the layers' hot path, so the gate has to be here too and not
