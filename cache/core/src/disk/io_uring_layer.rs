@@ -110,6 +110,12 @@ pub struct IoUringDiskLayer {
     /// Queue of sealed segments pending flush to disk.
     flush_queue: Mutex<Vec<FlushRequest>>,
 
+    /// Flush requests queued and not yet completed or cancelled: each holds
+    /// a write buffer it returns when it ends. A write that finds no buffer
+    /// free seals a Live tail only when this is zero (see
+    /// [`Self::seal_oldest_live_tail`]).
+    flushes_in_flight: AtomicU32,
+
     /// Pool of page-aligned write buffers for staging segment data. Shared
     /// with every segment, which returns its buffer here when the last pin on
     /// a detached buffer is released.
@@ -502,6 +508,7 @@ impl IoUringDiskLayer {
     /// buffer pin and segment reference the request held.
     pub fn complete_flush(&self, segment_id: u32) {
         if let Some(segment) = self.pool.get(segment_id) {
+            self.end_flush();
             segment.detach_write_buffer();
             segment.unpin_write_buffer();
             self.release_segment_ref(segment);
@@ -512,9 +519,16 @@ impl IoUringDiskLayer {
     /// that will not be submitted.
     fn cancel_flush(&self, request: &FlushRequest) {
         if let Some(segment) = self.pool.get(request.segment_id) {
+            self.end_flush();
             segment.unpin_write_buffer();
             self.release_segment_ref(segment);
         }
+    }
+
+    /// Count a flush request ended, completed or cancelled.
+    fn end_flush(&self) {
+        let previous = self.flushes_in_flight.fetch_sub(1, Ordering::Relaxed);
+        debug_assert!(previous > 0, "a flush ended that was never queued");
     }
 
     /// Pin a segment against eviction for a read, re-validating the state
@@ -721,6 +735,7 @@ impl IoUringDiskLayer {
             };
 
             let mut queue = self.flush_queue.lock().unwrap();
+            self.flushes_in_flight.fetch_add(1, Ordering::Relaxed);
             queue.push(request);
         }
     }
@@ -792,9 +807,13 @@ impl IoUringDiskLayer {
                 // holding no buffer. A Live tail is flushed only when it
                 // fills, which the tail of a bucket written no more never
                 // does: seal the oldest and queue its flush, which returns
-                // its buffer once it completes and loses no item. With none,
-                // every buffer is held by a flush in flight, which returns it.
-                self.seal_oldest_live_tail(now);
+                // its buffer once it completes and loses no item. Only when
+                // no flush is in flight: one will return a buffer, and a
+                // writer refused for the tail just sealed would otherwise
+                // seal another, and so on through every bucket's tail.
+                if self.flushes_in_flight.load(Ordering::Relaxed) == 0 {
+                    self.seal_oldest_live_tail(now);
+                }
                 return Err(CacheError::OutOfMemory);
             }
         };
@@ -842,8 +861,9 @@ impl IoUringDiskLayer {
     }
 
     /// Seal the oldest unexpired `Live` tail that holds a write buffer and
-    /// queue its flush, for a write that found no buffer free. Returns
-    /// whether one was sealed.
+    /// queue its flush, for a write that found no buffer free while no flush
+    /// was in flight. Returns whether one was sealed. Two writers refused at
+    /// once can each seal one.
     ///
     /// A writer that chose the segment before the seal can still append to
     /// it: an append whose reservation the flush's snapshot
@@ -1511,6 +1531,7 @@ impl IoUringDiskLayerBuilder {
             buckets,
             current_write_segments,
             flush_queue: Mutex::new(Vec::new()),
+            flushes_in_flight: AtomicU32::new(0),
             buffer_pool,
         }
     }
@@ -2071,6 +2092,17 @@ mod tests {
             );
             let sealed = layer.pool.get(segments[round]).unwrap();
             assert_eq!(sealed.state(), State::Sealed);
+            // While that flush is in flight, a refused write seals no other
+            // tail: the flush returns a buffer.
+            let other = ttl_of_bucket(100 + round);
+            assert!(matches!(
+                layer.write_item_with_buffers(b"other", b"v", b"", other),
+                Err(CacheError::OutOfMemory)
+            ));
+            assert!(
+                layer.take_flush_queue().is_empty(),
+                "round {round}: sealed a second tail with a flush in flight"
+            );
             layer.complete_flush(segments[round]);
             let location = layer
                 .write_item_with_buffers(key.as_bytes(), b"v", b"", ttl)
