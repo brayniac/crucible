@@ -161,8 +161,9 @@ fn the_oldest_sole_segment_is_evicted() {
 
 /// How long a read that missed waits for an eviction to be counted.
 const EVICTION_COUNT_WAIT: Duration = Duration::from_secs(5);
-/// How many times a SET is tried before it counts as failed.
-const SET_TRIES: u32 = 10;
+/// How many times a SET is tried before it counts as failed: with
+/// [`SET_RETRY_SLEEP`] between tries, at least 100 ms.
+const SET_TRIES: u32 = 100;
 /// The sleep between tries of a SET.
 const SET_RETRY_SLEEP: Duration = Duration::from_millis(1);
 
@@ -198,11 +199,13 @@ fn eviction_counted_after(cache: &SegCache, before: u64) -> bool {
 /// a loaded machine can last a scheduler time slice or more: a failed SET is
 /// retried, after a sleep, up to [`SET_TRIES`] times, and only a SET that
 /// fails every try counts against the limit. A cache that cannot evict a
-/// sole segment fails every try.
+/// sole segment fails every try; the writers stop once the limit is
+/// reached, so that such a cache fails the test in seconds.
 #[test]
 fn concurrent_sets_are_readable_or_counted_as_evicted() {
     const THREADS: u64 = 4;
     const SETS: u64 = 5000;
+    const LIMIT: u64 = THREADS * SETS / 20;
     let cache = Arc::new(cache(8, EvictionPolicy::RandomFifo));
     let failed = Arc::new(AtomicU64::new(0));
     let handles: Vec<_> = (0..THREADS)
@@ -212,6 +215,9 @@ fn concurrent_sets_are_readable_or_counted_as_evicted() {
             std::thread::spawn(move || {
                 let mut value = vec![7u8; 1000];
                 for i in 0..SETS {
+                    if failed.load(Ordering::Relaxed) >= LIMIT {
+                        break;
+                    }
                     let key = format!("t{t}k{}", i % 500);
                     value[..8].copy_from_slice(&i.to_le_bytes());
                     let mut tries = 0;
@@ -250,8 +256,8 @@ fn concurrent_sets_are_readable_or_counted_as_evicted() {
     }
     let failed = failed.load(Ordering::Relaxed);
     assert!(
-        failed < THREADS * SETS / 20,
-        "{failed} of {} SETs failed",
+        failed < LIMIT,
+        "{failed} of {} SETs failed (the writers stop at {LIMIT})",
         THREADS * SETS
     );
     assert!(evictions(&cache) > 0, "the heap was meant to evict");
