@@ -7718,13 +7718,26 @@ mod tests {
         /// ADD from inserting until the first has settled, so one ADD
         /// succeeds. Without it both answered `Ok`.
         ///
-        /// The first ADD waits for the second for at most `WAIT`: with the
-        /// lock the second cannot finish meanwhile, and without it it
-        /// finishes at once.
+        /// One choice of bucket, so that the second ADD's entry takes the
+        /// lower slot and the SET replaces it in place, then withdraws for
+        /// the first ADD's higher entry and replaces that in place too. The
+        /// first ADD waits for the second for at most `WAIT`: with the lock
+        /// the second cannot finish meanwhile, and without it it finishes at
+        /// once.
         #[test]
         fn the_add_lock_keeps_two_adds_of_an_absent_key_from_both_succeeding() {
             const WAIT: Duration = Duration::from_millis(500);
-            let cache = fifo_cache();
+            let ttl = TtlLayerBuilder::new()
+                .layer_id(0)
+                .pool_id(0)
+                .segment_size(SEGMENT)
+                .heap_size(8 * SEGMENT)
+                .config(LayerConfig::new().with_eviction_strategy(EvictionStrategy::Fifo))
+                .build()
+                .expect("ttl layer");
+            let cache = TieredCacheBuilder::new(Arc::new(MultiChoiceHashtable::with_choices(8, 1)))
+                .with_ttl_layer(ttl)
+                .build();
             let cache_addr = &cache as *const TieredCache<MultiChoiceHashtable> as usize;
             type Second = std::thread::JoinHandle<CacheResult<()>>;
             let second: Rc<RefCell<Option<Second>>> = Rc::new(RefCell::new(None));
