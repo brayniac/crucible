@@ -100,12 +100,24 @@ pub use cache_core::SyncMode;
 
 use std::time::Duration;
 
+/// Where a test can pause a command that has looked a key up, to free and
+/// reuse the slot its location names before the command goes on (see
+/// [`HeapCache::pause`]).
+#[cfg(all(test, not(feature = "loom")))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Pause {
+    /// Before a string read through the location (`Slot::get_for`).
+    Read,
+    /// Before the step that checks the item and unlinks it if it has
+    /// expired (`HeapCache::unlink_if_expired`).
+    Unlink,
+}
+
 #[cfg(all(test, not(feature = "loom")))]
 thread_local! {
-    /// A test's pause point: run once, on this thread, where a command has
-    /// looked a key up and not yet checked and unlinked what the location
-    /// names (see [`HeapCache::pause`]).
-    static PAUSE: std::cell::Cell<Option<fn(&HeapCache)>> =
+    /// A test's pause: run once, on this thread, at the first point of its
+    /// kind that a command reaches.
+    static PAUSE: std::cell::Cell<Option<(Pause, fn(&HeapCache))>> =
         const { std::cell::Cell::new(None) };
 }
 
@@ -628,6 +640,7 @@ impl HeapCache {
             let Some(slot) = self.storage.get(slot_loc.slot_index()) else {
                 return Ok(None);
             };
+            self.pause_before_read();
             if let Some(entry) = slot.get_for(slot_loc.generation(), key, false) {
                 let token = entry.cas_token();
                 let result = (f.take().expect("read once"))(entry);
@@ -821,6 +834,7 @@ impl HeapCache {
         }
         let slot = self.storage.get(slot_loc.slot_index())?;
 
+        self.pause_before_read();
         let entry = slot.get_for(slot_loc.generation(), key, false)?;
         let value = entry.value().to_vec();
         slot.release_read();
@@ -844,6 +858,7 @@ impl HeapCache {
         }
         let slot = self.storage.get(slot_loc.slot_index())?;
 
+        self.pause_before_read();
         let entry = slot.get_for(slot_loc.generation(), key, false)?;
         let result = f(entry.value());
         slot.release_read();
@@ -916,13 +931,29 @@ impl HeapCache {
         self.lookup_live(key).is_some()
     }
 
-    /// Where a test pauses a command between its lookup and the step that
-    /// checks and unlinks what the location names, to free and reuse the
-    /// slot meanwhile. Nothing outside tests.
+    /// Where a test pauses a command before a string read through the
+    /// location it looked up, to free and reuse the slot meanwhile. Nothing
+    /// outside tests.
     #[inline(always)]
-    fn pause(&self) {
+    fn pause_before_read(&self) {
         #[cfg(all(test, not(feature = "loom")))]
-        if let Some(f) = PAUSE.take() {
+        self.pause_at(Pause::Read);
+    }
+
+    /// As [`Self::pause_before_read`], before the step that checks the item
+    /// at the location and unlinks it if it has expired.
+    #[inline(always)]
+    fn pause_before_unlink(&self) {
+        #[cfg(all(test, not(feature = "loom")))]
+        self.pause_at(Pause::Unlink);
+    }
+
+    #[cfg(all(test, not(feature = "loom")))]
+    fn pause_at(&self, point: Pause) {
+        if let Some((at, f)) = PAUSE.get()
+            && at == point
+        {
+            PAUSE.set(None);
             f(self);
         }
     }
@@ -963,7 +994,7 @@ impl HeapCache {
     /// generation, or another caller unlinked the entry first: the key's
     /// entry has changed since the lookup, and the caller looks again.
     fn unlink_if_expired(&self, key: &[u8], location: cache_core::Location) -> Unlink {
-        self.pause();
+        self.pause_before_unlink();
         let typed_loc = TypedLocation::from_location(location);
         let (idx, generation) = (typed_loc.slot_index(), typed_loc.generation());
         let unlink = || self.hashtable.remove(key, location);
@@ -1429,6 +1460,7 @@ impl HeapCache {
     fn value_ref_at(&self, key: &[u8], slot_loc: SlotLocation) -> Option<ValueRef> {
         let slot = self.storage.get(slot_loc.slot_index())?;
 
+        self.pause_before_read();
         let entry = slot.get_for(slot_loc.generation(), key, false)?;
         let value = entry.value();
 
@@ -1747,6 +1779,7 @@ impl Cache for HeapCache {
         let Some(slot) = self.storage.get(slot_loc.slot_index()) else {
             return cache_core::KeyExpiry::Absent;
         };
+        self.pause_before_read();
         let Some(entry) = slot.get_for(slot_loc.generation(), key, false) else {
             return cache_core::KeyExpiry::Absent;
         };
@@ -1782,6 +1815,7 @@ impl Cache for HeapCache {
                     let Some(slot) = self.storage.get(idx) else {
                         return Ok(false);
                     };
+                    self.pause_before_read();
                     match slot.get_for(generation, key, false) {
                         Some(entry) => {
                             entry.set_expire_at(deadline);
@@ -1870,6 +1904,7 @@ impl Cache for HeapCache {
         }
         let slot = self.storage.get(slot_loc.slot_index())?;
 
+        self.pause_before_read();
         let entry = slot.get_for(slot_loc.generation(), key, false)?;
         let value = entry.value().to_vec();
         let cas_token = entry.cas_token();
@@ -1893,6 +1928,7 @@ impl Cache for HeapCache {
         }
         let slot = self.storage.get(slot_loc.slot_index())?;
 
+        self.pause_before_read();
         let entry = slot.get_for(slot_loc.generation(), key, false)?;
         let result = f(entry.value());
         let cas_token = entry.cas_token();

@@ -30,10 +30,10 @@ fn location(cache: &HeapCache, key: &[u8]) -> Option<cache_core::Location> {
     cache.hashtable.lookup(key, &verifier).map(|(l, _)| l)
 }
 
-/// Pause the next command this thread runs, between its lookup and its
-/// check, to run `f`.
+/// Pause the next command this thread runs, before it checks and unlinks
+/// the item its location names, to run `f`.
 fn pause_with(f: fn(&HeapCache)) {
-    PAUSE.set(Some(f));
+    PAUSE.set(Some((Pause::Unlink, f)));
 }
 
 /// Whether the pause was reached, so the test tested what it says.
@@ -93,13 +93,13 @@ fn overwrite_k_until_named_again(cache: &HeapCache) {
     panic!("k's entry never named its old location again");
 }
 
-/// Delete `k` and write `key`'s string `live` until its entry names the
-/// location `k`'s named at the start.
+/// Delete `k` and write `key`'s string `live`, with no expiry, until its
+/// entry names the location `k`'s named at the start.
 fn reuse_for_string(cache: &HeapCache, key: &[u8]) {
     let old = location(cache, b"k").unwrap();
     assert!(cache.delete_item(b"k"));
     for _ in 0..1024 {
-        cache.set(key, b"live", None).unwrap();
+        cache.set(key, b"live", Some(Duration::ZERO)).unwrap();
         if location(cache, key) == Some(old) {
             return;
         }
@@ -300,5 +300,51 @@ fn a_string_location_that_names_another_keys_item_reads_as_absent() {
             Some(&b"live"[..]),
             "{name}: b's item changed"
         );
+        assert_eq!(cache.expiry(b"b"), cache_core::KeyExpiry::Never, "{name}");
+    });
+}
+
+/// The commands that read a string through the location they looked up
+/// (`Slot::get_for`), each run on `k` whose item is live, paused before the
+/// read while `k` is deleted and another key's string takes the location.
+/// `k` is then absent, and each answers so.
+const READS: [(&str, StringCommand); 8] = [
+    ("GET", |c| assert_eq!(c.get_item(b"k"), None)),
+    ("with_value", |c| {
+        assert_eq!(c.with_item(b"k", |v| v.to_vec()), None)
+    }),
+    ("get_value_ref", |c| {
+        assert!(c.get_value_ref(b"k").is_none())
+    }),
+    ("TTL", |c| {
+        assert_eq!(c.expiry(b"k"), cache_core::KeyExpiry::Absent)
+    }),
+    ("EXPIRE", |c| {
+        assert_eq!(Cache::expire(c, b"k", Duration::from_secs(100)), Ok(false))
+    }),
+    ("INCR", |c| {
+        assert_eq!(c.increment(b"k", 1, Some(0), None), Ok(1))
+    }),
+    ("GETS", |c| assert_eq!(c.get_with_cas(b"k"), None)),
+    ("with_value_cas", |c| {
+        assert_eq!(c.with_value_cas(b"k", |v| v.to_vec()), None)
+    }),
+];
+
+#[test]
+fn a_string_read_through_a_location_that_names_another_keys_item_misses() {
+    let cases = READS.map(|(name, command)| (name.to_string(), (name, command)));
+    each(cases, |(name, command)| {
+        let cache = new_cache();
+        cache.set(b"k", b"old", None).unwrap();
+        PAUSE.set(Some((Pause::Read, |c| reuse_for_string(c, b"b"))));
+        command(&cache);
+        assert!(paused(), "{name}: the command did not pause");
+        assert_eq!(
+            cache.get_item(b"b").as_deref(),
+            Some(&b"live"[..]),
+            "{name}"
+        );
+        assert_eq!(cache.expiry(b"b"), cache_core::KeyExpiry::Never, "{name}");
     });
 }

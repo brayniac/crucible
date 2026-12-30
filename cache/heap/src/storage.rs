@@ -318,7 +318,47 @@ impl ItemHolder for SlotStorage {
 mod tests {
     use super::*;
     use crate::entry::HeapEntry;
+    use std::sync::atomic::AtomicBool;
     use std::time::Duration;
+
+    /// `with_held` holds the item for the whole of `f`: a clear of its slot
+    /// started inside `f` claims the entry but waits to free it, and to
+    /// move the slot's generation on, until `f` returns.
+    #[test]
+    fn a_clear_started_inside_with_held_does_not_finish_until_f_returns() {
+        let storage = SlotStorage::new(1);
+        let loc = storage.allocate().expect("a free slot");
+        let slot = storage.get(loc.slot_index()).unwrap();
+        let entry = HeapEntry::allocate(b"key", b"value", Duration::ZERO, 1).unwrap();
+        let generation = slot.store(entry);
+        let stamp = slot.stamp();
+        let location = SlotLocation::new(loc.slot_index(), generation)
+            .to_location()
+            .as_raw();
+        let cleared = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            storage
+                .with_held(location, stamp, || {
+                    s.spawn(|| {
+                        assert!(slot.clear());
+                        cleared.store(true, Ordering::SeqCst);
+                    });
+                    // The clear claims the entry first, then waits for holds.
+                    while slot.is_occupied() {
+                        std::thread::yield_now();
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                    assert!(
+                        !cleared.load(Ordering::SeqCst),
+                        "the clear finished while the item was held"
+                    );
+                    assert_eq!(slot.stamp(), stamp);
+                })
+                .expect("the item is held");
+        });
+        assert!(cleared.load(Ordering::SeqCst));
+        assert_eq!(slot.stamp(), stamp + 1);
+    }
 
     #[test]
     fn test_allocate_deallocate() {

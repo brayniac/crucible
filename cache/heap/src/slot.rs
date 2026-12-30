@@ -605,6 +605,41 @@ mod loom_tests {
         });
     }
 
+    /// `hold_stamp` holds only the entry its stamp names. Here a clear that
+    /// did not see the hold frees that entry and stores another; the second
+    /// stamp check refuses the hold then, whose first check passed before
+    /// the generation moved on.
+    #[test]
+    fn hold_stamp_holds_only_the_entry_of_its_stamp() {
+        use crate::entry::HeapEntry;
+        use crate::slot::Slot;
+        use std::time::Duration;
+
+        loom::model(|| {
+            let slot = Arc::new(Slot::new());
+            let first = HeapEntry::allocate(b"a", b"1", Duration::ZERO, 1).unwrap();
+            slot.store(first);
+            let stamp = slot.stamp();
+            let reuser = {
+                let slot = slot.clone();
+                thread::spawn(move || {
+                    assert!(slot.clear());
+                    let second = HeapEntry::allocate(b"b", b"2", Duration::ZERO, 2).unwrap();
+                    slot.store(second);
+                })
+            };
+            if slot.hold_stamp(stamp) {
+                // SAFETY: held, so the entry, if any, is not freed.
+                if let Some(entry) = unsafe { slot.entry_ptr() } {
+                    let key = unsafe { entry.as_ref() }.key().to_vec();
+                    assert_eq!(key, b"a", "held an entry stored after its stamp");
+                }
+                slot.release_read();
+            }
+            reuser.join().unwrap();
+        });
+    }
+
     /// Test concurrent free list operations (Treiber stack pop).
     #[test]
     fn test_free_list_concurrent_pop() {

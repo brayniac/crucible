@@ -6,7 +6,8 @@
 //!
 //! - A hash, list or set operation checks the key under the slot's lock as
 //!   well as the generation, so an old location of one key cannot read or
-//!   write another key's collection.
+//!   write another key's collection. Each test calls every operation of its
+//!   storage that takes a generation.
 //! - A string read checks the key of the entry it reads.
 //! - An S3-FIFO queue entry keeps the slot's full generation, so an entry
 //!   queued for an item that has been overwritten since does not evict the
@@ -53,78 +54,161 @@ fn location_then_delete(cache: &HeapCache, key: &[u8], value_type: ValueType) ->
     location
 }
 
+/// Fail naming each operation in `refused` that was not: `(name, refused)`.
+fn assert_all_refused(kind: &str, refused: &[(&str, bool)]) {
+    let accepted: Vec<&str> = refused
+        .iter()
+        .filter(|(_, refused)| !refused)
+        .map(|(name, _)| *name)
+        .collect();
+    assert!(
+        accepted.is_empty(),
+        "{kind} operations that reached another key's {kind}: {accepted:?}"
+    );
+}
+
+/// An unlink that the stale location must never reach.
+fn no_unlink() -> bool {
+    panic!("a stale location unlinked another key's entry")
+}
+
 #[test]
 fn a_hash_location_512_hashes_old_does_not_reach_another_keys_hash() {
     let cache = new_cache();
     cache.hset(b"a", b"f", b"1", None).unwrap();
-    let (idx, generation) = location_then_delete(&cache, b"a", ValueType::Hash);
-    reuse_until_named(&cache, ValueType::Hash, (idx, generation), |c| {
+    let (idx, g) = location_then_delete(&cache, b"a", ValueType::Hash);
+    reuse_until_named(&cache, ValueType::Hash, (idx, g), |c| {
         c.hset(b"b", b"g", b"2", None).unwrap();
     });
-    let storage = &cache.hash_storage;
+    let st = &cache.hash_storage;
 
-    // The location names `b`'s hash; the key does not.
-    assert!(storage.hget(idx, generation, b"b", b"g").is_some());
-    assert_eq!(
-        storage.hset(idx, generation, b"a", b"stale", b"x", false),
-        None
+    // The location names `b`'s hash; the key `a` does not. Each write is
+    // allowed to write an expired hash, so only the key refuses it.
+    assert!(st.hget(idx, g, b"b", b"g").is_some());
+    assert_all_refused(
+        "hash",
+        &[
+            ("hset", st.hset(idx, g, b"a", b"s", b"x", true).is_none()),
+            (
+                "hsetnx",
+                st.hsetnx(idx, g, b"a", b"s", b"x", true).is_none(),
+            ),
+            ("hincrby", st.hincrby(idx, g, b"a", b"n", 1, true).is_none()),
+            ("hget", st.hget(idx, g, b"a", b"g").is_none()),
+            ("hgetall", st.hgetall(idx, g, b"a").is_none()),
+            ("hdel", st.hdel(idx, g, b"a", &[b"g"]).is_none()),
+            ("hexists", st.hexists(idx, g, b"a", b"g").is_none()),
+            ("hlen", st.hlen(idx, g, b"a").is_none()),
+            ("hkeys", st.hkeys(idx, g, b"a").is_none()),
+            ("hvals", st.hvals(idx, g, b"a").is_none()),
+            ("set_expire_at", st.set_expire_at(idx, g, b"a", 1).is_none()),
+            ("expire_at", st.expire_at(idx, g, b"a").is_none()),
+            ("verify_key", !st.verify_key(idx, g, b"a")),
+        ],
     );
-    assert_eq!(storage.hget(idx, generation, b"a", b"g"), None);
-    assert_eq!(storage.hdel(idx, generation, b"a", &[b"g"]), None);
-    assert_eq!(storage.set_expire_at(idx, generation, b"a", 1), None);
-    assert_eq!(storage.expire_at(idx, generation, b"a"), None);
-
-    assert_eq!(cache.hget(b"b", b"stale").unwrap(), None);
-    assert_eq!(cache.hget(b"b", b"g").unwrap().as_deref(), Some(&b"2"[..]));
+    assert_eq!(
+        cache.hgetall(b"b").unwrap(),
+        vec![(b"g".to_vec(), b"2".to_vec())]
+    );
     assert_eq!(cache.expiry(b"b"), cache_core::KeyExpiry::Never);
+
+    // `b`'s hash empty, then expired: the removes that check for either
+    // refuse the stale key before they would unlink.
+    assert_eq!(st.hdel(idx, g, b"b", &[b"g"]).map(|(n, _)| n), Some(1));
+    let empty = st.remove_if_empty(idx, g, b"a", no_unlink).is_none();
+    assert_eq!(st.set_expire_at(idx, g, b"b", 1), Some(true));
+    let expired = st.remove_if_expired(idx, g, b"a", no_unlink) == Unlink::Gone;
+    assert_all_refused(
+        "hash",
+        &[("remove_if_empty", empty), ("remove_if_expired", expired)],
+    );
 }
 
 #[test]
 fn a_list_location_512_lists_old_does_not_reach_another_keys_list() {
     let cache = new_cache();
     cache.rpush(b"a", &[b"1"], None).unwrap();
-    let (idx, generation) = location_then_delete(&cache, b"a", ValueType::List);
-    reuse_until_named(&cache, ValueType::List, (idx, generation), |c| {
-        c.rpush(b"b", &[b"2"], None).unwrap();
+    let (idx, g) = location_then_delete(&cache, b"a", ValueType::List);
+    reuse_until_named(&cache, ValueType::List, (idx, g), |c| {
+        c.rpush(b"b", &[b"2", b"3"], None).unwrap();
     });
-    let storage = &cache.list_storage;
+    let st = &cache.list_storage;
 
-    assert!(storage.llen(idx, generation, b"b").is_some());
-    assert_eq!(
-        storage.rpush(idx, generation, b"a", &[b"stale"], false),
-        None
+    assert!(st.llen(idx, g, b"b").is_some());
+    assert_all_refused(
+        "list",
+        &[
+            ("lpush", st.lpush(idx, g, b"a", &[b"s"], true).is_none()),
+            ("rpush", st.rpush(idx, g, b"a", &[b"s"], true).is_none()),
+            ("lpop", st.lpop(idx, g, b"a").is_none()),
+            ("rpop", st.rpop(idx, g, b"a").is_none()),
+            ("lpop_count", st.lpop_count(idx, g, b"a", 1).is_none()),
+            ("rpop_count", st.rpop_count(idx, g, b"a", 1).is_none()),
+            ("lrange", st.lrange(idx, g, b"a", 0, -1).is_none()),
+            ("llen", st.llen(idx, g, b"a").is_none()),
+            ("lindex", st.lindex(idx, g, b"a", 0).is_none()),
+            ("lset", st.lset(idx, g, b"a", 0, b"s").is_none()),
+            ("ltrim", st.ltrim(idx, g, b"a", 1, 0).is_none()),
+            ("set_expire_at", st.set_expire_at(idx, g, b"a", 1).is_none()),
+            ("expire_at", st.expire_at(idx, g, b"a").is_none()),
+            ("verify_key", !st.verify_key(idx, g, b"a")),
+        ],
     );
-    assert_eq!(storage.llen(idx, generation, b"a"), None);
-    assert_eq!(storage.lpop(idx, generation, b"a"), None);
-    assert_eq!(storage.set_expire_at(idx, generation, b"a", 1), None);
-    assert_eq!(storage.expire_at(idx, generation, b"a"), None);
-
-    assert_eq!(cache.lrange(b"b", 0, -1).unwrap(), vec![b"2".to_vec()]);
+    assert_eq!(
+        cache.lrange(b"b", 0, -1).unwrap(),
+        vec![b"2".to_vec(), b"3".to_vec()]
+    );
     assert_eq!(cache.expiry(b"b"), cache_core::KeyExpiry::Never);
+
+    assert!(st.ltrim(idx, g, b"b", 1, 0).is_some());
+    let empty = st.remove_if_empty(idx, g, b"a", no_unlink).is_none();
+    assert_eq!(st.set_expire_at(idx, g, b"b", 1), Some(true));
+    let expired = st.remove_if_expired(idx, g, b"a", no_unlink) == Unlink::Gone;
+    assert_all_refused(
+        "list",
+        &[("remove_if_empty", empty), ("remove_if_expired", expired)],
+    );
 }
 
 #[test]
 fn a_set_location_512_sets_old_does_not_reach_another_keys_set() {
     let cache = new_cache();
     cache.sadd(b"a", &[b"1"], None).unwrap();
-    let (idx, generation) = location_then_delete(&cache, b"a", ValueType::Set);
-    reuse_until_named(&cache, ValueType::Set, (idx, generation), |c| {
+    let (idx, g) = location_then_delete(&cache, b"a", ValueType::Set);
+    reuse_until_named(&cache, ValueType::Set, (idx, g), |c| {
         c.sadd(b"b", &[b"2"], None).unwrap();
     });
-    let storage = &cache.set_storage;
+    let st = &cache.set_storage;
 
-    assert!(storage.scard(idx, generation, b"b").is_some());
-    assert_eq!(
-        storage.sadd(idx, generation, b"a", &[b"stale"], false),
-        None
+    assert!(st.scard(idx, g, b"b").is_some());
+    assert_all_refused(
+        "set",
+        &[
+            ("sadd", st.sadd(idx, g, b"a", &[b"s"], true).is_none()),
+            ("srem", st.srem(idx, g, b"a", &[b"2"]).is_none()),
+            ("smembers", st.smembers(idx, g, b"a").is_none()),
+            ("sismember", st.sismember(idx, g, b"a", b"2").is_none()),
+            ("smismember", st.smismember(idx, g, b"a", &[b"2"]).is_none()),
+            ("scard", st.scard(idx, g, b"a").is_none()),
+            ("spop", st.spop(idx, g, b"a").is_none()),
+            ("spop_count", st.spop_count(idx, g, b"a", 1).is_none()),
+            ("srandmember", st.srandmember(idx, g, b"a").is_none()),
+            ("set_expire_at", st.set_expire_at(idx, g, b"a", 1).is_none()),
+            ("expire_at", st.expire_at(idx, g, b"a").is_none()),
+            ("verify_key", !st.verify_key(idx, g, b"a")),
+        ],
     );
-    assert_eq!(storage.sismember(idx, generation, b"a", b"2"), None);
-    assert_eq!(storage.srem(idx, generation, b"a", &[b"2"]), None);
-    assert_eq!(storage.set_expire_at(idx, generation, b"a", 1), None);
-    assert_eq!(storage.expire_at(idx, generation, b"a"), None);
-
     assert_eq!(cache.smembers(b"b").unwrap(), vec![b"2".to_vec()]);
     assert_eq!(cache.expiry(b"b"), cache_core::KeyExpiry::Never);
+
+    assert_eq!(st.srem(idx, g, b"b", &[b"2"]).map(|(n, _)| n), Some(1));
+    let empty = st.remove_if_empty(idx, g, b"a", no_unlink).is_none();
+    assert_eq!(st.set_expire_at(idx, g, b"b", 1), Some(true));
+    let expired = st.remove_if_expired(idx, g, b"a", no_unlink) == Unlink::Gone;
+    assert_all_refused(
+        "set",
+        &[("remove_if_empty", empty), ("remove_if_expired", expired)],
+    );
 }
 
 /// A string read through a location 512 items old does not return the item
