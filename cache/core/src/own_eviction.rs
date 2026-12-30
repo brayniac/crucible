@@ -180,7 +180,7 @@ fn stripe(hash: u64) -> usize {
 }
 
 /// How many fallbacks have entered their window; for tests.
-#[cfg(test)]
+#[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
 impl Fallbacks {
     pub(crate) fn started_count(&self) -> u64 {
         self.started.0.load(Ordering::SeqCst)
@@ -188,7 +188,7 @@ impl Fallbacks {
 }
 
 /// A key other than `key` whose DELETEs raise `key`'s kill word.
-#[cfg(test)]
+#[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
 pub(crate) fn same_stripe(key: &[u8]) -> Vec<u8> {
     let target = stripe(crate::key_locks::key_hash(key));
     (0u32..)
