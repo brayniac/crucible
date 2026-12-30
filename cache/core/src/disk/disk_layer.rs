@@ -64,6 +64,13 @@ pub struct DiskLayer {
 }
 
 impl DiskLayer {
+    /// Whether a write into this tier was refused for want of a segment
+    /// since a segment that is its bucket's only one was last evicted. See
+    /// [`crate::TtlBuckets::evict_oldest_sole_segment_if_refused`].
+    pub fn write_refused(&self) -> bool {
+        self.buckets.refused()
+    }
+
     /// Create a new disk layer builder.
     pub fn builder() -> DiskLayerBuilder {
         DiskLayerBuilder::new()
@@ -134,7 +141,11 @@ impl DiskLayer {
 
     /// Allocate a new segment and add it to the specified bucket.
     fn allocate_segment_for_bucket(&self, bucket_index: usize, ttl: Duration) -> CacheResult<u32> {
-        let segment_id = self.pool.reserve().ok_or(CacheError::OutOfMemory)?;
+        let Some(segment_id) = self.pool.reserve() else {
+            // Lets an eviction take a segment that is its bucket's only one.
+            self.buckets.note_refused();
+            return Err(CacheError::OutOfMemory);
+        };
 
         let segment = self.pool.get(segment_id).ok_or(CacheError::OutOfMemory)?;
 
@@ -392,17 +403,24 @@ impl DiskLayer {
 
     /// Default eviction: weighted random bucket selection.
     ///
-    /// When no bucket holds two segments, the oldest segment that is its
+    /// When no bucket holds two segments and a write into the tier was
+    /// refused for want of a segment, the oldest segment that is its
     /// bucket's only one is evicted instead. Otherwise a tier whose segments
     /// are spread one to a TTL bucket evicts nothing, every demotion into it
-    /// fails, and it keeps what it holds until that expires.
+    /// fails, and it keeps what it holds until that expires. Not without a
+    /// refusal: a tier with free segments, or whose segments still have
+    /// room, needs no eviction, and a pass that found nothing in RAM would
+    /// empty it.
     fn evict_randomfifo<H: Hashtable>(&self, hashtable: &H) -> bool {
         let segment_id = match self.buckets.select_bucket_for_eviction() {
             Some((_, bucket)) => bucket.evict_head_segment(&self.pool).ok(),
-            None => self.buckets.evict_oldest_sole_segment(&self.pool),
+            None => self
+                .buckets
+                .evict_oldest_sole_segment_if_refused(&self.pool),
         };
         match segment_id {
             Some(segment_id) => {
+                self.buckets.clear_refused();
                 self.process_evicted_segment(segment_id, hashtable);
                 true
             }
@@ -579,7 +597,10 @@ impl Layer for DiskLayer {
     }
 
     fn evict<H: Hashtable>(&self, hashtable: &H) -> bool {
+        // A refused write is answered by any segment freed, not only by
+        // one that was its bucket's only one.
         if self.try_expire_segments(hashtable) > 0 {
+            self.buckets.clear_refused();
             return true;
         }
 
@@ -1717,6 +1738,92 @@ mod tests {
             );
         }
         assert!(indexed < written.len(), "nothing was evicted");
+    }
+
+    /// A tier whose every segment is its TTL bucket's only one evicts none
+    /// of them while it has a free segment, nor once full while each still
+    /// has room: only after a write was refused for want of a segment, and
+    /// then one (CRUCIBLE-138). Before, a pass that found nothing in RAM
+    /// emptied a disk tier that had room.
+    #[test]
+    fn sole_segments_are_evicted_only_after_a_refused_write() {
+        let (_dir, layer) = create_test_layer();
+        let hashtable = MultiChoiceHashtable::new(12);
+        let segments = layer.pool.segment_count();
+
+        for bucket in 0..segments {
+            let key = format!("first_{bucket}");
+            layer
+                .write_item(key.as_bytes(), b"v", b"", ttl_of_bucket(bucket))
+                .expect("write");
+            assert!(
+                !layer.evict(&hashtable),
+                "evicted a sole segment with {} free segments",
+                layer.free_segment_count()
+            );
+        }
+        assert_eq!(layer.free_segment_count(), 0);
+
+        // Full, and every bucket's segment has room.
+        for bucket in 0..segments {
+            let key = format!("second_{bucket}");
+            layer
+                .write_item(key.as_bytes(), b"v", b"", ttl_of_bucket(bucket))
+                .expect("a full tier whose segments have room takes the write");
+        }
+        assert!(!layer.evict(&hashtable), "evicted a full tier with room");
+        assert_eq!(layer.free_segment_count(), 0);
+
+        // A write into another bucket is refused, which allows one eviction.
+        let ttl = ttl_of_bucket(segments);
+        assert!(matches!(
+            layer.write_item(b"new", b"v", b"", ttl),
+            Err(CacheError::OutOfMemory)
+        ));
+        assert!(layer.evict(&hashtable), "a refused write evicted nothing");
+        layer
+            .write_item(b"new", b"v", b"", ttl)
+            .expect("the write after the eviction");
+        assert!(!layer.evict(&hashtable), "one refusal evicted twice");
+    }
+
+    /// A reader's guard on a segment that is its bucket's only one does not
+    /// stop the eviction of that segment: the scan skips segments with an
+    /// append pin, and a `FileSegment` counts only those, not readers
+    /// (`append_pins_seqcst`). Counting readers too would let one long
+    /// read on the oldest segment freeze the tier again (CRUCIBLE-138).
+    #[test]
+    fn a_read_guard_does_not_stop_a_sole_eviction() {
+        let (_dir, layer) = create_test_layer();
+        let hashtable = MultiChoiceHashtable::new(12);
+        let segments = layer.pool.segment_count();
+
+        let mut locations = Vec::new();
+        for bucket in 0..segments {
+            let key = format!("k_{bucket}");
+            locations.push(
+                layer
+                    .write_item(key.as_bytes(), b"v", b"", ttl_of_bucket(bucket))
+                    .expect("write"),
+            );
+        }
+        let oldest = locations[0].segment_id(layer.pool.layout());
+        let guard = layer.get_item(locations[0], b"k_0").expect("read");
+
+        assert!(matches!(
+            layer.write_item(b"new", b"v", b"", ttl_of_bucket(segments)),
+            Err(CacheError::OutOfMemory)
+        ));
+        assert!(layer.evict(&hashtable), "a read guard stopped the eviction");
+        assert_ne!(
+            layer.pool.get(oldest).unwrap().state(),
+            State::Live,
+            "the eviction took another segment than the oldest"
+        );
+        drop(guard);
+        layer
+            .write_item(b"new", b"v", b"", ttl_of_bucket(segments))
+            .expect("the write after the eviction");
     }
 
     #[test]

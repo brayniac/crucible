@@ -657,9 +657,17 @@ pub trait Segment: SegmentKeyVerify + Send + Sync {
     }
 
     /// The order this segment last entered service: a ticket drawn when it
-    /// is reserved, from one counter shared by every pool. Compare two with
-    /// [`crate::slice_segment::is_older`]. 0 for a segment never reserved.
-    fn create_seq(&self) -> u32;
+    /// is reserved, from one counter shared by every pool, and compared with
+    /// wrapping arithmetic (the lower of two tickets drawn within 2^31 of
+    /// each other is the older). 0 for a segment never reserved.
+    ///
+    /// Eviction of a segment that is its TTL bucket's only one takes the
+    /// oldest by this ticket. The default returns 0, which makes every
+    /// segment equally old: such an eviction then takes the one of the
+    /// lowest TTL bucket.
+    fn create_seq(&self) -> u32 {
+        0
+    }
 
     // ========== State Machine ==========
 

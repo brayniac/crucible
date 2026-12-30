@@ -307,7 +307,11 @@ impl TtlLayer {
         }
 
         // Reserve a segment from the pool
-        let segment_id = self.pool.reserve().ok_or(CacheError::OutOfMemory)?;
+        let Some(segment_id) = self.pool.reserve() else {
+            // Lets an eviction take a segment that is its bucket's only one.
+            self.buckets.note_refused();
+            return Err(CacheError::OutOfMemory);
+        };
 
         let segment = self.pool.get(segment_id).ok_or(CacheError::OutOfMemory)?;
 
@@ -1171,6 +1175,13 @@ impl TtlLayer {
     /// holds two or more. See [`TtlBuckets::evict_oldest_sole_segment`].
     fn detach_sole_segment(&self) -> Option<u32> {
         self.buckets.evict_oldest_sole_segment(&self.pool)
+    }
+
+    /// Whether a write into this layer found its bucket's tail full and the
+    /// pool empty since a sole segment was last evicted. See
+    /// [`TtlBuckets::evict_oldest_sole_segment_if_refused`].
+    pub fn write_refused(&self) -> bool {
+        self.buckets.refused()
     }
 
     /// Evict the oldest segment that is its bucket's only one, when no

@@ -117,6 +117,13 @@ pub struct IoUringDiskLayer {
 }
 
 impl IoUringDiskLayer {
+    /// Whether a write into this tier was refused for want of a segment
+    /// since a segment that is its bucket's only one was last evicted. See
+    /// [`crate::TtlBuckets::evict_oldest_sole_segment_if_refused`].
+    pub fn write_refused(&self) -> bool {
+        self.buckets.refused()
+    }
+
     /// Create a new builder for IoUringDiskLayer.
     pub fn builder() -> IoUringDiskLayerBuilder {
         IoUringDiskLayerBuilder::new()
@@ -760,7 +767,11 @@ impl IoUringDiskLayer {
             return Ok(tail);
         }
 
-        let segment_id = self.pool.reserve().ok_or(CacheError::OutOfMemory)?;
+        let Some(segment_id) = self.pool.reserve() else {
+            // Lets an eviction take a segment that is its bucket's only one.
+            self.buckets.note_refused();
+            return Err(CacheError::OutOfMemory);
+        };
 
         let segment = match self.pool.get(segment_id) {
             Some(s) => s,
@@ -775,6 +786,11 @@ impl IoUringDiskLayer {
             Some(buf) => buf,
             None => {
                 self.pool.release(segment_id);
+                // Every buffer is held by a segment not yet flushed. A Live
+                // segment that is its bucket's only one is flushed when it
+                // fills, which a bucket written no more never does: evicting
+                // one returns its buffer.
+                self.buckets.note_refused();
                 return Err(CacheError::OutOfMemory);
             }
         };
@@ -1092,17 +1108,24 @@ impl IoUringDiskLayer {
 
     /// Default eviction: weighted random bucket selection.
     ///
-    /// When no bucket holds two segments, the oldest segment that is its
+    /// When no bucket holds two segments and a write into the tier was
+    /// refused for want of a segment, the oldest segment that is its
     /// bucket's only one is evicted instead. Otherwise a tier whose segments
     /// are spread one to a TTL bucket evicts nothing, every demotion into it
-    /// fails, and it keeps what it holds until that expires.
+    /// fails, and it keeps what it holds until that expires. Not without a
+    /// refusal: a tier with free segments, or whose segments still have
+    /// room, needs no eviction, and a pass that found nothing in RAM would
+    /// empty it.
     fn evict_randomfifo<H: Hashtable>(&self, hashtable: &H) -> bool {
         let segment_id = match self.buckets.select_bucket_for_eviction() {
             Some((_, bucket)) => bucket.evict_head_segment(&self.pool).ok(),
-            None => self.buckets.evict_oldest_sole_segment(&self.pool),
+            None => self
+                .buckets
+                .evict_oldest_sole_segment_if_refused(&self.pool),
         };
         match segment_id {
             Some(segment_id) => {
+                self.buckets.clear_refused();
                 self.process_evicted_segment(segment_id, hashtable);
                 true
             }
@@ -1267,7 +1290,10 @@ impl Layer for IoUringDiskLayer {
     }
 
     fn evict<H: Hashtable>(&self, hashtable: &H) -> bool {
+        // A refused write is answered by any segment freed, not only by
+        // one that was its bucket's only one.
         if self.try_expire_segments(hashtable) > 0 {
+            self.buckets.clear_refused();
             return true;
         }
         self.evict_randomfifo(hashtable)
@@ -1873,13 +1899,115 @@ mod tests {
         for request in layer.take_flush_queue() {
             layer.complete_flush(request.segment_id);
         }
-        layer.evict(&hashtable);
-        while layer.evict(&hashtable) {}
+        // Each refused write allows one sole eviction: empty the tier.
+        layer.buckets.note_refused();
+        while layer.evict(&hashtable) {
+            layer.buckets.note_refused();
+        }
         assert_eq!(
             layer.write_buffers_available(),
             buffers,
             "an evicted sole segment kept its write buffer"
         );
+    }
+
+    /// A range 1 TTL, one TTL bucket per `bucket` (range 1 is 128 s wide).
+    fn ttl_of_bucket(bucket: usize) -> Duration {
+        Duration::from_secs(2048 + 128 * bucket as u64 + 64)
+    }
+
+    /// As the mmap tier's test of that name: with every segment its TTL
+    /// bucket's only one, none is evicted while the tier has a free
+    /// segment, nor once full while each still has room; a refused write
+    /// allows one eviction (CRUCIBLE-138).
+    #[test]
+    fn sole_segments_are_evicted_only_after_a_refused_write() {
+        let layer = IoUringDiskLayerBuilder::new()
+            .pool_id(2)
+            .segment_size(64 * 1024)
+            .segment_count(4)
+            .write_buffer_count(4)
+            .build();
+        let hashtable = MultiChoiceHashtable::new(12);
+        let segments = layer.pool.segment_count();
+
+        for bucket in 0..segments {
+            let key = format!("first_{bucket}");
+            layer
+                .write_item_with_buffers(key.as_bytes(), b"v", b"", ttl_of_bucket(bucket))
+                .expect("write");
+            assert!(
+                !layer.evict(&hashtable),
+                "evicted a sole segment with {} free segments",
+                layer.free_segment_count()
+            );
+        }
+        assert_eq!(layer.free_segment_count(), 0);
+        for bucket in 0..segments {
+            let key = format!("second_{bucket}");
+            layer
+                .write_item_with_buffers(key.as_bytes(), b"v", b"", ttl_of_bucket(bucket))
+                .expect("a full tier whose segments have room takes the write");
+        }
+        assert!(!layer.evict(&hashtable), "evicted a full tier with room");
+
+        let ttl = ttl_of_bucket(segments);
+        assert!(matches!(
+            layer.write_item_with_buffers(b"new", b"v", b"", ttl),
+            Err(CacheError::OutOfMemory)
+        ));
+        assert!(layer.evict(&hashtable), "a refused write evicted nothing");
+        layer
+            .write_item_with_buffers(b"new", b"v", b"", ttl)
+            .expect("the write after the eviction");
+        assert!(!layer.evict(&hashtable), "one refusal evicted twice");
+    }
+
+    /// With fewer write buffers than segments, buffers held by Live
+    /// segments that are each their bucket's only one refuse a write into
+    /// another bucket while the tier has free segments. Such a segment is
+    /// flushed, and its buffer returned, only when it fills, which a bucket
+    /// written no more never does: the refusal lets eviction take the
+    /// oldest, buffer and all (CRUCIBLE-138).
+    #[test]
+    fn buffers_held_by_sole_segments_are_returned_by_eviction() {
+        let layer = IoUringDiskLayerBuilder::new()
+            .pool_id(2)
+            .segment_size(64 * 1024)
+            .segment_count(8)
+            .write_buffer_count(4)
+            .build();
+        let hashtable = MultiChoiceHashtable::new(12);
+        let buffers = layer.write_buffers_available();
+        assert!(buffers < layer.pool.segment_count());
+
+        for bucket in 0..buffers {
+            let key = format!("k_{bucket}");
+            layer
+                .write_item_with_buffers(key.as_bytes(), b"v", b"", ttl_of_bucket(bucket))
+                .expect("write");
+        }
+        assert_eq!(layer.write_buffers_available(), 0);
+        assert!(layer.free_segment_count() > 0);
+
+        for round in 0..3 * buffers {
+            let key = format!("new_{round}");
+            let ttl = ttl_of_bucket(buffers + round);
+            assert!(
+                matches!(
+                    layer.write_item_with_buffers(key.as_bytes(), b"v", b"", ttl),
+                    Err(CacheError::OutOfMemory)
+                ),
+                "round {round}: a write found a buffer"
+            );
+            assert!(
+                layer.evict(&hashtable),
+                "round {round}: every buffer is held and eviction found nothing"
+            );
+            layer
+                .write_item_with_buffers(key.as_bytes(), b"v", b"", ttl)
+                .expect("the write after the eviction");
+        }
     }
 
     /// A reset cancels queued flushes, dropping the segment reference each
@@ -2017,6 +2145,51 @@ mod tests {
             })
             .map(|id| (id, queued.iter().filter(|r| r.segment_id == id).count()))
             .collect()
+    }
+
+    /// A writer whose segment an evictor seals (the first step of
+    /// `TtlBucket::evict_sole_segment`) between choosing it and appending
+    /// writes to another segment: without the `Live` check under its
+    /// reference, it appended into a segment the evictor was about to sweep
+    /// and free (CRUCIBLE-138).
+    #[test]
+    #[cfg(not(feature = "shuttle"))]
+    fn a_write_that_finds_its_segment_sealed_appends_elsewhere() {
+        use crate::segment::interpose;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let layer = test_layer();
+        let ttl = Duration::from_secs(3600);
+        let first = layer
+            .write_item(b"a", b"v", b"", ttl)
+            .expect("write")
+            .segment_id(layer.pool.layout());
+        let layer_ptr: *const IoUringDiskLayer = &layer;
+        let ran = Rc::new(Cell::new(false));
+        let flag = Rc::clone(&ran);
+        let hook = interpose::install(Box::new(move |phase| {
+            if phase == interpose::WRITE_BEFORE_APPEND && !flag.replace(true) {
+                // SAFETY: the layer outlives the hook, dropped below.
+                let layer = unsafe { &*layer_ptr };
+                assert!(layer.pool.get(first).unwrap().cas_metadata(
+                    State::Live,
+                    State::Sealed,
+                    None,
+                    None
+                ));
+            }
+        }));
+        let second = layer
+            .write_item(b"b", b"v", b"", ttl)
+            .expect("write")
+            .segment_id(layer.pool.layout());
+        drop(hook);
+        assert!(ran.get());
+        assert_ne!(
+            first, second,
+            "appended into a segment the evictor had sealed"
+        );
     }
 
     /// Two writers that find one segment full: the first seals it and

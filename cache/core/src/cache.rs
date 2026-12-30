@@ -284,6 +284,18 @@ impl CacheLayer {
         dispatch!(self, evict_with_demoter(hashtable, demoter))
     }
 
+    /// Whether a write into this layer was refused for want of a segment
+    /// since a sole segment was last evicted. A FIFO layer, which has no TTL
+    /// buckets, returns `false`. See [`TtlLayer::write_refused`].
+    pub fn write_refused(&self) -> bool {
+        match self {
+            CacheLayer::Fifo(_) => false,
+            CacheLayer::Ttl(layer) => layer.write_refused(),
+            CacheLayer::Disk(layer) => layer.write_refused(),
+            CacheLayer::IoUringDisk(layer) => layer.write_refused(),
+        }
+    }
+
     /// Evict the oldest segment that is its TTL bucket's only one, when no
     /// bucket holds two. Only a TTL layer has buckets; every other layer
     /// returns `false`. See [`TtlLayer::evict_sole_segment`].
@@ -417,6 +429,21 @@ impl CacheLayer {
             CacheLayer::Fifo(layer) => layer.pool().get(segment_id),
             CacheLayer::Ttl(layer) => layer.pool().get(segment_id),
             CacheLayer::Disk(_) | CacheLayer::IoUringDisk(_) => None,
+        }
+    }
+
+    /// The state of segment `segment_id` in this layer's pool and then its
+    /// incarnation, loaded in that order, in every kind of layer.
+    pub fn segment_state_and_incarnation(&self, segment_id: u32) -> Option<(State, u8)> {
+        fn read<S: Segment>(segment: &S) -> (State, u8) {
+            let state = segment.state();
+            (state, segment.incarnation())
+        }
+        match self {
+            CacheLayer::Fifo(layer) => layer.pool().get(segment_id).map(read),
+            CacheLayer::Ttl(layer) => layer.pool().get(segment_id).map(read),
+            CacheLayer::Disk(layer) => layer.pool().get(segment_id).map(read),
+            CacheLayer::IoUringDisk(layer) => layer.pool().get(segment_id).map(read),
         }
     }
 
@@ -981,7 +1008,8 @@ impl<H: Hashtable> TieredCache<H> {
     /// state change, fences, then reads the hashtable; this side publishes
     /// the entry, fences, then reads the state. So either the sweep saw the
     /// entry, or this load sees the state change, or a later one: a caller
-    /// without a pin (the disk layers give none; both RAM layers do) could see
+    /// without a pin (the disk layers give none; both RAM layers do; the
+    /// demoter writing into a disk tier is one) could see
     /// the segment freed and reused meanwhile, which the incarnation shows.
     /// State and incarnation share one word, so the incarnation, loaded
     /// second, is at least as new as the state. As in
@@ -994,11 +1022,11 @@ impl<H: Hashtable> TieredCache<H> {
     ) -> bool {
         fence(Ordering::SeqCst);
         let (_, segment_id, incarnation, _) = location.unpack(layer.layout());
-        let Some(segment) = layer.get_segment(segment_id) else {
+        let Some((state, current_incarnation)) = layer.segment_state_and_incarnation(segment_id)
+        else {
             return false;
         };
-        let state = segment.state();
-        let current = segment.incarnation() == incarnation;
+        let current = current_incarnation == incarnation;
         if (current && matches!(state, State::Live | State::Sealed))
             || !self.hashtable.remove(key, location.to_location())
         {
@@ -1119,7 +1147,8 @@ impl<H: Hashtable> TieredCache<H> {
     /// - then layer 1 is evicted by its strategy;
     /// - when that finds nothing and layer 1 has no free segment, a
     ///   segment that is its TTL bucket's only one is evicted, as
-    ///   [`Self::evict_sole_segments`] does for layer 0. Every strategy
+    ///   [`Self::evict_sole_segments`] does for layer 0; the write refused
+    ///   just before is what allows it. Every strategy
     ///   takes only from buckets holding two or more segments, so with
     ///   items spread over as many TTL ranges as layer 1 has segments,
     ///   nothing else is evictable;
@@ -1176,7 +1205,7 @@ impl<H: Hashtable> TieredCache<H> {
                 }
             }
             if let Some((disk_idx, disk)) = disk
-                && disk.free_segment_count() == 0
+                && (disk.free_segment_count() == 0 || disk.write_refused())
             {
                 self.evict_from_layer(disk_idx);
             }
@@ -2546,8 +2575,10 @@ impl<H: Hashtable> TieredCache<H> {
     /// space fails with `OutOfMemory`. This takes one of those segments
     /// instead. For layer 0 it runs only here, so a short heap is not
     /// emptied by a background pass. Layer 1's sole segments are evicted by
-    /// [`Self::evict_until`], and only when layer 1 is full and its strategy
-    /// finds nothing; a disk tier's evictor does the same itself.
+    /// [`Self::evict_until`] and [`Self::write_layer1_pinned`], and a disk
+    /// tier's by its own evictor, only when its strategy finds nothing and a
+    /// write into it was refused for want of a segment
+    /// ([`crate::TtlBuckets::evict_oldest_sole_segment_if_refused`]).
     fn evict_sole_segments(&self) -> bool {
         let Some(layer) = self.layers.first() else {
             return false;
@@ -2593,9 +2624,12 @@ impl<H: Hashtable> TieredCache<H> {
 
             // Cascading: ensure downstream layers have space (bottom-up)
             // 1. Evict from disk if full (frees disk segments)
+            //    Or when it refused a write while it had free segments: every
+            //    write buffer of the io_uring tier held by a segment that is
+            //    its bucket's only one, and is not flushed until it fills.
             if let Some(disk_idx) = disk_layer_idx
                 && let Some(disk) = self.layers.get(disk_idx)
-                && disk.free_segment_count() == 0
+                && (disk.free_segment_count() == 0 || disk.write_refused())
             {
                 self.evict_from_layer(disk_idx);
             }
@@ -2618,11 +2652,15 @@ impl<H: Hashtable> TieredCache<H> {
             //    through to its discard path when there is no next layer.
             //
             //    When layer 1's strategy finds nothing, because each of its
-            //    segments is the only one of its TTL bucket, its oldest such
-            //    segment is evicted (and demoted) instead. Otherwise layer 1
+            //    segments is the only one of its TTL bucket, and a demotion
+            //    into it was refused, its oldest such segment is evicted (and
+            //    demoted, if there is a disk tier) instead. Otherwise layer 1
             //    never frees a segment again: every promotion is discarded,
             //    nothing reaches a disk tier, and the hit rate falls to what
-            //    layer 0 holds (CRUCIBLE-138).
+            //    layer 0 holds (CRUCIBLE-138). Not for being full alone: each
+            //    range's one segment can still have room, and evicting the
+            //    oldest every pass loses hot items of a cache that is not
+            //    stuck.
             if self.layers.len() > 1
                 && let Some(layer1) = self.layers.get(1)
                 && layer1.free_segment_count() == 0
@@ -2658,6 +2696,14 @@ impl<H: Hashtable> TieredCache<H> {
             Some(l) => l,
             None => return false,
         };
+        // Layer 0 is made space for before its write (`ensure_space`). A
+        // later layer takes writes while it is full, as long as its buckets'
+        // tails have room: its only segments are evicted once a write into
+        // it was refused, and not for being full, which would evict hot
+        // items of a cache that is not stuck.
+        if sole && layer_idx > 0 && !layer.write_refused() {
+            return false;
+        }
         let _evicting = (layer_idx == 1).then(|| InFlight::enter(&self.layer1_evictions));
 
         // Use the layer's configured next_layer as demotion target
@@ -2684,12 +2730,22 @@ impl<H: Hashtable> TieredCache<H> {
                     // `pin` is held until the entry is published; see `set`.
                     let moved =
                         hashtable.cas_location(key, old_location, new_location.to_location(), true);
+                    // The disk layers give no pin, so an evictor of the
+                    // target (one of its only segments, say) can sweep the
+                    // segment before the entry is published: unlink an entry
+                    // that names a segment taken meanwhile, as `set` does.
+                    let lost =
+                        moved && self.unpublish_if_condemned(target_layer, key, new_location);
                     drop(pin);
                     if !moved {
                         // The entry was replaced or unlinked since the item
                         // was read, so the copy is not indexed. Delete and
                         // uncount it, as the slab disk demoter does.
                         target_layer.mark_deleted(new_location);
+                    }
+                    if lost {
+                        stats.demotion_failures.fetch_add(1, Ordering::Relaxed);
+                        return;
                     }
                     stats.demotions.fetch_add(1, Ordering::Relaxed);
                     stats.demoted_bytes.fetch_add(

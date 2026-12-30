@@ -157,3 +157,96 @@ fn an_io_uring_disk_tier_keeps_evicting_with_more_ttl_buckets_than_segments() {
         }
     });
 }
+
+/// One RAM layer over an mmap disk tier with room to spare. A layer-0
+/// eviction pass that finds nothing in RAM (every RAM segment is its TTL
+/// bucket's only one) must not evict the disk tier, which still has free
+/// segments: before, its sole segments went one per pass, and 75 of 3,000
+/// keys were left (CRUCIBLE-138).
+#[test]
+fn a_disk_tier_with_room_is_not_emptied_by_sole_evictions_in_ram() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let cache = SegCacheBuilder::new()
+        .heap_size(8 * MB)
+        .segment_size(MB)
+        .hashtable_power(16)
+        .disk_tier(DiskTierConfig::new(dir.path().join("disk.dat"), 64 * MB))
+        .build()
+        .expect("build");
+    let value = vec![b'v'; VALUE];
+    const KEYS: usize = 3_000;
+    for i in 0..KEYS {
+        let key = format!("k{i:06}");
+        // One key per TTL bucket in turn, so every segment is its bucket's
+        // only one.
+        let ttl = Duration::from_secs(2048 + 128 * (i % BUCKETS) as u64 + 64);
+        cache
+            .set(key.as_bytes(), &value, ttl)
+            .unwrap_or_else(|e| panic!("SET {i}: {e:?}"));
+    }
+    let found = (0..KEYS)
+        .filter(|i| cache.get(format!("k{i:06}").as_bytes()).is_some())
+        .count();
+    eprintln!("found {found} of {KEYS}: {:?}", stats(&cache));
+    // 30 MB written into 8 MB of RAM and 64 MB of disk.
+    assert!(found >= KEYS * 9 / 10, "{found} of {KEYS} keys found");
+}
+
+/// A main cache that is not stuck keeps its hot items. Eight TTL ranges,
+/// each with 50 hot keys of 10 KB (half a segment), fit the main cache one
+/// segment a range with room to spare, and one-hit keys pass through the
+/// small queue. Layer 1 has no free segment, but each range's segment has
+/// room, so promotions succeed: evicting a sole segment for being full
+/// lost hot items every pass, and the hot hit rate fell from 1.000 to
+/// 0.979 (CRUCIBLE-138).
+#[test]
+fn a_main_cache_that_takes_promotions_keeps_its_hot_items() {
+    const CLASSES: usize = 8;
+    const PER: usize = 50;
+    let cache = SegCacheBuilder::new()
+        .heap_size(16 * MB)
+        .segment_size(MB)
+        .hashtable_power(16)
+        .eviction_policy(EvictionPolicy::S3Fifo {
+            small_queue_percent: 25,
+            demotion_threshold: 1,
+        })
+        .build()
+        .expect("build");
+    let value = vec![b'v'; VALUE];
+    let ttl = |i: usize| Duration::from_secs(2048 + 128 * (i % CLASSES) as u64 + 64);
+    let hot = CLASSES * PER;
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    let mut rng = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    let mut scan = 0u64;
+    const WINDOW: usize = 20_000;
+    for w in 0..6 {
+        let (mut hits, mut gets) = (0u64, 0u64);
+        for _ in 0..WINDOW {
+            if rng() % 10 == 0 {
+                scan += 1;
+                let _ = cache.set(format!("s{scan}").as_bytes(), &value, ttl(0));
+            } else {
+                let i = rng() as usize % hot;
+                let key = format!("h{i}");
+                gets += 1;
+                if cache.get(key.as_bytes()).is_some() {
+                    hits += 1;
+                } else {
+                    let _ = cache.set(key.as_bytes(), &value, ttl(i));
+                }
+            }
+        }
+        let rate = hits as f64 / gets as f64;
+        eprintln!("window {w}: hot hit rate {rate:.4}");
+        // The first windows bring the hot set in.
+        if w >= 2 {
+            assert!(rate > 0.995, "window {w}: hot hit rate {rate:.4}");
+        }
+    }
+}
