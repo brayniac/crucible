@@ -286,6 +286,8 @@ fn respond(store: &mut Store, name: &[u8], args: &[Vec<u8>]) -> Vec<u8> {
             store.sets.clear();
             b"+OK\r\n".to_vec()
         }
+        b"CONFIG" if args[1].eq_ignore_ascii_case(b"SET") => b"+OK\r\n".to_vec(),
+        b"CONFIG" if args[1].eq_ignore_ascii_case(b"GET") => array(&[&args[2], b"0"]),
         _ => b"-ERR unknown command\r\n".to_vec(),
     }
 }
@@ -1359,4 +1361,103 @@ fn a_get_sent_again_times_out() {
     let gets = setup.commands_named(b"GET").len();
     assert_eq!(setup.get("key"), "-ERR backend timed out\r\n");
     assert_eq!(setup.commands_named(b"GET").len(), gets + 2);
+}
+
+// ── Commands without a key, with several nodes ──────────────────────
+
+/// Keys that between them are routed to every one of `n` nodes.
+fn keys_on_every_node(setup: &mut Setup, n: usize) -> Vec<String> {
+    let keys: Vec<String> = (0..32).map(|i| format!("key:{i}")).collect();
+    for key in &keys {
+        assert_eq!(setup.send(&[b"SET", key.as_bytes(), b"v"]), "+OK\r\n");
+    }
+    for idx in 0..n {
+        assert!(
+            !got(setup, idx, b"SET").is_empty(),
+            "no key went to node {idx}"
+        );
+    }
+    keys
+}
+
+/// FLUSHALL and FLUSHDB reach every node, and each node is emptied.
+#[test]
+fn flushall_and_flushdb_reach_every_node() {
+    for flush in [b"FLUSHALL".as_slice(), b"FLUSHDB".as_slice()] {
+        let mut setup = Setup::new(false, 2);
+        let keys = keys_on_every_node(&mut setup, 2);
+        assert_eq!(setup.send(&[flush]), "+OK\r\n");
+        for idx in 0..2 {
+            assert_eq!(got(&setup, idx, flush).len(), 1, "node {idx}");
+        }
+        for key in &keys {
+            assert_eq!(setup.get(key), "$-1\r\n", "{key} survived the flush");
+        }
+    }
+}
+
+/// A flush that one node does not answer in time is answered with an error
+/// that says it was confirmed by the other node alone, not with `+OK`; the
+/// other node is flushed, and the client's connection stays usable.
+#[test]
+fn a_flush_a_node_does_not_answer_is_a_partial_error() {
+    for flush in [b"FLUSHALL".as_slice(), b"FLUSHDB".as_slice()] {
+        let name = String::from_utf8_lossy(flush).into_owned();
+        let mut setup = Setup::with_read_timeout(false, 2, 500);
+        keys_on_every_node(&mut setup, 2);
+        *setup.nodes[1].never_answer.lock().unwrap() = Some(flush.to_vec());
+        assert_eq!(
+            setup.send(&[flush]),
+            format!(
+                "-ERR {name} confirmed by 1 of 2 nodes; {}: backend timed out\r\n",
+                setup.node_addrs[1]
+            )
+        );
+        assert_eq!(got(&setup, 0, flush).len(), 1);
+        assert_eq!(got(&setup, 1, flush).len(), 1);
+        assert!(setup.nodes[0].store.lock().unwrap().strings.is_empty());
+        assert_eq!(setup.send(&[b"PING"]), "+PONG\r\n");
+    }
+}
+
+/// A flush with a node that cannot be reached is answered with an error that
+/// says so, after the node that can be reached was flushed.
+#[test]
+fn a_flush_with_a_node_down_is_a_partial_error() {
+    let mut setup = Setup::new(false, 2);
+    setup.nodes[0].down.store(true, Ordering::SeqCst);
+    wait_until("the node to refuse connections", || {
+        TcpStream::connect(setup.node_addrs[0]).is_err()
+    });
+    assert_eq!(
+        setup.send(&[b"FLUSHALL"]),
+        format!(
+            "-ERR FLUSHALL confirmed by 1 of 2 nodes; {}: backend unavailable\r\n",
+            setup.node_addrs[0]
+        )
+    );
+    assert_eq!(got(&setup, 1, b"FLUSHALL").len(), 1);
+}
+
+/// CONFIG SET reaches every node; CONFIG GET is answered by node 0 alone.
+#[test]
+fn config_set_reaches_every_node_and_config_get_node_0() {
+    let mut setup = Setup::new(false, 2);
+    assert_eq!(
+        setup.send(&[b"CONFIG", b"SET", b"maxmemory", b"1mb"]),
+        "+OK\r\n"
+    );
+    for idx in 0..2 {
+        assert_eq!(
+            got(&setup, idx, b"CONFIG"),
+            vec![vec!["CONFIG", "SET", "maxmemory", "1mb"]],
+            "node {idx}"
+        );
+    }
+    assert_eq!(
+        setup.send(&[b"CONFIG", b"GET", b"maxmemory"]),
+        "*2\r\n$9\r\nmaxmemory\r\n$1\r\n0\r\n"
+    );
+    assert_eq!(got(&setup, 0, b"CONFIG").len(), 2);
+    assert_eq!(got(&setup, 1, b"CONFIG").len(), 1);
 }

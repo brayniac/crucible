@@ -171,9 +171,14 @@ pub struct BackendConfig {
     /// that does not read keeps such a connection until it reads or closes.
     ///
     /// The limit covers the wait for one reply from one node: an MGET over
-    /// several nodes can wait up to one limit per node. It does not cover
-    /// connecting (`connect_timeout_ms`), the AUTH sent on a new connection
-    /// (which has no limit), or the PTTL probe (which has a limit of its own).
+    /// several nodes, and a FLUSHALL, FLUSHDB, CONFIG SET, CONFIG RESETSTAT or
+    /// CONFIG REWRITE (which go to every node, one after the other), can wait
+    /// up to one limit per node. It also covers the AUTH sent on a new
+    /// connection when `password` is set: a node that does not answer it in
+    /// time has the connection closed, and the client is answered `-ERR
+    /// backend unavailable` and disconnected, as when the AUTH is refused. It
+    /// does not cover connecting (`connect_timeout_ms`), or the PTTL probe
+    /// (which has a limit of its own).
     #[serde(default = "BackendConfig::default_read_timeout_ms")]
     pub read_timeout_ms: u64,
 

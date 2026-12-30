@@ -89,7 +89,8 @@ const MAX_CONNECTIONS: u32 = 16_000;
 ///
 /// A timer from this pool is held only while waiting, and each holder holds a
 /// connection of its own while it waits: a client task waiting on a reply in
-/// [`bounded`] holds its client connection, a task waiting on a late reply in
+/// [`bounded`], to a command or to the AUTH on a new connection, holds its
+/// client connection, a task waiting on a late reply in
 /// [`await_late_reply`] and a PTTL probe in [`probe_pttl`] hold their backend
 /// connection, and none of them holds two timers at once. (A connect timeout
 /// uses a timespec of the connection's own, not this pool.) So the timers in
@@ -104,7 +105,7 @@ const MAX_CONNECTIONS: u32 = 16_000;
 const TIMER_SLOTS: u32 = MAX_CONNECTIONS;
 
 /// Late replies waited for at the same time on one worker: see [`abandon`].
-/// Each holds a backend connection for up to [`LATE_REPLY_CAP`], so without a
+/// Each waits on a backend connection for up to [`LATE_REPLY_CAP`], so without a
 /// bound, clients retrying writes to a node that accepts and never answers
 /// would use up the worker's connections, and the node's.
 const LATE_REPLY_LIMIT: usize = 256;
@@ -155,7 +156,7 @@ const LATE_REPLY_CAP: Duration = Duration::from_secs(30);
 
 /// Await `fut`, bounded by `limit` when one is set: `None` when the limit
 /// passed first, with `fut` dropped. When the timer pool is exhausted, `fut`
-/// runs without a limit; see [`TIMER_SLOTS`] for why it is not.
+/// runs without a limit; [`TIMER_SLOTS`] says why the pool is not exhausted.
 async fn bounded<F: Future>(limit: Option<Duration>, fut: F) -> Option<F::Output> {
     let Some(limit) = limit else {
         return Some(fut.await);
@@ -226,6 +227,7 @@ impl AsyncEventHandler for AsyncProxyHandler {
     }
 
     fn on_tick(&mut self, ctx: &mut DriverCtx<'_>) {
+        finish_orphaned_connects(ctx);
         close_orphaned(ctx);
         drop_orphaned_timers();
         if self.shutdown.load(Ordering::Relaxed) {
@@ -325,6 +327,11 @@ async fn handle_client(
                         // Each key of an MGET goes to its own node.
                         Command::MGet { keys } => {
                             run_mget(keys, &client, &mut conns, &backends, &ring).await
+                        }
+                        // A flush, and a CONFIG that changes a node, go to
+                        // every node.
+                        _ if backends.nodes.len() > 1 && for_every_node(&cmd) => {
+                            run_on_every_node(&cmd, &client, &mut conns, &backends, &cache).await
                         }
                         _ => {
                             // Route the command to the appropriate backend.
@@ -514,6 +521,131 @@ async fn run_mget(
     true
 }
 
+/// Whether `cmd` is sent to every node, rather than to the one its key routes
+/// to: a flush, and a CONFIG SET, RESETSTAT or REWRITE. Other commands without
+/// a key go to node 0 alone: see [`route_command`].
+fn for_every_node(cmd: &Command<'_>) -> bool {
+    match cmd {
+        Command::FlushAll | Command::FlushDb => true,
+        Command::Config { subcommand, .. } => [&b"SET"[..], b"RESETSTAT", b"REWRITE"]
+            .iter()
+            .any(|name| subcommand.eq_ignore_ascii_case(name)),
+        _ => false,
+    }
+}
+
+/// The name a client gave `cmd`, for [`run_on_every_node`]'s errors.
+fn every_node_name(cmd: &Command<'_>) -> String {
+    match cmd {
+        Command::FlushAll => "FLUSHALL".into(),
+        Command::FlushDb => "FLUSHDB".into(),
+        Command::Config { subcommand, .. } => {
+            format!(
+                "CONFIG {}",
+                String::from_utf8_lossy(subcommand).to_uppercase()
+            )
+        }
+        _ => unreachable!("only for_every_node commands"),
+    }
+}
+
+/// Run `cmd`, one of [`for_every_node`]'s, on each node in turn, and answer
+/// the client once every node has answered or failed. Always answers.
+///
+/// When every node answers without an error, the client gets node 0's reply
+/// (`+OK`). Otherwise it gets one error, which says on how many nodes the
+/// command was confirmed and what went wrong on each of the others, such as
+/// `-ERR FLUSHALL confirmed by 1 of 2 nodes; 10.0.0.2:6379: backend timed
+/// out`. A node that failed does not stop the command going to the next. A
+/// node that timed out may still apply the command; a flush's late reply is
+/// waited for as a single node's is, see [`abandon`].
+///
+/// The nodes are sent the command one after the other, so it can take up to
+/// one `read_timeout_ms` (and one `connect_timeout_ms`) per node.
+///
+/// A flush empties the local cache before the first send and again after the
+/// last reply, as a flush to one node does.
+async fn run_on_every_node(
+    cmd: &Command<'_>,
+    client: &ConnCtx,
+    conns: &mut BackendConns,
+    backends: &Arc<Backends>,
+    cache: &Arc<SharedCache>,
+) -> bool {
+    let stale = Stale::of(cmd);
+    if let Some(stale) = &stale {
+        stale.clear(cache);
+    }
+    let clear_again = stale.is_some().then_some(ClearOnDrop { cache });
+    let mut first = None;
+    let mut failures = Vec::new();
+    for idx in 0..backends.nodes.len() {
+        match run_on_node(cmd, conns, backends, idx, cache).await {
+            Ok(value) => {
+                first.get_or_insert(value);
+            }
+            Err(e) => failures.push(format!("{}: {e}", backends.nodes[idx])),
+        }
+    }
+    drop(clear_again);
+    match first {
+        Some(value) if failures.is_empty() => send_value(client, &value),
+        _ => {
+            let confirmed = backends.nodes.len() - failures.len();
+            let msg = format!(
+                "{} confirmed by {confirmed} of {} nodes; {}",
+                every_node_name(cmd),
+                backends.nodes.len(),
+                failures.join("; ")
+            );
+            // A RESP error is one line.
+            send_error(client, &msg.replace(['\r', '\n'], " "));
+        }
+    }
+    true
+}
+
+/// Run `cmd` on node `idx` for [`run_on_every_node`]: its reply, or what went
+/// wrong. A command the connection refused to send is sent once more over a
+/// new connection, as in [`run_command`].
+async fn run_on_node(
+    cmd: &Command<'_>,
+    conns: &mut BackendConns,
+    backends: &Arc<Backends>,
+    idx: usize,
+    cache: &Arc<SharedCache>,
+) -> Result<Value, String> {
+    let mut resent = false;
+    loop {
+        let Some(backend) = conns.get_or_connect(backends, idx).await else {
+            return Err("backend unavailable".into());
+        };
+        let timed = bounded(read_timeout(backends), forward_raw_value(backend, cmd)).await;
+        let Some(result) = timed else {
+            abandon(conns, idx, cmd, cache);
+            return Err("backend timed out".into());
+        };
+        return match result {
+            Ok(value) => Ok(value),
+            Err(ringline_redis::Error::Io(_)) if !resent => {
+                conns.discard(idx);
+                resent = true;
+                continue;
+            }
+            Err(ringline_redis::Error::Io(_) | ringline_redis::Error::ConnectionClosed) => {
+                conns.discard(idx);
+                Err("backend disconnected".into())
+            }
+            Err(e) => {
+                if !leaves_connection_usable(&e) {
+                    conns.discard(idx);
+                }
+                Err(e.to_string())
+            }
+        };
+    }
+}
+
 /// What a write or a flush leaves stale in the local cache.
 enum Stale {
     /// The key a string write changed or removed.
@@ -697,8 +829,18 @@ fn route_command(cmd: &Command<'_>, ring: &ketama::Ring, num_backends: usize) ->
         // Key commands
         Command::Type { key } => ring.route(key),
         // MGet does not come here: each of its keys goes to its own node,
-        // through `run_mget`.
-        // Non-keyed commands go to endpoint 0.
+        // through `run_mget`; nor do FLUSHALL, FLUSHDB, CONFIG SET, CONFIG
+        // RESETSTAT and CONFIG REWRITE, which go to every node through
+        // `run_on_every_node` (with one node, they come here and go to it).
+        //
+        // Every other command without a key goes to node 0, and the client
+        // gets node 0's answer alone: CONFIG GET and the other CONFIG
+        // subcommands, and CLUSTER. PING, HELLO, ASKING, READONLY and
+        // READWRITE are answered by the proxy (PONG, or `-ERR unsupported
+        // command`), but only once a connection to node 0 is made. A command
+        // the proxy does not parse, such as DBSIZE, INFO, KEYS or SCAN, is
+        // answered `-ERR protocol error` and the client disconnected, without
+        // reaching any node.
         _ => 0,
     }
 }
@@ -720,6 +862,17 @@ thread_local! {
 
 impl BackendConns {
     /// Get the connection to node `idx`, making one if there is none.
+    ///
+    /// A new connection is authenticated, if credentials are configured,
+    /// within `read_timeout_ms`: the AUTH is a command like any other. (The
+    /// connect has `connect_timeout_ms`.) A node that does not answer the AUTH
+    /// in time gets its connection closed, and `None` is returned.
+    ///
+    /// A connection is not in the map until it is authenticated. If the client
+    /// task is dropped before then, because the client disconnected, the
+    /// connection is closed by the worker's `on_tick`: a connect still in
+    /// flight through [`PendingConnect`], one waiting on its AUTH through
+    /// [`CloseIfDropped`].
     async fn get_or_connect(&mut self, backends: &Backends, idx: usize) -> Option<&mut Client> {
         if let std::collections::hash_map::Entry::Vacant(e) = self.0.entry(idx) {
             let addr = backends.nodes[idx];
@@ -730,10 +883,21 @@ impl BackendConns {
                     return None;
                 }
             };
-            if let Err(e) = authenticate(&mut backend, backends).await {
-                warn!(error = %e, backend_addr = %addr, "Backend auth failed");
-                close_backend(&backend);
-                return None;
+            let guard = CloseIfDropped(Some(backend.conn().token()));
+            let auth = bounded(read_timeout(backends), authenticate(&mut backend, backends)).await;
+            guard.disarm();
+            match auth {
+                Some(Ok(())) => {}
+                Some(Err(e)) => {
+                    warn!(error = %e, backend_addr = %addr, "Backend auth failed");
+                    close_backend(&backend);
+                    return None;
+                }
+                None => {
+                    warn!(backend_addr = %addr, "Backend auth timed out");
+                    close_backend(&backend);
+                    return None;
+                }
             }
             e.insert(backend);
         }
@@ -771,6 +935,94 @@ impl Drop for BackendConns {
     }
 }
 
+/// A new backend connection not yet in a [`BackendConns`]: dropped before
+/// [`disarm`](Self::disarm), it hands the connection to [`ORPHANED`], for the
+/// worker's `on_tick` to close, as [`BackendConns`] does when dropped.
+///
+/// A close from `on_tick` after the task closed the connection itself does
+/// nothing: `DriverCtx::close` returns for a connection already closing, and
+/// for a slot released and reused meanwhile, whose generation differs.
+struct CloseIfDropped(Option<ConnToken>);
+
+impl CloseIfDropped {
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for CloseIfDropped {
+    fn drop(&mut self) {
+        if let Some(token) = self.0.take() {
+            // `try_with`: the thread may be exiting.
+            let _ = ORPHANED.try_with(|orphaned| orphaned.borrow_mut().push(token));
+        }
+    }
+}
+
+/// A connect in flight, whose connection is closed if this is dropped before
+/// the connect resolves.
+///
+/// When ringline drops a client's task, because the client disconnected while
+/// it waited on a connect, its driver state is not installed, and
+/// `ConnectFuture::drop` then returns without clearing the waiter flag that
+/// tells ringline to close a connect nobody waits for (ringline 0.6.8). The
+/// connection would then complete and stay open until the node closed it.
+/// Dropping this while the connect is pending hands the `ConnectFuture` to
+/// [`ORPHANED_CONNECTS`], and the worker's `on_tick` polls it until it
+/// resolves, and closes the connection it yields.
+struct PendingConnect(Option<ringline::ConnectFuture>);
+
+impl Future for PendingConnect {
+    type Output = std::io::Result<ConnCtx>;
+
+    fn poll(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let connecting = self.0.as_mut().expect("polled after it resolved");
+        let out = std::task::ready!(Pin::new(connecting).poll(cx));
+        self.0 = None;
+        std::task::Poll::Ready(out)
+    }
+}
+
+impl Drop for PendingConnect {
+    fn drop(&mut self) {
+        if let Some(connecting) = self.0.take() {
+            // `try_with`: the thread may be exiting.
+            let _ = ORPHANED_CONNECTS.try_with(|c| c.borrow_mut().push(connecting));
+        }
+    }
+}
+
+thread_local! {
+    /// Connects of client tasks dropped on this worker, polled by `on_tick`
+    /// until they resolve.
+    static ORPHANED_CONNECTS: RefCell<Vec<ringline::ConnectFuture>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// Poll the connects of client tasks dropped on this worker, and close each
+/// connection one of them yields. A connect still pending is kept for the
+/// next tick: the poll registers it as waited for, so ringline keeps its
+/// result for the next poll. One that fails, or times out, is dropped.
+fn finish_orphaned_connects(ctx: &mut DriverCtx<'_>) {
+    let pending = ORPHANED_CONNECTS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    if pending.is_empty() {
+        return;
+    }
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let mut still = Vec::new();
+    for mut connecting in pending {
+        match Pin::new(&mut connecting).poll(&mut cx) {
+            std::task::Poll::Ready(Ok(conn)) => ctx.close(conn.token()),
+            std::task::Poll::Ready(Err(_)) => {}
+            std::task::Poll::Pending => still.push(connecting),
+        }
+    }
+    ORPHANED_CONNECTS.with(|c| c.borrow_mut().extend(still));
+}
+
 /// Close a backend connection, unless it is closed already.
 ///
 /// `ConnCtx::close` does not check the connection's generation: on a
@@ -803,7 +1055,7 @@ async fn connect(backends: &Backends, idx: usize, timeout_ms: u64) -> std::io::R
         (None, true) => ringline::connect_with_timeout(addr, timeout_ms),
         (None, false) => ringline::connect(addr),
     }?;
-    let conn = connecting.await?;
+    let conn = PendingConnect(Some(connecting)).await?;
     debug!(backend_index = conn.index(), backend_addr = %addr, "Backend connected");
     Ok(Client::new(conn))
 }
@@ -1321,9 +1573,8 @@ async fn process_command(
         }
 
         // ── Server commands ─────────────────────────────────────────
-        // A flush is sent to the first node only, as every command without a
-        // key is, so with several nodes it empties that node and not the
-        // others; the local cache is emptied whole all the same:
+        // With one node, a flush comes here; with several, it goes to each
+        // through `run_on_every_node`. The local cache is emptied whole:
         // before the send, because the backend may apply the flush and never
         // reply, and again after the reply, because a GET on another
         // connection may have cached a flushed value meanwhile.
@@ -1588,6 +1839,8 @@ fn build_request<'a>(cmd: &Command<'a>) -> resp_proto::Request<'a> {
             }
             req
         }
+        Command::FlushAll => resp_proto::Request::cmd(b"FLUSHALL"),
+        Command::FlushDb => resp_proto::Request::cmd(b"FLUSHDB"),
         Command::Cluster { subcommand, args } => {
             let mut req = resp_proto::Request::cmd(b"CLUSTER").arg(subcommand);
             for arg in args {
