@@ -420,7 +420,6 @@ impl DiskLayer {
         };
         match segment_id {
             Some(segment_id) => {
-                self.buckets.clear_refused();
                 self.process_evicted_segment(segment_id, hashtable);
                 true
             }
@@ -599,10 +598,7 @@ impl Layer for DiskLayer {
     }
 
     fn evict<H: Hashtable>(&self, hashtable: &H) -> bool {
-        // A refused write is answered by any segment freed, not only by
-        // one that was its bucket's only one.
         if self.try_expire_segments(hashtable) > 0 {
-            self.buckets.clear_refused();
             return true;
         }
 
@@ -1861,6 +1857,38 @@ mod tests {
             .write_item(b"new", b"v", b"", ttl)
             .expect("the write after the eviction");
         assert!(!layer.evict(&hashtable), "one refusal evicted twice");
+    }
+
+    /// A reset forgets a refused write. Otherwise the emptied tier, once
+    /// full again of segments that are each their bucket's only one, would
+    /// evict one with no write refused since (CRUCIBLE-138).
+    #[test]
+    fn a_reset_forgets_a_refused_write() {
+        let (_dir, layer) = create_test_layer();
+        let hashtable = MultiChoiceHashtable::new(12);
+        let segments = layer.pool.segment_count();
+        let fill = |round: &str| {
+            for bucket in 0..segments {
+                let key = format!("{round}_{bucket}");
+                layer
+                    .write_item(key.as_bytes(), b"v", b"", ttl_of_bucket(bucket))
+                    .expect("write");
+            }
+        };
+        fill("first");
+        assert!(matches!(
+            layer.write_item(b"new", b"v", b"", ttl_of_bucket(segments)),
+            Err(CacheError::OutOfMemory)
+        ));
+        assert!(layer.write_refused());
+
+        layer.reset();
+        assert!(!layer.write_refused(), "the reset kept the refusal");
+        fill("second");
+        assert!(
+            !layer.evict(&hashtable),
+            "evicted a sole segment with no write refused since the reset"
+        );
     }
 
     /// A reader's guard on a segment that is its bucket's only one does not

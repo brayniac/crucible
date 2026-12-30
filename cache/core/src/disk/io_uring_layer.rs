@@ -1001,7 +1001,7 @@ impl IoUringDiskLayer {
     /// Either failure -- losing the claim, or winning it and finding readers
     /// -- takes the deferral arm, which clears nothing and hands the segment
     /// to whoever drops the last reference.
-    fn process_evicted_segment<H: Hashtable>(&self, segment_id: u32, hashtable: &H) {
+    pub(crate) fn process_evicted_segment<H: Hashtable>(&self, segment_id: u32, hashtable: &H) {
         let segment = match self.pool.get(segment_id) {
             Some(s) => s,
             None => return,
@@ -1173,7 +1173,6 @@ impl IoUringDiskLayer {
         };
         match segment_id {
             Some(segment_id) => {
-                self.buckets.clear_refused();
                 self.process_evicted_segment(segment_id, hashtable);
                 true
             }
@@ -1349,10 +1348,7 @@ impl Layer for IoUringDiskLayer {
     }
 
     fn evict<H: Hashtable>(&self, hashtable: &H) -> bool {
-        // A refused write is answered by any segment freed, not only by
-        // one that was its bucket's only one.
         if self.try_expire_segments(hashtable) > 0 {
-            self.buckets.clear_refused();
             return true;
         }
         self.evict_randomfifo(hashtable)

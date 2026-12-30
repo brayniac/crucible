@@ -6899,6 +6899,108 @@ mod tests {
             );
         }
 
+        /// A demotion into a disk tier whose segment an evictor detaches,
+        /// sweeps and frees between the demoter's write and its publish. The
+        /// disk layers give the demoter no pin, so the sweep passes the item
+        /// before its entry exists: the demoter must unlink the entry it
+        /// publishes, or it names a freed segment, and count the demotion
+        /// as failed (CRUCIBLE-138).
+        fn a_demotion_into_a_segment_freed_before_its_publish_is_unlinked(io_uring: bool) {
+            let dir = tempfile::tempdir().unwrap();
+            let main = TtlLayerBuilder::new()
+                .layer_id(0)
+                .pool_id(0)
+                .segment_size(SEGMENT)
+                .heap_size(8 * SEGMENT)
+                .spare_capacity(2)
+                .config(
+                    LayerConfig::new()
+                        .with_next_layer(1)
+                        .with_demotion_threshold(0),
+                )
+                .build()
+                .expect("ttl layer");
+            let builder = TieredCacheBuilder::new(Arc::new(MultiChoiceHashtable::new(12)))
+                .with_ttl_layer(main);
+            let cache = if io_uring {
+                builder.with_io_uring_disk_layer(
+                    crate::disk::IoUringDiskLayerBuilder::new()
+                        .layer_id(1)
+                        .pool_id(2)
+                        .segment_size(SEGMENT)
+                        .segment_count(4)
+                        .build(),
+                )
+            } else {
+                builder.with_disk_layer(
+                    crate::disk::DiskLayerBuilder::new()
+                        .layer_id(1)
+                        .pool_id(2)
+                        .segment_size(SEGMENT)
+                        .path(dir.path().join("disk"))
+                        .size(4 * SEGMENT)
+                        .build()
+                        .expect("disk layer"),
+                )
+            }
+            .build();
+            cache.set(b"key", b"v1", b"", TTL).expect("set");
+
+            let ptr: *const TieredCache<MultiChoiceHashtable> = &cache;
+            let freed = Rc::new(Cell::new(None));
+            let freed2 = Rc::clone(&freed);
+            let hook = interpose::install(Box::new(move |phase| {
+                if phase != interpose::SET_BEFORE_PUBLISH || freed2.get().is_some() {
+                    return;
+                }
+                // SAFETY: the cache outlives the hook, dropped below.
+                let cache = unsafe { &*ptr };
+                let hashtable = cache.hashtable.as_ref();
+                let id = match cache.layer(1).unwrap() {
+                    CacheLayer::Disk(disk) => {
+                        let id = disk.buckets().evict_oldest_sole_segment(disk.pool());
+                        id.inspect(|&id| disk.process_evicted_segment(id, hashtable))
+                    }
+                    CacheLayer::IoUringDisk(disk) => {
+                        let id = disk.buckets().evict_oldest_sole_segment(disk.pool());
+                        id.inspect(|&id| disk.process_evicted_segment(id, hashtable))
+                    }
+                    _ => panic!("no disk tier"),
+                };
+                freed2.set(Some(id.expect("the demotion's segment was taken")));
+            }));
+            assert!(cache.evict_from_layer_by(0, true));
+            drop(hook);
+            let freed = freed.get().expect("the demoter published");
+            let disk = cache.layer(1).unwrap();
+            assert_eq!(
+                disk.segment_state_and_incarnation(freed).map(|(s, _)| s),
+                Some(State::Free)
+            );
+            for incarnation in 0..=u8::MAX {
+                let location = ItemLocation::new(disk.layout(), 2, freed, incarnation, 0);
+                assert!(
+                    cache
+                        .hashtable
+                        .get_item_frequency(b"key", location.to_location())
+                        .is_none(),
+                    "the entry names the freed segment {freed}"
+                );
+            }
+            assert_eq!(cache.get(b"key"), None);
+            assert_eq!(cache.stats().demotion_failures.load(Ordering::Relaxed), 1);
+        }
+
+        #[test]
+        fn a_demotion_into_an_mmap_segment_freed_before_its_publish_is_unlinked() {
+            a_demotion_into_a_segment_freed_before_its_publish_is_unlinked(false);
+        }
+
+        #[test]
+        fn a_demotion_into_an_io_uring_segment_freed_before_its_publish_is_unlinked() {
+            a_demotion_into_a_segment_freed_before_its_publish_is_unlinked(true);
+        }
+
         /// An `s3fifo` cache: a small queue of 4 segments and a main cache of 8.
         fn s3fifo_cache() -> TieredCache<MultiChoiceHashtable> {
             let fifo = FifoLayerBuilder::new()

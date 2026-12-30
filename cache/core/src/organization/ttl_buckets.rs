@@ -106,8 +106,13 @@ pub struct TtlBuckets {
     rng: AtomicU64,
 
     /// Nonzero once a write found its bucket's tail full and the pool empty,
-    /// until a sole segment is next evicted. See
+    /// until a sole segment is next evicted or the buckets are reset. See
     /// [`Self::evict_oldest_sole_segment_if_refused`].
+    ///
+    /// Nothing else clears it: it outlives an ordinary eviction or an
+    /// expiry that freed a segment after the refusal. That costs at most
+    /// one sole eviction later, once the layer has no free segment again and
+    /// no bucket holds two, and the one that eviction clears it.
     refused: AtomicU32,
 }
 
@@ -158,18 +163,16 @@ impl TtlBuckets {
         }
     }
 
-    /// Record that a write into this layer was refused: its bucket's tail
-    /// had no room and the pool had no free segment.
+    /// Record that a write into this layer was refused for want of a
+    /// segment: its bucket's tail had no room and the pool had no free
+    /// segment. Not for any other refusal: the io_uring tier's want of a
+    /// write buffer is answered by a flush, not an eviction.
     pub fn note_refused(&self) {
         self.refused.store(1, Ordering::Relaxed);
     }
 
-    /// Forget a refused write, for a layer that freed a segment otherwise.
-    pub fn clear_refused(&self) {
-        self.refused.store(0, Ordering::Relaxed);
-    }
-
-    /// Whether a write was refused since a sole segment was last evicted.
+    /// Whether a write was refused since a sole segment was last evicted
+    /// (or the buckets were reset).
     pub fn refused(&self) -> bool {
         self.refused.load(Ordering::Relaxed) != 0
     }
@@ -353,7 +356,10 @@ impl TtlBuckets {
     /// as many TTL ranges as there are segments, every such pass would evict
     /// the oldest, hot items included, and a disk tier with free segments
     /// would be emptied by a pass that found nothing in RAM. A refused write
-    /// is: without the eviction every later one is refused too.
+    /// is: without the eviction every later one is refused too. The record
+    /// is not cleared by an ordinary eviction or an expiry (see the field
+    /// `refused`), so it can allow one sole eviction more than the refusals
+    /// since need.
     pub fn evict_oldest_sole_segment_if_refused<P: RamPool>(&self, pool: &P) -> Option<u32>
     where
         P::Segment: Segment,
@@ -374,6 +380,8 @@ impl TtlBuckets {
         for bucket in self.buckets.iter() {
             bucket.reset();
         }
+        // A write refused before the reset says nothing of the empty layer.
+        self.refused.store(0, Ordering::Relaxed);
     }
 
     /// Select merge candidates from a bucket.
