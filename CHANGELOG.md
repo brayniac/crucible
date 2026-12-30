@@ -286,8 +286,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Server: a SET retried after the cache was full, and refused by its condition, answered a RESP
   null on any connection. Only a RESP SET with `NX` or `XX` makes such a retry, so no memcache
   client saw it; a memcache one would now be answered `NOT_STORED`, or the binary protocol's
-  "key exists" or "key not found" status, the latter for a quiet
-  request too. Not in a release
+  "key exists" or "key not found" status (to a quiet request too). Not in a release
 - With the segment backend and the cache full, INCR, DECR, INCRBY and DECRBY (RESP) and incr,
   decr and cas (memcache) could lose the key when the write of the new value evicted the segment
   holding it, most often under `policy = "fifo"`, where the segment evicted is the oldest. INCR
