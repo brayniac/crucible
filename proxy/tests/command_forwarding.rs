@@ -1840,8 +1840,9 @@ fn a_flush_with_other_arguments_is_a_syntax_error() {
 }
 
 /// An unknown command, and a known one with the wrong number of arguments,
-/// are answered with an error in their place in a pipeline, as Redis answers
-/// them, and the connection stays open. Neither reaches the backend.
+/// are answered with an error in their place in a pipeline, and the
+/// commands after them run in order, as in Redis; the connection stays open.
+/// Neither reaches the backend.
 #[test]
 fn an_unknown_command_is_an_error_and_keeps_the_connection() {
     let mut setup = Setup::new(false, 1);

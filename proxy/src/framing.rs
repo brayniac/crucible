@@ -113,7 +113,11 @@ pub(crate) fn elements(request: &[u8]) -> impl Iterator<Item = &[u8]> {
 }
 
 /// The reply to a well-framed request `request` that `Command::parse`
-/// refused with `e`, in Redis's words where they are known. Text from the
+/// refused with `e`: `-ERR unknown command 'NAME'`, `-ERR wrong number of
+/// arguments for 'name' command`, or an error that names the bad argument.
+/// The commands after it are run in order, as in Redis, though Redis accepts
+/// some requests refused here, such as `PING message` and `DEL k1 k2`, and
+/// its unknown-command error goes on to list the arguments. Text from the
 /// client is cut to 128 bytes and has its line breaks replaced, so that the
 /// reply is one line.
 pub(crate) fn error_reply(request: &[u8], e: &ParseError) -> Vec<u8> {

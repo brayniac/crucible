@@ -535,9 +535,6 @@ async fn next_request(
         // as it reads them, which can be before the whole request has
         // arrived, and does not say where the request ends; its framing does.
         Err(e) => match framed_request(buf, MAX_BULK_LEN) {
-            // A well-framed request is answered with an error, and the
-            // requests pipelined after it are run, as Redis does. An empty
-            // array holds no command and gets no reply, as in Redis.
             // QUIT, which the parser does not know, is answered and the
             // connection closed, after the replies before it, as in Redis.
             Framing::Complete { end, .. }
@@ -548,6 +545,9 @@ async fn next_request(
                 client.send(Value::OK);
                 Step::Close
             }
+            // A well-framed request is answered with an error, and the
+            // requests pipelined after it are run, as Redis does. An empty
+            // array holds no command and gets no reply, as in Redis.
             Framing::Complete { end, count } => {
                 debug!(error = ?e, "Client command refused");
                 if count > 0 {
