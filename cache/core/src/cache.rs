@@ -1067,6 +1067,63 @@ impl<H: Hashtable> TieredCache<H> {
         true
     }
 
+    /// [`Self::unpublish_if_condemned`] for a REPLACE or a CAS, with the
+    /// entry watched: if it is unlinked, the returned [`Pending`] opens the
+    /// window a DELETE or a flush must be seen in, as an own eviction's
+    /// fallback does (see [`crate::own_eviction`]). Pass it to
+    /// [`Self::store_again`]. `flushes_seen` is
+    /// [`crate::own_eviction::Fallbacks::flushes_finished`], loaded before
+    /// the command's lookup.
+    ///
+    /// [`Pending`]: crate::own_eviction::Pending
+    fn unpublish_if_condemned_watched<'a>(
+        &'a self,
+        layer: &CacheLayer,
+        key: &'a [u8],
+        location: ItemLocation,
+        flushes_seen: u64,
+    ) -> (bool, Option<crate::own_eviction::Pending<'a>>) {
+        let watch =
+            crate::own_eviction::watch(location.to_location(), key, &self.fallbacks, flushes_seen);
+        let condemned = self.unpublish_if_condemned(layer, key, location);
+        (condemned, watch.end().pending)
+    }
+
+    /// Store `value` again for a REPLACE or a CAS that replaced the key but
+    /// whose segment was taken before the publish
+    /// ([`Self::unpublish_if_condemned_watched`] returned `true`). Returns
+    /// whether the command stored, as [`Self::cas`] answers.
+    ///
+    /// From the unlink to the store again the key is absent. It is stored
+    /// as an ADD: a write that created the key meanwhile ran after the
+    /// command, and keeps its value; the command answers that it stored. A
+    /// DELETE or a flush meanwhile found nothing to remove. It wins, as
+    /// over an own eviction's fallback: the entry is taken out again and
+    /// the command answers as one that lost to it. Stored as a SET, the
+    /// value came back after the DELETE had returned, and overwrote a write
+    /// made meanwhile.
+    fn store_again(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        optional: &[u8],
+        ttl: Duration,
+        pending: Option<crate::own_eviction::Pending<'_>>,
+        verifier: &impl KeyVerifier,
+    ) -> CacheResult<bool> {
+        let published = match self.add_at(key, value, optional, ttl) {
+            Ok(location) => location,
+            Err(CacheError::KeyExists) => return Ok(true),
+            Err(e) => return Err(e),
+        };
+        // `pending` counts the window's end when dropped, after the check.
+        if pending.is_some_and(|pending| pending.removed_meanwhile()) {
+            self.take_back(key, value, published, verifier);
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     /// Make space in layer 0 and write the item there, pinned as
     /// [`CacheLayer::write_item_pinned`] pins it.
     ///
@@ -1140,7 +1197,9 @@ impl<H: Hashtable> TieredCache<H> {
     /// of [`Self::add`].
     ///
     /// Returns where the item was published: `location`, or where it was
-    /// written again if its segment was taken before the publish.
+    /// written again if its segment was taken before the publish. Written
+    /// again, it runs as a new ADD ([`Self::add_at`]), and answers
+    /// `KeyExists` if another write created the key meanwhile.
     ///
     /// On an error the item is not indexed and is marked deleted, unless a
     /// racing write took it over.
@@ -1171,8 +1230,8 @@ impl<H: Hashtable> TieredCache<H> {
             self.hashtable
                 .insert_if_absent_pinned(key, location.to_location(), verifier, |_| Some(()));
         drop(add_lock);
-        // The ADD stored the key; if its segment was taken before the
-        // publish, it is written again as a SET, which keeps that outcome.
+        // If the segment was taken before the publish, the entry is unlinked
+        // and the ADD runs again from its check for the key; see `add_at`.
         let condemned = result.is_ok() && self.unpublish_if_condemned(layer, key, location);
         drop(pin);
         for old_location in displaced.locations() {
@@ -1187,7 +1246,7 @@ impl<H: Hashtable> TieredCache<H> {
             Ok(()) => {
                 crate::key_memo::clear_unresolved_after_publish();
                 if condemned {
-                    return self.set_at(key, value, optional, ttl);
+                    return self.add_at(key, value, optional, ttl);
                 }
                 Ok(location.to_location())
             }
@@ -1536,6 +1595,29 @@ impl<H: Hashtable> TieredCache<H> {
     ///
     /// Returns error if key already exists.
     pub fn add(&self, key: &[u8], value: &[u8], optional: &[u8], ttl: Duration) -> CacheResult<()> {
+        self.add_at(key, value, optional, ttl).map(|_| ())
+    }
+
+    /// [`Self::add`], returning where the item was published.
+    ///
+    /// An ADD whose segment an evictor took before the publish unlinks its
+    /// entry and runs again from here, as a SET does. Between the unlink and
+    /// the next insert the key is absent, and another write can create it:
+    /// the ADD then answers `KeyExists`, ordered after that write. It was
+    /// written again as a SET, which stored over the other write: two ADDs
+    /// of an absent key both answered `Ok`, and two INCRs both answered 1.
+    ///
+    /// The ADD lock is dropped before the run again (see
+    /// [`Self::publish_if_absent`]), so one thread never takes it twice. Each
+    /// run again follows an eviction of the segment the ADD wrote to, as for
+    /// a SET.
+    fn add_at(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        optional: &[u8],
+        ttl: Duration,
+    ) -> CacheResult<Location> {
         if let Some(e) = crate::key_memo::refusal() {
             return Err(e);
         }
@@ -1561,7 +1643,6 @@ impl<H: Hashtable> TieredCache<H> {
         crate::segment::interpose::fire(crate::segment::interpose::SET_BEFORE_PUBLISH);
 
         self.publish_if_absent(layer, key, value, optional, ttl, location, pin, &verifier)
-            .map(|_| ())
     }
 
     /// Update an existing item (REPLACE semantics).
@@ -1577,6 +1658,8 @@ impl<H: Hashtable> TieredCache<H> {
         if let Some(e) = crate::key_memo::refusal() {
             return Err(e);
         }
+        // Before the lookup, for `store_again`; see `own_eviction`.
+        let flushes_seen = self.fallbacks.flushes_finished();
         let verifier = self.create_key_verifier();
 
         // Check if key exists. An expired entry is still indexed, and storing
@@ -1606,12 +1689,17 @@ impl<H: Hashtable> TieredCache<H> {
         match updated {
             Ok(displaced) => {
                 // The key was replaced; if the segment was taken before the
-                // publish, it is written again as a SET.
-                let condemned = self.unpublish_if_condemned(layer, key, location);
+                // publish, it is stored again; see `store_again`.
+                let (condemned, pending) =
+                    self.unpublish_if_condemned_watched(layer, key, location, flushes_seen);
                 drop(pin);
                 self.retire_displaced(key, &displaced);
                 if condemned {
-                    return self.set(key, value, optional, ttl);
+                    return match self.store_again(key, value, optional, ttl, pending, &verifier) {
+                        Ok(true) => Ok(()),
+                        Ok(false) => Err(CacheError::KeyNotFound),
+                        Err(e) => Err(e),
+                    };
                 }
                 Ok(())
             }
@@ -1967,14 +2055,15 @@ impl<H: Hashtable> TieredCache<H> {
             let displaced = self
                 .hashtable
                 .settle(key, new_location.to_location(), &verifier);
-            let condemned = self.unpublish_if_condemned(write_layer, key, new_location);
+            let (condemned, pending) =
+                self.unpublish_if_condemned_watched(write_layer, key, new_location, flushes_seen);
             drop(pin);
             self.supersede_at(read_location);
             self.retire_displaced(key, &displaced);
             if condemned {
                 // The CAS won; its segment was taken before the publish, so
-                // the value is written again as a SET.
-                self.set(key, value, optional, ttl)?;
+                // the value is stored again.
+                return self.store_again(key, value, optional, ttl, pending, &verifier);
             }
             return Ok(true);
         }
@@ -7377,6 +7466,323 @@ mod tests {
                     crate::clock::set_virtual_now(now);
                 },
             );
+        }
+    }
+
+    /// Conditional writes whose segment an evictor takes between the write
+    /// and the publish (CRUCIBLE-132), driven by hand through
+    /// `segment::interpose`. The write's append pin holds the segment, so
+    /// the eviction condemns it, and the write unlinks its entry and stores
+    /// again. Small tables and few writes: Miri runs these too.
+    #[cfg(not(feature = "shuttle"))]
+    mod condemned_publish_races {
+        use super::*;
+        use crate::segment::interpose;
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+
+        const SEGMENT: usize = 16 * 1024;
+        const TTL: Duration = Duration::from_secs(3600);
+        /// The TTL of the conditional write's item: another TTL bucket than
+        /// `TTL`'s, so that evicting the write's segment leaves the key's
+        /// earlier item, which `TTL`'s bucket's only segment holds.
+        const WRITE_TTL: Duration = Duration::from_secs(4 * 3600);
+        const KEY: &[u8] = b"target";
+
+        /// segcache's `fifo`, on 8 segments and 256 buckets.
+        fn fifo_cache() -> TieredCache<MultiChoiceHashtable> {
+            let ttl = TtlLayerBuilder::new()
+                .layer_id(0)
+                .pool_id(0)
+                .segment_size(SEGMENT)
+                .heap_size(8 * SEGMENT)
+                .config(LayerConfig::new().with_eviction_strategy(EvictionStrategy::Fifo))
+                .build()
+                .expect("ttl layer");
+            TieredCacheBuilder::new(Arc::new(MultiChoiceHashtable::new(8)))
+                .with_ttl_layer(ttl)
+                .build()
+        }
+
+        /// Seal the segment of `ttl`'s bucket that a write waiting to
+        /// publish appended to, with two items of the same TTL, and evict it.
+        /// The write's append pin holds it, so it is condemned and not
+        /// freed. An eviction by `ensure_space` instead would also take the
+        /// key's earlier item, its bucket's only segment, to keep segments
+        /// free.
+        fn condemn_the_write_segment(cache: &TieredCache<MultiChoiceHashtable>, ttl: Duration) {
+            for i in 0..2 {
+                cache
+                    .set(
+                        format!("big{i}").as_bytes(),
+                        &[b'b'; SEGMENT - 1024],
+                        b"",
+                        ttl,
+                    )
+                    .unwrap();
+            }
+            let layer = cache.layer(0).expect("layer 0");
+            assert_eq!(
+                cache.stats().evictions.load(Ordering::Relaxed),
+                0,
+                "the fills evicted"
+            );
+            assert!(
+                matches!(
+                    layer.evict_nonblocking(cache.hashtable.as_ref()),
+                    EvictResult::Deferred
+                ),
+                "the write's segment was not condemned"
+            );
+        }
+
+        /// Run `command` with `first` run at its first publish of a write
+        /// and `then` at the next, which is the write again if the first
+        /// was condemned. Returns the command's result; asserts that the
+        /// write ran again.
+        fn with_a_condemned_publish<R>(
+            cache: &TieredCache<MultiChoiceHashtable>,
+            first: impl Fn(&TieredCache<MultiChoiceHashtable>) + 'static,
+            then: impl Fn(&TieredCache<MultiChoiceHashtable>) + 'static,
+            command: impl FnOnce(&TieredCache<MultiChoiceHashtable>) -> R,
+        ) -> R {
+            let cache_ptr: *const TieredCache<MultiChoiceHashtable> = cache;
+            let fired = Rc::new(Cell::new(0u32));
+            let f = Rc::clone(&fired);
+            let hook = interpose::install(Box::new(move |phase| {
+                if phase != interpose::SET_BEFORE_PUBLISH {
+                    return;
+                }
+                f.set(f.get() + 1);
+                // SAFETY: `cache` outlives `hook`, which uninstalls this.
+                let cache = unsafe { &*cache_ptr };
+                match f.get() {
+                    1 => first(cache),
+                    2 => then(cache),
+                    _ => {}
+                }
+            }));
+            let result = command(cache);
+            drop(hook);
+            assert!(fired.get() >= 2, "the write did not run again");
+            result
+        }
+
+        /// Of two ADDs of an absent key, the first one's segment condemned
+        /// before its publish and the second run before it stores again,
+        /// one succeeds, and the key holds its value. The first was stored
+        /// again as a SET, over the second: both answered `Ok`.
+        #[test]
+        fn of_two_adds_of_an_absent_key_one_succeeds_when_the_first_is_condemned() {
+            let cache = fifo_cache();
+            let second = Rc::new(RefCell::new(None));
+            let s = Rc::clone(&second);
+            let first = with_a_condemned_publish(
+                &cache,
+                |cache| condemn_the_write_segment(cache, TTL),
+                move |cache| *s.borrow_mut() = Some(cache.add(KEY, b"second", b"", TTL)),
+                |cache| cache.add(KEY, b"first", b"", TTL),
+            );
+            let second = second.borrow_mut().take().expect("the second ADD ran");
+            assert_eq!(
+                (first.is_ok(), second.is_ok()),
+                (false, true),
+                "first {first:?}, second {second:?}"
+            );
+            assert_eq!(first, Err(CacheError::KeyExists));
+            assert_eq!(cache.get(KEY).as_deref(), Some(&b"second"[..]));
+        }
+
+        /// Two INCRs of an absent key, as above, leave 2. They both answered
+        /// 1 and left 1.
+        #[test]
+        fn two_incrs_of_an_absent_key_leave_2_when_the_first_is_condemned() {
+            let cache = fifo_cache();
+            let second = Rc::new(RefCell::new(None));
+            let s = Rc::clone(&second);
+            let first = with_a_condemned_publish(
+                &cache,
+                |cache| condemn_the_write_segment(cache, TTL),
+                move |cache| *s.borrow_mut() = Some(cache.increment(KEY, 1, Some(0), TTL)),
+                |cache| cache.increment(KEY, 1, Some(0), TTL),
+            );
+            let second = second.borrow_mut().take().expect("the second INCR ran");
+            assert_eq!((first, second), (Ok(2), Ok(1)));
+            assert_eq!(cache.get(KEY).as_deref(), Some(&b"2"[..]));
+        }
+
+        /// The conditional writes of a present key, each with what it
+        /// answers once it stored.
+        type Command = fn(&TieredCache<MultiChoiceHashtable>) -> CacheResult<bool>;
+        fn updates() -> [(&'static str, Command); 2] {
+            [
+                ("REPLACE", |cache| {
+                    match cache.replace(KEY, b"new", b"", WRITE_TTL) {
+                        Ok(()) => Ok(true),
+                        Err(CacheError::KeyNotFound) => Ok(false),
+                        Err(e) => Err(e),
+                    }
+                }),
+                ("CAS", |cache| {
+                    let (_, token) = cache.get_with_cas(KEY).expect("the key is present");
+                    cache.cas(KEY, b"new", b"", WRITE_TTL, token)
+                }),
+            ]
+        }
+
+        /// A DELETE or a flush between a REPLACE's or a CAS's unlink of its
+        /// condemned entry and its store again wins: the key stays absent,
+        /// and the command answers as one that lost to it. The value was
+        /// stored again as a SET, after the DELETE had returned.
+        #[test]
+        fn a_removal_before_a_condemned_update_stores_again_wins() {
+            type Removal = fn(&TieredCache<MultiChoiceHashtable>);
+            let removals: [(&str, Removal); 3] = [
+                ("DEL", |cache| assert!(!cache.delete(KEY))),
+                ("SET then DEL", |cache| {
+                    cache.set(KEY, b"7", b"", TTL).unwrap();
+                    assert!(cache.delete(KEY));
+                }),
+                ("flush", |cache| cache.flush()),
+            ];
+            for (removal, remove) in removals {
+                for (name, command) in updates() {
+                    let cache = fifo_cache();
+                    cache.set(KEY, b"old", b"", TTL).unwrap();
+                    let answer = with_a_condemned_publish(
+                        &cache,
+                        |cache| condemn_the_write_segment(cache, WRITE_TTL),
+                        remove,
+                        command,
+                    );
+                    assert_eq!(answer, Ok(false), "{name} after {removal}");
+                    assert_eq!(cache.get(KEY), None, "{name} after {removal}");
+                    let f = &cache.fallbacks;
+                    assert_eq!(
+                        f.delete_begin(),
+                        f.started_count(),
+                        "{name}: a window never ended"
+                    );
+                }
+            }
+        }
+
+        /// A SET between a REPLACE's or a CAS's unlink of its condemned
+        /// entry and its store again keeps its value: the command is
+        /// ordered before it, and answers that it stored. The SET's value
+        /// was overwritten.
+        #[test]
+        fn a_set_before_a_condemned_update_stores_again_is_kept() {
+            for (name, command) in updates() {
+                let cache = fifo_cache();
+                cache.set(KEY, b"old", b"", TTL).unwrap();
+                let answer = with_a_condemned_publish(
+                    &cache,
+                    |cache| condemn_the_write_segment(cache, WRITE_TTL),
+                    |cache| cache.set(KEY, b"set", b"", TTL).unwrap(),
+                    command,
+                );
+                assert_eq!(answer, Ok(true), "{name}");
+                assert_eq!(cache.get(KEY).as_deref(), Some(&b"set"[..]), "{name}");
+            }
+        }
+
+        /// With nothing between, a REPLACE or a CAS whose entry was
+        /// condemned stores its value again.
+        #[test]
+        fn a_condemned_update_stores_again() {
+            for (name, command) in updates() {
+                let cache = fifo_cache();
+                cache.set(KEY, b"old", b"", TTL).unwrap();
+                let answer = with_a_condemned_publish(
+                    &cache,
+                    |cache| condemn_the_write_segment(cache, WRITE_TTL),
+                    |_| {},
+                    command,
+                );
+                assert_eq!(answer, Ok(true), "{name}");
+                assert_eq!(cache.get(KEY).as_deref(), Some(&b"new"[..]), "{name}");
+                let f = &cache.fallbacks;
+                assert_eq!(
+                    f.delete_begin(),
+                    f.started_count(),
+                    "{name}: a window never ended"
+                );
+            }
+        }
+
+        /// Two ADDs of an absent key, the second run on another thread
+        /// after the first's check for the key, and a SET of the key after
+        /// the first's publish, which replaces one ADD's entry in place and
+        /// unlinks the other's. The ADD lock (`KeyLocks`) keeps the second
+        /// ADD from inserting until the first has settled, so one ADD
+        /// succeeds. Without it both answered `Ok`.
+        ///
+        /// The first ADD waits for the second for at most `WAIT`: with the
+        /// lock the second cannot finish meanwhile, and without it it
+        /// finishes at once.
+        #[test]
+        fn the_add_lock_keeps_two_adds_of_an_absent_key_from_both_succeeding() {
+            const WAIT: Duration = Duration::from_millis(500);
+            let cache = fifo_cache();
+            let cache_addr = &cache as *const TieredCache<MultiChoiceHashtable> as usize;
+            type Second = std::thread::JoinHandle<CacheResult<()>>;
+            let second: Rc<RefCell<Option<Second>>> = Rc::new(RefCell::new(None));
+            let s = Rc::clone(&second);
+            let phases = Rc::new(Cell::new((false, false)));
+            let p = Rc::clone(&phases);
+            let hook = interpose::install(Box::new(move |phase| {
+                let (checked, settled) = p.get();
+                if phase == interpose::ADD_AFTER_CHECK && !checked {
+                    p.set((true, settled));
+                    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let d = Arc::clone(&done);
+                    *s.borrow_mut() = Some(std::thread::spawn(move || {
+                        // SAFETY: the test joins this thread before `cache`
+                        // drops.
+                        let cache =
+                            unsafe { &*(cache_addr as *const TieredCache<MultiChoiceHashtable>) };
+                        let result = cache.add(KEY, b"second", b"", TTL);
+                        d.store(true, Ordering::SeqCst);
+                        result
+                    }));
+                    let start = std::time::Instant::now();
+                    while !done.load(Ordering::SeqCst) && start.elapsed() < WAIT {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                } else if phase == interpose::ADD_BEFORE_SETTLE && checked && !settled {
+                    p.set((true, true));
+                    // SAFETY: `cache` outlives `hook`, which uninstalls this.
+                    let cache =
+                        unsafe { &*(cache_addr as *const TieredCache<MultiChoiceHashtable>) };
+                    cache.set(KEY, b"set", b"", TTL).unwrap();
+                }
+            }));
+            let first = cache.add(KEY, b"first", b"", TTL);
+            drop(hook);
+            let second = second
+                .borrow_mut()
+                .take()
+                .expect("the second ADD ran")
+                .join()
+                .expect("the second ADD returned");
+            assert_eq!(phases.get(), (true, true));
+            assert!(
+                !(first.is_ok() && second.is_ok()),
+                "both ADDs succeeded: first {first:?}, second {second:?}"
+            );
+            assert_eq!(cache.get(KEY).as_deref(), Some(&b"set"[..]));
+        }
+
+        /// A CAS releases the copy it superseded: one key, one live item.
+        #[test]
+        fn a_cas_releases_the_item_it_superseded() {
+            let cache = fifo_cache();
+            cache.set(KEY, b"old", b"", TTL).unwrap();
+            let (_, token) = cache.get_with_cas(KEY).expect("the key is present");
+            assert_eq!(cache.cas(KEY, b"new", b"", TTL, token), Ok(true));
+            assert_eq!(cache.get(KEY).as_deref(), Some(&b"new"[..]));
+            assert_eq!(cache.resident_items(), 1, "the superseded copy is live");
         }
     }
 
