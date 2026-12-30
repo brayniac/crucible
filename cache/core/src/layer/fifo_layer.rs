@@ -2476,13 +2476,15 @@ mod tests {
     /// than `MIN_UNPINNED_SEGMENTS` segments without a pin: each counts after
     /// taking its own pin, so of two racing for the last segments at least
     /// one sees the other's.
+    ///
+    /// Fewer rounds under Miri, where each takes about a second.
     #[cfg(not(feature = "shuttle"))]
     #[test]
-    #[cfg_attr(miri, ignore = "Miri rejects parking_lot's futex call on Linux")]
     fn racing_writes_leave_three_segments_without_a_pin() {
         use std::sync::{Arc, Barrier};
         const THREADS: usize = 8;
-        for round in 0..200 {
+        let rounds = if cfg!(miri) { 10 } else { 200 };
+        for round in 0..rounds {
             let layer = Arc::new(pin_test_layer(0));
             let barrier = Arc::new(Barrier::new(THREADS));
             let handles: Vec<_> = (0..THREADS)
@@ -2553,7 +2555,6 @@ mod tests {
         /// Pinned, the eviction makes `try_pin_for_append` refuse the freed
         /// segment and the two threads never share item bytes.
         #[test]
-        #[cfg_attr(miri, ignore = "Miri rejects parking_lot's futex call on Linux")]
         fn a_stalled_writers_copy_shares_no_bytes_with_the_segments_reuse() {
             const SEGMENT: usize = 64 * 1024;
             let ttl = Duration::from_secs(3600);

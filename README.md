@@ -53,7 +53,7 @@ See [docs/design.md](docs/design.md#development-philosophy) for our full philoso
 
 - **Linux**: Kernel 6.0+ (io_uring required)
 - **Architectures**: x86_64 and ARM64
-- **Rust**: 1.85+ (Edition 2024) - only required for building from source
+- **Rust**: 1.95+ - only required for building from source
 
 ## Installation
 
