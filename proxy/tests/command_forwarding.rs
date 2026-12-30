@@ -1482,3 +1482,64 @@ fn config_set_reaches_every_node_and_config_get_node_0() {
     assert_eq!(got(&setup, 0, b"CONFIG").len(), 2);
     assert_eq!(got(&setup, 1, b"CONFIG").len(), 1);
 }
+
+/// A CONFIG SET, RESETSTAT or REWRITE changes no value, so the local cache
+/// keeps what it holds.
+#[test]
+fn a_config_command_to_every_node_leaves_the_local_cache() {
+    let mut setup = Setup::new(true, 2);
+    let keys = keys_on_every_node(&mut setup, 2);
+    let key = keys
+        .iter()
+        .find(|k| {
+            got(&setup, 0, b"SET")
+                .iter()
+                .any(|args| args[1] == k.as_str())
+        })
+        .unwrap()
+        .clone();
+    get_until_kept(&mut setup, &key, "$1\r\nv\r\n");
+    let gets = got(&setup, 0, b"GET").len();
+    let reply = setup.send(&[b"CONFIG", b"SET", b"maxmemory", b"1mb"]);
+    assert_eq!(reply, "+OK\r\n");
+    assert_eq!(setup.get(&key), "$1\r\nv\r\n");
+    assert_eq!(got(&setup, 0, b"GET").len(), gets);
+}
+
+/// With two nodes, a flush node 0 applies after its timeout leaves no
+/// flushed value in the local cache, and its connection carries no other
+/// command.
+#[test]
+fn a_flush_of_two_nodes_applied_after_its_timeout_leaves_no_old_value() {
+    let mut setup = Setup::with_read_timeout(true, 2, 1_000);
+    let keys = keys_on_every_node(&mut setup, 2);
+    let key = keys
+        .iter()
+        .find(|k| {
+            got(&setup, 0, b"SET")
+                .iter()
+                .any(|args| args[1] == k.as_str())
+        })
+        .unwrap()
+        .clone();
+    get_until_kept(&mut setup, &key, "$1\r\nv\r\n");
+
+    setup.defer_next(b"FLUSHALL", 1);
+    let reply = setup.send(&[b"FLUSHALL"]);
+    assert!(
+        reply.starts_with("-ERR FLUSHALL confirmed by 1 of 2 nodes; "),
+        "{reply}"
+    );
+    // The local cache was emptied, so this GET reaches node 0, over a new
+    // connection, and its value is kept.
+    let gets = got(&setup, 0, b"GET").len();
+    assert_eq!(setup.get(&key), "$1\r\nv\r\n");
+    assert_eq!(got(&setup, 0, b"GET").len(), gets + 1);
+    assert_eq!(setup.get(&key), "$1\r\nv\r\n");
+    assert_eq!(got(&setup, 0, b"GET").len(), gets + 1);
+
+    setup.release(1);
+    wait_until("the late flush to empty the local cache", || {
+        setup.get(&key) == "$-1\r\n"
+    });
+}

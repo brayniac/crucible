@@ -561,7 +561,10 @@ fn every_node_name(cmd: &Command<'_>) -> String {
 /// waited for as a single node's is, see [`abandon`].
 ///
 /// The nodes are sent the command one after the other, so it can take up to
-/// one `read_timeout_ms` (and one `connect_timeout_ms`) per node.
+/// one `connect_timeout_ms` and two `read_timeout_ms` (the AUTH and the
+/// command) per node, and more if the command is sent again. If the client
+/// disconnects before the end, the nodes not yet sent the command do not get
+/// it; for a flush, the local cache is still emptied.
 ///
 /// A flush empties the local cache before the first send and again after the
 /// last reply, as a flush to one node does.
@@ -576,7 +579,7 @@ async fn run_on_every_node(
     if let Some(stale) = &stale {
         stale.clear(cache);
     }
-    let clear_again = stale.is_some().then_some(ClearOnDrop { cache });
+    let clear_again = stale.is_some().then(|| ClearOnDrop { cache });
     let mut first = None;
     let mut failures = Vec::new();
     for idx in 0..backends.nodes.len() {

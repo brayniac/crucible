@@ -109,8 +109,7 @@ impl SharedCache {
         }
     }
 
-    /// Remove every value: `FLUSHALL` and `FLUSHDB` do this, though they are
-    /// sent to the first backend node only.
+    /// Remove every value: `FLUSHALL` and `FLUSHDB` do this.
     #[inline]
     pub fn clear(&self) {
         if let Some(cache) = &self.inner {

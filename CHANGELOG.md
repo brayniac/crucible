@@ -248,9 +248,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   node answers, the client gets the first node's reply; otherwise one error that says how many
   nodes confirmed it and what went wrong on each of the others, such as `-ERR FLUSHALL confirmed by
   1 of 2 nodes; 10.0.0.2:6379: backend timed out`, and a node that fails does not stop the others
-  being sent it. A node that timed out may still apply it. The other commands without a key are
-  unchanged: CONFIG GET and the other CONFIG subcommands, and CLUSTER, are answered by the first
-  node alone. Affects v0.4.0 to v0.5.1
+  being sent it, nor disconnect the client. A node that timed out may still apply it. If the client
+  disconnects before the end, the nodes not yet sent it do not get it. The other commands without a
+  key are unchanged: CONFIG GET and the other CONFIG subcommands, and CLUSTER, are answered by the
+  first node alone. Affects v0.4.0 to v0.5.1
 - Proxy: the AUTH sent on a new backend connection when `backend.password` is set had no time
   limit, so a node that accepted the connection and never answered it blocked the client for good.
   It is now bounded by `backend.read_timeout_ms`; when the limit passes, the connection is closed
