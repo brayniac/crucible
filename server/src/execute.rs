@@ -2139,4 +2139,14 @@ mod tests {
             .unwrap();
         concurrent_appends_to_an_absent_key_all_land(&cache);
     }
+
+    #[test]
+    fn resp_appends_to_an_absent_key_all_land_on_segment() {
+        let cache = segcache::SegCache::builder()
+            .heap_size(64 * 1024 * 1024)
+            .hashtable_power(16)
+            .build()
+            .unwrap();
+        concurrent_appends_to_an_absent_key_all_land(&cache);
+    }
 }
