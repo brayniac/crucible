@@ -1864,6 +1864,7 @@ impl MultiChoiceHashtable {
                     )
                     .is_ok()
                 {
+                    crate::own_eviction::note_removed(target_location.as_raw());
                     return true;
                 }
                 spin_loop();
@@ -2849,6 +2850,7 @@ impl Hashtable for MultiChoiceHashtable {
 
         for &bucket_index in &buckets[..self.num_choices as usize] {
             if self.try_unlink_in_bucket(bucket_index, tag, expected) {
+                crate::own_eviction::note_removed(expected.as_raw());
                 return true;
             }
         }
@@ -2863,6 +2865,7 @@ impl Hashtable for MultiChoiceHashtable {
 
         for &bucket_index in &buckets[..self.num_choices as usize] {
             if self.try_to_ghost_in_bucket(bucket_index, tag, expected) {
+                crate::own_eviction::note_removed(expected.as_raw());
                 return true;
             }
         }
@@ -2884,6 +2887,7 @@ impl Hashtable for MultiChoiceHashtable {
         for &bucket_index in &buckets[..self.num_choices as usize] {
             if self.try_cas_in_bucket(bucket_index, tag, old_location, new_location, preserve_freq)
             {
+                crate::own_eviction::note_moved(old_location.as_raw(), new_location.as_raw());
                 return true;
             }
         }

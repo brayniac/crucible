@@ -377,6 +377,9 @@ pub(crate) mod interpose {
     /// its pin. A reader stalled here holds a location whose
     /// segment may be evicted and reused before the pin (CRUCIBLE-129).
     pub(crate) const GET_BEFORE_PIN: u8 = 15;
+    /// `TieredCache::cas`: after the token matched, before the new value is
+    /// written (and the write makes space).
+    pub(crate) const CAS_BEFORE_WRITE: u8 = 16;
 
     /// What a test installs: called with the phase.
     pub(crate) type Hook = Box<dyn FnMut(u8)>;

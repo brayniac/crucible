@@ -1088,6 +1088,70 @@ impl<H: Hashtable> TieredCache<H> {
         }
     }
 
+    /// Publish the item written at `location` if `key` is absent, as an
+    /// ADD does, holding `pin` until the entry has settled; the second half
+    /// of [`Self::add`].
+    ///
+    /// On an error the item is not indexed and is marked deleted, unless a
+    /// racing write took it over.
+    #[allow(clippy::too_many_arguments)]
+    fn publish_if_absent(
+        &self,
+        layer: &CacheLayer,
+        key: &[u8],
+        value: &[u8],
+        optional: &[u8],
+        ttl: Duration,
+        location: ItemLocation,
+        pin: Option<crate::cache_trait::ValueRef>,
+        verifier: &impl KeyVerifier,
+    ) -> CacheResult<()> {
+        // Taken only around the insert, so that the presence check above and
+        // the item write run without it: the insert checks for the key
+        // again. Two unserialised ADDs can both return Ok with one value
+        // kept; see `KeyLocks`. Dropped before any call that can return
+        // `KeyUnresolved` to the caller, so a suspended ADD holds no lock
+        // while its key is read from disk.
+        let add_lock = self.add_locks.lock(key);
+
+        // Insert into hashtable (ADD semantics). Every entry the ADD
+        // unlinked to make room is released here whatever its result. `pin`
+        // is held until the entry is published; see `set`.
+        let (result, displaced) =
+            self.hashtable
+                .insert_if_absent_pinned(key, location.to_location(), verifier, |_| Some(()));
+        drop(add_lock);
+        // The ADD stored the key; if its segment was taken before the
+        // publish, it is written again as a SET, which keeps that outcome.
+        let condemned = result.is_ok() && self.unpublish_if_condemned(layer, key, location);
+        drop(pin);
+        for old_location in displaced.locations() {
+            self.supersede_at(old_location);
+        }
+        if displaced.evicted().is_some() {
+            self.stats
+                .hashtable_evictions
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        match result {
+            Ok(()) => {
+                crate::key_memo::clear_unresolved_after_publish();
+                if condemned {
+                    return self.set(key, value, optional, ttl);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                // Not indexed. Unless another write unlinked the published
+                // entry and retires the item itself, mark it deleted.
+                if !displaced.own_taken() {
+                    layer.mark_deleted(location);
+                }
+                Err(e)
+            }
+        }
+    }
+
     /// Whether `layer` (layer 0) is held: it has no free segment, no
     /// eviction of it could free one, the item does not fit its write
     /// segment, and a RAM layer 1 can take the write instead.
@@ -1445,50 +1509,7 @@ impl<H: Hashtable> TieredCache<H> {
         #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
         crate::segment::interpose::fire(crate::segment::interpose::SET_BEFORE_PUBLISH);
 
-        // Taken only around the insert, so that the presence check above and
-        // the item write run without it: the insert checks for the key
-        // again. Two unserialised ADDs can both return Ok with one value
-        // kept; see `KeyLocks`. Dropped before any call that can return
-        // `KeyUnresolved` to the caller, so a suspended ADD holds no lock
-        // while its key is read from disk.
-        let add_lock = self.add_locks.lock(key);
-
-        // Insert into hashtable (ADD semantics). Every entry the ADD
-        // unlinked to make room is released here whatever its result. `pin`
-        // is held until the entry is published; see `set`.
-        let (result, displaced) =
-            self.hashtable
-                .insert_if_absent_pinned(key, location.to_location(), &verifier, |_| Some(()));
-        drop(add_lock);
-        // The ADD stored the key; if its segment was taken before the
-        // publish, it is written again as a SET, which keeps that outcome.
-        let condemned = result.is_ok() && self.unpublish_if_condemned(layer, key, location);
-        drop(pin);
-        for old_location in displaced.locations() {
-            self.supersede_at(old_location);
-        }
-        if displaced.evicted().is_some() {
-            self.stats
-                .hashtable_evictions
-                .fetch_add(1, Ordering::Relaxed);
-        }
-        match result {
-            Ok(()) => {
-                crate::key_memo::clear_unresolved_after_publish();
-                if condemned {
-                    return self.set(key, value, optional, ttl);
-                }
-                Ok(())
-            }
-            Err(e) => {
-                // Not indexed. Unless another write unlinked the published
-                // entry and retires the item itself, mark it deleted.
-                if !displaced.own_taken() {
-                    layer.mark_deleted(location);
-                }
-                Err(e)
-            }
-        }
+        self.publish_if_absent(layer, key, value, optional, ttl, location, pin, &verifier)
     }
 
     /// Update an existing item (REPLACE semantics).
@@ -1855,10 +1876,21 @@ impl<H: Hashtable> TieredCache<H> {
             return Ok(false);
         }
 
+        // The read item's deadline, for the case below where the write's own
+        // eviction takes it: an item that expired meanwhile stays expired.
+        let read_expiry = layer.item_expiry(item_loc);
+
+        #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+        crate::segment::interpose::fire(crate::segment::interpose::CAS_BEFORE_WRITE);
+
         // CAS matches - perform the update (same as replace but we've already verified)
-        // Write to Layer 0
+        // Write to Layer 0. On a full cache the write evicts, and the watch
+        // tells whether that eviction took the item read; see `own_eviction`.
+        let watch = crate::own_eviction::watch(current_location);
         let (write_layer, new_location, pin) =
             self.write_layer0_pinned(key, value, optional, ttl)?;
+        let evicted_read = watch.taken();
+        drop(watch);
         #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
         crate::segment::interpose::fire(crate::segment::interpose::SET_BEFORE_PUBLISH);
 
@@ -1886,6 +1918,38 @@ impl<H: Hashtable> TieredCache<H> {
                 self.set(key, value, optional, ttl)?;
             }
             return Ok(true);
+        }
+
+        if evicted_read {
+            // Making room for the new item evicted the item read: the entry
+            // the swap was to replace is gone, though no other client removed
+            // it. Without this the update failed as if the key had been
+            // deleted, and the caller's retry found it absent. Store the new
+            // item as an ADD: if another write created the key since the
+            // eviction, it ran after this update and keeps its value.
+            let expired = match read_expiry {
+                Some(crate::KeyExpiry::At(deadline)) => crate::clock::now_unix_secs() >= deadline,
+                Some(crate::KeyExpiry::Absent) => true,
+                Some(crate::KeyExpiry::Never) | None => false,
+            };
+            if expired {
+                drop(pin);
+                write_layer.mark_deleted(new_location);
+                return Err(CacheError::KeyNotFound);
+            }
+            return match self.publish_if_absent(
+                write_layer,
+                key,
+                value,
+                optional,
+                ttl,
+                new_location,
+                pin,
+                &verifier,
+            ) {
+                Ok(()) | Err(CacheError::KeyExists) => Ok(true),
+                Err(e) => Err(e),
+            };
         }
         drop(pin);
 
