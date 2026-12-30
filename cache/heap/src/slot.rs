@@ -35,8 +35,9 @@ pub struct Slot {
     /// Writers must wait for this to reach 0 before dropping the entry.
     readers: AtomicU32,
 
-    /// Generation counter (9 bits used). Incremented when slot is cleared.
-    /// Provides ABA protection - stale SlotLocations will have wrong generation.
+    /// Generation counter, incremented when the slot is cleared. A location
+    /// carries its low 9 bits (see `MAX_GENERATION`); the S3-FIFO queues
+    /// carry all 32 (see `stamp`).
     generation: AtomicU32,
 
     /// Pointer to the entry, or free list link if low bit is set.
@@ -129,6 +130,55 @@ impl Slot {
             return None;
         }
 
+        Some(entry)
+    }
+
+    /// The slot's generation counter in full, of which a location carries
+    /// the low 9 bits. Read by the writer that stored the entry, before it
+    /// publishes it, it names that entry alone: the counter takes 2^32 frees
+    /// of the slot to come back to it. The S3-FIFO queues keep it with each
+    /// entry; see `hold_stamp`.
+    #[inline]
+    pub fn stamp(&self) -> u32 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Hold a read of the slot if it holds an entry whose full generation is
+    /// `stamp`, as [`Self::get_with_flags`] holds one: the entry cannot be
+    /// cleared, nor the slot reused, until [`Self::release_read`]. An expired
+    /// or deleted entry is held too. Returns `false`, holding nothing, if the
+    /// slot holds another entry or none.
+    pub fn hold_stamp(&self, stamp: u32) -> bool {
+        self.readers.fetch_add(1, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
+        let held = self.stamp() == stamp
+            && Self::is_entry_pointer(self.entry_ptr.load(Ordering::SeqCst))
+            // Checked again: an entry stored after a clear that did not see
+            // this reader has a later generation.
+            && self.stamp() == stamp;
+        if !held {
+            self.readers.fetch_sub(1, Ordering::Release);
+        }
+        held
+    }
+
+    /// [`Self::get`], returning only the entry of `key`.
+    ///
+    /// A location carries 9 bits of the generation, so one read before the
+    /// slot was freed 512 times names the slot again, which may then hold
+    /// another key's entry. Checking the key confines a stale location to an
+    /// entry of the same key.
+    pub fn get_for(
+        &self,
+        expected_gen: u16,
+        key: &[u8],
+        allow_expired: bool,
+    ) -> Option<&HeapEntry> {
+        let entry = self.get(expected_gen, allow_expired)?;
+        if entry.key() != key {
+            self.release_read();
+            return None;
+        }
         Some(entry)
     }
 

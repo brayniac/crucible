@@ -16,7 +16,8 @@
 //!
 //! The version counter ensures that even if the index cycles back, the CAS will fail.
 
-use crate::location::SlotLocation;
+use crate::location::{SlotLocation, TypedLocation, ValueType};
+use crate::s3fifo_policy::ItemHolder;
 use crate::slot::Slot;
 use crate::sync::{AtomicU32, AtomicU64, Ordering, spin_loop};
 
@@ -279,6 +280,39 @@ impl SlotStorage {
 // Ensure SlotStorage is Send + Sync
 unsafe impl Send for SlotStorage {}
 unsafe impl Sync for SlotStorage {}
+
+/// Holds a string item for the S3-FIFO policy. A queue entry's stamp is the
+/// full generation of the item's slot, and the item is held as a read of the
+/// slot, so it cannot be freed and the slot reused while the policy decides.
+/// The queues track strings only; a location of another type is not held.
+impl ItemHolder for SlotStorage {
+    fn with_held<R>(&self, location: u64, stamp: u32, f: impl FnOnce() -> R) -> Option<R> {
+        /// Releases the read on drop, so a panic in `f` does not leave the
+        /// slot held for ever.
+        struct Release<'a>(&'a Slot);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                self.0.release_read();
+            }
+        }
+
+        let loc = TypedLocation::from_location(cache_core::Location::from_raw(location));
+        if loc.value_type() != ValueType::String {
+            return None;
+        }
+        debug_assert_eq!(
+            u32::from(loc.generation()),
+            stamp & u32::from(crate::location::MAX_GENERATION),
+            "a stamp is its location's generation in full"
+        );
+        let slot = self.get(loc.slot_index())?;
+        if !slot.hold_stamp(stamp) {
+            return None;
+        }
+        let _release = Release(slot);
+        Some(f())
+    }
+}
 
 #[cfg(all(test, not(feature = "loom")))]
 mod tests {

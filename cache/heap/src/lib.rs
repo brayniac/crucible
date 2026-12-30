@@ -76,6 +76,8 @@
 mod collection_empty_tests;
 mod entry;
 mod fifo_queue;
+#[cfg(all(test, not(feature = "loom")))]
+mod generation_wrap_tests;
 mod hash_storage;
 mod list_storage;
 mod location;
@@ -346,6 +348,8 @@ impl HeapCache {
         // Store the entry in the slot
         let slot = self.storage.get(slot_loc.slot_index()).unwrap();
         let generation = slot.store(entry);
+        // Read before the entry is published, so it names this entry.
+        let stamp = slot.stamp();
 
         // Update slot location with actual generation
         let slot_loc = SlotLocation::new(slot_loc.slot_index(), generation);
@@ -371,7 +375,7 @@ impl HeapCache {
         match result {
             Ok(()) => {
                 // Record for S3-FIFO tracking
-                self.maybe_record_insert(key);
+                self.maybe_record_insert(key, slot_loc.to_location(), stamp);
                 Ok(())
             }
             // A write that unlinked the ADD's published entry frees the
@@ -436,6 +440,8 @@ impl HeapCache {
         // Store the entry in the slot
         let slot = self.storage.get(slot_loc.slot_index()).unwrap();
         let generation = slot.store(entry);
+        // Read before the entry is published, so it names this entry.
+        let stamp = slot.stamp();
 
         // Update slot location with actual generation
         let slot_loc = SlotLocation::new(slot_loc.slot_index(), generation);
@@ -459,7 +465,7 @@ impl HeapCache {
                     self.deallocate_typed_slot(TypedLocation::from_location(old_location));
                 }
                 // Record for S3-FIFO tracking (update counts as new insert)
-                self.maybe_record_insert(key);
+                self.maybe_record_insert(key, slot_loc.to_location(), stamp);
                 Ok(())
             }
             Err(e) => {
@@ -486,7 +492,7 @@ impl HeapCache {
         value: &[u8],
         ttl: Duration,
         evict_first: bool,
-    ) -> CacheResult<(SlotLocation, usize)> {
+    ) -> CacheResult<(SlotLocation, u32, usize)> {
         // Validate key length
         if key.len() > u16::MAX as usize {
             return Err(CacheError::KeyTooLong);
@@ -534,16 +540,18 @@ impl HeapCache {
         // Store the entry in the slot
         let slot = self.storage.get(slot_loc.slot_index()).unwrap();
         let generation = slot.store(entry);
+        // Read before the entry is published, so it names this entry.
+        let stamp = slot.stamp();
 
         // Update slot location with actual generation
         let slot_loc = SlotLocation::new(slot_loc.slot_index(), generation);
 
-        Ok((slot_loc, item_size))
+        Ok((slot_loc, stamp, item_size))
     }
 
     /// Store an item in the cache.
     fn set_item(&self, key: &[u8], value: &[u8], ttl: Duration) -> CacheResult<()> {
-        let (slot_loc, item_size) = self.store_entry(key, value, ttl, true)?;
+        let (slot_loc, stamp, item_size) = self.store_entry(key, value, ttl, true)?;
 
         // Insert into hashtable
         let verifier = self.string_verifier();
@@ -564,7 +572,7 @@ impl HeapCache {
                     self.deallocate_typed_slot(TypedLocation::from_location(old_loc));
                 }
                 // Record for S3-FIFO tracking
-                self.maybe_record_insert(key);
+                self.maybe_record_insert(key, slot_loc.to_location(), stamp);
                 Ok(())
             }
             Err(e) => {
@@ -598,7 +606,7 @@ impl HeapCache {
             };
             let slot_loc = SlotLocation::from_location(location);
             if slot_loc.value_type() != ValueType::String {
-                match self.collection_expired(slot_loc) {
+                match self.collection_expired(key, slot_loc) {
                     Some(false) => return Err(CacheError::WrongType),
                     Some(true) if self.hashtable.remove(key, location) => {
                         self.deallocate_typed_slot(slot_loc);
@@ -612,7 +620,7 @@ impl HeapCache {
             let Some(slot) = self.storage.get(slot_loc.slot_index()) else {
                 return Ok(None);
             };
-            if let Some(entry) = slot.get(slot_loc.generation(), false) {
+            if let Some(entry) = slot.get_for(slot_loc.generation(), key, false) {
                 let token = entry.cas_token();
                 let result = (f.take().expect("read once"))(entry);
                 slot.release_read();
@@ -650,7 +658,7 @@ impl HeapCache {
         value: &[u8],
         ttl: Duration,
     ) -> CacheResult<bool> {
-        let (slot_loc, item_size) = self.store_entry(key, value, ttl, false)?;
+        let (slot_loc, stamp, item_size) = self.store_entry(key, value, ttl, false)?;
         let location = slot_loc.to_location();
 
         // Counted before the entry is published, as in `set_item`.
@@ -684,7 +692,7 @@ impl HeapCache {
         for old_loc in displaced.locations() {
             self.deallocate_typed_slot(TypedLocation::from_location(old_loc));
         }
-        self.maybe_record_insert(key);
+        self.maybe_record_insert(key, location, stamp);
         // The update is stored; an eviction that cannot get back under the
         // limit does not undo it.
         let _ = self.make_room(0, Some(key));
@@ -804,7 +812,7 @@ impl HeapCache {
         }
         let slot = self.storage.get(slot_loc.slot_index())?;
 
-        let entry = slot.get(slot_loc.generation(), false)?;
+        let entry = slot.get_for(slot_loc.generation(), key, false)?;
         let value = entry.value().to_vec();
         slot.release_read();
 
@@ -827,7 +835,7 @@ impl HeapCache {
         }
         let slot = self.storage.get(slot_loc.slot_index())?;
 
-        let entry = slot.get(slot_loc.generation(), false)?;
+        let entry = slot.get_for(slot_loc.generation(), key, false)?;
         let result = f(entry.value());
         slot.release_read();
 
@@ -895,7 +903,7 @@ impl HeapCache {
         let live = match typed_loc.value_type() {
             ValueType::String => self.is_live(typed_loc),
             // `None`: freed since the lookup.
-            _ => !self.collection_expired(typed_loc)?,
+            _ => !self.collection_expired(key, typed_loc)?,
         };
         if live {
             return Some(location);
@@ -946,7 +954,7 @@ impl HeapCache {
     fn evict_s3fifo(&self, policy: &S3FifoPolicy) -> bool {
         // S3FifoPolicy::evict returns the locations of the items it unlinked.
         // We don't create ghosts for heap cache (would need more state)
-        let freed = policy.evict(self.hashtable.as_ref(), false);
+        let freed = policy.evict(self.hashtable.as_ref(), &self.storage, false);
         for &location in &freed {
             // Use TypedLocation to handle all value types
             self.deallocate_typed_slot(TypedLocation::from_location(location));
@@ -1182,19 +1190,31 @@ impl HeapCache {
 
     /// Record an insert for S3-FIFO tracking.
     ///
-    /// Called after successful hashtable insert when using S3-FIFO policy.
-    fn maybe_record_insert(&self, key: &[u8]) {
+    /// Called after a successful hashtable insert of the string item at
+    /// `location` when using S3-FIFO policy. `stamp` is its slot's full
+    /// generation, read before the item was published (see `Slot::stamp`).
+    /// Nothing is recorded if the key's entry no longer names the item: the
+    /// write that replaced it records its own.
+    fn maybe_record_insert(&self, key: &[u8], location: cache_core::Location, stamp: u32) {
         if let EvictionState::S3Fifo(policy) = &self.eviction_state {
             let verifier = self.multi_type_verifier();
             if let Some((bucket_index, item_info)) =
                 self.hashtable.lookup_for_tracking(key, &verifier)
             {
+                if item_info & cache_core::Location::MAX_RAW != location.as_raw() {
+                    return;
+                }
                 // When the small queue is full, `record_insert` unlinks
                 // items to make room; this thread frees each location it
                 // returns.
-                for location in
-                    policy.record_insert(self.hashtable.as_ref(), bucket_index, item_info, false)
-                {
+                for location in policy.record_insert(
+                    self.hashtable.as_ref(),
+                    &self.storage,
+                    bucket_index,
+                    item_info,
+                    stamp,
+                    false,
+                ) {
                     self.deallocate_typed_slot(TypedLocation::from_location(location));
                 }
             }
@@ -1300,21 +1320,21 @@ impl HeapCache {
     /// Whether the hash, list or set at `typed_loc` has expired: `None` if
     /// its slot no longer holds that generation, as when it has been freed
     /// since the lookup that found it.
-    fn collection_expired(&self, typed_loc: TypedLocation) -> Option<bool> {
-        let expire_at = self.collection_expire_at(typed_loc)?;
+    fn collection_expired(&self, key: &[u8], typed_loc: TypedLocation) -> Option<bool> {
+        let expire_at = self.collection_expire_at(key, typed_loc)?;
         Some(expire_at != 0 && entry::current_time_secs() >= expire_at)
     }
 
     /// The expiry deadline of the hash, list or set at `typed_loc`, 0 for
     /// none: `None` if its slot no longer holds that generation, or
     /// `typed_loc` is a string.
-    fn collection_expire_at(&self, typed_loc: TypedLocation) -> Option<u32> {
+    fn collection_expire_at(&self, key: &[u8], typed_loc: TypedLocation) -> Option<u32> {
         let (idx, generation) = (typed_loc.slot_index(), typed_loc.generation());
         match typed_loc.value_type() {
             ValueType::String => None,
-            ValueType::Hash => self.hash_storage.expire_at(idx, generation),
-            ValueType::List => self.list_storage.expire_at(idx, generation),
-            ValueType::Set => self.set_storage.expire_at(idx, generation),
+            ValueType::Hash => self.hash_storage.expire_at(idx, generation, key),
+            ValueType::List => self.list_storage.expire_at(idx, generation, key),
+            ValueType::Set => self.set_storage.expire_at(idx, generation, key),
         }
     }
 
@@ -1329,10 +1349,10 @@ impl HeapCache {
 
     /// A copy of the string value at `slot_loc`, as a [`ValueRef`], or
     /// `None` if the slot no longer holds that item, or it has expired.
-    fn value_ref_at(&self, slot_loc: SlotLocation) -> Option<ValueRef> {
+    fn value_ref_at(&self, key: &[u8], slot_loc: SlotLocation) -> Option<ValueRef> {
         let slot = self.storage.get(slot_loc.slot_index())?;
 
-        let entry = slot.get(slot_loc.generation(), false)?;
+        let entry = slot.get_for(slot_loc.generation(), key, false)?;
         let value = entry.value();
 
         let ref_count = Box::leak(Box::new(AtomicU32::new(1)));
@@ -1375,9 +1395,9 @@ impl HeapCache {
         // it becomes empty, so a live one has a length of at least 1.
         let len = match typed_loc.value_type() {
             ValueType::String => return None,
-            ValueType::Hash => self.hash_storage.hlen(idx, generation),
-            ValueType::List => self.list_storage.llen(idx, generation),
-            ValueType::Set => self.set_storage.scard(idx, generation),
+            ValueType::Hash => self.hash_storage.hlen(idx, generation, key),
+            ValueType::List => self.list_storage.llen(idx, generation, key),
+            ValueType::Set => self.set_storage.scard(idx, generation, key),
         };
         len.filter(|&n| n > 0).map(|_| typed_loc.value_type())
     }
@@ -1411,13 +1431,13 @@ impl HeapCache {
     /// caller's write to it fails on the generation and is retried. A string
     /// counts as expired once it is no longer live, as in
     /// [`Self::lookup_live`].
-    fn typed_expired(&self, typed_loc: TypedLocation) -> bool {
+    fn typed_expired(&self, key: &[u8], typed_loc: TypedLocation) -> bool {
         let (idx, generation) = (typed_loc.slot_index(), typed_loc.generation());
         match typed_loc.value_type() {
             ValueType::String => Some(!self.is_live(SlotLocation::new(idx, generation))),
-            ValueType::Hash => self.hash_storage.expired(idx, generation),
-            ValueType::List => self.list_storage.expired(idx, generation),
-            ValueType::Set => self.set_storage.expired(idx, generation),
+            ValueType::Hash => self.hash_storage.expired(idx, generation, key),
+            ValueType::List => self.list_storage.expired(idx, generation, key),
+            ValueType::Set => self.set_storage.expired(idx, generation, key),
         }
         .unwrap_or(false)
     }
@@ -1451,7 +1471,7 @@ impl HeapCache {
             let verifier = self.multi_type_verifier();
             if let Some((location, _freq)) = self.hashtable.lookup(key, &verifier) {
                 let typed_loc = TypedLocation::from_location(location);
-                if !self.typed_expired(typed_loc) {
+                if !self.typed_expired(key, typed_loc) {
                     if typed_loc.value_type() != value_type {
                         return Err(CacheError::WrongType);
                     }
@@ -1586,13 +1606,13 @@ impl HeapCache {
         let (idx, generation) = (typed_loc.slot_index(), typed_loc.generation());
         let bytes = match typed_loc.value_type() {
             ValueType::String => None,
-            ValueType::Hash => self.hash_storage.remove_if_empty(idx, generation, || {
+            ValueType::Hash => self.hash_storage.remove_if_empty(idx, generation, key, || {
                 self.hashtable.remove(key, typed_loc.to_location())
             }),
-            ValueType::List => self.list_storage.remove_if_empty(idx, generation, || {
+            ValueType::List => self.list_storage.remove_if_empty(idx, generation, key, || {
                 self.hashtable.remove(key, typed_loc.to_location())
             }),
-            ValueType::Set => self.set_storage.remove_if_empty(idx, generation, || {
+            ValueType::Set => self.set_storage.remove_if_empty(idx, generation, key, || {
                 self.hashtable.remove(key, typed_loc.to_location())
             }),
         };
@@ -1643,7 +1663,7 @@ impl Cache for HeapCache {
         if slot_loc.value_type() != ValueType::String {
             return None;
         }
-        self.value_ref_at(slot_loc)
+        self.value_ref_at(key, slot_loc)
     }
 
     /// Answers for a key of any type: a hash, list or set's expiry is its
@@ -1656,7 +1676,7 @@ impl Cache for HeapCache {
         let slot_loc = SlotLocation::from_location(location);
         if slot_loc.value_type() != ValueType::String {
             // `None`: freed since the lookup.
-            return match self.collection_expire_at(slot_loc) {
+            return match self.collection_expire_at(key, slot_loc) {
                 Some(expire_at) => {
                     cache_core::KeyExpiry::from_deadline(expire_at, entry::current_time_secs())
                 }
@@ -1666,7 +1686,7 @@ impl Cache for HeapCache {
         let Some(slot) = self.storage.get(slot_loc.slot_index()) else {
             return cache_core::KeyExpiry::Absent;
         };
-        let Some(entry) = slot.get(slot_loc.generation(), false) else {
+        let Some(entry) = slot.get_for(slot_loc.generation(), key, false) else {
             return cache_core::KeyExpiry::Absent;
         };
         let expiry = entry.expiry();
@@ -1701,7 +1721,7 @@ impl Cache for HeapCache {
                     let Some(slot) = self.storage.get(idx) else {
                         return Ok(false);
                     };
-                    match slot.get(generation, false) {
+                    match slot.get_for(generation, key, false) {
                         Some(entry) => {
                             entry.set_expire_at(deadline);
                             slot.release_read();
@@ -1720,9 +1740,15 @@ impl Cache for HeapCache {
                         }
                     }
                 }
-                ValueType::Hash => self.hash_storage.set_expire_at(idx, generation, deadline),
-                ValueType::List => self.list_storage.set_expire_at(idx, generation, deadline),
-                ValueType::Set => self.set_storage.set_expire_at(idx, generation, deadline),
+                ValueType::Hash => self
+                    .hash_storage
+                    .set_expire_at(idx, generation, key, deadline),
+                ValueType::List => self
+                    .list_storage
+                    .set_expire_at(idx, generation, key, deadline),
+                ValueType::Set => self
+                    .set_storage
+                    .set_expire_at(idx, generation, key, deadline),
             };
             match updated {
                 Some(true) => return Ok(true),
@@ -1791,7 +1817,7 @@ impl Cache for HeapCache {
         }
         let slot = self.storage.get(slot_loc.slot_index())?;
 
-        let entry = slot.get(slot_loc.generation(), false)?;
+        let entry = slot.get_for(slot_loc.generation(), key, false)?;
         let value = entry.value().to_vec();
         let cas_token = entry.cas_token();
         slot.release_read();
@@ -1814,7 +1840,7 @@ impl Cache for HeapCache {
         }
         let slot = self.storage.get(slot_loc.slot_index())?;
 
-        let entry = slot.get(slot_loc.generation(), false)?;
+        let entry = slot.get_for(slot_loc.generation(), key, false)?;
         let result = f(entry.value());
         let cas_token = entry.cas_token();
         slot.release_read();
@@ -1928,7 +1954,7 @@ impl HashCache for HeapCache {
             // lookup.
             let Some((created, bytes_delta)) = self
                 .hash_storage
-                .hset(idx, generation, field, value, created)
+                .hset(idx, generation, key, field, value, created)
             else {
                 continue;
             };
@@ -1956,7 +1982,7 @@ impl HashCache for HeapCache {
                 // replaces it.
                 let Some((created, bytes_delta)) = self
                     .hash_storage
-                    .hset(idx, generation, field, value, created)
+                    .hset(idx, generation, key, field, value, created)
                 else {
                     continue 'attempt;
                 };
@@ -1975,7 +2001,7 @@ impl HashCache for HeapCache {
             return Err(CacheError::Unsupported);
         }
         match self.lookup_typed(key, ValueType::Hash)? {
-            Some((idx, generation)) => Ok(self.hash_storage.hget(idx, generation, field)),
+            Some((idx, generation)) => Ok(self.hash_storage.hget(idx, generation, key, field)),
             None => Ok(None),
         }
     }
@@ -1988,7 +2014,7 @@ impl HashCache for HeapCache {
             Some((idx, generation)) => {
                 let results: Vec<Option<Vec<u8>>> = fields
                     .iter()
-                    .map(|f| self.hash_storage.hget(idx, generation, f))
+                    .map(|f| self.hash_storage.hget(idx, generation, key, f))
                     .collect();
                 Ok(results)
             }
@@ -2003,7 +2029,7 @@ impl HashCache for HeapCache {
         match self.lookup_typed(key, ValueType::Hash)? {
             Some((idx, generation)) => Ok(self
                 .hash_storage
-                .hgetall(idx, generation)
+                .hgetall(idx, generation, key)
                 .unwrap_or_default()),
             None => Ok(Vec::new()),
         }
@@ -2017,7 +2043,7 @@ impl HashCache for HeapCache {
             Some((idx, generation)) => {
                 let (deleted, bytes_freed) = self
                     .hash_storage
-                    .hdel(idx, generation, fields)
+                    .hdel(idx, generation, key, fields)
                     .unwrap_or((0, 0));
                 // Track bytes freed
                 if bytes_freed > 0 {
@@ -2041,7 +2067,7 @@ impl HashCache for HeapCache {
         match self.lookup_typed(key, ValueType::Hash)? {
             Some((idx, generation)) => Ok(self
                 .hash_storage
-                .hexists(idx, generation, field)
+                .hexists(idx, generation, key, field)
                 .unwrap_or(false)),
             None => Ok(false),
         }
@@ -2052,7 +2078,9 @@ impl HashCache for HeapCache {
             return Err(CacheError::Unsupported);
         }
         match self.lookup_typed(key, ValueType::Hash)? {
-            Some((idx, generation)) => Ok(self.hash_storage.hlen(idx, generation).unwrap_or(0)),
+            Some((idx, generation)) => {
+                Ok(self.hash_storage.hlen(idx, generation, key).unwrap_or(0))
+            }
             None => Ok(0),
         }
     }
@@ -2062,9 +2090,10 @@ impl HashCache for HeapCache {
             return Err(CacheError::Unsupported);
         }
         match self.lookup_typed(key, ValueType::Hash)? {
-            Some((idx, generation)) => {
-                Ok(self.hash_storage.hkeys(idx, generation).unwrap_or_default())
-            }
+            Some((idx, generation)) => Ok(self
+                .hash_storage
+                .hkeys(idx, generation, key)
+                .unwrap_or_default()),
             None => Ok(Vec::new()),
         }
     }
@@ -2074,9 +2103,10 @@ impl HashCache for HeapCache {
             return Err(CacheError::Unsupported);
         }
         match self.lookup_typed(key, ValueType::Hash)? {
-            Some((idx, generation)) => {
-                Ok(self.hash_storage.hvals(idx, generation).unwrap_or_default())
-            }
+            Some((idx, generation)) => Ok(self
+                .hash_storage
+                .hvals(idx, generation, key)
+                .unwrap_or_default()),
             None => Ok(Vec::new()),
         }
     }
@@ -2098,7 +2128,7 @@ impl HashCache for HeapCache {
             // lookup.
             let Some((set, bytes_delta)) = self
                 .hash_storage
-                .hsetnx(idx, generation, field, value, created)
+                .hsetnx(idx, generation, key, field, value, created)
             else {
                 continue;
             };
@@ -2119,7 +2149,7 @@ impl HashCache for HeapCache {
             // lookup.
             let Some(result) = self
                 .hash_storage
-                .hincrby(idx, generation, field, delta, created)
+                .hincrby(idx, generation, key, field, delta, created)
             else {
                 continue;
             };
@@ -2139,8 +2169,9 @@ impl ListCache for HeapCache {
             let (idx, generation, created) = self.get_or_create_typed(key, ValueType::List, ttl)?;
             // `None`: the list expired, or was deleted or replaced, since the
             // lookup.
-            let Some((len, bytes_added)) =
-                self.list_storage.lpush(idx, generation, values, created)
+            let Some((len, bytes_added)) = self
+                .list_storage
+                .lpush(idx, generation, key, values, created)
             else {
                 continue;
             };
@@ -2157,8 +2188,9 @@ impl ListCache for HeapCache {
             let (idx, generation, created) = self.get_or_create_typed(key, ValueType::List, ttl)?;
             // `None`: the list expired, or was deleted or replaced, since the
             // lookup.
-            let Some((len, bytes_added)) =
-                self.list_storage.rpush(idx, generation, values, created)
+            let Some((len, bytes_added)) = self
+                .list_storage
+                .rpush(idx, generation, key, values, created)
             else {
                 continue;
             };
@@ -2173,7 +2205,7 @@ impl ListCache for HeapCache {
         }
         match self.lookup_typed(key, ValueType::List)? {
             Some((idx, generation)) => {
-                let result = self.list_storage.lpop(idx, generation);
+                let result = self.list_storage.lpop(idx, generation, key);
                 if let Some((_, bytes_freed)) = &result {
                     self.bytes_used.fetch_sub(*bytes_freed, Ordering::Relaxed);
                 }
@@ -2194,7 +2226,7 @@ impl ListCache for HeapCache {
         }
         match self.lookup_typed(key, ValueType::List)? {
             Some((idx, generation)) => {
-                let result = self.list_storage.rpop(idx, generation);
+                let result = self.list_storage.rpop(idx, generation, key);
                 if let Some((_, bytes_freed)) = &result {
                     self.bytes_used.fetch_sub(*bytes_freed, Ordering::Relaxed);
                 }
@@ -2217,7 +2249,7 @@ impl ListCache for HeapCache {
             Some((idx, generation)) => {
                 let (result, bytes_freed) = self
                     .list_storage
-                    .lpop_count(idx, generation, count)
+                    .lpop_count(idx, generation, key, count)
                     .unwrap_or_default();
                 if bytes_freed > 0 {
                     self.bytes_used.fetch_sub(bytes_freed, Ordering::Relaxed);
@@ -2241,7 +2273,7 @@ impl ListCache for HeapCache {
             Some((idx, generation)) => {
                 let (result, bytes_freed) = self
                     .list_storage
-                    .rpop_count(idx, generation, count)
+                    .rpop_count(idx, generation, key, count)
                     .unwrap_or_default();
                 if bytes_freed > 0 {
                     self.bytes_used.fetch_sub(bytes_freed, Ordering::Relaxed);
@@ -2264,7 +2296,7 @@ impl ListCache for HeapCache {
         match self.lookup_typed(key, ValueType::List)? {
             Some((idx, generation)) => Ok(self
                 .list_storage
-                .lrange(idx, generation, start, stop)
+                .lrange(idx, generation, key, start, stop)
                 .unwrap_or_default()),
             None => Ok(Vec::new()),
         }
@@ -2275,7 +2307,9 @@ impl ListCache for HeapCache {
             return Err(CacheError::Unsupported);
         }
         match self.lookup_typed(key, ValueType::List)? {
-            Some((idx, generation)) => Ok(self.list_storage.llen(idx, generation).unwrap_or(0)),
+            Some((idx, generation)) => {
+                Ok(self.list_storage.llen(idx, generation, key).unwrap_or(0))
+            }
             None => Ok(0),
         }
     }
@@ -2285,7 +2319,7 @@ impl ListCache for HeapCache {
             return Err(CacheError::Unsupported);
         }
         match self.lookup_typed(key, ValueType::List)? {
-            Some((idx, generation)) => Ok(self.list_storage.lindex(idx, generation, index)),
+            Some((idx, generation)) => Ok(self.list_storage.lindex(idx, generation, key, index)),
             None => Ok(None),
         }
     }
@@ -2296,7 +2330,7 @@ impl ListCache for HeapCache {
         }
         match self.lookup_typed(key, ValueType::List)? {
             Some((idx, generation)) => {
-                match self.list_storage.lset(idx, generation, index, value) {
+                match self.list_storage.lset(idx, generation, key, index, value) {
                     Some(true) => Ok(()),
                     Some(false) => Err(CacheError::InvalidOffset),
                     None => Err(CacheError::KeyNotFound),
@@ -2312,7 +2346,7 @@ impl ListCache for HeapCache {
         }
         match self.lookup_typed(key, ValueType::List)? {
             Some((idx, generation)) => {
-                if let Some(freed) = self.list_storage.ltrim(idx, generation, start, stop) {
+                if let Some(freed) = self.list_storage.ltrim(idx, generation, key, start, stop) {
                     self.bytes_used.fetch_sub(freed, Ordering::Relaxed);
                 }
                 // Unlinked if now empty.
@@ -2332,7 +2366,7 @@ impl ListCache for HeapCache {
         }
         match self.lookup_typed(key, ValueType::List)? {
             Some((idx, generation)) => {
-                match self.list_storage.lpush(idx, generation, values, false) {
+                match self.list_storage.lpush(idx, generation, key, values, false) {
                     Some((len, bytes_added)) => {
                         self.bytes_used.fetch_add(bytes_added, Ordering::Relaxed);
                         Ok(len)
@@ -2350,7 +2384,7 @@ impl ListCache for HeapCache {
         }
         match self.lookup_typed(key, ValueType::List)? {
             Some((idx, generation)) => {
-                match self.list_storage.rpush(idx, generation, values, false) {
+                match self.list_storage.rpush(idx, generation, key, values, false) {
                     Some((len, bytes_added)) => {
                         self.bytes_used.fetch_add(bytes_added, Ordering::Relaxed);
                         Ok(len)
@@ -2372,8 +2406,9 @@ impl SetCache for HeapCache {
             let (idx, generation, created) = self.get_or_create_typed(key, ValueType::Set, ttl)?;
             // `None`: the set expired, or was deleted or replaced, since the
             // lookup.
-            let Some((added, bytes_added)) =
-                self.set_storage.sadd(idx, generation, members, created)
+            let Some((added, bytes_added)) = self
+                .set_storage
+                .sadd(idx, generation, key, members, created)
             else {
                 continue;
             };
@@ -2390,7 +2425,7 @@ impl SetCache for HeapCache {
             Some((idx, generation)) => {
                 let (removed, bytes_freed) = self
                     .set_storage
-                    .srem(idx, generation, members)
+                    .srem(idx, generation, key, members)
                     .unwrap_or((0, 0));
                 if bytes_freed > 0 {
                     self.bytes_used.fetch_sub(bytes_freed, Ordering::Relaxed);
@@ -2413,7 +2448,7 @@ impl SetCache for HeapCache {
         match self.lookup_typed(key, ValueType::Set)? {
             Some((idx, generation)) => Ok(self
                 .set_storage
-                .smembers(idx, generation)
+                .smembers(idx, generation, key)
                 .unwrap_or_default()),
             None => Ok(Vec::new()),
         }
@@ -2426,7 +2461,7 @@ impl SetCache for HeapCache {
         match self.lookup_typed(key, ValueType::Set)? {
             Some((idx, generation)) => Ok(self
                 .set_storage
-                .sismember(idx, generation, member)
+                .sismember(idx, generation, key, member)
                 .unwrap_or(false)),
             None => Ok(false),
         }
@@ -2439,7 +2474,7 @@ impl SetCache for HeapCache {
         match self.lookup_typed(key, ValueType::Set)? {
             Some((idx, generation)) => Ok(self
                 .set_storage
-                .smismember(idx, generation, members)
+                .smismember(idx, generation, key, members)
                 .unwrap_or_else(|| members.iter().map(|_| false).collect())),
             None => Ok(members.iter().map(|_| false).collect()),
         }
@@ -2450,7 +2485,9 @@ impl SetCache for HeapCache {
             return Err(CacheError::Unsupported);
         }
         match self.lookup_typed(key, ValueType::Set)? {
-            Some((idx, generation)) => Ok(self.set_storage.scard(idx, generation).unwrap_or(0)),
+            Some((idx, generation)) => {
+                Ok(self.set_storage.scard(idx, generation, key).unwrap_or(0))
+            }
             None => Ok(0),
         }
     }
@@ -2461,7 +2498,7 @@ impl SetCache for HeapCache {
         }
         match self.lookup_typed(key, ValueType::Set)? {
             Some((idx, generation)) => {
-                let result = self.set_storage.spop(idx, generation);
+                let result = self.set_storage.spop(idx, generation, key);
                 if let Some((_, bytes_freed)) = &result {
                     self.bytes_used.fetch_sub(*bytes_freed, Ordering::Relaxed);
                 }
@@ -2484,7 +2521,7 @@ impl SetCache for HeapCache {
             Some((idx, generation)) => {
                 let (result, bytes_freed) = self
                     .set_storage
-                    .spop_count(idx, generation, count)
+                    .spop_count(idx, generation, key, count)
                     .unwrap_or_default();
                 if bytes_freed > 0 {
                     self.bytes_used.fetch_sub(bytes_freed, Ordering::Relaxed);
@@ -2505,7 +2542,7 @@ impl SetCache for HeapCache {
             return Err(CacheError::Unsupported);
         }
         match self.lookup_typed(key, ValueType::Set)? {
-            Some((idx, generation)) => Ok(self.set_storage.srandmember(idx, generation)),
+            Some((idx, generation)) => Ok(self.set_storage.srandmember(idx, generation, key)),
             None => Ok(None),
         }
     }
@@ -2518,7 +2555,7 @@ impl SetCache for HeapCache {
             Some((idx, generation)) => {
                 let members = self
                     .set_storage
-                    .smembers(idx, generation)
+                    .smembers(idx, generation, key)
                     .unwrap_or_default();
                 if members.is_empty() {
                     return Ok(Vec::new());
@@ -3265,7 +3302,7 @@ mod tests {
         let cache = create_test_cache();
         let ttl = Duration::from_secs(3600);
         cache.set_item(b"k", b"1", ttl).unwrap();
-        let (slot_loc, size) = cache.store_entry(b"k", b"5", ttl, true).unwrap();
+        let (slot_loc, _, size) = cache.store_entry(b"k", b"5", ttl, true).unwrap();
         cache.bytes_used.fetch_add(size, Ordering::Relaxed);
         let location = slot_loc.to_location();
         let displaced = cache

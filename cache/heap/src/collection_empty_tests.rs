@@ -336,7 +336,10 @@ fn a_write_before_the_unlink_keeps_the_collection() {
     let (idx, generation) = cache.lookup_typed(b"k", ValueType::Hash).unwrap().unwrap();
     let loc = TypedLocation::with_type(ValueType::Hash, idx, generation);
     // HDEL's removal, without its unlink.
-    let (_, freed) = cache.hash_storage.hdel(idx, generation, &[b"f"]).unwrap();
+    let (_, freed) = cache
+        .hash_storage
+        .hdel(idx, generation, b"k", &[b"f"])
+        .unwrap();
     cache.bytes_used.fetch_sub(freed, Ordering::Relaxed);
     assert_eq!(cache.hset(b"k", b"g", b"v", None).unwrap(), 1);
 
@@ -357,7 +360,10 @@ fn del_of_an_emptied_collection_answers_absent() {
     cache.hset(b"k", b"f", b"v", None).unwrap();
     let (idx, generation) = cache.lookup_typed(b"k", ValueType::Hash).unwrap().unwrap();
     let loc = TypedLocation::with_type(ValueType::Hash, idx, generation);
-    let (_, freed) = cache.hash_storage.hdel(idx, generation, &[b"f"]).unwrap();
+    let (_, freed) = cache
+        .hash_storage
+        .hdel(idx, generation, b"k", &[b"f"])
+        .unwrap();
     cache.bytes_used.fetch_sub(freed, Ordering::Relaxed);
     assert_eq!(cache.collection_type(b"k"), None);
 
