@@ -240,6 +240,7 @@ Key metrics:
 | `connections_active` | Current active connections |
 | `bytes_received_total` | Total bytes received |
 | `bytes_sent_total` | Total bytes sent |
+| `cache_admission_bypasses` | Segment backend, `policy = "s3fifo"`: SETs stored in the main cache because the small queue had no segment to free or to write into. Its segments are held while GETs still send from them and large SETs are still received into them. A count that keeps growing means the small queue is too small for those holds: such items skip admission and can evict hot items from the main cache |
 
 ### Grafana Dashboard
 

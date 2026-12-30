@@ -297,7 +297,12 @@ S3-FIFO uses an admission filter with frequency tracking:
 ```
 
 How it works:
-1. New items enter the **small FIFO** (admission queue)
+1. New items enter the **small FIFO** (admission queue). With the segment backend, a small-FIFO
+   segment that a GET is still sending from, or that a large SET is still being received into, is
+   *held*: eviction condemns it but cannot free it until the hold ends. The small FIFO keeps
+   turning over while two of its segments are not held. With fewer, it has no segment to free or
+   to write into, and new items go straight to the **main FIFO**, counted in
+   `cache_admission_bypasses`
 2. On eviction from small FIFO:
    - If frequency > 0: promote to **main FIFO**
    - If frequency == 0: evict (add to ghost set)
@@ -305,7 +310,8 @@ How it works:
 4. If a ghost key is re-requested: admit directly to main FIFO
 
 **Benefits:**
-- **Scan resistant**: One-hit wonders never pollute main cache
+- **Scan resistant**: One-hit wonders never pollute main cache, except those written while all but
+  one of the small FIFO's segments are held (step 1)
 - **Simple**: Two FIFOs + frequency counter, no complex reordering
 - **Scalable**: FIFO operations are naturally concurrent
 - **Effective**: Matches or beats LRU on most workloads
