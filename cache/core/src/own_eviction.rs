@@ -179,6 +179,24 @@ fn stripe(hash: u64) -> usize {
     (hash as usize) & (KILL_STRIPES - 1)
 }
 
+/// How many fallbacks have entered their window; for tests.
+#[cfg(test)]
+impl Fallbacks {
+    pub(crate) fn started_count(&self) -> u64 {
+        self.started.0.load(Ordering::SeqCst)
+    }
+}
+
+/// A key other than `key` whose DELETEs raise `key`'s kill word.
+#[cfg(test)]
+pub(crate) fn same_stripe(key: &[u8]) -> Vec<u8> {
+    let target = stripe(crate::key_locks::key_hash(key));
+    (0u32..)
+        .map(|i| format!("other{i}").into_bytes())
+        .find(|k| k != key && stripe(crate::key_locks::key_hash(k)) == target)
+        .expect("some key shares the stripe")
+}
+
 /// The watch's state beside the location.
 #[derive(Clone, Copy)]
 struct Context {
@@ -258,7 +276,9 @@ impl<'a> Watch<'a> {
         Ended {
             taken: context.taken,
             location: (!context.taken && watched != NONE).then(|| Location::from_raw(watched)),
-            pending: context.entered.then_some(Pending {
+            // Built only if entered: a `Pending` counts in `finished` when
+            // dropped.
+            pending: context.entered.then(|| Pending {
                 fallbacks,
                 key,
                 kills_seen: context.kills_seen,
@@ -417,15 +437,6 @@ mod tests {
         before_remove(3);
         note_removed(3);
         w.end().pending.expect("entered")
-    }
-
-    /// A key whose hash shares `key`'s kill word.
-    fn same_stripe(key: &[u8]) -> Vec<u8> {
-        let target = stripe(crate::key_locks::key_hash(key));
-        (0u32..)
-            .map(|i| format!("other{i}").into_bytes())
-            .find(|k| k != key && stripe(crate::key_locks::key_hash(k)) == target)
-            .unwrap()
     }
 
     #[test]

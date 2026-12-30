@@ -6846,7 +6846,33 @@ mod tests {
             command: impl Fn(&TieredCache<MultiChoiceHashtable>),
             check: impl Fn(&TieredCache<MultiChoiceHashtable>),
         ) {
-            let mut own_evictions = 0;
+            let own_evictions = on_full_caches_at(
+                interpose::CAS_BEFORE_WRITE,
+                new_len,
+                race,
+                command,
+                |cache, _| check(cache),
+            )
+            .0;
+            assert_eq!(
+                own_evictions > 0,
+                writes_evict,
+                "{own_evictions} writes evicted"
+            );
+        }
+
+        /// As [`on_full_caches`], with `race` run at `phase`, and `check`
+        /// told whether the command's own write evicted the item read, so
+        /// that it fell back to an ADD. Returns how many commands' writes
+        /// evicted, and how many fell back.
+        fn on_full_caches_at(
+            phase: u8,
+            new_len: usize,
+            race: impl Fn(&TieredCache<MultiChoiceHashtable>) + Clone + 'static,
+            command: impl Fn(&TieredCache<MultiChoiceHashtable>),
+            check: impl Fn(&TieredCache<MultiChoiceHashtable>, bool),
+        ) -> (usize, usize) {
+            let (mut own_evictions, mut fallbacks) = (0, 0);
             for opened in 0..16 {
                 let cache = fifo_cache();
                 cache.set(KEY, b"41", b"", TTL).unwrap();
@@ -6854,11 +6880,12 @@ mod tests {
                     break;
                 }
                 let before = evictions(&cache);
+                let started = cache.fallbacks.started_count();
                 let cache_ptr: *const TieredCache<MultiChoiceHashtable> = &cache;
                 let race = race.clone();
                 let mut ran = false;
-                let hook = interpose::install(Box::new(move |phase| {
-                    if phase == interpose::CAS_BEFORE_WRITE && !ran {
+                let hook = interpose::install(Box::new(move |fired| {
+                    if fired == phase && !ran {
                         ran = true;
                         // SAFETY: `cache` outlives `hook`, which uninstalls this.
                         race(unsafe { &*cache_ptr });
@@ -6869,13 +6896,145 @@ mod tests {
                 if evictions(&cache) > before {
                     own_evictions += 1;
                 }
-                check(&cache);
+                let fell_back = cache.fallbacks.started_count() > started;
+                fallbacks += usize::from(fell_back);
+                check(&cache, fell_back);
             }
-            assert_eq!(
-                own_evictions > 0,
-                writes_evict,
-                "{own_evictions} writes evicted"
+            (own_evictions, fallbacks)
+        }
+
+        /// The commands, each with what it must do once a DELETE or flush
+        /// removed `KEY` before its publish: run as on an absent key.
+        fn after_a_removal() -> [(
+            &'static str,
+            fn(&TieredCache<MultiChoiceHashtable>),
+            fn(&TieredCache<MultiChoiceHashtable>),
+        ); 3] {
+            [
+                (
+                    "INCR",
+                    |cache| assert_eq!(cache.increment(KEY, 1, Some(0), TTL), Ok(1)),
+                    |cache| assert_eq!(cache.get(KEY).as_deref(), Some(&b"1"[..])),
+                ),
+                (
+                    "EXPIRE",
+                    |cache| assert_eq!(cache.expire_key(KEY, TTL), Ok(false)),
+                    |cache| assert_eq!(cache.get(KEY), None),
+                ),
+                (
+                    "APPEND",
+                    |cache| assert_eq!(cache.append(KEY, b"x"), Err(CacheError::KeyNotFound)),
+                    |cache| assert_eq!(cache.get(KEY), None),
+                ),
+            ]
+        }
+
+        /// The removals, run where the command's own write has evicted
+        /// the item read and its ADD has not yet published: the key is
+        /// absent, so a DELETE finds nothing, or a SET's value, and a flush
+        /// clears nothing of it. The removal still wins.
+        fn removals() -> [(&'static str, fn(&TieredCache<MultiChoiceHashtable>)); 3] {
+            [
+                ("DEL", |cache| {
+                    cache.delete(KEY);
+                }),
+                ("SET then DEL", |cache| {
+                    cache.set(KEY, b"7", b"", TTL).unwrap();
+                    assert!(cache.delete(KEY));
+                }),
+                ("flush", |cache| cache.flush()),
+            ]
+        }
+
+        #[test]
+        fn a_removal_between_the_own_eviction_and_the_publish_wins() {
+            for (removal, remove) in removals() {
+                for (name, command, check) in after_a_removal() {
+                    // An APPEND's item is longer than the counter's.
+                    let new_len = if name == "APPEND" { 3 } else { 2 };
+                    let (_, fallbacks) = on_full_caches_at(
+                        interpose::SET_BEFORE_PUBLISH,
+                        new_len,
+                        remove,
+                        command,
+                        |cache, _| check(cache),
+                    );
+                    assert!(fallbacks > 0, "{name} after {removal}: no fallback ran");
+                }
+            }
+        }
+
+        /// A write that creates the key again after the command's own
+        /// eviction keeps its value: the command is ordered before it, and
+        /// answers that it stored.
+        #[test]
+        fn a_set_between_the_own_eviction_and_the_publish_is_kept() {
+            let answers = std::cell::RefCell::new(Vec::new());
+            let (_, fallbacks) = on_full_caches_at(
+                interpose::SET_BEFORE_PUBLISH,
+                2,
+                |cache| cache.set(KEY, b"100", b"", TTL).unwrap(),
+                |cache| answers
+                    .borrow_mut()
+                    .push(cache.increment(KEY, 1, Some(0), TTL)),
+                |cache, fell_back| {
+                    let answer = answers.borrow_mut().pop().unwrap();
+                    if fell_back {
+                        assert_eq!(answer, Ok(42));
+                        assert_eq!(cache.get(KEY).as_deref(), Some(&b"100"[..]));
+                    } else {
+                        // The swap lost to the SET; the retry reads it.
+                        assert_eq!(answer, Ok(101));
+                        assert_eq!(cache.get(KEY).as_deref(), Some(&b"101"[..]));
+                    }
+                },
             );
+            assert!(fallbacks > 0);
+        }
+
+        /// A DELETE of another key that shares the key's kill word, run
+        /// after the fallback published, does not make the command take its
+        /// entry out: the counter keeps its count.
+        #[test]
+        fn a_delete_of_another_key_in_the_window_keeps_the_count() {
+            let (_, fallbacks) = on_full_caches_at(
+                interpose::CAS_AFTER_FALLBACK,
+                2,
+                |cache| {
+                    cache.delete(&crate::own_eviction::same_stripe(KEY));
+                },
+                |cache| assert_eq!(cache.increment(KEY, 1, Some(0), TTL), Ok(42)),
+                |cache, _| assert_eq!(cache.get(KEY).as_deref(), Some(&b"42"[..])),
+            );
+            assert!(fallbacks > 0);
+        }
+
+        /// A DELETE of the key after the fallback published, before it
+        /// checks: removed by the DELETE, and the command, told of it,
+        /// answers as after it. (Without a fallback the race does not run.)
+        #[test]
+        fn a_delete_of_the_key_after_the_fallback_published_wins() {
+            let answers = std::cell::RefCell::new(Vec::new());
+            let (_, fallbacks) = on_full_caches_at(
+                interpose::CAS_AFTER_FALLBACK,
+                2,
+                |cache| assert!(cache.delete(KEY)),
+                |cache| {
+                    answers
+                        .borrow_mut()
+                        .push(cache.increment(KEY, 1, Some(0), TTL))
+                },
+                |cache, fell_back| {
+                    let (answer, value) = if fell_back {
+                        (1, &b"1"[..])
+                    } else {
+                        (42, &b"42"[..])
+                    };
+                    assert_eq!(answers.borrow_mut().pop().unwrap(), Ok(answer));
+                    assert_eq!(cache.get(KEY).as_deref(), Some(value));
+                },
+            );
+            assert!(fallbacks > 0);
         }
 
         #[test]
