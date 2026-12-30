@@ -96,6 +96,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the cache was built
 
 ### Changed
+- Building from source needs Rust 1.95 or later: the workspace now uses `parking_lot` 0.13 (was
+  0.12), whose minimum that is. The README said 1.85, but dependencies had already raised it to 1.88
 - **The proxy's `backend.read_timeout_ms` (default 500) now takes effect.** In v0.2.10 to v0.5.1
   it was read and never used, so a backend that stopped answering blocked its client for ever. A
   command whose reply does not arrive in that time is now answered `-ERR backend timed out` and not
