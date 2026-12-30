@@ -1025,11 +1025,19 @@ impl<H: Hashtable> TieredCache<H> {
             return self.write_layer1_pinned(key, value, optional, ttl);
         }
         let result = (|| {
-            self.ensure_space_for(key.len(), value.len(), optional.len(), ttl)?;
+            // Short of its free-segment target, layer 0 can still take the
+            // item into a segment that is free: with two of its segments
+            // unheld, the write segment and a free one, it keeps turning
+            // over, and the main cache keeps only what layer 0 promotes.
+            let made_space =
+                match self.ensure_space_for(key.len(), value.len(), optional.len(), ttl) {
+                    Err(CacheError::OutOfMemory) => false,
+                    made_space => made_space.map(|()| true)?,
+                };
             let mut retries = 0;
             loop {
                 match layer.write_item_pinned(key, value, optional, ttl) {
-                    Err(CacheError::OutOfMemory) if retries < WRITE_RETRIES => {
+                    Err(CacheError::OutOfMemory) if made_space && retries < WRITE_RETRIES => {
                         retries += 1;
                         self.ensure_space(None)?;
                     }
@@ -1044,14 +1052,13 @@ impl<H: Hashtable> TieredCache<H> {
         }
     }
 
-    /// Whether `layer` (layer 0) is held: it has no free segment to spare,
-    /// no eviction of it could free one, the item does not fit its write
+    /// Whether `layer` (layer 0) is held: it has no free segment, no
+    /// eviction of it could free one, the item does not fit its write
     /// segment, and a RAM layer 1 can take the write instead.
     ///
-    /// A FIFO layer with one segment or none in its chain, and no more than
-    /// `eviction_threshold` free, has its other segments condemned but
-    /// still held, or being evicted by another thread. See
-    /// [`CacheLayer::can_evict`].
+    /// A FIFO layer with one segment or none in its chain and none free has
+    /// its other segments condemned but still held, or being evicted by
+    /// another thread. See [`CacheLayer::can_evict`].
     fn layer0_is_held(
         &self,
         layer: &CacheLayer,
@@ -1061,7 +1068,7 @@ impl<H: Hashtable> TieredCache<H> {
         ttl: Duration,
     ) -> bool {
         !layer.can_evict()
-            && layer.free_segment_count() <= self.eviction_threshold
+            && layer.free_segment_count() == 0
             && self.layers.get(1).is_some_and(|layer| !layer.is_disk())
             && !layer.write_segment_has_room(ttl, key_len, value_len, optional_len)
     }
@@ -2407,6 +2414,14 @@ impl<H: Hashtable> TieredCache<H> {
 
         // Check if we need to evict
         if layer.free_segment_count() > self.eviction_threshold {
+            return Ok(());
+        }
+
+        // Nothing to evict, and the item needs no segment: a pass would find
+        // nothing and still cost this write an expiry walk. It runs when a
+        // write next needs a segment. This is the steady state of a FIFO
+        // layer 0 with two of its segments unheld; see `write_layer0_pinned`.
+        if !layer.can_evict() && fits.is_some_and(|fits| fits()) {
             return Ok(());
         }
 
