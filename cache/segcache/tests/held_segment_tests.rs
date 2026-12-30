@@ -191,17 +191,13 @@ fn maintain_with_a_held_segment_does_not_empty_the_main_cache() {
     assert!(resident_values_intact(&c, SEGMENTS * 625) > 0);
 }
 
-/// Several writers at once, with four readers holding small-queue segments.
-/// Layer 0 is left with its write segment and one free segment, which the
-/// writers often find taken, so many SETs go to the main cache and contend
-/// for its evictions. A writer that gave up after three tries failed about
-/// half of all SETs at eight writers.
-#[test]
-fn sets_succeed_with_several_writers_and_four_held_readers() {
+/// Eight writers at once, each storing keys of its own, after `held_readers`
+/// readers took holds; returns how many SETs failed.
+fn several_writers(held_readers: usize) -> (usize, usize) {
     const THREADS: usize = 8;
     const SETS: usize = 20_000;
     let c = cache();
-    let holds = hold(&c, 0, 4);
+    let holds = hold(&c, 0, held_readers);
     let failed = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|s| {
         for t in 0..THREADS {
@@ -218,16 +214,30 @@ fn sets_succeed_with_several_writers_and_four_held_readers() {
             });
         }
     });
-    let failed = failed.into_inner();
-    // A writer can still lose every segment its evictions free to the other
-    // writers, for all of its attempts; on a loaded machine that was at most
-    // a few SETs in 240,000.
-    assert!(
-        failed * 1000 <= THREADS * SETS,
-        "{failed} of {} SETs failed",
-        THREADS * SETS
-    );
     drop(holds);
+    (failed.into_inner(), THREADS * SETS)
+}
+
+/// Several writers that fill the small queue's write segment together find
+/// no free segment while another's eviction is still running, and those SETs
+/// go to the main cache, contending for its evictions. A writer that gave up
+/// after three tries failed about one SET in a hundred. A writer can still
+/// lose every segment its evictions free to the others, for all of its
+/// attempts; on a loaded machine that was at most a few SETs in 240,000.
+#[test]
+fn sets_succeed_with_several_writers() {
+    let (failed, total) = several_writers(0);
+    assert!(failed * 1000 <= total, "{failed} of {total} SETs failed");
+}
+
+/// As [`sets_succeed_with_several_writers`], with four readers holding
+/// small-queue segments: layer 0 is left with its write segment and one
+/// free segment, so many more SETs go to the main cache. A writer that gave
+/// up after three tries failed about half of all SETs.
+#[test]
+fn sets_succeed_with_several_writers_and_four_held_readers() {
+    let (failed, total) = several_writers(4);
+    assert!(failed * 1000 <= total, "{failed} of {total} SETs failed");
 }
 
 /// SETs whose TTLs fall in more TTL ranges than the main cache has

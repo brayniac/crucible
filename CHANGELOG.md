@@ -12,6 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `CacheInternalStats::hashtable_evictions`: items a write evicted because every slot in its key's
   candidate hashtable buckets held a live entry. A high count means the hashtable, not the heap,
   limits how many items the cache holds; raise `hashtable_power`
+- Admin metric `cache_admission_bypasses` (segment backend only), from the new
+  `CacheInternalStats::admission_bypasses`: with `policy = "s3fifo"`, SETs stored in the main cache
+  because the small queue had no segment to free or to write into, its segments being held by GETs
+  still sending and by large SETs still being received. Such items skip admission and can evict
+  hot items; a count that keeps growing means the small queue is too small for those holds
 - `--version` on `crucible-server`, `crucible-proxy` and `ping-server`
 - `slab-cache` library: `SlabCacheConfig::max_value_len`, the longest value a cache of that
   configuration stores with a key of a given length, and the constants `MAX_KEY_LEN` and
@@ -94,10 +99,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the cache was built
 
 ### Changed
-- `cache-core` library: `TieredCache::begin_segment_set` answers `Unsupported` instead of
-  `OutOfMemory` when layer 0 cannot make space for the reservation. `Unsupported` is the
-  established answer for a reservation layer 0 must refuse: receive the value into a buffer and
-  `set` it, which a wedged layer 0 now sends to layer 1
+- `cache-core` library: `TieredCache::begin_segment_set`, and so `SegCache`'s, answer
+  `Unsupported` instead of `OutOfMemory` when layer 0 cannot make space for the reservation, under
+  any segment policy. `Unsupported` is the answer for a reservation layer 0 must refuse: receive
+  the value into a buffer and call `set`. Unlike `OutOfMemory`, `CacheError::is_client_error`
+  reports it as a client error, so a caller that maps errors to replies must handle it before that.
+  With `s3fifo` the `set` can be stored in the main cache; with other policies it can still fail
+  with `OutOfMemory`. `crucible-server` receives such a value into a buffer and stores it with
+  `set`
 - **`heap-cache` library: with `data_structures(true)`, the `Cache` methods see a hash, list or set
   under their key.** In v0.4.1, v0.5.0 and v0.5.1 they looked in string storage only. `set` and
   `add` indexed a string as a second entry for the key, beside the collection, which kept its memory
@@ -228,20 +237,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that memory and not the small queue's size limits what it holds. The default of 26 is unchanged
 
 ### Fixed
-- With `policy = "s3fifo"`, SETs could fail with out-of-memory while enough small-queue segments
-  were held — by values still being sent to clients as well as by large values still being
-  received — because eviction condemns a held segment without being able to free it. At 64
-  segments of 1 MB (a small queue of 6), four held segments were enough, and every SET failed
-  until a hold ended. Each failed SET also evicted main-cache segments without gaining any space,
-  and from v0.5.0 so did each `maintain` pass whose free-segment target the small queue could not
-  reach — with the default target of 4, a single held segment was enough — which could drain the
-  main cache of its resident items (100 passes took one from ~15,900 to ~700). A SET the small
-  queue cannot take is now written to the main cache directly, aging by the main cache's strategy
-  and skipping admission filtering, only while the small queue has nothing to free; and eviction
-  no longer takes main-cache segments when that cannot help the small queue, whose segments come
-  from its own pool. SETs failed this way in v0.3.0 to v0.5.1; in v0.2.0 to v0.2.18 the SET doing
-  the eviction instead waited for the reader to finish, stalling its worker. `maintain` drained
-  the main cache in v0.5.0 and v0.5.1, and only when maintenance was enabled; it is off by default
+- With `policy = "s3fifo"`, SETs failed with out-of-memory while small-queue segments were held:
+  by a GET whose value was still being sent, from v0.3.0, and by a large SET whose value was still
+  being received, from v0.5.0. Eviction condemns a held segment but cannot free it until the hold
+  ends. At 64 segments of 1 MB (a small queue of 6), one held segment was enough for every SET to
+  fail until the hold ended. From v0.3.8 `crucible-server` still answered `+OK` or `STORED` to such
+  a SET and counted it in `cache_set_errors`; earlier versions answered an error. Each failed SET
+  also evicted main-cache segments without gaining space, and from v0.5.0 so did each `maintain`
+  pass whose free-segment target the small queue could not reach, which could empty the main cache
+  (100 passes took it from about 15,900 resident items to 700). Maintenance is off by default. In
+  v0.2.0 to v0.2.18 the SET that evicted a segment a GET held waited for the send to finish
+  instead, stalling its worker. Now the small queue keeps taking SETs while two of its segments
+  are not held, and with fewer a SET is stored in the main cache: such an item skips admission and
+  can evict items the main cache holds, and `cache_admission_bypasses` counts it. Eviction no
+  longer takes main-cache segments when that cannot help the small queue. While the small queue is
+  held and SETs use more TTL ranges than the main cache has segments, nearly every SET evicts a
+  whole main-cache segment, the only one of another range. Affects v0.3.0 to v0.5.1
+- With `policy = "s3fifo"` and several workers, SETs failed with out-of-memory while the small
+  queue's segments were taken by other workers' writes and evictions: with 8 writers at 64
+  segments of 1 MB, 4,000 to 12,000 of 240,000 SETs failed in v0.2.18 to v0.5.1, and 23 in v0.2.0.
+  Such a SET is now stored in the main cache, waiting for the other workers' evictions there.
+  Affects v0.2.0 to v0.5.1
 - A RESP request the server refuses — the wrong number of arguments, an unknown command, or an
   argument that does not parse — discarded the commands pipelined after it in the same read: only
   the error was answered, the client got fewer replies than requests, and the bytes of the dropped
