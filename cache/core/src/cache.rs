@@ -7034,7 +7034,14 @@ mod tests {
                         if stop.load(Ordering::Acquire) {
                             return;
                         }
-                        cache.delete(&key(round.load(Ordering::Acquire)));
+                        let r = round.load(Ordering::Acquire);
+                        // A delay that varies by round, so that the DELETE
+                        // lands at every point of the command, the
+                        // fallback's window among them.
+                        for _ in 0..(r.wrapping_mul(0x9e37_79b9) >> 7) % 8192 {
+                            std::hint::spin_loop();
+                        }
+                        cache.delete(&key(r));
                         barrier.wait();
                     }
                 })
