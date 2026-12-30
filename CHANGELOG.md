@@ -332,6 +332,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that was never absent answer `:0` (`NOT_FOUND`) while it stayed readable. The delete looks the
   key up again; a key holding a hash, list or set takes the same path. In every release from
   v0.2.0 to v0.5.1
+- With the segment backend's disk tier (io_uring), when several threads wrote to it at once,
+  segments were left in RAM, never written to disk, each holding a write buffer: when two writers
+  found a bucket's write segment full, or the bucket empty, each appended a new segment, and the
+  later append sealed the earlier one, nearly empty, without queueing its flush. Ordinary SETs get
+  here, as RAM eviction demotes items to the disk tier from every worker. Such a segment kept its
+  buffer until it was evicted or expired, and the disk tier evicts only when no segment is free, so
+  the write buffers ran out and demotions to disk failed for want of one while most disk segments
+  were free. A writer now uses the segment another appended in the meantime, and an append that
+  seals an unexpired write segment queues its flush. Affects v0.4.0 to v0.5.1
 - With the segment backend's disk tier (io_uring), a full segment could be left in RAM and never
   written to disk: its seal failed when another thread changed the segment's chain link at the
   same moment (the bucket's head being evicted, for one), and the write then sealed the segment, on

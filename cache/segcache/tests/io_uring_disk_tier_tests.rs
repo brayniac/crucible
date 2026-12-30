@@ -1142,6 +1142,120 @@ fn updates_of_a_key_in_a_disk_tier_return() {
     }
 }
 
+/// The cache's io_uring disk layer.
+fn io_uring_disk_layer(cache: &SegCache) -> &cache_core::IoUringDiskLayer {
+    (0..cache.layer_count())
+        .find_map(|i| match cache.layer(i) {
+            Some(segcache::CacheLayer::IoUringDisk(disk)) => Some(disk),
+            _ => None,
+        })
+        .expect("no io_uring disk layer")
+}
+
+/// Several workers SET into one TTL bucket while a flusher submits and
+/// completes the disk tier's flushes, as the server does. Every write
+/// buffer comes back to the pool: once the flushes are done, the only
+/// segments still holding one are the buckets' Live write segments.
+///
+/// An append that seals a Live tail without queueing its flush leaves that
+/// segment holding its buffer until eviction, which on the disk tier runs
+/// only when no segment is free.
+#[test]
+fn write_buffers_return_to_the_pool_with_several_workers() {
+    use cache_core::{RamPool, Segment, State};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const WORKERS: usize = 4;
+    for round in 0..5 {
+        let cache = Arc::new(
+            SegCacheBuilder::new()
+                .heap_size(4 * 1024 * 1024)
+                .segment_size(256 * 1024)
+                .hashtable_power(16)
+                .io_uring_disk_tier(IoUringDiskTierConfig {
+                    segment_count: 512,
+                    block_size: 4096,
+                    promotion_threshold: 2,
+                    write_buffer_count: 16,
+                    demotion_threshold: 0,
+                })
+                .build()
+                .expect("Failed to create cache with io_uring disk tier"),
+        );
+        let flush_all = |cache: &SegCache| {
+            let disk = io_uring_disk_layer(cache);
+            let requests = disk.take_flush_queue();
+            for request in &requests {
+                disk.complete_flush(request.segment_id);
+            }
+            requests.len()
+        };
+
+        let done = Arc::new(AtomicBool::new(false));
+        let flushed = std::thread::scope(|s| {
+            let flusher = {
+                let (cache, done) = (&cache, &done);
+                s.spawn(move || {
+                    let mut flushed = 0;
+                    while !done.load(Ordering::Acquire) {
+                        flushed += flush_all(cache);
+                        std::thread::yield_now();
+                    }
+                    flushed
+                })
+            };
+            let workers: Vec<_> = (0..WORKERS)
+                .map(|w| {
+                    let cache = &cache;
+                    s.spawn(move || {
+                        for i in 0..6000 {
+                            let key = format!("w{w}:k{i}");
+                            let _ = cache.set(
+                                key.as_bytes(),
+                                &make_value(i),
+                                Duration::from_secs(3600),
+                            );
+                        }
+                    })
+                })
+                .collect();
+            for worker in workers {
+                worker.join().expect("worker");
+            }
+            done.store(true, Ordering::Release);
+            flusher.join().expect("flusher") + flush_all(&cache)
+        });
+
+        let disk = io_uring_disk_layer(&cache);
+        let stats = cache.internal_stats().expect("stats");
+        assert!(
+            stats.demotions > 1000,
+            "round {round}: too few demotions ({}) to exercise the disk tier",
+            stats.demotions
+        );
+        assert!(flushed > 0, "round {round}: nothing was flushed");
+
+        let pool = disk.pool();
+        let holding: Vec<(u32, State)> = (0..pool.segment_count() as u32)
+            .filter_map(|id| {
+                let segment = pool.get(id)?;
+                segment.has_write_buffer().then(|| (id, segment.state()))
+            })
+            .collect();
+        let stranded: Vec<_> = holding.iter().filter(|(_, s)| *s != State::Live).collect();
+        assert!(
+            stranded.is_empty(),
+            "round {round}: segments hold write buffers with every flush done: {stranded:?}"
+        );
+        assert_eq!(
+            disk.write_buffers_available() + holding.len(),
+            disk.write_buffers_total(),
+            "round {round}: write buffers lost"
+        );
+    }
+}
+
 /// Four threads that APPEND to the same keys at once, the keys' items on the
 /// mmap disk tier, each land once: the compare-and-swap of an item read from
 /// disk fails for all but one of the threads that read it, and those read the
