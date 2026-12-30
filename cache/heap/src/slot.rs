@@ -149,6 +149,12 @@ impl Slot {
     /// or deleted entry is held too. Returns `false`, holding nothing, if the
     /// slot holds another entry or none.
     pub fn hold_stamp(&self, stamp: u32) -> bool {
+        // A stale entry, the common case once its item has been overwritten,
+        // costs one load here rather than two locked operations. It decides
+        // nothing: the slot is checked again once the hold is announced.
+        if self.stamp() != stamp {
+            return false;
+        }
         self.readers.fetch_add(1, Ordering::SeqCst);
         fence(Ordering::SeqCst);
         let held = self.stamp() == stamp
