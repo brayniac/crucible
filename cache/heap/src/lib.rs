@@ -102,7 +102,7 @@ use std::time::Duration;
 
 /// Where a test can pause a command that has looked a key up, to free and
 /// reuse the slot its location names before the command goes on (see
-/// [`HeapCache::pause`]).
+/// [`HeapCache::pause_before_read`]).
 #[cfg(all(test, not(feature = "loom")))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Pause {
