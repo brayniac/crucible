@@ -5,6 +5,7 @@
 //! and command execution, then drains pending writes via copy sends (small
 //! protocol framing) and zero-copy guard sends (large values).
 
+use super::send_pool::{self, LargeCopy};
 use crate::connection::{Connection, PendingDiskReadInfo, SliceRecvBuf, Suspended};
 use crate::disk_io::DiskBackend;
 use crate::disk_io::DiskIoWorkerConfig;
@@ -37,6 +38,8 @@ pub(crate) struct HandlerConfig<C: Cache> {
     pub max_value_size: usize,
     pub allow_flush: bool,
     pub send_copy_slot_size: usize,
+    /// Slots in the worker's send copy pool.
+    pub send_copy_count: usize,
     /// Maximum time (in microseconds) to retry a SET that failed due to
     /// eviction pressure. 0 disables retry.
     pub set_retry_timeout_us: u64,
@@ -131,6 +134,7 @@ impl<C: Cache + 'static> AsyncEventHandler for AsyncServerHandler<C> {
         if self.shutdown.load(Ordering::Relaxed) {
             ctx.request_shutdown();
         }
+        send_pool::tick();
     }
 
     fn on_start(&self) -> Option<Pin<Box<dyn Future<Output = ()> + 'static>>> {
@@ -151,6 +155,7 @@ impl<C: Cache + 'static> AsyncEventHandler for AsyncServerHandler<C> {
         metrics::set_thread_shard(worker_id);
 
         let config = take_config::<C>();
+        send_pool::configure_worker(config.send_copy_count, config.send_copy_slot_size);
 
         AsyncServerHandler {
             cache: config.cache,
@@ -360,20 +365,25 @@ async fn handle_connection<C: Cache>(
     let mut sender = ReplySender::new(cfg.slot_size);
 
     loop {
-        // Backpressure: if write queue is full, drain pending writes first.
-        if !connection.should_read() && connection.has_pending_write() {
+        // Replies left over: the send pool was full, or the write queue is
+        // (backpressure). Send them before reading more: the client may be
+        // waiting for them before it sends anything else.
+        if connection.has_pending_write() {
             let pending_before = connection.pending_write_len();
-            if drain_pending(&conn, &mut connection, &mut sender, true)
+            let must_yield = !connection.should_read();
+            if drain_pending(&conn, &mut connection, &mut sender, must_yield)
                 .await
                 .is_err()
             {
                 break;
             }
-            // If drain made progress, loop back to check backpressure again.
-            // If no progress (e.g. SQE full), yield to the executor so it can
-            // process CQEs and free resources before we retry.
-            if connection.pending_write_len() >= pending_before && connection.has_pending_write() {
-                yield_once().await;
+            // No progress: the send pool or slab is full. Park until a send
+            // completes and frees some of it.
+            if connection.pending_write_len() >= pending_before
+                && connection.has_pending_write()
+                && sender.wait_for_pool().await.is_err()
+            {
+                break;
             }
             continue;
         }
@@ -1043,17 +1053,23 @@ impl SendGuard for BytesGuard {
 /// fails, e.g. a zero-copy send with `ENOMEM` at `RLIMIT_MEMLOCK`, drops the
 /// sends queued behind it, tells only that waiter, and leaves the connection
 /// open. With several sends in flight a failure can go unseen, and the
-/// replies after it then answer the wrong requests. So every send is awaited
-/// before the next is submitted, and a failed one ends the connection.
+/// replies after it then answer the wrong requests. So every send this
+/// handler submits is awaited before it submits the next, and a failed one
+/// ends the connection. (On a TLS connection ringline may split one send
+/// into several chunks of its own; it closes such a connection itself when
+/// one of them fails.)
 ///
 /// The await is lazy: the future of the last send is kept here and awaited
 /// before the next send, or when the connection drains, so a reply does not
-/// wait for its own completion before the next request is read. This also
-/// bounds what a client that does not read can pin to the replies of about
-/// two sends.
+/// wait for its own completion before the next request is read. A completed
+/// zero-copy send still pins its memory until the peer has acknowledged the
+/// bytes, so what a client that does not read can pin is what its socket's
+/// send buffer holds, plus about two sends.
 pub(crate) struct ReplySender {
     slot_size: usize,
-    last: Option<SendFuture>,
+    /// The send in flight, and its share of the worker's cap on large
+    /// copies when it is one.
+    last: Option<(SendFuture, Option<LargeCopy>)>,
 }
 
 impl ReplySender {
@@ -1064,14 +1080,28 @@ impl ReplySender {
         }
     }
 
+    /// The send in flight has completed: its pool slots are free, so the
+    /// worker's parked connections may now be able to send.
+    fn completed(&mut self, r: &io::Result<u32>) -> Result<(), ()> {
+        self.last = None;
+        send_pool::wake_parked();
+        match r {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                if counts_as_send_failure(e) {
+                    SEND_FAILURES.increment();
+                }
+                Err(())
+            }
+        }
+    }
+
     /// Wait for the send in flight, if any. `Err` when it failed: the
     /// stream has a hole, so nothing more may be sent on the connection.
     async fn settle(&mut self) -> Result<(), ()> {
-        if let Some(fut) = self.last.take()
-            && fut.await.is_err()
-        {
-            SEND_FAILURES.increment();
-            return Err(());
+        if let Some((fut, _)) = self.last.as_mut() {
+            let r = fut.await;
+            return self.completed(&r);
         }
         Ok(())
     }
@@ -1081,26 +1111,35 @@ impl ReplySender {
     async fn while_waiting<F: Future>(&mut self, fut: F) -> Result<F::Output, ()> {
         let mut fut = std::pin::pin!(fut);
         std::future::poll_fn(|cx| {
-            if let Some(send) = self.last.as_mut() {
-                match Pin::new(send).poll(cx) {
-                    Poll::Ready(Ok(_)) => self.last = None,
-                    Poll::Ready(Err(_)) => {
-                        self.last = None;
-                        SEND_FAILURES.increment();
-                        return Poll::Ready(Err(()));
-                    }
-                    Poll::Pending => {}
-                }
+            if let Some((send, _)) = self.last.as_mut()
+                && let Poll::Ready(r) = Pin::new(send).poll(cx)
+                && self.completed(&r).is_err()
+            {
+                return Poll::Ready(Err(()));
             }
             fut.as_mut().poll(cx).map(Ok)
         })
         .await
     }
 
-    fn in_flight(&mut self, fut: SendFuture) {
+    fn in_flight(&mut self, fut: SendFuture, large: Option<LargeCopy>) {
         debug_assert!(self.last.is_none(), "two sends in flight");
-        self.last = Some(fut);
+        self.last = Some((fut, large));
     }
+
+    /// Wait, watching the send in flight, until the send pool may have
+    /// room. `Err` when the send in flight failed.
+    async fn wait_for_pool(&mut self) -> Result<(), ()> {
+        self.while_waiting(send_pool::parked()).await
+    }
+}
+
+/// Whether a failed send is one the operator should hear of: the kernel
+/// refused it for want of memory (`ENOMEM`, `ENOBUFS`), as at
+/// `RLIMIT_MEMLOCK`. A client that goes away in mid-reply also fails the
+/// send, with `EPIPE` or `ECONNRESET`, and is not counted.
+fn counts_as_send_failure(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(libc::ENOMEM | libc::ENOBUFS))
 }
 
 /// How a send submission went.
@@ -1113,10 +1152,14 @@ enum Submit {
     Failed,
 }
 
-fn submitted(r: io::Result<SendFuture>, sender: &mut ReplySender) -> Submit {
+fn submitted(
+    r: io::Result<SendFuture>,
+    sender: &mut ReplySender,
+    large: Option<LargeCopy>,
+) -> Submit {
     match r {
         Ok(fut) => {
-            sender.in_flight(fut);
+            sender.in_flight(fut, large);
             Submit::Sent
         }
         Err(e) if e.kind() == io::ErrorKind::Other => Submit::Full,
@@ -1124,26 +1167,42 @@ fn submitted(r: io::Result<SendFuture>, sender: &mut ReplySender) -> Submit {
     }
 }
 
-/// Send `data` by copy, as one send when the pool can ever hold it and in
-/// slot-sized pieces when it cannot. Returns the bytes sent and how the
-/// last submission went.
+/// Send `data` by copy: as one send when it fits in one slot, or when the
+/// pool can ever hold it and the worker's cap on large copies has room for
+/// it (see [`send_pool`]); else in slot-sized pieces, each awaited before
+/// the next. A reply of more than one slot is charged to the cap, whole or
+/// piece by piece, and when the cap has no room even for a piece it waits
+/// like a reply that finds the pool full ([`Submit::Full`]). Returns the
+/// bytes sent and how the last submission went.
 async fn send_copy(
     conn: &ConnCtx,
     sender: &mut ReplySender,
     data: &[u8],
     await_all: bool,
 ) -> (usize, Result<Submit, ()>) {
+    let large_reply = data.len() > sender.slot_size;
     let mut offset = 0;
     let mut whole = true;
     while offset < data.len() {
         if sender.settle().await.is_err() {
             return (offset, Err(()));
         }
+        let mut large = None;
+        if large_reply && whole {
+            large = LargeCopy::try_take(data.len() - offset);
+            whole = large.is_some();
+        }
         let end = if whole {
             data.len()
         } else {
             (offset + sender.slot_size).min(data.len())
         };
+        if large_reply && !whole {
+            large = LargeCopy::try_take(end - offset);
+            if large.is_none() {
+                return (offset, Ok(Submit::Full));
+            }
+        }
         let r = conn.send(&data[offset..end]);
         if whole
             && end - offset > sender.slot_size
@@ -1153,7 +1212,7 @@ async fn send_copy(
             whole = false;
             continue;
         }
-        match submitted(r, sender) {
+        match submitted(r, sender, large) {
             Submit::Sent => offset = end,
             other => return (offset, Ok(other)),
         }
@@ -1303,7 +1362,7 @@ async fn drain_pending(
                 return Err(());
             }
             let r = conn.send_parts().submit_batch_await(batch).map(|(_, f)| f);
-            match submitted(r, sender) {
+            match submitted(r, sender, None) {
                 Submit::Sent => {}
                 Submit::Full => {
                     connection.advance_write(advanced);
@@ -1336,31 +1395,16 @@ async fn drain_all_pending(conn: &ConnCtx, connection: &mut Connection, sender: 
         if drain_pending(conn, connection, sender, true).await.is_err() {
             return;
         }
-        // No progress means that the send pool or send slab is exhausted: let
-        // completions free it.
-        if connection.pending_write_len() >= pending_before && connection.has_pending_write() {
-            yield_once().await;
+        // No progress means that the send pool or send slab is exhausted:
+        // wait for completions to free it.
+        if connection.pending_write_len() >= pending_before
+            && connection.has_pending_write()
+            && sender.wait_for_pool().await.is_err()
+        {
+            return;
         }
     }
     let _ = sender.settle().await;
-}
-
-/// Yield once to the executor, allowing it to process pending CQEs.
-///
-/// Returns `Pending` on the first poll, then `Ready(())` on subsequent polls.
-/// This is used when the SQE is full during backpressure draining — yielding
-/// lets the executor process completions and free SQE slots.
-fn yield_once() -> impl Future<Output = ()> {
-    let mut yielded = false;
-    std::future::poll_fn(move |cx| {
-        if yielded {
-            Poll::Ready(())
-        } else {
-            yielded = true;
-            cx.waker().wake_by_ref();
-            Poll::Pending
-        }
-    })
 }
 
 #[cfg(test)]

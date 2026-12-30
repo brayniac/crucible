@@ -200,17 +200,42 @@ reach. The server keeps below it in this way:
 
 - At startup it raises the soft limit to the hard limit and logs both
   (`RLIMIT_MEMLOCK limits zero-copy sends ...`). It keeps a budget of
-  zero-copy bytes in flight: about half of the limit, after room for the
-  rings. A reply that would take it past the budget is sent by copy. The
-  metric `zero_copy_fallbacks` counts these. With an infinite limit or
-  `CAP_IPC_LOCK` there is no budget.
+  zero-copy bytes in flight. A reply that would take it past the budget is
+  sent by copy. The metric `zero_copy_fallbacks` counts these. With an
+  infinite limit or `CAP_IPC_LOCK` there is no budget.
 - Other processes of the same user can still use up the allowance. If a
   send fails anyway, the server closes that connection: a lost reply would
   make the later replies answer the wrong requests. The metric
-  `send_failures` counts these. Clients reconnect and retry.
+  `send_failures` counts the sends the kernel refused for want of memory
+  (`ENOMEM`, `ENOBUFS`). It does not count clients that disconnect in
+  mid-reply. Clients reconnect and retry.
 
-In versions 0.3.4 to 0.5.1 a failed send was lost without a sign. The client waited for
-ever, or read the next replies as the answers to the wrong requests.
+The budget is half of what the soft limit leaves after a reserve for the
+io_uring rings, and the reserve grows with the number of workers:
+
+```
+per_ring = round(sq_depth × 128) + round(sq_depth × 4 × 32 + sq_depth × 4 + page)
+         + round(recv_buffers × 16)          # round(b): up to whole pages, plus a page
+reserve  = (workers + 2) × per_ring + 1 MiB  # the acceptor and a disk ring count too
+budget   = (soft limit − reserve) / 2, and 0 when the reserve is larger
+```
+
+With the 8 MiB limit and the default `[uring]` settings the budget is
+3.05 MiB for 1 worker, 2.00 MiB for 8, 0.79 MiB for 16 and **0 for 32**:
+then every reply is sent by copy, and the startup warning says so. The
+startup log gives the budget as `zero_copy_budget`.
+
+Replies sent by copy go through each worker's send pool (8192 slots of
+16 KiB, 128 MiB). A reply sent by copy holds its slots until the kernel has
+taken all its bytes into the socket. So that clients which do not read
+cannot fill the pool, the sends of large replies (more than one slot) may
+hold at most half of it (64 MiB) per worker. A large reply is sent whole
+while that half has room for it, else one slot at a time; when the half is
+spent, the reply waits until a send of the worker completes. The other half
+stays for small replies, errors and PING. Each connection has one send in
+flight at most, so it would take 4096 clients that do not read on one worker
+to fill that half. A connection whose reply finds the pool full waits the
+same way.
 
 Copying costs CPU, so give the server room when values are large:
 
@@ -292,7 +317,7 @@ Key metrics:
 | `connections_active` | Current active connections |
 | `bytes_received_total` | Total bytes received |
 | `bytes_sent_total` | Total bytes sent |
-| `send_failures` | Connections closed because a reply send failed (see [Locked Memory](#locked-memory-rlimit_memlock)) |
+| `send_failures` | Connections closed because the kernel refused a reply send for want of memory, `ENOMEM` or `ENOBUFS` (see [Locked Memory](#locked-memory-rlimit_memlock)) |
 | `zero_copy_fallbacks` | Replies sent by copy because the zero-copy memlock budget was spent |
 
 ### Grafana Dashboard

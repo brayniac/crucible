@@ -139,7 +139,7 @@ pub static SET_RETRIES: Counter = Counter::new(&ERROR, error::SET_RETRIES);
 
 #[metric(
     name = "send_failures",
-    description = "Connections closed because a reply send failed (e.g. ENOMEM at RLIMIT_MEMLOCK)"
+    description = "Connections closed because the kernel refused a reply send for want of memory (ENOMEM or ENOBUFS, e.g. at RLIMIT_MEMLOCK); clients that disconnect in mid-reply are not counted"
 )]
 pub static SEND_FAILURES: Counter = Counter::new(&ERROR, error::SEND_FAILURES);
 

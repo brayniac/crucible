@@ -23,9 +23,8 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Page size the kernel accounts in. 4 KiB on every platform we run on
-/// with io_uring; a larger page only makes the estimate conservative when
-/// it is read from the system below.
+/// Page size the kernel accounts in, read from the system: 4 KiB on
+/// x86_64, and 4, 16 or 64 KiB on ARM64, depending on the kernel.
 fn page_size() -> usize {
     // SAFETY: sysconf has no preconditions.
     let n = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
@@ -58,8 +57,9 @@ pub struct MemlockReport {
 /// Bytes held by zero-copy sends in the whole process.
 static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 
-/// The budget; `usize::MAX` is none. Set once by [`configure`]; until then
-/// there is no budget, which is what the tests and the mio backend get.
+/// The budget; `usize::MAX` is none. Set once by [`configure`], which both
+/// backends' servers call at startup; until then there is no budget, which
+/// is what unit tests get.
 static BUDGET: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 static REPORT: OnceLock<MemlockReport> = OnceLock::new();
@@ -219,7 +219,15 @@ fn log(r: &MemlockReport) {
                 zero_copy_budget = budget,
                 "RLIMIT_MEMLOCK limits zero-copy sends; replies past the budget are sent by copy"
             );
-            if budget < (16 << 20) {
+            if budget == 0 {
+                tracing::warn!(
+                    zero_copy_budget = budget,
+                    "RLIMIT_MEMLOCK leaves no zero-copy budget after the rings' reserve \
+                     for this many workers: every reply is sent by copy. Raise it \
+                     (e.g. LimitMEMLOCK=infinity in the systemd unit, \
+                     or `ulimit -l unlimited`)"
+                );
+            } else if budget < (16 << 20) {
                 tracing::warn!(
                     zero_copy_budget = budget,
                     "RLIMIT_MEMLOCK is low: large values will often be sent by copy. \
