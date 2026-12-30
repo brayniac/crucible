@@ -1017,6 +1017,13 @@ impl<H: Hashtable> TieredCache<H> {
         Option<crate::cache_trait::ValueRef>,
     )> {
         let layer = self.layers.first().ok_or(CacheError::OutOfMemory)?;
+        // Held already: no eviction pass can help, and running one for every
+        // write costs that write an expiry walk and a pass of rounds that
+        // each find nothing.
+        if self.layer0_is_held(layer, key.len(), value.len(), optional.len(), ttl) {
+            layer.check_item_fits(key.len(), value.len(), optional.len())?;
+            return self.write_layer1_pinned(key, value, optional, ttl);
+        }
         let result = (|| {
             self.ensure_space_for(key.len(), value.len(), optional.len(), ttl)?;
             let mut retries = 0;
@@ -1035,6 +1042,28 @@ impl<H: Hashtable> TieredCache<H> {
             Err(CacheError::OutOfMemory) => self.write_layer1_pinned(key, value, optional, ttl),
             Err(e) => Err(e),
         }
+    }
+
+    /// Whether `layer` (layer 0) is held: it has no free segment to spare,
+    /// no eviction of it could free one, the item does not fit its write
+    /// segment, and a RAM layer 1 can take the write instead.
+    ///
+    /// A FIFO layer with one segment or none in its chain, and no more than
+    /// `eviction_threshold` free, has its other segments condemned but
+    /// still held, or being evicted by another thread. See
+    /// [`CacheLayer::can_evict`].
+    fn layer0_is_held(
+        &self,
+        layer: &CacheLayer,
+        key_len: usize,
+        value_len: usize,
+        optional_len: usize,
+        ttl: Duration,
+    ) -> bool {
+        !layer.can_evict()
+            && layer.free_segment_count() <= self.eviction_threshold
+            && self.layers.get(1).is_some_and(|layer| !layer.is_disk())
+            && !layer.write_segment_has_room(ttl, key_len, value_len, optional_len)
     }
 
     /// Write the item to layer 1, evicting there by its own strategy when it
@@ -1086,6 +1115,7 @@ impl<H: Hashtable> TieredCache<H> {
             .find(|(_, layer)| layer.is_disk());
         let mut attempts = 0;
         let mut waits: usize = 0;
+        let mut expired = false;
         loop {
             match layer.write_item_pinned(key, value, optional, ttl) {
                 Err(CacheError::OutOfMemory) if attempts < LAYER1_WRITE_ATTEMPTS => {}
@@ -1096,6 +1126,14 @@ impl<H: Hashtable> TieredCache<H> {
                             .fetch_add(1, Ordering::Relaxed);
                     }
                     return result.map(|(location, pin)| (layer, location, pin));
+                }
+            }
+            // Expiry first, as `ensure_space` does: it reclaims dead items
+            // and discards nothing live.
+            if !expired {
+                expired = true;
+                if self.expire() > 0 {
+                    continue;
                 }
             }
             if let Some((disk_idx, disk)) = disk
