@@ -272,10 +272,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   soft to the hard limit at startup and logs, and sends a reply by copy past the budget (metric
   `zero_copy_fallbacks`). The budget is half of what the limit leaves after a reserve for the
   io_uring rings, which grows with the workers: at 8 MiB, 3.05 MiB for 1 worker, 2.00 MiB for 8,
-  and **0 for 32 or more**, when every reply goes by copy and the startup warning says so. What operators
-  can do: raise the limit (`LimitMEMLOCK=infinity` in a systemd unit, `--ulimit memlock=-1:-1` in
-  Docker, `ulimit -l unlimited`) so large values keep being sent without a copy, and on a release
-  before this one, raise it to avoid the hang. See `docs/operations.md`, "Locked Memory"
+  and **0 for 32 or more**, when every reply goes by copy and the startup warning says so. What
+  operators can do: raise the limit (`LimitMEMLOCK=infinity` in a systemd unit,
+  `--ulimit memlock=-1:-1` in Docker, `ulimit -l unlimited`) so large values keep being sent
+  without a copy, and on a release before this one, raise it to avoid the hang. See `docs/operations.md`, "Locked Memory"
 - A reply that found the worker's send copy pool full was not sent until the client sent another
   request, which a client waiting for that reply never does. Since replies past the zero-copy
   budget now go by copy, a few hundred slow clients of large values could fill the pool and stall
@@ -283,7 +283,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   then sent. The sends of replies larger than one slot of the pool (16 KiB) may hold at most half
   of it (64 MiB per worker), so clients that do not read cannot keep small replies, errors and
   PING from being sent; past that, a large reply is sent a slot at a time or waits its turn, first
-  come first served
+  come first served. While clients that do not read hold all of that half, the large replies of
+  other clients on that worker wait until one of them reads or leaves
 - Proxy: with several backend nodes, FLUSHALL and FLUSHDB were sent to the first node only and
   answered `+OK`, so the other nodes kept their data; CONFIG SET, CONFIG RESETSTAT and CONFIG
   REWRITE changed the first node only. They now go to every node, one after the other. When every

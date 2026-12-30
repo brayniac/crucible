@@ -14,7 +14,7 @@
 //!   completion or the millisecond tick.
 //! - **Clients that do not read.** A large reply sent by copy to a client
 //!   that does not read holds its slots for as long as the client stays
-//!   connected. So the bytes that the sends of large replies (more than one
+//!   connected. So the slots that the sends of large replies (more than one
 //!   slot) may hold are capped per worker at [`large_copy_limit`], half the
 //!   pool. A large reply is sent whole while the cap has room for it, else
 //!   one slot at a time, each piece awaited before the next; when the cap
@@ -22,10 +22,11 @@
 //!   ([`try_take_fair`]). The queue is first come, first served, so that no
 //!   reply waits for ever while others take the room as it comes free, and
 //!   a release wakes only the reply at its head, so that many waiting
-//!   replies do not make the worker spin. The other half of the pool stays for replies of one slot or
-//!   less: small values, errors, PING. Each connection has at most one send
-//!   in flight, so only as many clients that do not read as that half has
-//!   slots (4096 with the default pool) could fill it.
+//!   replies do not make the worker spin. The other half of the pool stays
+//!   for replies of one slot or less: small values, errors, PING. Each
+//!   connection has at most one send in flight, so only as many clients that
+//!   do not read as that half has slots (4096 with the default pool) could
+//!   fill it.
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -38,6 +39,7 @@ thread_local! {
     static LAST_TICK_WAKE: Cell<Option<Instant>> = const { Cell::new(None) };
     static LARGE_HELD: Cell<usize> = const { Cell::new(0) };
     static LARGE_LIMIT: Cell<usize> = const { Cell::new(usize::MAX) };
+    static SLOT_SIZE: Cell<usize> = const { Cell::new(1) };
     /// Replies waiting for room under the cap, first come first served: a
     /// ticket and the waker of its connection's task.
     static CAP_QUEUE: RefCell<VecDeque<(u64, Option<Waker>)>> =
@@ -49,13 +51,16 @@ thread_local! {
 /// whose futures were dropped (their connections ended).
 const TICK_WAKE: Duration = Duration::from_millis(1);
 
-/// Set this worker's cap on bytes held by the sends of large replies: half
-/// of a pool of `slots` slots of `slot_size` bytes, and at least a slot.
+/// Set this worker's cap on what the sends of large replies hold, in bytes
+/// of whole slots: half of a pool of `slots` slots of `slot_size` bytes, and
+/// at least a slot.
 pub(crate) fn configure_worker(slots: usize, slot_size: usize) {
+    SLOT_SIZE.with(|s| s.set(slot_size));
     LARGE_LIMIT.with(|l| l.set((slots * slot_size / 2).max(slot_size)));
 }
 
-/// This worker's cap on bytes held by the sends of large replies.
+/// This worker's cap on what the sends of large replies hold, in bytes of
+/// whole slots.
 pub(crate) fn large_copy_limit() -> usize {
     LARGE_LIMIT.with(Cell::get)
 }
@@ -149,8 +154,8 @@ impl Drop for CapTicket {
     }
 }
 
-/// Take `len` bytes of the cap for a reply whose place in the queue, if it
-/// has one, is `ticket`. The room goes first come, first served: a reply
+/// Take the slots of a send of `len` bytes from the cap, for a reply whose
+/// place in the queue, if it has one, is `ticket`. The room goes first come, first served: a reply
 /// gets it only at the head of the queue, or when nobody waits. When it
 /// does not get it, it joins the queue (if it is not in it yet) and must
 /// wait with [`queued`] before it tries again.
@@ -216,8 +221,11 @@ fn parked_count() -> usize {
 pub(crate) struct LargeCopy(usize);
 
 impl LargeCopy {
-    /// Take `len` bytes of the cap, or `None` when they would pass it.
+    /// Take the slots of a send of `len` bytes from the cap, or `None` when
+    /// they would pass it. A send holds whole slots, so the last one counts
+    /// in full.
     pub(crate) fn try_take(len: usize) -> Option<LargeCopy> {
+        let len = len.checked_next_multiple_of(SLOT_SIZE.with(Cell::get))?;
         let limit = large_copy_limit();
         LARGE_HELD.with(|h| {
             let next = h.get().checked_add(len)?;
@@ -261,6 +269,12 @@ mod tests {
         drop(a);
         let c = LargeCopy::try_take(3000).unwrap();
         drop((b, c));
+        assert!(LargeCopy::try_take(4000).is_some());
+        // A byte past a slot takes two.
+        let d = LargeCopy::try_take(1001).unwrap();
+        let e = LargeCopy::try_take(1001).unwrap();
+        assert!(LargeCopy::try_take(1).is_none());
+        drop((d, e));
         assert!(LargeCopy::try_take(4000).is_some());
     }
 

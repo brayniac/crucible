@@ -116,7 +116,7 @@ pub(crate) struct AsyncServerHandler<C: Cache> {
 impl<C: Cache + 'static> AsyncEventHandler for AsyncServerHandler<C> {
     fn on_accept(&self, conn: ConnCtx) -> impl Future<Output = ()> + 'static {
         CONNECTIONS_ACCEPTED.increment();
-        CONNECTIONS_ACTIVE.increment();
+        let active = ActiveConnection::new();
 
         let cache = Arc::clone(&self.cache);
         let cfg = ConnConfig {
@@ -127,7 +127,10 @@ impl<C: Cache + 'static> AsyncEventHandler for AsyncServerHandler<C> {
         };
         let disk_io = Arc::clone(&self.disk_io);
 
-        Box::pin(handle_connection(conn, cache, cfg, disk_io))
+        Box::pin(async move {
+            let _active = active;
+            handle_connection(conn, cache, cfg, disk_io).await;
+        })
     }
 
     fn on_tick(&mut self, ctx: &mut DriverCtx<'_>) {
@@ -334,6 +337,24 @@ fn init_async_disk_io(config: &DiskIoWorkerConfig) -> io::Result<AsyncDiskIo> {
 }
 
 // ── Per-connection async task ───────────────────────────────────────────
+
+/// Counts a connection in `connections_active` until its task ends or is
+/// dropped: ringline drops the task of a connection whose peer leaves while
+/// the task waits for something other than a read.
+struct ActiveConnection;
+
+impl ActiveConnection {
+    fn new() -> Self {
+        CONNECTIONS_ACTIVE.increment();
+        ActiveConnection
+    }
+}
+
+impl Drop for ActiveConnection {
+    fn drop(&mut self) {
+        CONNECTIONS_ACTIVE.decrement();
+    }
+}
 
 /// Per-connection configuration cloned into each async task.
 #[derive(Clone, Copy)]
@@ -552,7 +573,6 @@ async fn handle_connection<C: Cache>(
 
     connection.abandon_suspended(&*cache);
     drop(key_pins);
-    CONNECTIONS_ACTIVE.decrement();
 }
 
 /// Run the connection's suspended command again, reading the key it waits on

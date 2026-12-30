@@ -64,6 +64,7 @@ fn free_port() -> u16 {
 struct Server {
     child: Child,
     addr: SocketAddr,
+    metrics: SocketAddr,
     config: std::path::PathBuf,
 }
 
@@ -188,6 +189,7 @@ address = "127.0.0.1:{metrics}"
     let mut server = Server {
         child,
         addr,
+        metrics: format!("127.0.0.1:{metrics}").parse().unwrap(),
         config,
     };
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -585,9 +587,26 @@ fn clients_that_never_read_leave_room_for_small_replies() {
     small_requests_answered(server.addr, 40);
 }
 
-/// More connections park than a worker has timer slots (256), and some
-/// disconnect while parked. The worker goes on answering, and the
-/// connections that stayed get their replies when they read.
+/// The `connections_active` gauge.
+fn connections_active(server: &Server) -> i64 {
+    let mut s = TcpStream::connect(server.metrics).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s.write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut body = String::new();
+    s.read_to_string(&mut body).unwrap();
+    body.lines()
+        .find_map(|l| l.strip_prefix("connections_active "))
+        .unwrap_or_else(|| panic!("no connections_active in {body}"))
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+/// More connections park than a worker has timer slots (256), and most
+/// disconnect while parked. The worker goes on answering, the connections
+/// that stayed get their replies when they read, and `connections_active`
+/// counts none of those that left.
 #[test]
 #[serial]
 fn many_parked_connections_some_of_which_go_away() {
@@ -595,17 +614,31 @@ fn many_parked_connections_some_of_which_go_away() {
     load_mid(server.addr);
     let mut readers = blocked_readers(server.addr, 300);
     std::thread::sleep(Duration::from_millis(500));
-    // Close every other one, while parked.
+    // Close five of six, while parked. The replies of those that stay go out
+    // one after another, so more of them would take long to read.
     let mut c = 0;
     readers.retain(|_| {
         c += 1;
-        c % 2 == 0
+        c % 6 == 0
     });
     std::thread::sleep(Duration::from_millis(200));
     small_requests_answered(server.addr, 10);
     let failed = read_all(readers);
     assert!(failed.is_empty(), "{failed:#?}");
     small_requests_answered(server.addr, 4);
+    // Every client has left.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let active = connections_active(&server);
+        if active == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "connections_active is {active} with no client connected"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// The ordinary case without a budget: many connections, each with one GET

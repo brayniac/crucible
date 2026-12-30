@@ -232,8 +232,11 @@ cannot fill the pool, the sends of large replies (more than one slot) may
 hold at most half of it (64 MiB) per worker. A large reply is sent whole
 while that half has room for it, else one slot at a time; when the half is
 spent, the reply waits in a queue, first come first served, for room to come
-free. The other half
-stays for small replies, errors and PING. Each connection has one send in
+free. Clients that do not read keep their share until they disconnect: when
+they hold all of it, other clients' large replies on that worker wait until
+one of them reads or leaves. Pipelined small replies that add up to more than
+one slot count as a large reply. The other half of the pool stays for small
+replies, errors and PING. Each connection has one send in
 flight at most, so it would take 4096 clients that do not read on one worker
 to fill that half. A connection whose reply finds the pool full waits the
 same way.
