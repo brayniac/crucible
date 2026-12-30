@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use proxy::async_worker::run_async;
+use proxy::async_worker::run_async_with_timer_slots;
 use ringline::{AsyncEventHandler, ConnCtx, RinglineBuilder};
 
 static TEST_MUTEX: Mutex<()> = Mutex::new(());
@@ -260,6 +260,13 @@ struct Setup {
 
 impl Setup {
     fn new() -> Self {
+        // These tests hold replies back on purpose; the read timeout has its
+        // own tests.
+        Self::with(30_000, 16_000)
+    }
+
+    /// A proxy with `read_timeout_ms` and `timer_slots` timer slots.
+    fn with(read_timeout_ms: u64, timer_slots: u32) -> Self {
         let lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         {
             let mut b = backend();
@@ -303,9 +310,7 @@ listen = "127.0.0.1:{proxy_port}"
 
 [backend]
 nodes = ["{backend_addr}"]
-# These tests hold replies back on purpose; the read timeout has its own
-# tests.
-read_timeout_ms = 30000
+read_timeout_ms = {read_timeout_ms}
 
 [workers]
 threads = 1
@@ -326,7 +331,7 @@ level = "warn"
         let proxy_shutdown = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&proxy_shutdown);
         let proxy = std::thread::spawn(move || {
-            run_async(&proxy_config, flag).unwrap();
+            run_async_with_timer_slots(&proxy_config, flag, timer_slots).unwrap();
         });
         let proxy_addr = format!("127.0.0.1:{proxy_port}");
         wait_for_proxy(&proxy_addr, &proxy);
@@ -501,4 +506,31 @@ fn no_backend_connection_outlives_a_client_that_left_mid_command() {
     wait_until("every backend connection to close", || {
         OPEN_CONNECTIONS.load(Ordering::SeqCst) == 0
     });
+}
+
+/// When clients disconnect while their command waits for its reply, the
+/// timers of their read timeouts are given back: with a pool of 4 timers,
+/// a command after 8 such disconnects still times out. (Without that, the
+/// first 4 disconnects would use up the pool, and the last command would wait
+/// for ever.)
+#[test]
+fn a_client_that_left_mid_command_gives_its_timer_back() {
+    const TIMER_SLOTS: u32 = 4;
+    let mut setup = Setup::with(1_000, TIMER_SLOTS);
+    backend().never_answer = Some(b"GET".to_vec());
+    let clients = 2 * TIMER_SLOTS as usize;
+    for i in 0..clients {
+        let mut stream = setup.connect();
+        write_command(&mut stream, &[b"GET", b"k"]);
+        wait_until("the backend to receive the GET", || {
+            commands_named(b"GET").len() == i + 1
+        });
+        drop(stream);
+        // The client's backend connection is closed by the worker's on_tick,
+        // as its timer is given back.
+        wait_until("the client's backend connection to close", || {
+            OPEN_CONNECTIONS.load(Ordering::SeqCst) == 0
+        });
+    }
+    assert_eq!(setup.send(&[b"GET", b"k"]), "-ERR backend timed out\r\n");
 }

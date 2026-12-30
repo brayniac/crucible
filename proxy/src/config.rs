@@ -167,7 +167,8 @@ pub struct BackendConfig {
     /// removed from the local cache (or the cache emptied) and the connection
     /// closed; only 256 such late replies are waited for at the same time per
     /// worker, and beyond them the key is removed and the connection closed at
-    /// once.
+    /// once. A close waits for a command that is still being sent, so a node
+    /// that does not read keeps such a connection until it reads or closes.
     ///
     /// The limit covers the wait for one reply from one node: an MGET over
     /// several nodes can wait up to one limit per node. It does not cover

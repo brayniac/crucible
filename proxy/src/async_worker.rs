@@ -19,6 +19,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -90,12 +91,16 @@ const MAX_CONNECTIONS: u32 = 16_000;
 /// connection of its own while it waits: a client task waiting on a reply in
 /// [`bounded`] holds its client connection, a task waiting on a late reply in
 /// [`await_late_reply`] and a PTTL probe in [`probe_pttl`] hold their backend
-/// connection, and none of them holds two timers at once. So the timers in use
-/// never outnumber the connections, and every waiter gets one. (A connect
-/// timeout uses a timespec of the connection's own, not this pool.) A slot
-/// costs 27 bytes (a 16-byte timespec, a waker id, a generation, a flag and a
-/// free-list entry): 432 KB per worker. With fewer slots, commands beyond them
-/// would wait without a limit.
+/// connection, and none of them holds two timers at once. (A connect timeout
+/// uses a timespec of the connection's own, not this pool.) So the timers in
+/// use never outnumber the connections, as long as each timer is given back
+/// when its wait ends. A client that disconnects while its command waits
+/// would not give it back (ringline 0.6.8), so [`bounded`] hands such a timer
+/// to the worker's `on_tick`, which gives it back within a tick: see
+/// [`HeldTimer`]. Commands beyond the pool would wait without a limit.
+///
+/// A slot costs 27 bytes (a 16-byte timespec, a waker id, a generation, a
+/// flag and a free-list entry): 432 KB per worker.
 const TIMER_SLOTS: u32 = MAX_CONNECTIONS;
 
 /// Late replies waited for at the same time on one worker: see [`abandon`].
@@ -150,7 +155,7 @@ const LATE_REPLY_CAP: Duration = Duration::from_secs(30);
 
 /// Await `fut`, bounded by `limit` when one is set: `None` when the limit
 /// passed first, with `fut` dropped. When the timer pool is exhausted, `fut`
-/// runs without a limit; [`TIMER_SLOTS`] is sized so that it is not.
+/// runs without a limit; see [`TIMER_SLOTS`] for why it is not.
 async fn bounded<F: Future>(limit: Option<Duration>, fut: F) -> Option<F::Output> {
     let Some(limit) = limit else {
         return Some(fut.await);
@@ -159,17 +164,57 @@ async fn bounded<F: Future>(limit: Option<Duration>, fut: F) -> Option<F::Output
         return Some(fut.await);
     };
     let mut fut = std::pin::pin!(fut);
-    let mut sleep = std::pin::pin!(sleep);
-    std::future::poll_fn(|cx| {
+    let mut timer = HeldTimer(Some(sleep));
+    let out = std::future::poll_fn(|cx| {
         if let std::task::Poll::Ready(out) = fut.as_mut().poll(cx) {
             return std::task::Poll::Ready(Some(out));
         }
-        if sleep.as_mut().poll(cx).is_ready() {
+        let sleep = timer.0.as_mut().expect("held until the wait ends");
+        if Pin::new(sleep).poll(cx).is_ready() {
             return std::task::Poll::Ready(None);
         }
         std::task::Poll::Pending
     })
-    .await
+    .await;
+    // The wait ended inside a poll, where the driver state is installed, so
+    // the timer's slot is given back here.
+    drop(timer.0.take());
+    out
+}
+
+/// The timer of a [`bounded`] wait.
+///
+/// When ringline drops a client's task, because the client disconnected while
+/// a command was in flight, its driver state is not installed, and
+/// `SleepFuture::drop` then returns without giving its slot back to the
+/// worker's timer pool (ringline 0.6.8), which would run out after
+/// [`TIMER_SLOTS`] such disconnects. Dropping this while the wait is pending
+/// hands the timer to [`ORPHANED_TIMERS`], and the worker's `on_tick`, where
+/// the driver state is installed, drops it.
+struct HeldTimer(Option<ringline::SleepFuture>);
+
+impl Drop for HeldTimer {
+    fn drop(&mut self) {
+        if let Some(sleep) = self.0.take() {
+            // `try_with`: the thread may be exiting, when the pool goes too.
+            let _ = ORPHANED_TIMERS.try_with(|timers| timers.borrow_mut().push(sleep));
+        }
+    }
+}
+
+thread_local! {
+    /// Timers of client tasks dropped on this worker, to be dropped by
+    /// `on_tick`.
+    static ORPHANED_TIMERS: RefCell<Vec<ringline::SleepFuture>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// Give back the timer slots of client tasks dropped on this worker.
+fn drop_orphaned_timers() {
+    // Taken out before the drops: a `SleepFuture` does not touch the list, so
+    // nothing is pushed to it while it is emptied.
+    let timers = ORPHANED_TIMERS.with(|timers| std::mem::take(&mut *timers.borrow_mut()));
+    drop(timers);
 }
 
 impl AsyncEventHandler for AsyncProxyHandler {
@@ -182,6 +227,7 @@ impl AsyncEventHandler for AsyncProxyHandler {
 
     fn on_tick(&mut self, ctx: &mut DriverCtx<'_>) {
         close_orphaned(ctx);
+        drop_orphaned_timers();
         if self.shutdown.load(Ordering::Relaxed) {
             ctx.request_shutdown();
         }
@@ -518,6 +564,10 @@ impl Stale {
 /// worker, since each holds a backend connection. Beyond them, and if no task
 /// or timer can be had, the key is removed (or the cache emptied) and the
 /// connection closed at once.
+///
+/// The close waits for a command that is still being sent, so a node that
+/// does not read keeps such a connection until it reads or closes. This holds
+/// for every close here, and for a read's connection closed at its timeout.
 ///
 /// What remains: a GET can keep the old value for up to `cache.ttl_ms` if it
 /// caches it after the key was removed and before the backend applies the
@@ -1595,6 +1645,17 @@ pub fn run_async(
     config: &Config,
     shutdown: Arc<AtomicBool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    run_async_with_timer_slots(config, shutdown, TIMER_SLOTS)
+}
+
+/// [`run_async`] with `timer_slots` timer slots per worker instead of
+/// [`TIMER_SLOTS`], so that tests can run the pool out. Not for production.
+#[doc(hidden)]
+pub fn run_async_with_timer_slots(
+    config: &Config,
+    shutdown: Arc<AtomicBool>,
+    timer_slots: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
     let num_workers = config.threads();
     let cpu_affinity = config.cpu_affinity();
     let listen_addr = config.proxy.listen;
@@ -1653,7 +1714,7 @@ pub fn run_async(
         .sq_entries(config.uring.sq_depth)
         .tcp_nodelay(true)
         .max_connections(MAX_CONNECTIONS)
-        .timer_slots(TIMER_SLOTS)
+        .timer_slots(timer_slots)
         .standalone_task_capacity(task_slots(config.backend.nodes.len()))
         .build()?;
 
@@ -1718,6 +1779,24 @@ mod tests {
             out.extend_from_slice(b"\r\n");
         }
         out
+    }
+
+    /// A dropped [`LateReplySlot`] is given back: with all
+    /// [`LATE_REPLY_LIMIT`] taken, none is left, and once they are dropped one
+    /// can be taken again. (Each test runs on a thread of its own, so the
+    /// count starts at 0.)
+    #[test]
+    fn a_late_reply_slot_is_given_back_when_dropped() {
+        let slots: Vec<LateReplySlot> = (0..LATE_REPLY_LIMIT)
+            .map(|i| LateReplySlot::take().unwrap_or_else(|| panic!("slot {i} refused")))
+            .collect();
+        assert!(LateReplySlot::take().is_none(), "a slot beyond the limit");
+        drop(slots);
+        assert!(
+            LateReplySlot::take().is_some(),
+            "no slot after all were dropped"
+        );
+        assert_eq!(LATE_REPLIES.with(|n| n.get()), 0);
     }
 
     #[test]

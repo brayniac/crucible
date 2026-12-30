@@ -103,9 +103,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for a snapshot, or a slow command from another client). When a write or a flush times out, the
   proxy waits up to 30 s for its late reply before it removes the key from the local cache (or
   empties it) and closes the connection. Only 256 late replies are waited for at the same time per
-  worker; beyond them, the key is removed and the connection closed at once. A write the backend
-  applies after the proxy stopped waiting can leave the old value in the local cache for up to
-  `cache.ttl_ms`. Set `read_timeout_ms = 0` for no limit, as before
+  worker; beyond them, the key is removed and the connection closed at once. A close waits for a
+  command that is still being sent, so a node that does not read keeps such a connection open until
+  it reads or closes. A write the backend applies after the proxy stopped waiting can leave the
+  old value in the local cache for up to `cache.ttl_ms`. Set `read_timeout_ms = 0` for no limit, as before
 - The proxy answers a GET its local cache holds without connecting to the backend, so such a GET
   is answered while the backend is down; one the cache does not hold is answered
   `-ERR backend unavailable`, as before

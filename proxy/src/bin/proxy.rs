@@ -86,6 +86,8 @@ connect_timeout_ms = 1000
 # A command that outlives it is answered an error, and its connection is not
 # used again: closed at once for a read, and for a write or a flush when its
 # late reply arrives (up to 30 s later; at most 256 waited for per worker).
+# A close waits for a command still being sent, so a node that does not read
+# keeps such a connection open until it reads or closes.
 read_timeout_ms = 500
 
 [cache]
