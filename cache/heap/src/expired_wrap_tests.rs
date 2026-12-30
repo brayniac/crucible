@@ -41,6 +41,20 @@ fn paused() -> bool {
     PAUSE.get().is_none()
 }
 
+/// Run `run` on each case, and fail naming every case that panics, so that
+/// one failure does not hide another command's.
+fn each<T>(cases: impl IntoIterator<Item = (String, T)>, run: impl Fn(T)) {
+    let failed: Vec<String> = cases
+        .into_iter()
+        .filter_map(|(name, case)| {
+            PAUSE.set(None);
+            let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(case))).is_ok();
+            (!ok).then_some(name)
+        })
+        .collect();
+    assert!(failed.is_empty(), "failed: {failed:?}");
+}
+
 /// Set `k`'s string item, at the location of its entry now, to have expired.
 fn expire_string(cache: &HeapCache) {
     let l = SlotLocation::from_location(location(cache, b"k").unwrap());
@@ -163,7 +177,8 @@ const ON_LIVE_STRING: [(&str, StringCommand); 7] = [
 
 #[test]
 fn a_command_that_finds_a_string_expired_keeps_the_live_item_that_took_its_location() {
-    for (name, command) in ON_LIVE_STRING {
+    let cases = ON_LIVE_STRING.map(|(name, command)| (name.to_string(), (name, command)));
+    each(cases, |(name, command)| {
         let cache = new_cache();
         cache.set(b"k", b"old", None).unwrap();
         expire_string(&cache);
@@ -175,7 +190,7 @@ fn a_command_that_finds_a_string_expired_keeps_the_live_item_that_took_its_locat
             value.as_deref() == Some(b"live") || value.as_deref() == Some(b"live+"),
             "{name}: k's live item was removed"
         );
-    }
+    });
 }
 
 #[test]
@@ -225,8 +240,16 @@ const ON_LIVE_COLLECTION: [(&str, StringCommand); 6] = [
 
 #[test]
 fn a_command_that_finds_a_collection_expired_keeps_the_live_one_that_took_its_location() {
-    for (value_type, create) in COLLECTIONS {
-        for (name, command) in ON_LIVE_COLLECTION {
+    let cases = COLLECTIONS.iter().flat_map(|&(value_type, create)| {
+        ON_LIVE_COLLECTION.map(|(name, command)| {
+            (
+                format!("{value_type:?} {name}"),
+                (value_type, create, name, command),
+            )
+        })
+    });
+    each(cases, |(value_type, create, name, command)| {
+        {
             let cache = new_cache();
             create(&cache, b"k");
             expire_collection(&cache);
@@ -244,7 +267,7 @@ fn a_command_that_finds_a_collection_expired_keeps_the_live_one_that_took_its_lo
                 "{value_type:?} {name}: k's live {value_type:?} was removed"
             );
         }
-    }
+    });
 }
 
 /// The commands that check a key's string is live, each run on `k` whose
@@ -265,7 +288,8 @@ const ON_ABSENT: [(&str, StringCommand); 5] = [
 
 #[test]
 fn a_string_location_that_names_another_keys_item_reads_as_absent() {
-    for (name, command) in ON_ABSENT {
+    let cases = ON_ABSENT.map(|(name, command)| (name.to_string(), (name, command)));
+    each(cases, |(name, command)| {
         let cache = new_cache();
         cache.set(b"k", b"old", None).unwrap();
         pause_with(|c| reuse_for_string(c, b"b"));
@@ -276,5 +300,5 @@ fn a_string_location_that_names_another_keys_item_reads_as_absent() {
             Some(&b"live"[..]),
             "{name}: b's item changed"
         );
-    }
+    });
 }
