@@ -6842,6 +6842,35 @@ mod tests {
             drop(held);
         }
 
+        /// Under `s3fifo`, `maintain` with a target layer 0 cannot reach
+        /// evicts nothing from a full layer 1. Layer 1's evictions make room
+        /// for layer 0's demotions, and layer 0 has nothing to evict, so they
+        /// could only discard the main cache, a segment a round.
+        #[test]
+        fn maintain_toward_a_target_layer_0_cannot_reach_leaves_a_full_layer_1() {
+            let cache = s3fifo_cache();
+            let main = cache.layer(1).expect("layer 1");
+            let mut i = 0;
+            while main.free_segment_count() > 0 {
+                main.write_item(
+                    format!("main{i}").as_bytes(),
+                    &[b'm'; SEGMENT - 1024],
+                    b"",
+                    TTL,
+                )
+                .expect("fill layer 1");
+                i += 1;
+            }
+            let before = cache.stats().snapshot().evictions;
+            for _ in 0..10 {
+                // Layer 0 has 4 segments, so it can never have more than 4
+                // free.
+                cache.maintain(4);
+            }
+            assert_eq!(cache.stats().snapshot().evictions, before);
+            assert_eq!(main.free_segment_count(), 0);
+        }
+
         /// Several writers on one TTL bucket that keeps evicting: no SET
         /// answered OK leaves an entry naming a segment that was evicted.
         /// Each key is written once, so an entry that resolves to nothing
