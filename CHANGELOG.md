@@ -12,6 +12,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `CacheInternalStats::hashtable_evictions`: items a write evicted because every slot in its key's
   candidate hashtable buckets held a live entry. A high count means the hashtable, not the heap,
   limits how many items the cache holds; raise `hashtable_power`
+- Admin metric `cache_admission_bypasses` (segment backend only), from the new
+  `CacheInternalStats::admission_bypasses`: with `policy = "s3fifo"`, SETs stored in the main cache
+  because the small queue could make no space: its segments were held by GETs still sending or by
+  large SETs still being received, or taken by other workers' writes and evictions. Such items skip
+  admission and can evict hot items; a count that keeps growing means the small queue is too small
+  for that load
 - `--version` on `crucible-server`, `crucible-proxy` and `ping-server`
 - `slab-cache` library: `SlabCacheConfig::max_value_len`, the longest value a cache of that
   configuration stores with a key of a given length, and the constants `MAX_KEY_LEN` and
@@ -96,6 +102,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the cache was built
 
 ### Changed
+- `cache-core` library: `TieredCache::begin_segment_set`, and so `SegCache`'s, answer
+  `Unsupported` instead of `OutOfMemory` when layer 0 cannot make space for the reservation, under
+  any segment policy. `Unsupported` is the answer for a reservation layer 0 must refuse: receive
+  the value into a buffer and call `set`. Unlike `OutOfMemory`, `CacheError::is_client_error`
+  reports it as a client error, so a caller that maps errors to replies must handle it before that.
+  With `s3fifo` the `set` can be stored in the main cache; with other policies it can still fail
+  with `OutOfMemory`. `crucible-server` receives such a value into a buffer and stores it with
+  `set`
 - **The proxy's `backend.read_timeout_ms` (default 500) now takes effect.** In v0.2.10 to v0.5.1
   it was read and never used, so a backend that stopped answering blocked its client for ever. A
   command whose reply does not arrive in that time is now answered `-ERR backend timed out` and not
@@ -242,6 +256,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that memory and not the small queue's size limits what it holds. The default of 26 is unchanged
 
 ### Fixed
+- With `policy = "s3fifo"`, SETs failed with out-of-memory while small-queue segments were held:
+  by a GET whose value was still being sent, from v0.3.0, and by a large SET whose value was still
+  being received, from v0.5.0. Eviction condemns a held segment but cannot free it until the hold
+  ends. At 64 segments of 1 MB (a small queue of 6), one held segment was enough for every SET to
+  fail until the hold ended. From v0.3.8 `crucible-server` still answered `+OK` or `STORED` to such
+  a SET and counted it in `cache_set_errors`; earlier versions answered an error. Each failed SET
+  also evicted main-cache segments without gaining space, and from v0.5.0 so did each `maintain`
+  pass whose free-segment target the small queue could not reach, which could empty the main cache
+  (100 passes took it from about 15,900 resident items to 700). Maintenance is off by default. In
+  v0.2.0 to v0.2.18 the SET that evicted a segment a GET held waited for the send to finish
+  instead, stalling its worker. Now the small queue keeps taking SETs while two of its segments
+  are not held, and with fewer a SET is stored in the main cache: such an item skips admission and
+  can evict items the main cache holds, and `cache_admission_bypasses` counts it. Eviction no
+  longer takes main-cache segments when that cannot help the small queue. While the small queue is
+  held and SETs use more TTL ranges than the main cache has segments, nearly every SET evicts a
+  whole main-cache segment, the only one of another range. Affects v0.3.0 to v0.5.1
+- With `policy = "s3fifo"` and several workers, SETs failed with out-of-memory while the small
+  queue's segments were taken by other workers' writes and evictions: with 8 writers at 64
+  segments of 1 MB, 4,000 to 12,000 of 240,000 SETs failed in v0.2.18 to v0.5.1, and 23 in v0.2.0.
+  Such a SET is now stored in the main cache, waiting for the other workers' evictions there. On a
+  loaded machine a few in 100,000 can still fail.
+  Affects v0.2.0 to v0.5.1
 - A RESP request the server refuses — the wrong number of arguments, an unknown command, or an
   argument that does not parse — discarded the commands pipelined after it in the same read: only
   the error was answered, the client got fewer replies than requests, and the bytes of the dropped
