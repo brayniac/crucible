@@ -639,34 +639,68 @@ fn committed_to_disk() -> (SegCache, Vec<u8>) {
     commit_to_disk(create_small_disk_cache(), 0)
 }
 
-/// Write keys `k:0` to `k:7999` into `cache`, a cache with 1 MB segments and
+/// How many keys [`commit_to_disk`] writes before its first flush, and in
+/// each later round.
+const FIRST_ROUND_KEYS: usize = 8000;
+const ROUND_KEYS: usize = 1000;
+/// The most rounds [`commit_to_disk`] writes after the first before giving up.
+const MAX_EXTRA_ROUNDS: usize = 16;
+/// Every key [`commit_to_disk`] can have written is `k:i` for `i` below this.
+const MAX_KEYS: usize = FIRST_ROUND_KEYS + MAX_EXTRA_ROUNDS * ROUND_KEYS;
+
+/// Write keys `k:0`, `k:1`, ... into `cache`, a cache with 1 MB segments and
 /// an 8-segment disk tier, reading each `reads` times after its SET, then
-/// complete every flush. Returns the cache and the bytes the flushes wrote.
+/// complete every flush, until at least one disk segment has been flushed.
+/// Returns the cache and the bytes the flushes wrote.
+///
+/// Writes 8000 keys, then 1000 more at a time while no flush has been
+/// queued, up to [`MAX_KEYS`]. A disk segment is flushed only once it is
+/// sealed, and how much is demoted before one seals depends on the clock:
+/// an item demoted from the main cache keeps its segment's remaining TTL,
+/// which drops into the next lower disk TTL bucket once a second has passed
+/// since that segment was created. With `s3fifo` and reads, 8000 keys demote
+/// only about a segment and a half, so when the demotions straddle a second
+/// they fill two buckets' segments halfway and seal neither.
 fn commit_to_disk(cache: SegCache, reads: usize) -> (SegCache, Vec<u8>) {
     use segcache::CacheLayer;
 
     let segment_size = 1024 * 1024; // as `create_small_disk_cache`
-    for i in 0..8000 {
-        let key = format!("k:{i}");
-        let _ = cache.set(key.as_bytes(), &make_value(i), Duration::from_secs(3600));
-        for _ in 0..reads {
-            let _ = cache.get(key.as_bytes());
-        }
-    }
     let disk_idx = (0..cache.layer_count())
         .find(|&i| matches!(cache.layer(i), Some(CacheLayer::IoUringDisk(_))))
         .expect("no io_uring disk layer");
-    let Some(CacheLayer::IoUringDisk(disk)) = cache.layer(disk_idx) else {
-        unreachable!()
-    };
     let mut disk_data = vec![0u8; 8 * segment_size];
-    for req in disk.take_flush_queue() {
-        let src = unsafe { std::slice::from_raw_parts(req.buffer_ptr, req.data_len as usize) };
-        let offset = req.disk_offset as usize;
-        disk_data[offset..offset + src.len()].copy_from_slice(src);
-        disk.complete_flush(req.segment_id);
+    let mut written = 0;
+    let mut round = FIRST_ROUND_KEYS;
+    loop {
+        for i in written..written + round {
+            let key = format!("k:{i}");
+            let _ = cache.set(key.as_bytes(), &make_value(i), Duration::from_secs(3600));
+            for _ in 0..reads {
+                let _ = cache.get(key.as_bytes());
+            }
+        }
+        written += round;
+        round = ROUND_KEYS;
+
+        let Some(CacheLayer::IoUringDisk(disk)) = cache.layer(disk_idx) else {
+            unreachable!()
+        };
+        let flushes = disk.take_flush_queue();
+        let flushed = !flushes.is_empty();
+        for req in flushes {
+            let src = unsafe { std::slice::from_raw_parts(req.buffer_ptr, req.data_len as usize) };
+            let offset = req.disk_offset as usize;
+            disk_data[offset..offset + src.len()].copy_from_slice(src);
+            disk.complete_flush(req.segment_id);
+        }
+        if flushed {
+            return (cache, disk_data);
+        }
+        assert!(
+            written < MAX_KEYS,
+            "precondition: no disk segment was sealed after {written} keys"
+        );
     }
-    (cache, disk_data)
 }
 
 /// Read the key at `location` from `disk_data`, as the server's key read
@@ -748,7 +782,7 @@ fn is_miss(cache: &SegCache, key: &[u8]) -> bool {
 /// A key whose current item is only on a committed disk segment.
 fn a_key_only_on_disk(cache: &SegCache, disk_data: &[u8]) -> String {
     let memo = cache_core::KeyMemo::new();
-    (0..8000)
+    (0..MAX_KEYS)
         .map(|i| format!("k:{i}"))
         .find(|k| {
             with_key_reads(cache, disk_data, &memo, || {

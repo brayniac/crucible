@@ -122,17 +122,9 @@ pub(crate) fn settled_write_offset(write_offset: &AtomicU32, in_flight: &AtomicU
             spins += 1;
             crate::sync::spin_loop();
         } else {
-            yield_now();
+            crate::sync::yield_now();
         }
     }
-}
-
-#[inline]
-fn yield_now() {
-    #[cfg(feature = "loom")]
-    loom::thread::yield_now();
-    #[cfg(not(feature = "loom"))]
-    std::thread::yield_now();
 }
 
 /// Loom models of the gate: two appends against one scan.
