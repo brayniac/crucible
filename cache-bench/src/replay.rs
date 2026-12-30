@@ -636,8 +636,13 @@ pub fn run_replay<C: Cache>(
 /// CRUCIBLE-161: one machine-readable line of cache state.
 fn c161_report<C: Cache>(tag: &str, cache: &C, stats: &ReplayStats) {
     let i = cache.internal_stats().unwrap_or_default();
-    let [ghosted, l0_discarded, l0_evictions, cold_writes, cold_closed] =
-        cache_core::c161::snapshot();
+    let [
+        ghosted,
+        l0_discarded,
+        l0_evictions,
+        cold_writes,
+        cold_closed,
+    ] = cache_core::c161::snapshot();
     let live_slots = cache_core::c161::LIVE_SLOTS.load(std::sync::atomic::Ordering::Relaxed);
     let ghost_slots = cache_core::c161::GHOST_SLOTS.load(std::sync::atomic::Ordering::Relaxed);
     println!(

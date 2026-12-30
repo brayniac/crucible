@@ -28,7 +28,9 @@ fn shuffle(v: &mut [u64], rng: &mut Xoshiro256PlusPlus) {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 7 {
-        eprintln!("usage: c161_gen <out> <fill|a|b> <fill_n> <requests> <exponent> <seed> [value_len]");
+        eprintln!(
+            "usage: c161_gen <out> <fill|a|b> <fill_n> <requests> <exponent> <seed> [value_len]"
+        );
         std::process::exit(2);
     }
     let out = &args[1];

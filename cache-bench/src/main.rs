@@ -873,7 +873,10 @@ fn create_segment(config: &Config) -> Result<impl Cache, Box<dyn std::error::Err
         cache_core::c161::A1_ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
         eprintln!("C161: arm A1 (cold-fill writes to layer 1) ON");
     }
-    if let Some(n) = std::env::var("C161_SPARES").ok().and_then(|v| v.parse().ok()) {
+    if let Some(n) = std::env::var("C161_SPARES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
         cache_core::c161::A1_SPARES.store(n, std::sync::atomic::Ordering::Relaxed);
     }
 

@@ -287,8 +287,7 @@ impl FifoLayer {
                     match determine_item_fate(freq, &self.config) {
                         ItemFate::Ghost => {
                             hashtable.convert_to_ghost(key, location);
-                            crate::c161::GHOSTED
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            crate::c161::GHOSTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
                         ItemFate::Demote => match demoter.as_mut() {
                             Some(demoter) => {

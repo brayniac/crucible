@@ -199,5 +199,5 @@ mod cas;
 pub use cas::CasToken;
 
 // Numeric utilities for efficient storage of numeric values
-pub mod numeric;
 pub mod c161;
+pub mod numeric;
