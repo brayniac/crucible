@@ -1550,12 +1550,20 @@ impl HeapCache {
     /// the caller passes it to the storage write as `write_expired`, so a
     /// slot created with a TTL under a second, which has expired when it is
     /// created, is written once rather than replaced again and again.
+    ///
+    /// `retried` is the caller's, `false` before its first call: this sets
+    /// it. On a first call, a collection of `value_type` is returned without
+    /// checking its expiry, which would take its slot's lock once more for
+    /// each write: the write refuses an expired collection, and the call
+    /// that follows checks it and replaces it.
     fn get_or_create_typed(
         &self,
         key: &[u8],
         value_type: ValueType,
         ttl: Option<Duration>,
+        retried: &mut bool,
     ) -> CacheResult<(u32, u16, bool)> {
+        let check = std::mem::replace(retried, true);
         // A zero TTL means no expiry, as it does for a string.
         let ttl = ttl.filter(|ttl| !ttl.is_zero());
         // Loops while the key's item is replaced or created concurrently.
@@ -1564,6 +1572,9 @@ impl HeapCache {
             let verifier = self.multi_type_verifier();
             if let Some((location, _freq)) = self.hashtable.lookup(key, &verifier) {
                 let typed_loc = TypedLocation::from_location(location);
+                if !check && typed_loc.value_type() == value_type {
+                    return Ok((typed_loc.slot_index(), typed_loc.generation(), false));
+                }
                 // An expired item is unlinked and freed. The check and the
                 // unlink are one step and match the entry's exact location,
                 // so of writers that find the same expired item one unlinks
@@ -2037,8 +2048,10 @@ impl HashCache for HeapCache {
         if !self.data_structures_enabled {
             return Err(CacheError::Unsupported);
         }
+        let mut retried = false;
         loop {
-            let (idx, generation, created) = self.get_or_create_typed(key, ValueType::Hash, ttl)?;
+            let (idx, generation, created) =
+                self.get_or_create_typed(key, ValueType::Hash, ttl, &mut retried)?;
             // `None`: the hash expired, or was deleted or replaced, since the
             // lookup.
             let Some((created, bytes_delta)) = self
@@ -2061,8 +2074,10 @@ impl HashCache for HeapCache {
         if !self.data_structures_enabled {
             return Err(CacheError::Unsupported);
         }
+        let mut retried = false;
         'attempt: loop {
-            let (idx, generation, created) = self.get_or_create_typed(key, ValueType::Hash, ttl)?;
+            let (idx, generation, created) =
+                self.get_or_create_typed(key, ValueType::Hash, ttl, &mut retried)?;
 
             let mut new_count = 0;
             for (field, value) in fields {
@@ -2210,8 +2225,10 @@ impl HashCache for HeapCache {
         if !self.data_structures_enabled {
             return Err(CacheError::Unsupported);
         }
+        let mut retried = false;
         loop {
-            let (idx, generation, created) = self.get_or_create_typed(key, ValueType::Hash, ttl)?;
+            let (idx, generation, created) =
+                self.get_or_create_typed(key, ValueType::Hash, ttl, &mut retried)?;
             // The check and the set of the field happen under one lock.
             // `None`: the hash expired, or was deleted or replaced, since the
             // lookup.
@@ -2230,9 +2247,10 @@ impl HashCache for HeapCache {
         if !self.data_structures_enabled {
             return Err(CacheError::Unsupported);
         }
+        let mut retried = false;
         loop {
             let (idx, generation, created) =
-                self.get_or_create_typed(key, ValueType::Hash, None)?;
+                self.get_or_create_typed(key, ValueType::Hash, None, &mut retried)?;
             // The read and the write of the field happen under one lock.
             // `None`: the hash expired, or was deleted or replaced, since the
             // lookup.
@@ -2254,8 +2272,10 @@ impl ListCache for HeapCache {
         if !self.data_structures_enabled {
             return Err(CacheError::Unsupported);
         }
+        let mut retried = false;
         loop {
-            let (idx, generation, created) = self.get_or_create_typed(key, ValueType::List, ttl)?;
+            let (idx, generation, created) =
+                self.get_or_create_typed(key, ValueType::List, ttl, &mut retried)?;
             // `None`: the list expired, or was deleted or replaced, since the
             // lookup.
             let Some((len, bytes_added)) = self
@@ -2273,8 +2293,10 @@ impl ListCache for HeapCache {
         if !self.data_structures_enabled {
             return Err(CacheError::Unsupported);
         }
+        let mut retried = false;
         loop {
-            let (idx, generation, created) = self.get_or_create_typed(key, ValueType::List, ttl)?;
+            let (idx, generation, created) =
+                self.get_or_create_typed(key, ValueType::List, ttl, &mut retried)?;
             // `None`: the list expired, or was deleted or replaced, since the
             // lookup.
             let Some((len, bytes_added)) = self
@@ -2491,8 +2513,10 @@ impl SetCache for HeapCache {
         if !self.data_structures_enabled {
             return Err(CacheError::Unsupported);
         }
+        let mut retried = false;
         loop {
-            let (idx, generation, created) = self.get_or_create_typed(key, ValueType::Set, ttl)?;
+            let (idx, generation, created) =
+                self.get_or_create_typed(key, ValueType::Set, ttl, &mut retried)?;
             // `None`: the set expired, or was deleted or replaced, since the
             // lookup.
             let Some((added, bytes_added)) = self
