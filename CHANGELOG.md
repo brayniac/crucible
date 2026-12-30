@@ -742,6 +742,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Started without a configuration path, `crucible-server` and `crucible-proxy` said to use
   `--config <path>`, a flag that neither has. The message now shows the path as an argument:
   `crucible-server <path>`. Affects v0.4.1, v0.5.0 and v0.5.1
+- With the segment backend's direct-I/O or NVMe disk tier, an item demoted to it could be lost
+  soon after its SET had succeeded. A demotion that chose a segment just as another one, of a
+  larger item that did not fit, filled it, could still append after the segment's flush to disk was
+  sized, so the item was not written to disk and was a miss once the flush completed: about 2 in
+  100,000 items, measured with 4 threads writing values of mixed sizes, and none with values of one
+  size. And a segment filled, evicted and reused by another TTL range before its flush took hold
+  of it had the flush taken of the new segment, whose items written after it were then lost too.
+  A demotion now appends only to a segment not yet filled, and a flush only to the segment it
+  filled. Affects v0.3.6 to v0.5.1
 
 ## [0.5.1] - 2026-12-22
 
