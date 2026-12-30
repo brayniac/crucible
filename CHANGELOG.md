@@ -221,6 +221,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   24 bits were truncated in the segment chain. `SegmentIter::for_each_item` passes a deleted item
   with an empty value, so `count_items` leaves the values out of its `deleted_bytes`; both, and the
   `SegmentPrune` methods, now wait for appends that are still writing a header or key
+- `cache-core` library: `Segment` has a new method, `create_seq`, the order a segment entered
+  service, by which the eviction of a segment that is its TTL bucket's only one takes the oldest.
+  It has a default, 0, which makes every segment equally old; the crate's segments draw it from
+  one counter shared by every pool. `TtlBuckets` has `evict_oldest_sole_segment` and
+  `evict_oldest_sole_segment_if_refused`, with `note_refused`, `refused` and `clear_refused` for
+  the record of a write refused for want of a segment; `TtlLayer`, `DiskLayer`,
+  `IoUringDiskLayer` and `CacheLayer` have `write_refused`, and `CacheLayer` has
+  `segment_state_and_incarnation`, which also reads a disk tier's segments
 - Once the hashtable is full, each eviction from it lowers by one the frequency of the other
   entries in the key's candidate buckets, so keys that are no longer read give up their slots to
   new ones. Demotion and merge retention read the same frequency, so while
@@ -261,10 +269,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   was then discarded (counted in `demotion_failures`), nothing reached the disk tier, whose
   `evictions` counter froze, and the hit rate fell to what the small queue holds. A disk tier, mmap
   or io_uring, whose segments were spread the same way refused every demotion into it. Many TTLs
-  lead there, and so do APPENDs, which file each item they rewrite one TTL range lower. Both now
-  evict their oldest segment that is the only one of its TTL range when no range has two. With
-  16 MiB of RAM over a 16 MiB mmap tier, 10 KB values and 64 TTL ranges, 88 to 192 of the last
-  2,000 keys written were found, and now 868. Affects v0.2.0 to v0.5.1
+  lead there, and so do APPENDs, which file each item they rewrite one TTL range lower. Now, when
+  a write into the main cache or a disk tier is refused for want of a segment and no TTL range has
+  two segments, the oldest segment that is its range's only one is evicted. Only then: a main
+  cache that is full but whose segments still have room keeps its items. With 16 MiB of RAM over
+  a 16 MiB mmap tier, 10 KB values and 64 TTL ranges, 88 to 192 of the last 2,000 keys written
+  were found, and now 868. The io_uring tier also refused writes while it had free segments when
+  each of its write buffers (16 by default) was held by a segment that is its range's only one,
+  which is flushed only once it fills; such a segment is now evicted too. Affects v0.2.0 to v0.5.1
+  (the io_uring tier since v0.3.6)
 - Proxy: with several backend nodes, FLUSHALL and FLUSHDB were sent to the first node only and
   answered `+OK`, so the other nodes kept their data; CONFIG SET, CONFIG RESETSTAT and CONFIG
   REWRITE changed the first node only. They now go to every node, one after the other. When every
