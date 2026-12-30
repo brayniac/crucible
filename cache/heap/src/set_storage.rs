@@ -1020,6 +1020,79 @@ unsafe impl Sync for SetStorage {}
 mod tests {
     use super::*;
 
+    /// A set created in slot `idx` of a one-slot storage, and its stamp.
+    fn create(storage: &SetStorage, key: &[u8]) -> (u32, u32) {
+        let (idx, _) = storage.allocate().unwrap();
+        let stamp = storage.get(idx).unwrap().stamp();
+        storage.init_slot(idx, key, None, 1).unwrap();
+        (idx, stamp)
+    }
+
+    /// An S3-FIFO entry's stamp is the slot's generation in full: after 512
+    /// frees the slot's location names it again, but an entry queued before
+    /// them does not hold the set now there.
+    #[test]
+    fn with_held_names_a_set_by_its_full_generation() {
+        let storage = SetStorage::new(1);
+        let (idx, old) = create(&storage, b"a");
+        for _ in 0..512 {
+            storage.deallocate(idx);
+            create(&storage, b"b");
+        }
+        let slot = storage.get(idx).unwrap();
+        assert_eq!(u32::from(slot.generation()), old & 0x1FF);
+        assert_ne!(slot.stamp(), old);
+        assert_eq!(storage.with_held(idx, old, || ()), None);
+        assert_eq!(storage.with_held(idx, slot.stamp(), || ()), Some(()));
+    }
+
+    /// A slot allocated by a create that has not stored its set yet is not
+    /// held: its stamp is that create's, but there is no set to hold.
+    #[test]
+    fn with_held_passes_over_a_set_not_yet_stored() {
+        let storage = SetStorage::new(1);
+        let (idx, _) = storage.allocate().unwrap();
+        let stamp = storage.get(idx).unwrap().stamp();
+        assert_eq!(storage.with_held(idx, stamp, || ()), None);
+    }
+
+    /// The set is held under its lock while the policy decides: a free,
+    /// which takes the lock to clear it, waits.
+    #[test]
+    fn with_held_holds_the_lock_while_the_policy_decides() {
+        let storage = SetStorage::new(1);
+        let (idx, stamp) = create(&storage, b"a");
+        let slot = storage.get(idx).unwrap();
+        let locked = storage.with_held(idx, stamp, || slot.data.try_write().is_none());
+        assert_eq!(locked, Some(true));
+    }
+
+    /// The stamp is checked again once the lock is held: a set freed while
+    /// the policy waited for the lock is not held.
+    #[test]
+    fn with_held_rechecks_the_stamp_under_the_lock() {
+        let storage = SetStorage::new(1);
+        let (idx, stamp) = create(&storage, b"a");
+        let slot = storage.get(idx).unwrap();
+        let mut guard = slot.data.write();
+        std::thread::scope(|s| {
+            let holder = s.spawn(|| storage.with_held(idx, stamp, || ()));
+            // Let the holder pass its first check and wait on the lock.
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            // Freed as `deallocate` frees it, and the slot reused.
+            *guard = None;
+            slot.increment_generation();
+            *guard = Some(SetSlotData {
+                key: b"b".as_slice().into(),
+                members: SetMembers::new(),
+                expire_at: 0,
+                cas_token: 2,
+            });
+            drop(guard);
+            assert_eq!(holder.join().unwrap(), None);
+        });
+    }
+
     /// `set_expire_at` checks the generation again once it holds the lock:
     /// a slot freed and reused while it waited keeps the new key's expiry.
     #[test]

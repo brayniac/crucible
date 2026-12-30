@@ -724,7 +724,10 @@ impl ListStorage {
 
     /// Set the value at a specific index.
     ///
-    /// Returns true if successful, false if index out of range.
+    /// Returns `Some(Some(delta))` on success, `delta` the change in the
+    /// bytes `bytes_used` counts for the list (negative for a shorter value);
+    /// `Some(None)` if the index is out of range; `None` if the slot is
+    /// invalid.
     pub fn lset(
         &self,
         idx: u32,
@@ -732,7 +735,7 @@ impl ListStorage {
         key: &[u8],
         index: i64,
         value: &[u8],
-    ) -> Option<bool> {
+    ) -> Option<Option<isize>> {
         let slot = self.get(idx)?;
         if slot.generation() != expected_gen {
             return None;
@@ -749,16 +752,17 @@ impl ListStorage {
 
         let len = data.items.len() as i64;
         if len == 0 {
-            return Some(false);
+            return Some(None);
         }
 
         let normalized = normalize_index(index, len);
         if normalized >= len as usize {
-            return Some(false);
+            return Some(None);
         }
 
-        data.items[normalized] = value.into();
-        Some(true)
+        let old = std::mem::replace(&mut data.items[normalized], value.into());
+        // Each element is counted as its length and 8 bytes; the 8 cancel.
+        Some(Some(value.len() as isize - old.len() as isize))
     }
 
     /// Trim a list to the specified range.
@@ -1147,7 +1151,10 @@ mod tests {
             .unwrap();
 
         // Set element
-        assert!(storage.lset(idx, generation, b"mylist", 2, b"X").unwrap());
+        assert_eq!(
+            storage.lset(idx, generation, b"mylist", 2, b"X").unwrap(),
+            Some(0)
+        );
         assert_eq!(storage.lindex(idx, generation, b"mylist", 2).unwrap(), b"X");
 
         // Trim

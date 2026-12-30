@@ -113,6 +113,9 @@ enum Pause {
     /// Before the step that checks the item and unlinks it if it has
     /// expired (`HeapCache::unlink_if_expired`).
     Unlink,
+    /// After a collection write has changed its collection, before it
+    /// settles the bytes it reserved (`HeapCache::settle`).
+    Settle,
 }
 
 #[cfg(all(test, not(feature = "loom")))]
@@ -1255,19 +1258,22 @@ impl HeapCache {
             }
         }
 
-        if let (Some(key), Some(_vtype)) = (victim_key, victim_type) {
-            let verifier = self.multi_type_verifier();
-
-            if let Some((location, _)) = self.hashtable.lookup(&key, &verifier)
-                && self.hashtable.remove(&key, location)
-            {
-                let typed_loc = TypedLocation::from_location(location);
-                self.deallocate_typed_slot(typed_loc);
-                return true;
-            }
+        let (Some(key), Some(_vtype)) = (victim_key, victim_type) else {
+            return false;
+        };
+        let verifier = self.multi_type_verifier();
+        if let Some((location, _)) = self.hashtable.lookup(&key, &verifier)
+            && self.hashtable.remove(&key, location)
+        {
+            let typed_loc = TypedLocation::from_location(location);
+            self.deallocate_typed_slot(typed_loc);
         }
-
-        false
+        // A victim was found, so the cache has items to evict: if another
+        // write removed this one first, or its create has not published it
+        // yet, the caller samples again. `false` is kept for a cache with
+        // nothing to evict, which `make_room` answers with `OutOfMemory`;
+        // its eviction bound stops a caller whose victims cannot be removed.
+        true
     }
 
     /// Evict using random selection.
@@ -1288,6 +1294,10 @@ impl HeapCache {
             return false;
         }
 
+        // Whether any item other than `keep` was found: one that another
+        // write removed first, or whose create has not published it yet, is
+        // still an item the caller can evict on a later try.
+        let mut found = false;
         // Try to find an occupied slot across all storage types
         for i in 0..total_occupied {
             let sample_idx = (start.wrapping_mul(2654435761).wrapping_add(i)) % total_occupied;
@@ -1305,6 +1315,7 @@ impl HeapCache {
             };
 
             if let Some(key) = key {
+                found = true;
                 let verifier = self.multi_type_verifier();
 
                 if let Some((location, _)) = self.hashtable.lookup(&key, &verifier)
@@ -1317,7 +1328,7 @@ impl HeapCache {
             }
         }
 
-        false
+        found
     }
 
     /// Sample a random occupied slot from string storage, returning its key
@@ -1771,12 +1782,23 @@ impl HeapCache {
     /// S3-FIFO can evict it, and the write then finds it gone and creates it
     /// again.
     fn reserve(&self, key: &[u8], bytes: usize) -> CacheResult<Reservation<'_>> {
+        // Every collection write passes here, so a cache of collections
+        // alone calibrates its fragmentation ratio as one of strings does.
+        self.maybe_calibrate();
         self.make_room(bytes, Some(key))?;
         self.bytes_used.fetch_add(bytes, Ordering::Relaxed);
         Ok(Reservation {
             bytes_used: &self.bytes_used,
             bytes,
         })
+    }
+
+    /// Settle `reserved` for a write that changed its collection by `delta`
+    /// (see [`Reservation::settle`]).
+    fn settle(&self, reserved: Reservation<'_>, delta: isize) {
+        #[cfg(all(test, not(feature = "loom")))]
+        self.pause_at(Pause::Settle);
+        reserved.settle(delta);
     }
 
     /// The holder the S3-FIFO policy acts on queue entries through.
@@ -2300,7 +2322,7 @@ impl HashCache for HeapCache {
             else {
                 continue;
             };
-            reserved.settle(bytes_delta);
+            self.settle(reserved, bytes_delta);
             return Ok(created);
         }
     }
@@ -2484,7 +2506,7 @@ impl HashCache for HeapCache {
             else {
                 continue;
             };
-            reserved.settle(bytes_delta);
+            self.settle(reserved, bytes_delta);
             return Ok(set);
         }
     }
@@ -2510,7 +2532,7 @@ impl HashCache for HeapCache {
                 continue;
             };
             let (new_value, bytes_delta) = result?;
-            reserved.settle(bytes_delta);
+            self.settle(reserved, bytes_delta);
             return Ok(new_value);
         }
     }
@@ -2535,7 +2557,7 @@ impl ListCache for HeapCache {
             else {
                 continue;
             };
-            reserved.settle(bytes_added as isize);
+            self.settle(reserved, bytes_added as isize);
             return Ok(len);
         }
     }
@@ -2558,7 +2580,7 @@ impl ListCache for HeapCache {
             else {
                 continue;
             };
-            reserved.settle(bytes_added as isize);
+            self.settle(reserved, bytes_added as isize);
             return Ok(len);
         }
     }
@@ -2694,9 +2716,16 @@ impl ListCache for HeapCache {
         }
         match self.lookup_typed(key, ValueType::List)? {
             Some((idx, generation)) => {
+                // The new value replaces one of at least no bytes: it grows
+                // the list by its length at most. A shorter value is settled
+                // as a negative change.
+                let reserved = self.reserve(key, value.len())?;
                 match self.list_storage.lset(idx, generation, key, index, value) {
-                    Some(true) => Ok(()),
-                    Some(false) => Err(CacheError::InvalidOffset),
+                    Some(Some(delta)) => {
+                        self.settle(reserved, delta);
+                        Ok(())
+                    }
+                    Some(None) => Err(CacheError::InvalidOffset),
                     None => Err(CacheError::KeyNotFound),
                 }
             }
@@ -2733,7 +2762,7 @@ impl ListCache for HeapCache {
                 let reserved = self.reserve(key, element_bytes(values))?;
                 match self.list_storage.lpush(idx, generation, key, values, false) {
                     Some((len, bytes_added)) => {
-                        reserved.settle(bytes_added as isize);
+                        self.settle(reserved, bytes_added as isize);
                         Ok(len)
                     }
                     None => Ok(0),
@@ -2752,7 +2781,7 @@ impl ListCache for HeapCache {
                 let reserved = self.reserve(key, element_bytes(values))?;
                 match self.list_storage.rpush(idx, generation, key, values, false) {
                     Some((len, bytes_added)) => {
-                        reserved.settle(bytes_added as isize);
+                        self.settle(reserved, bytes_added as isize);
                         Ok(len)
                     }
                     None => Ok(0),
@@ -2782,7 +2811,7 @@ impl SetCache for HeapCache {
             else {
                 continue;
             };
-            reserved.settle(bytes_added as isize);
+            self.settle(reserved, bytes_added as isize);
             return Ok(added);
         }
     }
