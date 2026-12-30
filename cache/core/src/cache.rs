@@ -6974,9 +6974,11 @@ mod tests {
                 interpose::SET_BEFORE_PUBLISH,
                 2,
                 |cache| cache.set(KEY, b"100", b"", TTL).unwrap(),
-                |cache| answers
-                    .borrow_mut()
-                    .push(cache.increment(KEY, 1, Some(0), TTL)),
+                |cache| {
+                    answers
+                        .borrow_mut()
+                        .push(cache.increment(KEY, 1, Some(0), TTL))
+                },
                 |cache, fell_back| {
                     let answer = answers.borrow_mut().pop().unwrap();
                     if fell_back {

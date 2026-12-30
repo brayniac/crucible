@@ -271,8 +271,7 @@ impl<'a> Watch<'a> {
         let context = CONTEXT.with(Cell::get).expect("a watch is set");
         let key = std::ptr::slice_from_raw_parts(context.key, context.key_len);
         // SAFETY: both were borrowed for 'a when the watch was set.
-        let (key, fallbacks): (&'a [u8], &'a Fallbacks) =
-            unsafe { (&*key, &*context.fallbacks) };
+        let (key, fallbacks): (&'a [u8], &'a Fallbacks) = unsafe { (&*key, &*context.fallbacks) };
         Ended {
             taken: context.taken,
             location: (!context.taken && watched != NONE).then(|| Location::from_raw(watched)),
@@ -433,7 +432,12 @@ mod tests {
     }
 
     fn pending_on<'a>(fallbacks: &'a Fallbacks, key: &'a [u8]) -> Pending<'a> {
-        let w = watch(Location::new(3), key, fallbacks, fallbacks.flushes_finished());
+        let w = watch(
+            Location::new(3),
+            key,
+            fallbacks,
+            fallbacks.flushes_finished(),
+        );
         before_remove(3);
         note_removed(3);
         w.end().pending.expect("entered")
