@@ -28,7 +28,7 @@ use crate::item::BasicHeader;
 use crate::item_location::ItemLocation;
 use crate::layer::Layer;
 use crate::location::Location;
-use crate::organization::TtlBuckets;
+use crate::organization::{Appended, TtlBuckets};
 use crate::pool::RamPool;
 use crate::segment::{Segment, SegmentKeyVerify};
 use crate::state::State;
@@ -80,9 +80,8 @@ pub struct FlushRequest {
 }
 
 // SAFETY: `buffer_ptr` points into a write buffer on which the request holds
-// a pin and a segment reference, taken in `seal_and_queue_flush`. The buffer
-// cannot return to the pool before `complete_flush` or `cancel_flush` drops
-// that pin.
+// a pin and a segment reference, taken in `queue_flush`. The buffer cannot
+// return to the pool before `complete_flush` or `cancel_flush` drops that pin.
 unsafe impl Send for FlushRequest {}
 
 /// io_uring-based disk layer for the cache hierarchy.
@@ -141,6 +140,16 @@ impl IoUringDiskLayer {
     /// Get the TTL buckets.
     pub fn buckets(&self) -> &TtlBuckets {
         &self.buckets
+    }
+
+    /// Write buffers in the pool, attached to no segment.
+    pub fn write_buffers_available(&self) -> usize {
+        self.buffer_pool.lock().unwrap().available()
+    }
+
+    /// Write buffers the layer was built with.
+    pub fn write_buffers_total(&self) -> usize {
+        self.buffer_pool.lock().unwrap().total()
     }
 
     /// Get current time as coarse seconds.
@@ -221,10 +230,12 @@ impl IoUringDiskLayer {
                 }
             }
 
-            // Loop will allocate a new segment on next iteration
+            // Loop will allocate a new segment on next iteration, unless
+            // another writer that found the same segment unwritable has
+            // already appended one.
             let bucket_index = self.buckets.get_bucket_index(ttl);
             let bucket = self.buckets.get_bucket_by_index(bucket_index);
-            self.allocate_segment_for_bucket(bucket_index, bucket.ttl())?;
+            self.allocate_segment_for_bucket(bucket_index, bucket.ttl(), Some(segment_id))?;
         }
     }
 
@@ -649,7 +660,17 @@ impl IoUringDiskLayer {
         if !segment.cas_metadata(State::Live, State::Sealed, None, None) {
             return; // Already sealed or in wrong state
         }
+        self.queue_flush(segment_id, segment);
+    }
 
+    /// Queue the flush of `segment`, which the caller has just moved from
+    /// `Live` to `Sealed`.
+    ///
+    /// Exactly one caller makes that move for each seal, so each sealed
+    /// segment is queued once: [`Self::seal_and_queue_flush`], or the append
+    /// in [`Self::allocate_segment_for_bucket`] that sealed the bucket's Live
+    /// tail by linking a segment after it.
+    fn queue_flush(&self, segment_id: u32, segment: &DiskSegmentMeta) {
         // The request holds a segment reference and a buffer pin until
         // `complete_flush`: eviction cannot free the segment, nor return the
         // buffer to the pool, while the kernel reads from it.
@@ -689,8 +710,48 @@ impl IoUringDiskLayer {
         }
     }
 
-    /// Allocate a new segment and add it to the specified bucket.
-    fn allocate_segment_for_bucket(&self, bucket_index: usize, ttl: Duration) -> CacheResult<u32> {
+    /// Make sure the bucket's tail is writable after a writer found
+    /// `seen_tail` full or unwritable, and return the segment to write to: a
+    /// new segment appended to the bucket, or the writable tail another
+    /// writer appended since.
+    ///
+    /// `seen_tail` is the segment the writer found full or could not write
+    /// to; `None` accepts any writable tail. The tail is checked again
+    /// under the bucket's chain mutex, so of several writers that found the
+    /// same segment full, or the bucket empty, one appends and the rest use
+    /// its segment. If each appended a segment of its own, each append would
+    /// seal the one before it nearly empty.
+    fn allocate_segment_for_bucket(
+        &self,
+        bucket_index: usize,
+        ttl: Duration,
+        seen_tail: Option<u32>,
+    ) -> CacheResult<u32> {
+        let bucket = self.buckets.get_bucket_by_index(bucket_index);
+        let now = Self::now_secs();
+        let writable = |segment: &DiskSegmentMeta| {
+            let expire_at = segment.expire_at();
+            segment.state() == State::Live
+                && segment.has_write_buffer()
+                && (expire_at == 0 || now < expire_at)
+        };
+        let cache_write_segment = |segment_id: u32| {
+            if bucket_index < self.current_write_segments.len() {
+                self.current_write_segments[bucket_index].store(segment_id, Ordering::Release);
+            }
+        };
+
+        // Checked before reserving too, so a writer that lost the race takes
+        // neither a segment nor a write buffer, and does not fail when the
+        // pool has none.
+        if let Some(tail) = bucket.tail()
+            && Some(tail) != seen_tail
+            && self.pool.get(tail).is_some_and(writable)
+        {
+            cache_write_segment(tail);
+            return Ok(tail);
+        }
+
         let segment_id = self.pool.reserve().ok_or(CacheError::OutOfMemory)?;
 
         let segment = match self.pool.get(segment_id) {
@@ -712,20 +773,36 @@ impl IoUringDiskLayer {
         segment.attach_write_buffer(buf);
 
         // Set segment expiration time
-        let expire_at = crate::clock::deadline(Self::now_secs(), ttl);
+        let expire_at = crate::clock::deadline(now, ttl);
         segment.set_expire_at(expire_at);
         // The bucket a cached write segment must still belong to, checked
         // by `get_or_allocate_write_segment` and the append.
         segment.set_bucket_id(bucket_index as u16);
 
         // Add to bucket
-        let bucket = self.buckets.get_bucket_by_index(bucket_index);
-        match bucket.append_segment(segment_id, &self.pool) {
-            Ok(()) => {
-                if bucket_index < self.current_write_segments.len() {
-                    self.current_write_segments[bucket_index].store(segment_id, Ordering::Release);
+        match bucket.append_segment_after_reporting(segment_id, seen_tail, &self.pool, writable) {
+            Ok(Appended::Linked { sealed_tail }) => {
+                // The link sealed a Live tail: no writer sealed it, so none
+                // queued its flush. Only an expired one is left unqueued --
+                // its items are already misses, and expiry reclaims it and
+                // its buffer.
+                if let Some(tail_id) = sealed_tail
+                    && let Some(tail) = self.pool.get(tail_id)
+                {
+                    let expire_at = tail.expire_at();
+                    if expire_at == 0 || now < expire_at {
+                        self.queue_flush(tail_id, tail);
+                    }
                 }
+                cache_write_segment(segment_id);
                 Ok(segment_id)
+            }
+            Ok(Appended::UseTail(tail)) => {
+                // Another writer appended first.
+                segment.detach_write_buffer();
+                self.pool.release(segment_id);
+                cache_write_segment(tail);
+                Ok(tail)
             }
             Err(_) => {
                 // Return write buffer and release segment
@@ -779,8 +856,9 @@ impl IoUringDiskLayer {
             return Ok(tail_id);
         }
 
-        // Need to allocate new segment
-        self.allocate_segment_for_bucket(bucket_index, bucket.ttl())
+        // Need to allocate new segment. Any writable tail will do: one
+        // that was still `Linking` above is `Live` under the chain mutex.
+        self.allocate_segment_for_bucket(bucket_index, bucket.ttl(), None)
     }
 
     /// Remove all hashtable entries for items in a segment.
@@ -1838,6 +1916,188 @@ mod tests {
             "the sealed segment was not queued for flush"
         );
         layer.complete_flush(segment_id);
+    }
+
+    /// Every segment that is sealed and still holds its write buffer, with
+    /// how many of `queued` name it. A sealed segment is flushed once: none
+    /// is a segment whose buffer is never returned, two is a double free.
+    fn sealed_flush_counts(layer: &IoUringDiskLayer, queued: &[FlushRequest]) -> Vec<(u32, usize)> {
+        (0..layer.pool.segment_count() as u32)
+            .filter(|&id| {
+                let segment = layer.pool.get(id).expect("segment");
+                segment.state() == State::Sealed && segment.has_write_buffer()
+            })
+            .map(|id| (id, queued.iter().filter(|r| r.segment_id == id).count()))
+            .collect()
+    }
+
+    /// Two writers that find one segment full: the first seals it and
+    /// appends a new one, and the second, whose seal then fails, writes to
+    /// the new one rather than appending a third after it. The pool has two
+    /// segments, so a writer that reserved one before looking at the tail
+    /// would fail.
+    #[test]
+    #[cfg(not(feature = "shuttle"))]
+    fn two_writers_on_a_full_segment_leave_no_segment_sealed_without_a_flush() {
+        use crate::segment::interpose;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let layer = IoUringDiskLayerBuilder::new()
+            .pool_id(2)
+            .segment_size(64 * 1024)
+            .segment_count(2)
+            .build();
+        let ttl = Duration::from_secs(60);
+        // 40 KiB in a 64 KiB segment, so neither 30 KiB write fits after it,
+        // and both fit in the next segment.
+        let first = layer
+            .write_item(b"a", &[0u8; 40 * 1024], b"", ttl)
+            .expect("write");
+        let full = first.segment_id(layer.pool.layout());
+        let value = vec![0u8; 30 * 1024];
+
+        // The outer write chooses `full` and stalls; the nested one finds
+        // it full too, seals it and appends the next segment.
+        let other = Rc::new(Cell::new(None));
+        let outer = {
+            let other = Rc::clone(&other);
+            let ptr: *const IoUringDiskLayer = &layer;
+            let _hook = interpose::install(Box::new(move |phase| {
+                if phase == interpose::WRITE_BEFORE_APPEND && other.get().is_none() {
+                    // SAFETY: the layer outlives the hook guard.
+                    let layer = unsafe { &*ptr };
+                    let value = [0u8; 30 * 1024];
+                    other.set(Some(
+                        layer.write_item(b"b", &value, b"", ttl).expect("write"),
+                    ));
+                }
+            }));
+            layer.write_item(b"c", &value, b"", ttl).expect("write")
+        };
+        let other = other.get().expect("the hook ran");
+        let next = other.segment_id(layer.pool.layout());
+        assert_ne!(next, full, "the nested write did not find the segment full");
+
+        let queued = layer.take_flush_queue();
+        assert_eq!(
+            sealed_flush_counts(&layer, &queued),
+            vec![(full, 1)],
+            "a segment was sealed without a flush, or flushed twice"
+        );
+        assert_eq!(
+            outer.segment_id(layer.pool.layout()),
+            next,
+            "the stalled write did not use the segment the other appended"
+        );
+        for request in &queued {
+            layer.complete_flush(request.segment_id);
+        }
+    }
+
+    /// An append that seals the bucket's Live tail by linking after it --
+    /// the tail no writer found full -- queues the tail's flush, since no
+    /// writer did.
+    #[test]
+    fn an_append_that_seals_a_live_tail_queues_its_flush() {
+        let layer = test_layer();
+        let ttl = Duration::from_secs(60);
+        let location = layer.write_item(b"a", b"v", b"", ttl).expect("write");
+        let tail = location.segment_id(layer.pool.layout());
+        let bucket_index = layer.buckets.get_bucket_index(ttl);
+        let bucket_ttl = layer.buckets.get_bucket_by_index(bucket_index).ttl();
+
+        // As a writer whose look at the tail found it unwritable, though it
+        // is writable now: it was still `Linking`, say.
+        let next = layer
+            .allocate_segment_for_bucket(bucket_index, bucket_ttl, Some(tail))
+            .expect("allocate");
+        assert_ne!(next, tail);
+        assert_eq!(layer.pool.get(tail).unwrap().state(), State::Sealed);
+
+        let queued = layer.take_flush_queue();
+        assert_eq!(sealed_flush_counts(&layer, &queued), vec![(tail, 1)]);
+        assert_eq!(
+            queued[0].data_len,
+            layer.pool.get(tail).unwrap().settled_write_offset()
+        );
+        layer.complete_flush(tail);
+        assert!(!layer.pool.get(tail).unwrap().has_write_buffer());
+    }
+
+    /// An append that seals an expired Live tail queues no flush: its items
+    /// are already misses. Expiry takes it and returns its buffer.
+    #[test]
+    fn an_append_that_seals_an_expired_tail_leaves_it_to_expiry() {
+        let clock = crate::clock::TestClock::start();
+        let layer = test_layer();
+        let hashtable = MultiChoiceHashtable::new(10);
+        let ttl = Duration::from_secs(10);
+        let location = layer.write_item(b"a", b"v", b"", ttl).expect("write");
+        let tail = location.segment_id(layer.pool.layout());
+        let free_buffers = layer.write_buffers_available();
+
+        crate::clock::set_virtual_now(clock.now() + 100);
+        layer.write_item(b"b", b"v", b"", ttl).expect("write");
+        assert_eq!(layer.pool.get(tail).unwrap().state(), State::Sealed);
+        assert!(layer.take_flush_queue().is_empty());
+
+        assert_eq!(layer.expire(&hashtable), 1);
+        assert_eq!(layer.write_buffers_available(), free_buffers);
+    }
+
+    /// Several writers on one bucket: every segment sealed is queued for
+    /// flush exactly once. An append that seals a Live tail without queueing
+    /// its flush leaves that segment holding its write buffer.
+    #[test]
+    #[cfg(not(feature = "shuttle"))]
+    fn concurrent_writers_on_one_bucket_queue_one_flush_per_sealed_segment() {
+        const THREADS: usize = 4;
+        const ROUNDS: usize = 20;
+        let ttl = Duration::from_secs(600);
+        for round in 0..ROUNDS {
+            // Room for every item, so nothing is evicted.
+            let layer = IoUringDiskLayerBuilder::new()
+                .pool_id(2)
+                .segment_size(64 * 1024)
+                .segment_count(256)
+                .write_buffer_count(256)
+                .build();
+            std::thread::scope(|s| {
+                for t in 0..THREADS {
+                    let layer = &layer;
+                    s.spawn(move || {
+                        let value = [0u8; 4000];
+                        for i in 0..1000 / THREADS {
+                            layer
+                                .write_item(format!("{t}-{i}").as_bytes(), &value, b"", ttl)
+                                .expect("write");
+                        }
+                    });
+                }
+            });
+            let queued = layer.take_flush_queue();
+            let counts = sealed_flush_counts(&layer, &queued);
+            let wrong: Vec<_> = counts.iter().filter(|(_, n)| *n != 1).collect();
+            assert!(
+                wrong.is_empty(),
+                "round {round}: sealed segments not queued exactly once: {wrong:?}"
+            );
+            assert_eq!(
+                counts.len(),
+                queued.len(),
+                "round {round}: a queued segment is not sealed"
+            );
+            for request in &queued {
+                layer.complete_flush(request.segment_id);
+            }
+            // The bucket's tail is the only segment left with a buffer.
+            assert_eq!(
+                layer.write_buffers_available(),
+                layer.write_buffers_total() - 1,
+                "round {round}"
+            );
+        }
     }
 
     /// A write whose chosen segment expires, is freed and is given to another

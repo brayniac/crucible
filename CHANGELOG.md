@@ -317,6 +317,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that was never absent answer `:0` (`NOT_FOUND`) while it stayed readable. The delete looks the
   key up again; a key holding a hash, list or set takes the same path. In every release from
   v0.2.0 to v0.5.1
+- With the segment backend's disk tier (io_uring), when several threads wrote to it at once,
+  segments were left in RAM, never written to disk, each holding a write buffer: when two writers
+  found a bucket's write segment full, or the bucket empty, each appended a new segment, and the
+  later append sealed the earlier one, nearly empty, without queueing its flush. Ordinary SETs get
+  here, as RAM eviction demotes items to the disk tier from every worker. Such a segment kept its
+  buffer until it was evicted or expired, and the disk tier evicts only when no segment is free, so
+  the write buffers ran out and demotions to disk failed for want of one while most disk segments
+  were free. A writer now uses the segment another appended in the meantime, and an append that
+  seals an unexpired write segment queues its flush. Affects v0.4.0 to v0.5.1
 - With the segment backend's disk tier (io_uring), a full segment could be left in RAM and never
   written to disk: its seal failed when another thread changed the segment's chain link at the
   same moment (the bucket's head being evicted, for one), and the write then sealed the segment, on
@@ -386,6 +395,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   v0.5.1
 - `heap-cache` library: a hash, list or set operation that ran while its key was deleted or evicted
   could read or change another key that had just been created. Affects v0.2.7 to v0.5.1
+- `heap-cache` library: `hdel`, `lpop`, `rpop`, `lpop_count`, `rpop_count`, `ltrim`, `srem`, `spop`
+  and `spop_count` that emptied a hash, list or set could delete a field, element or member another
+  thread had just written to it: the write was acknowledged and then freed with the collection. A
+  collection created again under the key in between could be removed instead. Affects v0.2.7 to
+  v0.5.1. The server's RESP hash, list and set commands on the heap backend, which run this code,
+  are unreleased
+- `heap-cache` library: `ltrim` did not subtract the bytes of the elements it removed, so
+  `bytes_used` kept counting them after the list was trimmed or deleted. Affects v0.2.7 to v0.5.1
 - With the slab and heap backends, RESP APPEND to a key that did not exist, from several
   connections at once, could keep only some of the appended values. Affects v0.2.0 to v0.5.1
 - With `backend = "slab"` and more than one worker, concurrent SETs could evict a whole slab of live

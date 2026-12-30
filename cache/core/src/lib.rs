@@ -135,7 +135,7 @@ mod organization;
 
 // Phase 5 re-exports
 pub use organization::{
-    ChainError, FifoChain, MAX_TTL_BUCKETS, TtlBucket, TtlBucketError, TtlBuckets,
+    Appended, ChainError, FifoChain, MAX_TTL_BUCKETS, TtlBucket, TtlBucketError, TtlBuckets,
 };
 
 // Phase 6 - Eviction

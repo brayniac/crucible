@@ -17,4 +17,4 @@ mod fifo;
 mod ttl_buckets;
 
 pub use fifo::{ChainError, FifoChain};
-pub use ttl_buckets::{MAX_TTL_BUCKETS, TtlBucket, TtlBucketError, TtlBuckets};
+pub use ttl_buckets::{Appended, MAX_TTL_BUCKETS, TtlBucket, TtlBucketError, TtlBuckets};
