@@ -315,6 +315,11 @@ pub(crate) mod interpose {
     /// `TtlBucket::remove_locked`: between the check of the segment's state
     /// and the check of its bucket id.
     pub(crate) const REMOVE_BETWEEN_CHECKS: u8 = 14;
+    /// The RAM layers' `get_item` and `TieredCache`'s zero-copy read: after
+    /// the location was unpacked and the segment's state checked, before the
+    /// segment is pinned. A reader stalled here holds a location whose
+    /// segment may be evicted and reused before the pin (CRUCIBLE-129).
+    pub(crate) const GET_BEFORE_PIN: u8 = 15;
 
     /// What a test installs: called with the phase.
     pub(crate) type Hook = Box<dyn FnMut(u8)>;
