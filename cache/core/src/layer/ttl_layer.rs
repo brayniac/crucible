@@ -1885,7 +1885,7 @@ impl Layer for TtlLayer {
             return None;
         }
 
-        let (_, segment_id, _, offset) = location.unpack(self.pool.layout());
+        let (_, segment_id, incarnation, offset) = location.unpack(self.pool.layout());
         let segment = self.pool.get(segment_id)?;
 
         // Check segment state. Condemned is excluded: the hashtable entries are
@@ -1895,18 +1895,15 @@ impl Layer for TtlLayer {
             return None;
         }
 
-        // Check segment-level TTL first (cheap atomic read)
-        let now = Self::now_secs();
-        let expire_at = segment.expire_at();
-        if expire_at > 0 && now >= expire_at {
-            return None;
-        }
+        #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+        crate::segment::interpose::fire(crate::segment::interpose::GET_BEFORE_PIN);
 
-        // Verify key matches (before acquiring ref count)
-        let header_info = segment.verify_key_unexpired(offset, key, now)?;
-
-        // Get item using pre-verified header info (single parse path)
-        segment.get_item_verified(offset, header_info).ok()
+        // Pin the location's incarnation, then check the segment's TTL, the
+        // key and deletion under the pin. Checking the key first left a
+        // window in which the segment could be evicted and reused, and the
+        // guard then served the next incarnation's bytes at `offset`
+        // (CRUCIBLE-129).
+        segment.get_item_at(offset, key, incarnation).ok()
     }
 
     fn mark_deleted(&self, location: ItemLocation) {
@@ -1918,9 +1915,12 @@ impl Layer for TtlLayer {
             return None;
         }
 
-        let segment = self.pool.get(location.segment_id(self.pool.layout()))?;
+        let (_, segment_id, incarnation, _) = location.unpack(self.pool.layout());
+        let segment = self.pool.get(segment_id)?;
         let now = Self::now_secs();
-        segment.segment_ttl(now)
+        // Under a pin of the location's incarnation: a reused segment's
+        // deadline is another item's (CRUCIBLE-129).
+        crate::layer::read_if_current(segment, incarnation, || segment.segment_ttl(now))
     }
 
     fn item_expiry(&self, location: ItemLocation) -> Option<crate::KeyExpiry> {
@@ -1928,12 +1928,15 @@ impl Layer for TtlLayer {
             return None;
         }
 
-        let segment = self.pool.get(location.segment_id(self.pool.layout()))?;
+        let (_, segment_id, incarnation, _) = location.unpack(self.pool.layout());
+        let segment = self.pool.get(segment_id)?;
         // Reads treat a segment deadline of 0 as none.
-        Some(crate::KeyExpiry::from_deadline(
-            segment.expire_at(),
-            Self::now_secs(),
-        ))
+        crate::layer::read_if_current(segment, incarnation, || {
+            Some(crate::KeyExpiry::from_deadline(
+                segment.expire_at(),
+                Self::now_secs(),
+            ))
+        })
     }
 
     fn evict<H: Hashtable>(&self, hashtable: &H) -> bool {
@@ -3193,6 +3196,81 @@ mod tests {
             layer.pool.get(chosen).expect("segment").live_items(),
             1,
             "the stalled write appended into a segment another bucket owns"
+        );
+    }
+
+    /// A GET that stalls after resolving its location, while the segment
+    /// expires, is freed and is reused, answers a miss -- not the bytes the
+    /// segment's next incarnation holds at that offset (CRUCIBLE-129).
+    #[test]
+    #[cfg(not(feature = "shuttle"))]
+    fn a_get_stalled_before_its_pin_does_not_read_a_reused_segment() {
+        use crate::segment::interpose;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let clock = crate::clock::TestClock::start();
+        let layer = create_test_layer();
+        let hashtable = crate::hashtable_impl::MultiChoiceHashtable::new(10);
+        // Long-lived buckets of one segment each fill all but one segment,
+        // so the victim's is the only one the replacement can be given.
+        let segments = layer.free_segment_count();
+        for i in 0..segments as u64 - 1 {
+            layer
+                .write_item(b"long", b"v", b"", Duration::from_secs(500 + 8 * i))
+                .expect("write");
+        }
+        // Same key length and value length: the replacement's header has
+        // the victim's shape, so the victim's header over its bytes reads as
+        // a valid item.
+        let victim = layer
+            .write_item(b"victim", &[b'v'; 1000], b"", Duration::from_secs(4))
+            .expect("victim");
+        let (_, victim_segment, _, victim_offset) = victim.unpack(layer.pool.layout());
+
+        let reused = Rc::new(Cell::new(None));
+        let value = {
+            let reused = Rc::clone(&reused);
+            let layer_ptr: *const TtlLayer = &layer;
+            let ht: *const crate::hashtable_impl::MultiChoiceHashtable = &hashtable;
+            let now = clock.now();
+            let _hook = interpose::install(Box::new(move |phase| {
+                if phase != interpose::GET_BEFORE_PIN || reused.get().is_some() {
+                    return;
+                }
+                // SAFETY: both outlive the hook guard.
+                let (layer, ht) = unsafe { (&*layer_ptr, &*ht) };
+                crate::clock::set_virtual_now(now + 100);
+                assert_eq!(layer.expire(ht), 1, "the victim's segment must be freed");
+                crate::clock::set_virtual_now(now);
+                let location = layer
+                    .write_item(b"other.", &[b'o'; 1000], b"", Duration::from_secs(3600))
+                    .expect("reuse");
+                reused.set(Some(location));
+            }));
+            layer
+                .get_item(victim, b"victim")
+                .map(|guard| guard.value().to_vec())
+        };
+
+        let reused = reused.get().expect("the hook must run");
+        let (_, reused_segment, _, reused_offset) = reused.unpack(layer.pool.layout());
+        assert_eq!(
+            (reused_segment, reused_offset),
+            (victim_segment, victim_offset),
+            "the replacement must land where the victim was; the test is vacuous"
+        );
+        if let Some(value) = value {
+            assert!(
+                value.iter().all(|&b| b == b'v'),
+                "a stale GET answered bytes of the reused segment (CRUCIBLE-129)"
+            );
+        }
+        assert_eq!(layer.item_ttl(victim), None, "the TTL of another item");
+        assert_eq!(
+            layer.item_expiry(victim),
+            None,
+            "the expiry of another item"
         );
     }
 

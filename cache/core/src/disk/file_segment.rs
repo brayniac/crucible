@@ -417,12 +417,13 @@ impl<'a> SegmentGuard for FileSegment<'a> {
         self.inner.get_item(offset, key)
     }
 
-    fn get_item_verified(
+    fn get_item_at(
         &self,
         offset: u32,
-        header_info: (u8, u8, u32),
+        key: &[u8],
+        incarnation: u8,
     ) -> Result<Self::Guard<'_>, CacheError> {
-        self.inner.get_item_verified(offset, header_info)
+        self.inner.get_item_at(offset, key, incarnation)
     }
 }
 
@@ -465,8 +466,9 @@ impl FileSegment<'_> {
         &self,
         offset: u32,
         key: &[u8],
+        incarnation: u8,
     ) -> Result<crate::slice_segment::ValueRefRaw, CacheError> {
-        self.inner.get_value_ref_raw(offset, key)
+        self.inner.get_value_ref_raw(offset, key, incarnation)
     }
 }
 

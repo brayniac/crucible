@@ -1192,8 +1192,6 @@ impl Layer for IoUringDiskLayer {
             return None;
         }
 
-        let header_info = segment.verify_key_unexpired(offset, key, now)?;
-
         // Build a BasicItemGuard from the write buffer data. Both back-outs
         // in here return the reference; see `pin_for_buffer_read`.
         let ref_count_ptr = segment.ref_count_ptr();
@@ -1204,6 +1202,13 @@ impl Layer for IoUringDiskLayer {
             self.release_buffer_read(segment);
             return None;
         }
+        // The key is checked under the pin, after the tag: checked before,
+        // it described the item at `offset` in whatever incarnation the
+        // segment held then (CRUCIBLE-129).
+        let Some(header_info) = segment.verify_key_unexpired(offset, key, now) else {
+            self.release_buffer_read(segment);
+            return None;
+        };
 
         let (key_len, optional_len, value_len) = header_info;
 
@@ -1271,9 +1276,12 @@ impl Layer for IoUringDiskLayer {
             return None;
         }
 
-        let segment = self.pool.get(location.segment_id(self.pool.layout()))?;
+        let (_, segment_id, incarnation, _) = location.unpack(self.pool.layout());
+        let segment = self.pool.get(segment_id)?;
         let now = Self::now_secs();
-        segment.segment_ttl(now)
+        // Under a pin of the location's incarnation: a reused segment's
+        // deadline is another item's (CRUCIBLE-129).
+        crate::layer::read_if_current(segment, incarnation, || segment.segment_ttl(now))
     }
 
     fn item_expiry(&self, location: ItemLocation) -> Option<crate::KeyExpiry> {
@@ -1281,12 +1289,15 @@ impl Layer for IoUringDiskLayer {
             return None;
         }
 
-        let segment = self.pool.get(location.segment_id(self.pool.layout()))?;
+        let (_, segment_id, incarnation, _) = location.unpack(self.pool.layout());
+        let segment = self.pool.get(segment_id)?;
         // Reads treat a segment deadline of 0 as none.
-        Some(crate::KeyExpiry::from_deadline(
-            segment.expire_at(),
-            Self::now_secs(),
-        ))
+        crate::layer::read_if_current(segment, incarnation, || {
+            Some(crate::KeyExpiry::from_deadline(
+                segment.expire_at(),
+                Self::now_secs(),
+            ))
+        })
     }
 
     fn evict<H: Hashtable>(&self, hashtable: &H) -> bool {
