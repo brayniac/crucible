@@ -288,6 +288,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Proxy: PING was answered only after a connection to node 0 was made, so with node 0 down a
   health check got `-ERR backend unavailable` and was disconnected. PING is now answered without a
   backend. Affects v0.4.0 to v0.5.1, and v0.3.5 to v0.3.8 run with `--async`
+- **Heap backend: a slot freed and reused 512 times let a stale location reach another key's item.**
+  A location carries 9 bits of its slot's generation, so a command that looked a key up, then
+  was delayed while the slot was freed and reused a multiple of 512 times, matched the slot again.
+  The free list is last in, first out, so the overwrites of one key reuse one or two slots, and a
+  key deleted and created again in a loop reuses one. The effects, all fixed:
+  - With `policy = "s3fifo"`, the heap backend's default, a key overwritten often could be evicted
+    while the cache was far below its memory limit: a small-queue entry queued for an old value
+    named the key's current one and evicted it. Each queue entry now keeps the slot's full 32-bit
+    generation, and eviction acts on it only while holding the slot. Affects v0.5.0 and v0.5.1,
+    with the heap backend. Earlier releases evicted from these queues only when memory or slots
+    were short.
+  - A GET whose lookup was delayed that long could answer the value of the key that had since taken
+    the slot. A string read now checks the key of the entry it reads. Affects v0.3.1 to v0.5.1 (v0.2.0
+    to v0.3.0 after 4096 reuses), with the heap backend.
+  - An EXISTS, or a memcache `add` or `replace`, of a key whose item had expired could remove the
+    key's live item, losing an acknowledged SET: it found the old item expired, and its remove,
+    delayed that long, matched the live item that had taken the slot. Through a location that had
+    come to name another key's item, an EXISTS answered 1 and an `add` was refused for an absent
+    key. A DEL could answer 0 while it removed a live item. A command now checks an item and
+    unlinks it in one step, while the slot cannot be freed, and checks the key. Affects v0.5.0 and
+    v0.5.1, with the heap backend.
+  - `heap-cache` library, with `data_structures(true)`: a hash, list or set command could read or
+    write another key's collection, so an HSET could land its field in another key's hash. Every
+    hash, list and set operation now checks the key under the slot's lock as well as the
+    generation. Affects the `heap-cache` library in v0.3.1 to v0.5.1 (v0.2.7 to v0.3.0 after 65,536
+    reuses). `crucible-server` v0.5.1 and earlier created no hash, list or set, so its users are
+    affected only by the effects above.
+
+  A stale location can still name a newer item of the same key: a command on it then acts on an
+  item that was the key's current one at some moment after the command started. Not covered: a
+  create that loses its insert to another write of the key stores the key's item in a slot and frees
+  it without its ever being indexed, and a write whose location has wrapped onto that slot at that
+  moment is acknowledged and lost.
 - Proxy: a GET that missed the local cache could cache the value it read before a write of the
   key, or a flush, and keep it for up to `cache.ttl_ms` (5 minutes by default) or until the next
   write of the key. This happened when the GET's reply was handled after the write's reply: for

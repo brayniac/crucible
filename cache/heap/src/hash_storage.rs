@@ -3,6 +3,15 @@
 //! Provides per-slot RwLock protected hash storage with efficient small/large
 //! encoding for fields.
 //!
+//! # Naming a slot
+//!
+//! An operation on a hash names its slot by index, generation and key.
+//! The generation has 9 bits, so it matches again once the slot has been
+//! freed 512 times; the key, compared under the slot's lock, keeps a stale
+//! location from reaching another key's hash. Where an operation's doc
+//! says the slot no longer holds `expected_gen`, it means this pair. See
+//! `MAX_GENERATION` in `location.rs`.
+//!
 //! # Design
 //!
 //! - Each slot holds a hash (field -> value mapping)
@@ -16,6 +25,7 @@ use smallvec::SmallVec;
 use std::collections::HashMap;
 use std::time::Duration;
 
+use crate::location::Unlink;
 use crate::sync::{AtomicU16, AtomicU32, AtomicU64, Ordering, spin_loop};
 
 /// Threshold for switching from SmallVec to HashMap.
@@ -487,6 +497,7 @@ impl HashStorage {
         &self,
         idx: u32,
         expected_gen: u16,
+        key: &[u8],
         field: &[u8],
         value: &[u8],
         write_expired: bool,
@@ -498,8 +509,9 @@ impl HashStorage {
 
         let mut guard = slot.data.write();
         // Checked again under the lock: the slot may have been freed and
-        // reused for another key since the check above.
-        if slot.generation() != expected_gen {
+        // reused since the check above. The key is checked too: the
+        // generation alone can match a slot reused 512 times since.
+        if slot.generation() != expected_gen || !holds_key(&guard, key) {
             return None;
         }
         let data = guard.as_mut()?;
@@ -537,6 +549,7 @@ impl HashStorage {
         &self,
         idx: u32,
         expected_gen: u16,
+        key: &[u8],
         field: &[u8],
         value: &[u8],
         write_expired: bool,
@@ -548,8 +561,9 @@ impl HashStorage {
 
         let mut guard = slot.data.write();
         // Checked again under the lock: the slot may have been freed and
-        // reused for another key since the check above.
-        if slot.generation() != expected_gen {
+        // reused since the check above. The key is checked too: the
+        // generation alone can match a slot reused 512 times since.
+        if slot.generation() != expected_gen || !holds_key(&guard, key) {
             return None;
         }
         let data = guard.as_mut()?;
@@ -586,6 +600,7 @@ impl HashStorage {
         &self,
         idx: u32,
         expected_gen: u16,
+        key: &[u8],
         field: &[u8],
         delta: i64,
         write_expired: bool,
@@ -598,9 +613,10 @@ impl HashStorage {
         }
 
         let mut guard = slot.data.write();
-        // Checked again under the lock: the hash may have been deleted and
-        // its slot reused for another key since the check above.
-        if slot.generation() != expected_gen {
+        // Checked again under the lock: the slot may have been freed and
+        // reused since the check above. The key is checked too: the
+        // generation alone can match a slot reused 512 times since.
+        if slot.generation() != expected_gen || !holds_key(&guard, key) {
             return None;
         }
         let data = guard.as_mut()?;
@@ -638,7 +654,7 @@ impl HashStorage {
     }
 
     /// Get a field from a hash.
-    pub fn hget(&self, idx: u32, expected_gen: u16, field: &[u8]) -> Option<Vec<u8>> {
+    pub fn hget(&self, idx: u32, expected_gen: u16, key: &[u8], field: &[u8]) -> Option<Vec<u8>> {
         let slot = self.get(idx)?;
         if slot.generation() != expected_gen {
             return None;
@@ -646,8 +662,9 @@ impl HashStorage {
 
         let guard = slot.data.read();
         // Checked again under the lock: the slot may have been freed and
-        // reused for another key since the check above.
-        if slot.generation() != expected_gen {
+        // reused since the check above. The key is checked too: the
+        // generation alone can match a slot reused 512 times since.
+        if slot.generation() != expected_gen || !holds_key(&guard, key) {
             return None;
         }
         let data = guard.as_ref()?;
@@ -661,7 +678,12 @@ impl HashStorage {
     }
 
     /// Get all fields and values from a hash.
-    pub fn hgetall(&self, idx: u32, expected_gen: u16) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+    pub fn hgetall(
+        &self,
+        idx: u32,
+        expected_gen: u16,
+        key: &[u8],
+    ) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
         let slot = self.get(idx)?;
         if slot.generation() != expected_gen {
             return None;
@@ -669,8 +691,9 @@ impl HashStorage {
 
         let guard = slot.data.read();
         // Checked again under the lock: the slot may have been freed and
-        // reused for another key since the check above.
-        if slot.generation() != expected_gen {
+        // reused since the check above. The key is checked too: the
+        // generation alone can match a slot reused 512 times since.
+        if slot.generation() != expected_gen || !holds_key(&guard, key) {
             return None;
         }
         let data = guard.as_ref()?;
@@ -694,7 +717,13 @@ impl HashStorage {
     /// Delete fields from a hash.
     ///
     /// Returns (fields_removed, bytes_freed), or None if slot invalid.
-    pub fn hdel(&self, idx: u32, expected_gen: u16, fields: &[&[u8]]) -> Option<(usize, usize)> {
+    pub fn hdel(
+        &self,
+        idx: u32,
+        expected_gen: u16,
+        key: &[u8],
+        fields: &[&[u8]],
+    ) -> Option<(usize, usize)> {
         let slot = self.get(idx)?;
         if slot.generation() != expected_gen {
             return None;
@@ -702,8 +731,9 @@ impl HashStorage {
 
         let mut guard = slot.data.write();
         // Checked again under the lock: the slot may have been freed and
-        // reused for another key since the check above.
-        if slot.generation() != expected_gen {
+        // reused since the check above. The key is checked too: the
+        // generation alone can match a slot reused 512 times since.
+        if slot.generation() != expected_gen || !holds_key(&guard, key) {
             return None;
         }
         let data = guard.as_mut()?;
@@ -720,7 +750,7 @@ impl HashStorage {
     }
 
     /// Check if a field exists in a hash.
-    pub fn hexists(&self, idx: u32, expected_gen: u16, field: &[u8]) -> Option<bool> {
+    pub fn hexists(&self, idx: u32, expected_gen: u16, key: &[u8], field: &[u8]) -> Option<bool> {
         let slot = self.get(idx)?;
         if slot.generation() != expected_gen {
             return None;
@@ -728,8 +758,9 @@ impl HashStorage {
 
         let guard = slot.data.read();
         // Checked again under the lock: the slot may have been freed and
-        // reused for another key since the check above.
-        if slot.generation() != expected_gen {
+        // reused since the check above. The key is checked too: the
+        // generation alone can match a slot reused 512 times since.
+        if slot.generation() != expected_gen || !holds_key(&guard, key) {
             return None;
         }
         let data = guard.as_ref()?;
@@ -743,7 +774,7 @@ impl HashStorage {
     }
 
     /// Get the number of fields in a hash.
-    pub fn hlen(&self, idx: u32, expected_gen: u16) -> Option<usize> {
+    pub fn hlen(&self, idx: u32, expected_gen: u16, key: &[u8]) -> Option<usize> {
         let slot = self.get(idx)?;
         if slot.generation() != expected_gen {
             return None;
@@ -751,8 +782,9 @@ impl HashStorage {
 
         let guard = slot.data.read();
         // Checked again under the lock: the slot may have been freed and
-        // reused for another key since the check above.
-        if slot.generation() != expected_gen {
+        // reused since the check above. The key is checked too: the
+        // generation alone can match a slot reused 512 times since.
+        if slot.generation() != expected_gen || !holds_key(&guard, key) {
             return None;
         }
         let data = guard.as_ref()?;
@@ -766,7 +798,7 @@ impl HashStorage {
     }
 
     /// Get all field names in a hash.
-    pub fn hkeys(&self, idx: u32, expected_gen: u16) -> Option<Vec<Vec<u8>>> {
+    pub fn hkeys(&self, idx: u32, expected_gen: u16, key: &[u8]) -> Option<Vec<Vec<u8>>> {
         let slot = self.get(idx)?;
         if slot.generation() != expected_gen {
             return None;
@@ -774,8 +806,9 @@ impl HashStorage {
 
         let guard = slot.data.read();
         // Checked again under the lock: the slot may have been freed and
-        // reused for another key since the check above.
-        if slot.generation() != expected_gen {
+        // reused since the check above. The key is checked too: the
+        // generation alone can match a slot reused 512 times since.
+        if slot.generation() != expected_gen || !holds_key(&guard, key) {
             return None;
         }
         let data = guard.as_ref()?;
@@ -789,7 +822,7 @@ impl HashStorage {
     }
 
     /// Get all values in a hash.
-    pub fn hvals(&self, idx: u32, expected_gen: u16) -> Option<Vec<Vec<u8>>> {
+    pub fn hvals(&self, idx: u32, expected_gen: u16, key: &[u8]) -> Option<Vec<Vec<u8>>> {
         let slot = self.get(idx)?;
         if slot.generation() != expected_gen {
             return None;
@@ -797,8 +830,9 @@ impl HashStorage {
 
         let guard = slot.data.read();
         // Checked again under the lock: the slot may have been freed and
-        // reused for another key since the check above.
-        if slot.generation() != expected_gen {
+        // reused since the check above. The key is checked too: the
+        // generation alone can match a slot reused 512 times since.
+        if slot.generation() != expected_gen || !holds_key(&guard, key) {
             return None;
         }
         let data = guard.as_ref()?;
@@ -811,36 +845,26 @@ impl HashStorage {
         Some(data.fields.values())
     }
 
-    /// Whether the hash at a slot has expired, or `None` if the slot no
-    /// longer holds generation `expected_gen`.
-    pub fn expired(&self, idx: u32, expected_gen: u16) -> Option<bool> {
-        let slot = self.get(idx)?;
-        if slot.generation() != expected_gen {
-            return None;
-        }
-        let guard = slot.data.read();
-        // Checked again under the lock: the slot may have been freed and
-        // reused for another key since the check above.
-        if slot.generation() != expected_gen {
-            return None;
-        }
-        let data = guard.as_ref()?;
-        Some(data.expire_at != 0 && is_expired(data.expire_at))
-    }
-
     /// Set when the hash at a slot expires: a deadline in unix seconds, or 0
     /// for no expiry. Returns `Some(false)` without writing if the hash has
     /// already expired, and `None` if the slot no longer holds generation
     /// `expected_gen`.
-    pub fn set_expire_at(&self, idx: u32, expected_gen: u16, expire_at: u32) -> Option<bool> {
+    pub fn set_expire_at(
+        &self,
+        idx: u32,
+        expected_gen: u16,
+        key: &[u8],
+        expire_at: u32,
+    ) -> Option<bool> {
         let slot = self.get(idx)?;
         if slot.generation() != expected_gen {
             return None;
         }
         let mut guard = slot.data.write();
         // Checked again under the lock: the slot may have been freed and
-        // reused for another key since the check above.
-        if slot.generation() != expected_gen {
+        // reused since the check above. The key is checked too: the
+        // generation alone can match a slot reused 512 times since.
+        if slot.generation() != expected_gen || !holds_key(&guard, key) {
             return None;
         }
         let data = guard.as_mut()?;
@@ -854,15 +878,16 @@ impl HashStorage {
 
     /// The expiry deadline of the hash at a slot (0 for none), or `None` if the slot no
     /// longer holds generation `expected_gen`.
-    pub fn expire_at(&self, idx: u32, expected_gen: u16) -> Option<u32> {
+    pub fn expire_at(&self, idx: u32, expected_gen: u16, key: &[u8]) -> Option<u32> {
         let slot = self.get(idx)?;
         if slot.generation() != expected_gen {
             return None;
         }
         let guard = slot.data.read();
         // Checked again under the lock: the slot may have been freed and
-        // reused for another key since the check above.
-        if slot.generation() != expected_gen {
+        // reused since the check above. The key is checked too: the
+        // generation alone can match a slot reused 512 times since.
+        if slot.generation() != expected_gen || !holds_key(&guard, key) {
             return None;
         }
         let data = guard.as_ref()?;
@@ -910,6 +935,7 @@ impl HashStorage {
         &self,
         idx: u32,
         expected_gen: u16,
+        key: &[u8],
         unlink: impl FnOnce() -> bool,
     ) -> Option<usize> {
         let slot = self.get(idx)?;
@@ -919,8 +945,9 @@ impl HashStorage {
 
         let mut guard = slot.data.write();
         // Checked again under the lock: the slot may have been freed and
-        // reused for another key since the check above.
-        if slot.generation() != expected_gen {
+        // reused since the check above. The key is checked too: the
+        // generation alone can match a slot reused 512 times since.
+        if slot.generation() != expected_gen || !holds_key(&guard, key) {
             return None;
         }
         if !guard.as_ref()?.fields.is_empty() {
@@ -930,6 +957,47 @@ impl HashStorage {
             return None;
         }
         guard.take().map(|data| data.size())
+    }
+
+    /// Remove the hash at a slot if it has expired, with the check and
+    /// `unlink` one step under the slot's lock, as [`Self::remove_if_empty`]
+    /// removes an empty one. A command that finds the key's hash expired
+    /// and then unlinks its entry as a second step can, through a location
+    /// whose generation has wrapped, unlink a newer hash of the key that
+    /// has taken the slot since; under the lock, the hash unlinked is the
+    /// one that has expired.
+    ///
+    /// [`Unlink::Live`], with nothing changed, if the hash has not expired;
+    /// [`Unlink::Gone`] if the slot no longer holds `expected_gen` or any
+    /// data, or `unlink` fails.
+    pub fn remove_if_expired(
+        &self,
+        idx: u32,
+        expected_gen: u16,
+        key: &[u8],
+        unlink: impl FnOnce() -> bool,
+    ) -> Unlink {
+        let Some(slot) = self.get(idx) else {
+            return Unlink::Gone;
+        };
+        if slot.generation() != expected_gen {
+            return Unlink::Gone;
+        }
+
+        let mut guard = slot.data.write();
+        if slot.generation() != expected_gen || !holds_key(&guard, key) {
+            return Unlink::Gone;
+        }
+        let Some(data) = guard.as_ref() else {
+            return Unlink::Gone;
+        };
+        if !(data.expire_at != 0 && is_expired(data.expire_at)) {
+            return Unlink::Live;
+        }
+        if !unlink() {
+            return Unlink::Gone;
+        }
+        Unlink::Removed(guard.take().map_or(0, |data| data.size()))
     }
 }
 
@@ -945,6 +1013,18 @@ fn unpack_head(packed: u64) -> (u32, u32) {
     let index = packed as u32;
     let version = (packed >> 32) as u32;
     (index, version)
+}
+
+/// Whether a slot's data is the hash stored under `key`.
+///
+/// Every operation that names a slot by (index, generation) checks this
+/// under the slot's lock as well as the generation, which has 9 bits and so
+/// matches again once the slot has been freed 512 times. With the key
+/// checked too, a stale location can reach only a hash of the same key;
+/// see `MAX_GENERATION` in `location.rs`.
+#[inline]
+fn holds_key(data: &Option<HashSlotData>, key: &[u8]) -> bool {
+    data.as_ref().is_some_and(|data| *data.key == *key)
 }
 
 /// Calculate expiration timestamp from TTL.
@@ -981,14 +1061,14 @@ mod tests {
         let slot = storage.get(idx).unwrap();
         let guard = slot.data.write();
         std::thread::scope(|s| {
-            let setter = s.spawn(|| storage.set_expire_at(idx, generation, 12345));
+            let setter = s.spawn(|| storage.set_expire_at(idx, generation, b"k", 12345));
             // Let the setter pass its first check and wait on the lock.
             std::thread::sleep(std::time::Duration::from_millis(100));
             slot.increment_generation();
             drop(guard);
             assert_eq!(setter.join().unwrap(), None);
         });
-        assert_eq!(storage.expire_at(idx, slot.generation()), Some(0));
+        assert_eq!(storage.expire_at(idx, slot.generation(), b"k"), Some(0));
     }
 
     #[test]
@@ -1040,43 +1120,53 @@ mod tests {
         // Set fields - returns (fields_created, bytes_delta)
         assert_eq!(
             storage
-                .hset(idx, generation, b"name", b"Alice", false)
+                .hset(idx, generation, b"mykey", b"name", b"Alice", false)
                 .unwrap()
                 .0,
             1
         );
         assert_eq!(
             storage
-                .hset(idx, generation, b"age", b"30", false)
+                .hset(idx, generation, b"mykey", b"age", b"30", false)
                 .unwrap()
                 .0,
             1
         );
         assert_eq!(
             storage
-                .hset(idx, generation, b"name", b"Bob", false)
+                .hset(idx, generation, b"mykey", b"name", b"Bob", false)
                 .unwrap()
                 .0,
             0
         ); // Update
 
         // Get fields
-        assert_eq!(storage.hget(idx, generation, b"name").unwrap(), b"Bob");
-        assert_eq!(storage.hget(idx, generation, b"age").unwrap(), b"30");
-        assert!(storage.hget(idx, generation, b"missing").is_none());
+        assert_eq!(
+            storage.hget(idx, generation, b"mykey", b"name").unwrap(),
+            b"Bob"
+        );
+        assert_eq!(
+            storage.hget(idx, generation, b"mykey", b"age").unwrap(),
+            b"30"
+        );
+        assert!(
+            storage
+                .hget(idx, generation, b"mykey", b"missing")
+                .is_none()
+        );
 
         // Check length
-        assert_eq!(storage.hlen(idx, generation).unwrap(), 2);
+        assert_eq!(storage.hlen(idx, generation, b"mykey").unwrap(), 2);
 
         // Delete field - returns (fields_removed, bytes_freed)
         assert_eq!(
             storage
-                .hdel(idx, generation, &[b"name".as_slice()])
+                .hdel(idx, generation, b"mykey", &[b"name".as_slice()])
                 .unwrap()
                 .0,
             1
         );
-        assert_eq!(storage.hlen(idx, generation).unwrap(), 1);
+        assert_eq!(storage.hlen(idx, generation, b"mykey").unwrap(), 1);
 
         // Deallocate
         storage.deallocate(idx);
@@ -1099,10 +1189,14 @@ mod tests {
         let (idx, _) = storage.allocate().unwrap();
         let generation = storage.init_slot(idx, b"mykey", None, 1).unwrap();
 
-        storage.hset(idx, generation, b"a", b"1", false).unwrap();
-        storage.hset(idx, generation, b"b", b"2", false).unwrap();
+        storage
+            .hset(idx, generation, b"mykey", b"a", b"1", false)
+            .unwrap();
+        storage
+            .hset(idx, generation, b"mykey", b"b", b"2", false)
+            .unwrap();
 
-        let all = storage.hgetall(idx, generation).unwrap();
+        let all = storage.hgetall(idx, generation, b"mykey").unwrap();
         assert_eq!(all.len(), 2);
     }
 
@@ -1115,8 +1209,9 @@ mod tests {
     ///
     /// The generation has 9 bits, so the 513th hash in a slot has the 1st
     /// one's generation again (see
-    /// `a_generation_512_hashes_old_names_the_slot_again`). A writer
-    /// preempted for 512 rounds would then set its field legitimately. Each
+    /// `a_generation_512_hashes_old_names_the_slot_again`), and these hashes
+    /// all have the key the writers name, so a writer preempted for 512
+    /// rounds would then set its field legitimately. Each
     /// storage is therefore used for fewer than 512 hashes, so no two hashes
     /// a writer can see share a generation.
     ///
@@ -1160,7 +1255,7 @@ mod tests {
                                 std::hint::spin_loop();
                                 continue;
                             }
-                            let _ = storage.hset(0, generation as u16, b"stale", b"v", false);
+                            let _ = storage.hset(0, generation as u16, b"k", b"stale", b"v", false);
                         }
                     });
                 }
@@ -1174,7 +1269,7 @@ mod tests {
                     // Until it is published, no writer holds this hash's
                     // generation, so a field in it came from a stale one.
                     for _ in 0..16 {
-                        if storage.hget(idx, generation, b"stale").is_some() {
+                        if storage.hget(idx, generation, b"k", b"stale").is_some() {
                             stale_writes.fetch_add(1, Ordering::Relaxed);
                             break;
                         }
@@ -1191,8 +1286,9 @@ mod tests {
 
     /// The limit `a_stale_generation_does_not_change_the_next_hash` stays
     /// under: a slot's generation has 9 bits, so after 512 hashes in a slot a
-    /// generation read from the first one names the slot again and its write
-    /// lands.
+    /// generation read from the first one names the slot again. Its write
+    /// lands only if the hash there is of the same key: a stale location of
+    /// one key cannot reach another key's hash.
     #[test]
     fn a_generation_512_hashes_old_names_the_slot_again() {
         let storage = HashStorage::new(1);
@@ -1204,13 +1300,37 @@ mod tests {
             let (idx, _) = storage.allocate().unwrap();
             let generation = storage.init_slot(idx, b"k", None, 1).unwrap();
             assert_ne!(generation, old);
-            assert!(storage.hset(idx, old, b"stale", b"v", false).is_none());
+            assert!(
+                storage
+                    .hset(idx, old, b"k", b"stale", b"v", false)
+                    .is_none()
+            );
             storage.deallocate(idx);
         }
 
         let (idx, _) = storage.allocate().unwrap();
+        let generation = storage.init_slot(idx, b"other", None, 1).unwrap();
+        assert_eq!(generation, old);
+        assert!(
+            storage
+                .hset(idx, old, b"k", b"stale", b"v", false)
+                .is_none()
+        );
+        storage.deallocate(idx);
+
+        // 512 more, and the slot holds the same key again.
+        for _ in 0..511 {
+            let (idx, _) = storage.allocate().unwrap();
+            storage.init_slot(idx, b"k", None, 1).unwrap();
+            storage.deallocate(idx);
+        }
+        let (idx, _) = storage.allocate().unwrap();
         let generation = storage.init_slot(idx, b"k", None, 1).unwrap();
         assert_eq!(generation, old);
-        assert!(storage.hset(idx, old, b"stale", b"v", false).is_some());
+        assert!(
+            storage
+                .hset(idx, old, b"k", b"stale", b"v", false)
+                .is_some()
+        );
     }
 }

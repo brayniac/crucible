@@ -16,7 +16,8 @@
 //!
 //! The version counter ensures that even if the index cycles back, the CAS will fail.
 
-use crate::location::SlotLocation;
+use crate::location::{SlotLocation, TypedLocation, ValueType};
+use crate::s3fifo_policy::ItemHolder;
 use crate::slot::Slot;
 use crate::sync::{AtomicU32, AtomicU64, Ordering, spin_loop};
 
@@ -280,11 +281,84 @@ impl SlotStorage {
 unsafe impl Send for SlotStorage {}
 unsafe impl Sync for SlotStorage {}
 
+/// Holds a string item for the S3-FIFO policy. A queue entry's stamp is the
+/// full generation of the item's slot, and the item is held as a read of the
+/// slot, so it cannot be freed and the slot reused while the policy decides.
+/// The queues track strings only; a location of another type is not held.
+impl ItemHolder for SlotStorage {
+    fn with_held<R>(&self, location: u64, stamp: u32, f: impl FnOnce() -> R) -> Option<R> {
+        /// Releases the read on drop, so a panic in `f` does not leave the
+        /// slot held for ever.
+        struct Release<'a>(&'a Slot);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                self.0.release_read();
+            }
+        }
+
+        let loc = TypedLocation::from_location(cache_core::Location::from_raw(location));
+        if loc.value_type() != ValueType::String {
+            return None;
+        }
+        debug_assert_eq!(
+            u32::from(loc.generation()),
+            stamp & u32::from(crate::location::MAX_GENERATION),
+            "a stamp is its location's generation in full"
+        );
+        let slot = self.get(loc.slot_index())?;
+        if !slot.hold_stamp(stamp) {
+            return None;
+        }
+        let _release = Release(slot);
+        Some(f())
+    }
+}
+
 #[cfg(all(test, not(feature = "loom")))]
 mod tests {
     use super::*;
     use crate::entry::HeapEntry;
+    use std::sync::atomic::AtomicBool;
     use std::time::Duration;
+
+    /// `with_held` holds the item for the whole of `f`: a clear of its slot
+    /// started inside `f` claims the entry but waits to free it, and to
+    /// move the slot's generation on, until `f` returns.
+    #[test]
+    fn a_clear_started_inside_with_held_does_not_finish_until_f_returns() {
+        let storage = SlotStorage::new(1);
+        let loc = storage.allocate().expect("a free slot");
+        let slot = storage.get(loc.slot_index()).unwrap();
+        let entry = HeapEntry::allocate(b"key", b"value", Duration::ZERO, 1).unwrap();
+        let generation = slot.store(entry);
+        let stamp = slot.stamp();
+        let location = SlotLocation::new(loc.slot_index(), generation)
+            .to_location()
+            .as_raw();
+        let cleared = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            storage
+                .with_held(location, stamp, || {
+                    s.spawn(|| {
+                        assert!(slot.clear());
+                        cleared.store(true, Ordering::SeqCst);
+                    });
+                    // The clear claims the entry first, then waits for holds.
+                    while slot.is_occupied() {
+                        std::thread::yield_now();
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                    assert!(
+                        !cleared.load(Ordering::SeqCst),
+                        "the clear finished while the item was held"
+                    );
+                    assert_eq!(slot.stamp(), stamp);
+                })
+                .expect("the item is held");
+        });
+        assert!(cleared.load(Ordering::SeqCst));
+        assert_eq!(slot.stamp(), stamp + 1);
+    }
 
     #[test]
     fn test_allocate_deallocate() {

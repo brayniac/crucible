@@ -54,6 +54,22 @@ const MAX_MAIN_CAPACITY: u64 = 1 << 30;
 /// queue is allocated at twice its target.
 const MAX_SMALL_TARGET: u64 = 1 << 29;
 
+/// Holds the item a queue entry names while the policy decides on it.
+///
+/// An entry names its item by hashtable bucket and location, and a location
+/// carries 9 bits of its slot's generation: once the slot has been freed and
+/// reused 512 times, the location of an entry queued before then names the
+/// slot's item again, which can be a newer item of the same key. So each entry
+/// also keeps the slot's full generation, its stamp, and the policy acts on
+/// an entry only while its holder confirms that the slot still holds the
+/// item with that stamp and keeps the slot from being freed.
+pub trait ItemHolder {
+    /// Run `f` while holding the item at `location` if its slot still holds
+    /// the item queued with `stamp`. `None`, without running `f`, if it does
+    /// not: the entry is stale.
+    fn with_held<R>(&self, location: u64, stamp: u32, f: impl FnOnce() -> R) -> Option<R>;
+}
+
 /// S3-FIFO eviction policy.
 pub struct S3FifoPolicy {
     /// Small FIFO queue (admission filter), allocated at twice `small_target`.
@@ -106,19 +122,23 @@ impl S3FifoPolicy {
     /// - `hashtable`: The hashtable for looking up/modifying items
     /// - `bucket_index`: The hashtable bucket where the item was inserted
     /// - `item_info`: The packed item info (tag, freq, location)
+    /// - `stamp`: The item's slot's full generation, read before the item
+    ///   was published (see [`ItemHolder`])
     /// - `create_ghosts`: Whether to create ghost entries for evicted items
-    pub fn record_insert<H: Hashtable>(
+    pub fn record_insert<H: Hashtable, S: ItemHolder>(
         &self,
         hashtable: &H,
+        holder: &S,
         bucket_index: u64,
         item_info: u64,
+        stamp: u32,
         create_ghosts: bool,
     ) -> Vec<Location> {
-        let entry = QueueEntry::new(bucket_index, item_info);
+        let entry = QueueEntry::new(bucket_index, item_info, stamp);
         let mut freed = Vec::new();
         for _ in 0..MAX_PUSH_ATTEMPTS {
             if self.small.len() < self.small_target
-                || !self.take_small_head(hashtable, create_ghosts, &mut freed)
+                || !self.take_small_head(hashtable, holder, create_ghosts, &mut freed)
             {
                 break;
             }
@@ -127,11 +147,16 @@ impl S3FifoPolicy {
             if self.small.push(entry) {
                 return freed;
             }
-            self.take_small_head(hashtable, create_ghosts, &mut freed);
+            self.take_small_head(hashtable, holder, create_ghosts, &mut freed);
         }
         // Other inserters filled each slot these steps freed.
         let location = item_info & LOCATION_MASK;
-        if Self::unlink(hashtable, bucket_index, location, create_ghosts) {
+        if holder
+            .with_held(location, stamp, || {
+                Self::unlink(hashtable, bucket_index, location, create_ghosts)
+            })
+            .unwrap_or(false)
+        {
             freed.push(Location::new(location));
         }
         freed
@@ -146,17 +171,24 @@ impl S3FifoPolicy {
     /// # Arguments
     /// - `hashtable`: The hashtable for looking up/modifying items
     /// - `create_ghosts`: Whether to create ghost entries for evicted items
-    pub fn evict<H: Hashtable>(&self, hashtable: &H, create_ghosts: bool) -> Vec<Location> {
+    pub fn evict<H: Hashtable, S: ItemHolder>(
+        &self,
+        hashtable: &H,
+        holder: &S,
+        create_ghosts: bool,
+    ) -> Vec<Location> {
         let mut freed = Vec::new();
         // Small queue first: process entries in order until one item is
         // unlinked, bounded by the queue's length at the start, plus one.
         for _ in 0..=self.small.len() {
-            if !self.take_small_head(hashtable, create_ghosts, &mut freed) || !freed.is_empty() {
+            if !self.take_small_head(hashtable, holder, create_ghosts, &mut freed)
+                || !freed.is_empty()
+            {
                 break;
             }
         }
         if freed.is_empty() {
-            self.evict_from_main(hashtable, create_ghosts, &mut freed);
+            self.evict_from_main(hashtable, holder, create_ghosts, &mut freed);
         }
         freed
     }
@@ -164,24 +196,63 @@ impl S3FifoPolicy {
     /// Pop the small queue's oldest entry and apply S3-FIFO's small-queue
     /// decision to it, adding the locations of items unlinked to `freed`.
     /// Returns `false` if the queue was empty.
-    fn take_small_head<H: Hashtable>(
+    fn take_small_head<H: Hashtable, S: ItemHolder>(
         &self,
         hashtable: &H,
+        holder: &S,
         create_ghosts: bool,
         freed: &mut Vec<Location>,
     ) -> bool {
         let Some(entry) = self.small.pop() else {
             return false;
         };
-
-        // The entry is stale if its item was overwritten, deleted or evicted
-        // since it was queued; it is dropped.
-        let Some(current_info) = hashtable.get_info_at_bucket(entry.bucket_index, |info| {
-            // Match tag and location (ignore frequency which may have changed)
-            (info & COMPARE_MASK) == (entry.item_info & COMPARE_MASK)
+        // A stale entry, whose slot has been freed since, is dropped.
+        let location = entry.item_info & LOCATION_MASK;
+        let Some(Some(promoted)) = holder.with_held(location, entry.stamp, || {
+            self.decide_small(hashtable, entry, create_ghosts, freed)
         }) else {
             return true;
         };
+        // The main queue was full. Room is made with the promoted item not
+        // held: a scan of the main queue can take long, and a write that
+        // frees the item's slot waits for every hold on it.
+        self.evict_from_main(hashtable, holder, create_ghosts, freed);
+        // Held again to push it or unlink it. If its slot has been freed
+        // since, a write or eviction took it, and it is dropped. If its entry
+        // was replaced or removed since and its slot is not yet freed, the
+        // push queues a stale entry, dropped when popped, and the unlink
+        // finds no entry.
+        let location = promoted.item_info & LOCATION_MASK;
+        let unlinked = holder.with_held(location, promoted.stamp, || {
+            // Other threads' pushes to the main queue can take the free slot.
+            // An item in no queue would never be evicted, so this one is
+            // evicted then.
+            !self.main.push(promoted)
+                && Self::unlink(hashtable, promoted.bucket_index(), location, create_ghosts)
+        });
+        if unlinked == Some(true) {
+            freed.push(Location::new(location));
+        }
+        true
+    }
+
+    /// S3-FIFO's small-queue decision for `entry`, popped from the small
+    /// queue, whose item is held. Returns the entry to push to the main
+    /// queue if the item is promoted and the main queue is full: the caller
+    /// makes room, without holding the item, and pushes it.
+    fn decide_small<H: Hashtable>(
+        &self,
+        hashtable: &H,
+        entry: QueueEntry,
+        create_ghosts: bool,
+        freed: &mut Vec<Location>,
+    ) -> Option<QueueEntry> {
+        // The entry is stale if its item was overwritten, deleted or evicted
+        // since it was queued; it is dropped.
+        let current_info = hashtable.get_info_at_bucket(entry.bucket_index(), |info| {
+            // Match tag and location (ignore frequency which may have changed)
+            (info & COMPARE_MASK) == (entry.item_info & COMPARE_MASK)
+        })?;
 
         let current_freq = ((current_info >> 44) & 0xFF) as u8;
         let location = current_info & LOCATION_MASK;
@@ -189,27 +260,21 @@ impl S3FifoPolicy {
         if current_freq > self.demotion_threshold {
             let decayed_freq = current_freq.min(MAX_FREQUENCY).saturating_sub(1);
             let new_info = (current_info & !((0xFF_u64) << 44)) | ((decayed_freq as u64) << 44);
-            hashtable.set_frequency_at_bucket(entry.bucket_index, location, decayed_freq);
+            hashtable.set_frequency_at_bucket(entry.bucket_index(), location, decayed_freq);
 
-            let promoted_entry = QueueEntry::new(entry.bucket_index, new_info);
+            let promoted_entry = QueueEntry::new(entry.bucket_index(), new_info, entry.stamp);
             if self.main.push(promoted_entry) {
-                return true;
+                return None;
             }
-            // Main queue full: make room by evicting from it.
-            self.evict_from_main(hashtable, create_ghosts, freed);
-            if self.main.push(promoted_entry) {
-                return true;
-            }
-            // Other threads' pushes to the main queue took the free slot. An
-            // item in no queue would never be evicted, so this one is
-            // evicted now.
+            // Main queue full: the caller makes room by evicting from it.
+            return Some(promoted_entry);
         }
 
         // Evict this item, if it is still ours to evict
-        if Self::unlink(hashtable, entry.bucket_index, location, create_ghosts) {
+        if Self::unlink(hashtable, entry.bucket_index(), location, create_ghosts) {
             freed.push(Location::new(location));
         }
-        true
+        None
     }
 
     /// Unlink an evicted item's entry. Returns `true` iff this call unlinked
@@ -232,9 +297,10 @@ impl S3FifoPolicy {
     /// Evict from the main queue: items with freq > 0 are decayed and
     /// reinserted (CLOCK-like); the first with freq == 0 is unlinked and its
     /// location added to `freed`.
-    fn evict_from_main<H: Hashtable>(
+    fn evict_from_main<H: Hashtable, S: ItemHolder>(
         &self,
         hashtable: &H,
+        holder: &S,
         create_ghosts: bool,
         freed: &mut Vec<Location>,
     ) {
@@ -249,38 +315,54 @@ impl S3FifoPolicy {
                 return;
             };
 
-            // A stale entry, whose item was overwritten, deleted or evicted
-            // since it was queued, is dropped.
-            let Some(current_info) = hashtable.get_info_at_bucket(entry.bucket_index, |info| {
-                (info & COMPARE_MASK) == (entry.item_info & COMPARE_MASK)
-            }) else {
-                continue;
-            };
-
-            let current_freq = ((current_info >> 44) & 0xFF) as u8;
-            let location = current_info & LOCATION_MASK;
-
-            if current_freq > 0 {
-                // Decay and reinsert at tail (second chance)
-                let decayed_freq = current_freq.min(MAX_FREQUENCY).saturating_sub(1);
-                hashtable.set_frequency_at_bucket(entry.bucket_index, location, decayed_freq);
-
-                let new_info = (current_info & !((0xFF_u64) << 44)) | ((decayed_freq as u64) << 44);
-                if self
-                    .main
-                    .push(QueueEntry::new(entry.bucket_index, new_info))
-                {
-                    continue;
-                }
-                // Queue full: evict this item instead.
-            }
-
-            // Evict this item, if it is still ours to evict
-            if Self::unlink(hashtable, entry.bucket_index, location, create_ghosts) {
-                freed.push(Location::new(location));
+            // A stale entry, whose slot has been freed since it was queued,
+            // or whose item was overwritten, deleted or evicted, is dropped.
+            let unlinked = holder
+                .with_held(entry.item_info & LOCATION_MASK, entry.stamp, || {
+                    self.decide_main(hashtable, entry, create_ghosts)
+                })
+                .flatten();
+            if let Some(location) = unlinked {
+                freed.push(location);
                 return;
             }
         }
+    }
+
+    /// The main queue's decision for `entry`, popped from the main queue,
+    /// whose item is held: decay and requeue it, or unlink it and return its
+    /// location.
+    fn decide_main<H: Hashtable>(
+        &self,
+        hashtable: &H,
+        entry: QueueEntry,
+        create_ghosts: bool,
+    ) -> Option<Location> {
+        let current_info = hashtable.get_info_at_bucket(entry.bucket_index(), |info| {
+            (info & COMPARE_MASK) == (entry.item_info & COMPARE_MASK)
+        })?;
+
+        let current_freq = ((current_info >> 44) & 0xFF) as u8;
+        let location = current_info & LOCATION_MASK;
+
+        if current_freq > 0 {
+            // Decay and reinsert at tail (second chance)
+            let decayed_freq = current_freq.min(MAX_FREQUENCY).saturating_sub(1);
+            hashtable.set_frequency_at_bucket(entry.bucket_index(), location, decayed_freq);
+
+            let new_info = (current_info & !((0xFF_u64) << 44)) | ((decayed_freq as u64) << 44);
+            if self
+                .main
+                .push(QueueEntry::new(entry.bucket_index(), new_info, entry.stamp))
+            {
+                return None;
+            }
+            // Queue full: evict this item instead.
+        }
+
+        // Evict this item, if it is still ours to evict
+        Self::unlink(hashtable, entry.bucket_index(), location, create_ghosts)
+            .then(|| Location::new(location))
     }
 
     /// Drop all queued entries, returning the policy to its initial state.
@@ -293,6 +375,12 @@ impl S3FifoPolicy {
     pub fn reset(&self) {
         self.small.clear();
         self.main.clear();
+    }
+
+    /// Inserts trim the small queue to below this length.
+    #[cfg(all(test, not(feature = "loom")))]
+    pub fn small_target(&self) -> u32 {
+        self.small_target
     }
 
     /// Get the number of items in the small queue.
@@ -318,6 +406,17 @@ impl S3FifoPolicy {
 mod tests {
     use super::*;
 
+    /// Holds every item: these tests have no slots.
+    #[cfg(not(feature = "loom"))]
+    struct AnyItem;
+
+    #[cfg(not(feature = "loom"))]
+    impl ItemHolder for AnyItem {
+        fn with_held<R>(&self, _: u64, _: u32, f: impl FnOnce() -> R) -> Option<R> {
+            Some(f())
+        }
+    }
+
     #[test]
     fn test_policy_creation() {
         let policy = S3FifoPolicy::new(1000, 10, 1);
@@ -336,12 +435,12 @@ mod tests {
         // Record some insertions; the small queue has room, so none evicts.
         assert!(
             policy
-                .record_insert(&hashtable, 0, 0x1234_5678_9ABC_DEF0, false)
+                .record_insert(&hashtable, &AnyItem, 0, 0x1234_5678_9ABC_DEF0, 0, false)
                 .is_empty()
         );
         assert!(
             policy
-                .record_insert(&hashtable, 1, 0xFEDC_BA98_7654_3210, false)
+                .record_insert(&hashtable, &AnyItem, 1, 0xFEDC_BA98_7654_3210, 0, false)
                 .is_empty()
         );
 
@@ -356,9 +455,88 @@ mod tests {
         let hashtable = cache_core::MultiChoiceHashtable::new(4);
 
         for i in 0..50 {
-            policy.record_insert(&hashtable, i, i, false);
+            policy.record_insert(&hashtable, &AnyItem, i, i, 0, false);
         }
         assert_eq!(policy.small_queue_len(), 10);
+    }
+
+    /// Holds every item, counting the holds in progress, and the most at
+    /// once.
+    #[cfg(not(feature = "loom"))]
+    #[derive(Default)]
+    struct CountingHolder {
+        held: std::cell::Cell<u32>,
+        most: std::cell::Cell<u32>,
+    }
+
+    #[cfg(not(feature = "loom"))]
+    impl ItemHolder for CountingHolder {
+        fn with_held<R>(&self, _: u64, _: u32, f: impl FnOnce() -> R) -> Option<R> {
+            self.held.set(self.held.get() + 1);
+            self.most.set(self.most.get().max(self.held.get()));
+            let r = f();
+            self.held.set(self.held.get() - 1);
+            Some(r)
+        }
+    }
+
+    /// Key `[i]` is at location `i`.
+    #[cfg(not(feature = "loom"))]
+    struct ByteKeys;
+
+    #[cfg(not(feature = "loom"))]
+    impl cache_core::KeyVerifier for ByteKeys {
+        fn verify(&self, key: &[u8], location: Location, _: bool) -> bool {
+            location.as_raw() == u64::from(key[0])
+        }
+    }
+
+    /// A promotion that finds the main queue full makes room without holding
+    /// the promoted item: a write that frees that item's slot waits for its
+    /// holds, and the main queue's scan can be long.
+    #[test]
+    #[cfg(not(feature = "loom"))]
+    fn a_promotion_into_a_full_main_queue_scans_it_without_holding_the_promoted_item() {
+        // Small target 2, main queue of 2.
+        let policy = S3FifoPolicy::new(4, 50, 0);
+        let hashtable = cache_core::MultiChoiceHashtable::new(4);
+        let entry = |key: u8| {
+            hashtable
+                .insert(&[key], Location::new(u64::from(key)), &ByteKeys)
+                .expect("insert");
+            let (bucket, info) = hashtable.lookup_for_tracking(&[key], &ByteKeys).unwrap();
+            QueueEntry::new(bucket, info, 0)
+        };
+        let mut key = 1;
+        while policy.main.push(entry(key)) {
+            key += 1;
+        }
+        let promoted = key + 1;
+        let small = entry(promoted);
+        // Read, so that its frequency is over the threshold of 0.
+        hashtable.lookup(&[promoted], &ByteKeys).unwrap();
+        let (_, small_info) = hashtable
+            .lookup_for_tracking(&[promoted], &ByteKeys)
+            .unwrap();
+        assert!(
+            policy
+                .small
+                .push(QueueEntry::new(small.bucket_index(), small_info, 0))
+        );
+
+        let holder = CountingHolder::default();
+        let freed = policy.evict(&hashtable, &holder, false);
+        assert!(!freed.is_empty(), "the main queue's scan evicted nothing");
+        assert!(
+            !freed.contains(&Location::new(u64::from(promoted))),
+            "the promoted item was evicted"
+        );
+        assert_eq!(
+            holder.most.get(),
+            1,
+            "the scan ran holding the promoted item"
+        );
+        assert_eq!(policy.main_queue_len(), policy.main.capacity());
     }
 
     #[test]

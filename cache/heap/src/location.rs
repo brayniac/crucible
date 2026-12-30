@@ -10,7 +10,8 @@
 //! ```
 //!
 //! - type: Value type (0=String, 1=Hash, 2=List, 3=Set, 4-7=Reserved)
-//! - generation: Provides ABA protection when slots are reused
+//! - generation: Provides ABA protection when slots are reused, for 512
+//!   reuses only; see [`MAX_GENERATION`] for what else confirms an item
 //! - slot_index: Index into the type-specific storage array
 //!
 //! # No pool id
@@ -74,6 +75,54 @@ impl ValueType {
 }
 
 /// Maximum generation value (9 bits = 0-511).
+///
+/// # What a generation guarantees
+///
+/// A slot's generation counter goes up by one each time the slot is freed,
+/// and a location carries its low 9 bits. So a location names the item it
+/// was read for only until the slot has been freed 512 times: after that it
+/// can name whatever item the slot then holds, of any key. The free lists are
+/// last in, first out, so one key deleted and created again, or overwritten,
+/// in a loop reuses one or two slots, and 512 frees take as few as 512
+/// commands. The location's 44 bits are 3 of type, 9 of generation and 32
+/// of slot index; the largest `hashtable_power` that builds a cache is 28,
+/// so a slot table holds at most 2^31 slots, and the generation could take
+/// one bit from the index at most. It would still wrap after 1024 frees.
+///
+/// Every use of a location that may be stale therefore confirms the item
+/// some other way, under the lock or read hold that keeps the slot from
+/// being freed meanwhile:
+///
+/// - a hash, list or set operation compares the key stored in the slot with
+///   the key it looked up (`holds_key` in each storage);
+/// - a string read compares the entry's key (`Slot::get_for`);
+/// - an S3-FIFO queue entry keeps the slot's full 32-bit generation, its
+///   stamp, read before the item was published, and the policy acts on the
+///   entry only while holding a read of the slot whose full generation is
+///   still that stamp (`ItemHolder`);
+/// - a read-modify-write compares the CAS token of the item it read
+///   (`HeapCache::replace_at`);
+/// - a command that finds an item expired checks it and unlinks its entry
+///   in one step, under that lock or hold (`HeapCache::unlink_if_expired`),
+///   so it cannot unlink a newer item of the key that has taken the slot.
+///
+/// A location confirmed by its key alone can still name a newer item of the
+/// same key. A command on it then acts on that item: a read returns it, a
+/// write changes it. Every such item was the key's current item at some
+/// moment after the command started (the command was paused across all 512
+/// frees), so the command acts as if it had run then: a write that lands in
+/// an item a later command replaced or removed counts as made before that
+/// command.
+///
+/// One case is not covered. A create that loses its insert to another write
+/// of the key (an ADD of a string, or the create of a hash, list or set
+/// that another create of the key beat) has stored the key's item in a slot
+/// and frees it without its ever being indexed. A command whose location
+/// has wrapped onto that slot at that moment finds the key there: a write
+/// lands in an item no read will see, is acknowledged, and is lost when the
+/// slot is freed; a read can return the value of an ADD that was refused.
+/// It needs the slot freed a multiple of 512 times while the command was
+/// paused, and the losing create to hold it between its store and its free.
 pub const MAX_GENERATION: u16 = 0x1FF;
 
 /// Maximum type ID (3 bits = 0-7).
@@ -181,6 +230,25 @@ impl TypedLocation {
 ///
 /// Provides backwards compatibility with code using the old SlotLocation name.
 pub type SlotLocation = TypedLocation;
+
+/// What a remove that checks an item and unlinks it in one step found: the
+/// check is made while the slot cannot be freed (under a collection slot's
+/// lock, or holding a read of a string slot), so the entry it unlinks names
+/// the item it checked, even through a location whose generation has wrapped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unlink {
+    /// The slot holds the key's item at that generation, and it is live: the
+    /// entry was left alone.
+    Live,
+    /// The item was dead and this call unlinked its entry. For a hash, list
+    /// or set, the bytes it was counted as holding; the caller subtracts
+    /// them and frees the slot.
+    Removed(usize),
+    /// The slot no longer holds the key's item at that generation, or
+    /// another caller unlinked the entry first. The key's entry has changed
+    /// since the lookup that found it.
+    Gone,
+}
 
 #[cfg(all(test, not(feature = "loom")))]
 mod tests {
