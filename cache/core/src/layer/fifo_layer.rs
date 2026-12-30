@@ -155,8 +155,28 @@ impl FifoLayer {
         self.allocate_segment()
     }
 
-    /// Whether at least `n` of this layer's segments hold no append pin, i.e.
-    /// are not being received into by a two-phase write.
+    /// Whether an item with these lengths fits in the `Live` tail, so writing
+    /// it needs no new segment.
+    ///
+    /// Read without a pin or the chain mutex, so a concurrent writer can fill
+    /// or seal the tail before the item is written; the write then reserves
+    /// a segment as it would have otherwise.
+    pub fn write_segment_has_room(
+        &self,
+        key_len: usize,
+        value_len: usize,
+        optional_len: usize,
+    ) -> bool {
+        let size = TtlHeader::SIZE + key_len + value_len + optional_len;
+        let Some(segment) = self.chain.tail().and_then(|id| self.pool.get(id)) else {
+            return false;
+        };
+        segment.state() == State::Live
+            && segment.write_offset() as usize + segment.item_stride(size) as usize
+                <= segment.capacity()
+    }
+
+    /// Whether at least `n` of this layer's segments hold no append pin.
     ///
     /// Scans the pool and stops at the `n`th, so it costs about `n` loads
     /// unless most segments are pinned.
@@ -398,6 +418,17 @@ impl Layer for FifoLayer {
         optional: &[u8],
         ttl: Duration,
     ) -> CacheResult<ItemLocation> {
+        self.write_item_pinned(key, value, optional, ttl)
+            .map(|(location, _pin)| location)
+    }
+
+    fn write_item_pinned(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        optional: &[u8],
+        ttl: Duration,
+    ) -> CacheResult<(ItemLocation, Option<crate::cache_trait::ValueRef>)> {
         // Validate inputs
         if key.is_empty() {
             return Err(CacheError::EmptyKey);
@@ -413,25 +444,58 @@ impl Layer for FifoLayer {
         // Try to append to current write segment
         loop {
             let segment_id = self.get_or_allocate_write_segment()?;
+            #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+            crate::segment::interpose::fire(crate::segment::interpose::WRITE_BEFORE_APPEND);
 
             if let Some(segment) = self.pool.get(segment_id) {
-                // Calculate expiration
-                let expire_at = crate::clock::deadline(Self::now_secs(), ttl);
+                // Pinned, then appended. Without the pin, a writer stalled
+                // here can reserve space in a segment eviction has freed and
+                // copy its item in after the segment is reused, overwriting
+                // the new incarnation's items.
+                // `try_pin_for_append` admits only a `Live` segment, and
+                // eviction condemns a pinned segment instead of freeing it,
+                // so the append's bytes stay this incarnation's.
+                if segment.try_pin_for_append() {
+                    // Calculate expiration
+                    let expire_at = crate::clock::deadline(Self::now_secs(), ttl);
 
-                // Try to append with per-item TTL
-                if let Some(offset) = segment.append_item_with_ttl(key, value, optional, expire_at)
-                {
-                    return Ok(ItemLocation::new(
-                        self.pool.layout(),
-                        self.pool.pool_id(),
-                        segment_id,
-                        segment.incarnation(),
-                        offset,
-                    ));
+                    // Try to append with per-item TTL
+                    if let Some(offset) =
+                        segment.append_item_with_ttl(key, value, optional, expire_at)
+                    {
+                        let location = ItemLocation::new(
+                            self.pool.layout(),
+                            self.pool.pool_id(),
+                            segment_id,
+                            segment.incarnation(),
+                            offset,
+                        );
+                        // Kept, not released: until the caller publishes the
+                        // location, an eviction of this segment condemns it
+                        // instead of freeing it. The caller then sees the
+                        // state change and writes the item again. Without the
+                        // pin the segment could be reused, and after 64 reuses
+                        // its 6-bit incarnation matches again and the item is
+                        // lost.
+                        // SAFETY: `append_item_with_ttl` returned `offset`,
+                        // so it lies in this segment; the pin taken above is
+                        // handed over.
+                        let pin = unsafe {
+                            let item = segment.data_ptr().add(offset as usize);
+                            segment.value_ref_for_append(item, 0)
+                        };
+                        return Ok((location, Some(pin)));
+                    }
+
+                    // Segment is full, need to allocate a new one
+                    segment.unpin_for_append();
+                } else {
+                    // Sealed or freed since `get_or_allocate_write_segment`
+                    // saw it: re-check the tail, which allocates only if no
+                    // writable tail exists, so a refused pin cannot pile up
+                    // segments.
+                    continue;
                 }
-
-                // Segment is full, need to allocate a new one
-                // The next iteration will allocate
             }
 
             // Allocate a new segment
@@ -1386,6 +1450,149 @@ mod tests {
             assert_eq!(seg.state(), State::Free);
         }
 
+        // ---- a SET stalled between choosing its segment and copying (#105) --
+
+        /// A writer stalled after choosing its write segment must not damage
+        /// the items a reuse of that segment wrote.
+        ///
+        /// The hook plays the rest of the system against the stalled writer,
+        /// in the order the reviewer of #94 reproduced:
+        ///
+        /// 1. at `WRITE_BEFORE_APPEND`, with the writer's segment chosen but
+        ///    nothing pinned or reserved yet: seal that segment (by writing an
+        ///    item too large for it, which pushes a new tail), then evict the
+        ///    chain's two sealed segments, so the chosen segment is `Free` --
+        ///    its `write_offset` keeps the old incarnation's value until
+        ///    `try_reserve` resets it;
+        /// 2. at `APPEND_AFTER_RESERVE`, with the stalled writer's space
+        ///    reserved: reuse the freed segments -- one large item and a run
+        ///    of small ones, whose offsets in the reused segment cover the
+        ///    stalled reservation.
+        ///
+        /// Without the pin, the stall reserves space in the
+        /// freed segment at its stale `write_offset` and the copy then lands
+        /// in the middle of the new incarnation's items. Pinned, the
+        /// `WRITE_BEFORE_APPEND` eviction makes `try_pin_for_append` refuse
+        /// the freed segment, the writer re-chooses, and its reservation and
+        /// copy stay in a segment that is still its own.
+        ///
+        /// Red proof: append without `try_pin_for_append` and return no pin,
+        /// and one of the small items of the reused segment reads back as the
+        /// stalled key's bytes.
+        #[test]
+        fn a_stalled_write_does_not_overwrite_a_reused_segments_items() {
+            use std::cell::Cell;
+            use std::cell::RefCell;
+            use std::rc::Rc;
+
+            const SEGMENT: usize = 64 * 1024;
+            let ttl = Duration::from_secs(3600);
+            let layer = FifoLayerBuilder::new()
+                .layer_id(0)
+                .pool_id(0)
+                .segment_size(SEGMENT)
+                .heap_size(3 * SEGMENT)
+                .spare_capacity(0)
+                .build()
+                .expect("layer");
+            let hashtable = MultiChoiceHashtable::new(10);
+
+            // Segment A, filled exactly. Keys are 8 bytes and `TtlHeader::SIZE`
+            // is a multiple of 8, so the item meets the capacity with no pad.
+            let full_len = SEGMENT - TtlHeader::SIZE - 8;
+            layer
+                .write_item(b"fill-a..", &vec![b'a'; full_len], b"", ttl)
+                .expect("fill A");
+
+            // Segment B, the chain's tail and the stalled writer's choice,
+            // with two items already in it so the stale offset is not zero.
+            let small = vec![b's'; 1016];
+            let first = layer
+                .write_item(b"presmal0", &small, b"", ttl)
+                .expect("presmal0");
+            let second = layer
+                .write_item(b"presmal1", &small, b"", ttl)
+                .expect("presmal1");
+            let layout = layer.pool().layout();
+            assert_ne!(first.segment_id(layout), 0, "B is a second segment");
+            assert_eq!(first.segment_id(layout), second.segment_id(layout));
+            let stride = (second.unpack(layout).3 - first.unpack(layout).3) as usize;
+            // Too large for what is left of B, so writing it pushes a new
+            // tail C and seals B; small enough that one small item still fits
+            // after it, so the fixed path's re-chosen writes have somewhere
+            // to go without another allocation.
+            let seal_len = SEGMENT - TtlHeader::SIZE - 8 - stride;
+
+            let evicted = Rc::new(Cell::new(false));
+            let reused = Rc::new(Cell::new(false));
+            /// Each item written to the reused segments: key, value, location.
+            type Written = Vec<(Vec<u8>, Vec<u8>, ItemLocation)>;
+            let written: Rc<RefCell<Written>> = Rc::new(RefCell::new(Vec::new()));
+            {
+                let evicted = Rc::clone(&evicted);
+                let reused = Rc::clone(&reused);
+                let written = Rc::clone(&written);
+                let layer_ptr: *const FifoLayer = &layer;
+                let hashtable_ptr: *const MultiChoiceHashtable = &hashtable;
+                let _hook = interpose::install(Box::new(move |phase| {
+                    // SAFETY: `layer` and `hashtable` outlive the hook guard.
+                    let layer = unsafe { &*layer_ptr };
+                    let hashtable = unsafe { &*hashtable_ptr };
+                    let record = |key: &[u8], value: &[u8]| {
+                        let location = layer.write_item(key, value, b"", ttl).expect("hook write");
+                        written
+                            .borrow_mut()
+                            .push((key.to_vec(), value.to_vec(), location));
+                    };
+                    if phase == interpose::WRITE_BEFORE_APPEND && !evicted.get() {
+                        evicted.set(true);
+                        record(b"seal-b..", &vec![b'c'; seal_len]);
+                        assert_eq!(
+                            layer.evict_nonblocking(hashtable),
+                            EvictResult::Freed,
+                            "A must be freed"
+                        );
+                        assert_eq!(
+                            layer.evict_nonblocking(hashtable),
+                            EvictResult::Freed,
+                            "B, the stalled writer's segment, must be freed"
+                        );
+                    }
+                    if phase == interpose::APPEND_AFTER_RESERVE && !reused.get() {
+                        assert!(evicted.get(), "the reserve comes after the choice");
+                        reused.set(true);
+                        // Reuse both freed segments: the large item takes the
+                        // first, the small ones then fill the second -- B --
+                        // from offset 0 past the stalled reservation.
+                        record(b"reuse-b.", &vec![b'r'; seal_len]);
+                        for i in 0..6u8 {
+                            record(format!("reuse-s{i}").as_bytes(), &vec![b'0' + i; 1016]);
+                        }
+                    }
+                }));
+
+                layer
+                    .write_item(b"stalled.", &vec![b'X'; 512], b"", ttl)
+                    .expect("the stalled write itself succeeds");
+            }
+
+            assert!(evicted.get(), "the eviction half of the hook must run");
+            assert!(reused.get(), "the reuse half of the hook must run");
+
+            // Every item of the reused incarnations must read back as
+            // written: the stalled copy must not have landed among them.
+            for (key, value, location) in written.borrow().iter() {
+                let guard = layer.get_item(*location, key).unwrap_or_else(|| {
+                    panic!(
+                        "item {:?} of the reused segment was overwritten by \
+                         the stalled SET (#105)",
+                        String::from_utf8_lossy(key)
+                    )
+                });
+                assert_eq!(guard.value(), &value[..], "value of {key:?}");
+            }
+        }
+
         /// The exclusive claim must refuse every class of fresh reader.
         ///
         /// This is what makes a post-claim count read final: `Draining` admits
@@ -2219,6 +2426,305 @@ mod tests {
             );
             for (location, _) in open {
                 layer.cancel_write_item(location);
+            }
+        }
+    }
+
+    /// A stalled append and the small queue's sweep across real threads, for
+    /// CI's TSan job.
+    ///
+    /// The interpose tests above drive both sides of each race from one
+    /// thread, which proves the logic but gives ThreadSanitizer nothing to
+    /// see: a data race is a pair of unordered accesses from two threads.
+    /// These tests put the racing accesses on two threads.
+    #[cfg(all(not(feature = "loom"), not(feature = "shuttle")))]
+    mod cross_thread_races {
+        use super::*;
+        use crate::hashtable_impl::MultiChoiceHashtable;
+        use crate::segment::interpose;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        /// A writer stalled between choosing its segment and copying, with the
+        /// segment's eviction and reuse run by another thread meanwhile.
+        ///
+        /// The same staging as
+        /// `a_stalled_write_does_not_overwrite_a_reused_segments_items`, split
+        /// so the stalled copy and the reuse's copies come from different
+        /// threads. The `reserved`/`reused` handshake is `Relaxed` on
+        /// purpose: in production nothing orders a stalled writer's copy
+        /// against the segment's reuse, and an acquire/release pair here
+        /// would order the accesses for TSan and hide the race it exists to
+        /// show. Without the pin, the stalled copy and the
+        /// reuse's copies write the same bytes with nothing between them:
+        /// TSan reports the pair, and the readback sees the overwrite.
+        /// Pinned, the eviction makes `try_pin_for_append` refuse the freed
+        /// segment and the two threads never share item bytes.
+        #[test]
+        #[cfg_attr(miri, ignore = "Miri rejects parking_lot's futex call on Linux")]
+        fn a_stalled_writers_copy_shares_no_bytes_with_the_segments_reuse() {
+            const SEGMENT: usize = 64 * 1024;
+            let ttl = Duration::from_secs(3600);
+            let layer = FifoLayerBuilder::new()
+                .layer_id(0)
+                .pool_id(0)
+                .segment_size(SEGMENT)
+                .heap_size(3 * SEGMENT)
+                .spare_capacity(0)
+                .build()
+                .expect("layer");
+            let hashtable = MultiChoiceHashtable::new(10);
+
+            // Segment A, filled exactly; segment B, the tail the stalled
+            // writer will choose, holding two items so its offset is not 0.
+            let full_len = SEGMENT - TtlHeader::SIZE - 8;
+            layer
+                .write_item(b"fill-a..", &vec![b'a'; full_len], b"", ttl)
+                .expect("fill A");
+            let small = vec![b's'; 1016];
+            let first = layer
+                .write_item(b"presmal0", &small, b"", ttl)
+                .expect("presmal0");
+            let second = layer
+                .write_item(b"presmal1", &small, b"", ttl)
+                .expect("presmal1");
+            let layout = layer.pool().layout();
+            let stride = (second.unpack(layout).3 - first.unpack(layout).3) as usize;
+            let seal_len = SEGMENT - TtlHeader::SIZE - 8 - stride;
+
+            let chosen = AtomicBool::new(false);
+            let evicted = AtomicBool::new(false);
+            let reserved = AtomicBool::new(false);
+            let reused = AtomicBool::new(false);
+
+            std::thread::scope(|s| {
+                let victim = s.spawn(|| {
+                    let chosen_ptr: *const AtomicBool = &chosen;
+                    let evicted_ptr: *const AtomicBool = &evicted;
+                    let reserved_ptr: *const AtomicBool = &reserved;
+                    let reused_ptr: *const AtomicBool = &reused;
+                    let _hook = interpose::install(Box::new(move |phase| {
+                        // SAFETY: the flags outlive the scope this thread
+                        // runs in, and the hook guard drops before it ends.
+                        let (chosen, evicted, reserved, reused) =
+                            unsafe { (&*chosen_ptr, &*evicted_ptr, &*reserved_ptr, &*reused_ptr) };
+                        if phase == interpose::WRITE_BEFORE_APPEND
+                            && !chosen.swap(true, Ordering::Release)
+                        {
+                            // Stalled with the segment chosen: the other
+                            // thread evicts it. Acquire/Release here only
+                            // sequences the staging; the racing accesses
+                            // come later.
+                            while !evicted.load(Ordering::Acquire) {
+                                std::hint::spin_loop();
+                            }
+                        }
+                        if phase == interpose::APPEND_AFTER_RESERVE
+                            && !reserved.swap(true, Ordering::Relaxed)
+                        {
+                            // Stalled with space reserved: the other thread
+                            // reuses the segment. Relaxed, as production
+                            // orders nothing here.
+                            while !reused.load(Ordering::Relaxed) {
+                                std::hint::spin_loop();
+                            }
+                        }
+                    }));
+                    layer
+                        .write_item(b"stalled.", &vec![b'X'; 512], b"", ttl)
+                        .expect("the stalled write itself succeeds")
+                });
+
+                // If this thread panics before it releases the victim, the
+                // scope would wait on the victim's spin forever; release it
+                // on the way out so the test fails instead.
+                struct Release<'a>(&'a AtomicBool, &'a AtomicBool);
+                impl Drop for Release<'_> {
+                    fn drop(&mut self) {
+                        self.0.store(true, Ordering::Release);
+                        self.1.store(true, Ordering::Relaxed);
+                    }
+                }
+                let _release = Release(&evicted, &reused);
+
+                while !chosen.load(Ordering::Acquire) {
+                    assert!(!victim.is_finished(), "the victim ended before it chose");
+                    std::hint::spin_loop();
+                }
+                // Seal B by writing an item too large for what is left of it
+                // (which pushes a new tail C), then evict A and B.
+                let mut written = Vec::new();
+                let mut record = |key: &[u8], value: Vec<u8>| {
+                    let location = layer.write_item(key, &value, b"", ttl).expect("write");
+                    written.push((key.to_vec(), value, location));
+                };
+                record(b"seal-b..", vec![b'c'; seal_len]);
+                assert_eq!(
+                    layer.evict_nonblocking(&hashtable),
+                    EvictResult::Freed,
+                    "A must be freed"
+                );
+                assert_eq!(
+                    layer.evict_nonblocking(&hashtable),
+                    EvictResult::Freed,
+                    "B, the stalled writer's segment, must be freed"
+                );
+                evicted.store(true, Ordering::Release);
+
+                while !reserved.load(Ordering::Relaxed) {
+                    assert!(!victim.is_finished(), "the victim ended before it reserved");
+                    std::hint::spin_loop();
+                }
+                // Reuse both freed segments: the large item takes the first,
+                // the small ones then fill the second -- B -- from offset 0
+                // past where the stalled writer reserved.
+                record(b"reuse-b.", vec![b'r'; seal_len]);
+                for i in 0..6u8 {
+                    record(format!("reuse-s{i}").as_bytes(), vec![b'0' + i; 1016]);
+                }
+                reused.store(true, Ordering::Relaxed);
+
+                victim.join().expect("victim thread");
+
+                for (key, value, location) in &written {
+                    let guard = layer.get_item(*location, key).unwrap_or_else(|| {
+                        panic!(
+                            "item {:?} of the reused segment was overwritten \
+                             by the stalled write",
+                            String::from_utf8_lossy(key)
+                        )
+                    });
+                    assert_eq!(guard.value(), &value[..], "value of {key:?}");
+                }
+            });
+        }
+
+        /// Concurrent SETs while the small queue seals, sweeps and reuses its
+        /// segments: after the writers join, no surviving key may answer
+        /// another item's bytes.
+        ///
+        /// The deterministic tests pin single interleavings; this one's value
+        /// is the interleavings CI's TSan job explores. The eviction sweep in
+        /// `evict_segment` reads items of a segment other writers were
+        /// appending to when it was sealed, so a sweep bounded by a plain
+        /// `write_offset` load instead of `settled_write_offset` reads bytes
+        /// an append is still copying -- revert that bound and this test is
+        /// where TSan reports it.
+        ///
+        /// The keys are verified after the join, not with a GET racing the
+        /// writers: the read path verifies the key before pinning the
+        /// segment, so a GET concurrent with the segment's recycling can
+        /// answer the new incarnation's bytes, a separate defect this test
+        /// must not fail on.
+        #[test]
+        #[cfg_attr(miri, ignore = "a stress test, too slow under Miri")]
+        fn concurrent_sets_while_the_small_queue_evicts_corrupt_no_value() {
+            use crate::cache::{TieredCache, TieredCacheBuilder};
+            use crate::layer::TtlLayerBuilder;
+            use std::sync::Arc;
+
+            const SEGMENT: usize = 64 * 1024;
+            const THREADS: usize = 8;
+            const SETS: usize = 8_000;
+            let ttl = Duration::from_secs(3600);
+
+            // segcache's `s3fifo` shape in miniature: a FIFO small queue that
+            // demotes hot items to a TTL-organized main cache. Four small
+            // segments make the small queue seal, sweep and reuse constantly.
+            let fifo = FifoLayerBuilder::new()
+                .layer_id(0)
+                .pool_id(0)
+                .segment_size(SEGMENT)
+                .heap_size(4 * SEGMENT)
+                .config(
+                    LayerConfig::new()
+                        .with_ghosts(true)
+                        .with_next_layer(1)
+                        .with_demotion_threshold(1),
+                )
+                .spare_capacity(0)
+                .build()
+                .expect("fifo layer");
+            let main = TtlLayerBuilder::new()
+                .layer_id(1)
+                .pool_id(1)
+                .segment_size(SEGMENT)
+                .heap_size(16 * SEGMENT)
+                .spare_capacity(2)
+                .config(LayerConfig::new().with_ghosts(true))
+                .build()
+                .expect("ttl layer");
+            let cache: Arc<TieredCache<MultiChoiceHashtable>> = Arc::new(
+                TieredCacheBuilder::new(Arc::new(MultiChoiceHashtable::new(18)))
+                    .with_fifo_layer(fifo)
+                    .with_ttl_layer(main)
+                    .build(),
+            );
+
+            // A key's value is derived from its id alone, so every write of a
+            // shared key stores the same bytes and any key is checkable
+            // afterwards. The value starts with the id, so a wrong answer
+            // names what it holds. Every fourth set is of a key shared by all
+            // threads, so overwrites, concurrent writes of one key, and the
+            // ghost second chance all run alongside the evictions.
+            let key_of = |t: usize, i: usize| {
+                let id = if i % 4 == 0 { i } else { t * SETS * 8 + i };
+                (format!("k{id}"), id as u64)
+            };
+            let value_of = |id: u64| {
+                let mut value = vec![(id % 251) as u8; 1000];
+                value[..8].copy_from_slice(&id.to_le_bytes());
+                value
+            };
+
+            let refused = Arc::new(AtomicU64::new(0));
+            let handles: Vec<_> = (0..THREADS)
+                .map(|t| {
+                    let cache = Arc::clone(&cache);
+                    let refused = Arc::clone(&refused);
+                    std::thread::spawn(move || {
+                        for i in 0..SETS {
+                            let (key, id) = key_of(t, i);
+                            match cache.set(key.as_bytes(), &value_of(id), b"", ttl) {
+                                Ok(()) => {}
+                                // A SET can be refused while other writers
+                                // hold the last segments; the key is then a
+                                // miss, which the sweep below skips.
+                                Err(CacheError::OutOfMemory) => {
+                                    refused.fetch_add(1, Ordering::Relaxed);
+                                }
+                                Err(e) => panic!("set {key}: {e:?}"),
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle.join().unwrap();
+            }
+            // The writes are ~50 times the whole heap, so the run holds its
+            // refusal count low only by evicting the small queue's segments
+            // over and over. (`stats().evictions` counts only layers with no
+            // demotion target, so it cannot witness this layer's turnover;
+            // with no GETs no frequency accrues, so neither can demotions.)
+            assert!(
+                refused.load(Ordering::Relaxed) < (THREADS * SETS / 2) as u64,
+                "most sets were refused, so the small queue stopped evicting"
+            );
+            // Keys answer only their own bytes once the writers joined: a hit
+            // may come from either layer, and a stalled write that landed in
+            // a reused segment leaves bytes this sweep sees.
+            for t in 0..THREADS {
+                for i in 0..SETS {
+                    let (key, id) = key_of(t, i);
+                    let Some(read) = cache.get(key.as_bytes()) else {
+                        continue;
+                    };
+                    assert_eq!(
+                        read,
+                        value_of(id),
+                        "{key} answered another item's bytes (#105)"
+                    );
+                }
             }
         }
     }
