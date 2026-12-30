@@ -712,9 +712,11 @@ impl Stale {
 ///   no task or timer;
 /// - the client disconnects before the timeout: the key is removed at the
 ///   disconnect, when the command's future is dropped, and no late reply is
-///   waited for;
-/// - a GET whose reply was received before the write's, but not yet processed,
-///   caches the old value after the late reply was seen.
+///   waited for.
+///
+/// A GET sent before a removal, whose reply is handled after it, stores
+/// nothing, wherever the removal ran: each removal raises the key's write
+/// generation, see `SharedCache::store`.
 fn abandon(conns: &mut BackendConns, idx: usize, cmd: &Command<'_>, cache: &Arc<SharedCache>) {
     let Some(backend) = conns.take(idx) else {
         return;
@@ -1236,7 +1238,9 @@ async fn process_command(
             // SET, stored or not, removes the key and never writes it. It is
             // removed before the send, because the backend may apply the SET
             // and never reply, and again afterwards, because a GET on another
-            // connection may have cached the old value meanwhile.
+            // connection may have cached the old value meanwhile. Each removal
+            // also keeps a GET sent before it, on any connection or worker,
+            // from storing the value it read: see `SharedCache::store`.
             cache.delete(key);
             let delete_again = DeleteOnDrop { cache, key };
             let result = backend.cmd(&req).await;
@@ -1708,6 +1712,9 @@ async fn get_with_pttl(
     cache: &SharedCache,
     key: &[u8],
 ) -> CommandResult {
+    // Read before the send: a write of the key answered after this keeps
+    // the value from the local cache, see `SharedCache::store`.
+    let stamp = cache.stamp(key);
     let sent = Instant::now();
     let result = backend
         .pipeline()
@@ -1717,8 +1724,10 @@ async fn get_with_pttl(
         .await;
     match result.as_deref() {
         Ok([Value::BulkString(value), Value::Integer(ms)]) => {
-            if let Some(ttl) = local_ttl(*ms, sent.elapsed(), cache.default_ttl()) {
-                cache.set_with_ttl(key, value, ttl);
+            if let Some(ttl) = local_ttl(*ms, sent.elapsed(), cache.default_ttl())
+                && let Some(stamp) = stamp
+            {
+                cache.store(key, value, ttl, stamp);
             }
             send_bulk_string(client, value);
             CommandResult::ForwardedAndResponded
