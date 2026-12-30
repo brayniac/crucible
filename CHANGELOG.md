@@ -242,6 +242,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that memory and not the small queue's size limits what it holds. The default of 26 is unchanged
 
 ### Fixed
+- With the segment backend and `policy = "s3fifo"`, the main cache could stop evicting for good once
+  each of its segments held items of a different TTL range. Every item the small queue promoted
+  was then discarded (counted in `demotion_failures`), nothing reached the disk tier, whose
+  `evictions` counter froze, and the hit rate fell to what the small queue holds. A disk tier, mmap
+  or io_uring, whose segments were spread the same way refused every demotion into it. Many TTLs
+  lead there, and so do APPENDs, which file each item they rewrite one TTL range lower. Both now
+  evict their oldest segment that is the only one of its TTL range when no range has two. With
+  16 MiB of RAM over a 16 MiB mmap tier, 10 KB values and 64 TTL ranges, 88 to 192 of the last
+  2,000 keys written were found, and now 868. Affects v0.2.0 to v0.5.1
 - A RESP request the server refuses — the wrong number of arguments, an unknown command, or an
   argument that does not parse — discarded the commands pipelined after it in the same read: only
   the error was answered, the client got fewer replies than requests, and the bytes of the dropped
