@@ -630,7 +630,7 @@ impl DiskSegmentMeta {
     /// See "An append against a seal" in [`crate::append_gate`].
     #[inline]
     fn enter_live(&self) -> bool {
-        crate::append_gate::enter_seqcst(&self.in_flight);
+        crate::append_gate::enter_fenced(&self.in_flight);
         let state = Metadata::unpack(self.metadata.load(Ordering::SeqCst)).state;
         if state != State::Live {
             crate::append_gate::leave(&self.in_flight);

@@ -83,20 +83,27 @@
 //! the snapshot. An append that saw the segment `Live` before the seal and
 //! reserved after the snapshot was answered Ok and then lost (CRUCIBLE-139).
 //!
-//! So such an append enters with [`enter_seqcst`], loads the state `SeqCst`
-//! and backs out unless it is `Live`; the seal is a `SeqCst` CAS, and the
-//! sealer's [`settled_write_offset`] loads the count `SeqCst` before it loads
-//! the offset. In the single total order of those four, either the append's
-//! state load follows the seal and it backs out, or its `enter` precedes the
-//! sealer's load of the count: the sealer waits until it leaves, and its
-//! `Release` `leave`, read by that load, orders the reservation before the
-//! sealer's load of the offset. An append that backs out leaves without
-//! reserving. A count loaded before the offset is what lets an append that
-//! enters and leaves between the two loads escape the snapshot, which is why
-//! the count is loaded first.
+//! So such an append enters with [`enter_fenced`] -- the increment, then a
+//! `SeqCst` fence -- loads the state and backs out unless it is `Live`. The
+//! sealer seals, and its [`settled_write_offset`] begins with a `SeqCst`
+//! fence and loads the count before it loads the offset. The two fences are
+//! in the single total order of `SeqCst` operations. If the append's comes
+//! first, the sealer's load of the count reads the increment or a later
+//! change: it waits until the append leaves, and the `Release` `leave` it
+//! reads orders the reservation before its load of the offset. If the
+//! sealer's comes first, the append's load of the state reads the seal, and
+//! it backs out without reserving. A count loaded before the offset is what
+//! lets an append that enters and leaves between the two loads escape the
+//! snapshot, which is why the count is loaded first.
 //!
-//! The RAM appends keep `Relaxed` [`enter`]: no RAM segment drops an item
-//! past a snapshot, and their scans need only the argument above.
+//! Fences, and not only `SeqCst` accesses (the increment, the state load and
+//! the seal's CAS are `SeqCst` too): loom models a `SeqCst` access as
+//! `AcqRel` and a `SeqCst` fence faithfully, so only the fences let the loom
+//! model below check the pairing.
+//!
+//! The RAM appends keep `Relaxed` [`enter`] and no fence: no RAM segment
+//! drops an item past a snapshot, and their scans need only the argument
+//! above.
 //!
 //! # What the gate does not cover: value bytes of a streamed SET
 //!
@@ -110,7 +117,7 @@
 //! new reader of value bytes found by a scan, rather than through a
 //! hashtable lookup, must go through `read_flags` before the value.
 
-use crate::sync::{AtomicU16, AtomicU32, Ordering};
+use crate::sync::{AtomicU16, AtomicU32, Ordering, fence};
 
 /// Spins before a waiting scan starts yielding its thread.
 const SPINS_BEFORE_YIELD: u32 = 64;
@@ -125,14 +132,15 @@ pub(crate) fn enter(in_flight: &AtomicU16) {
 /// As [`enter`], for an append that then checks the segment is still `Live`
 /// and backs out if it is not (`DiskSegmentMeta::append_item`).
 ///
-/// `SeqCst`, as are the check's load, the seal's CAS and the loads in
-/// [`settled_write_offset`]: a store-load pair on each side, so either the
-/// append sees the seal and does not reserve, or the sealer's wait sees the
-/// append. See "An append against a seal" in the module docs.
+/// Followed by a `SeqCst` fence, which pairs with the one that begins
+/// [`settled_write_offset`]: either the append's check sees the seal and it
+/// does not reserve, or the sealer's wait sees the append. See "An append
+/// against a seal" in the module docs.
 #[inline]
-pub(crate) fn enter_seqcst(in_flight: &AtomicU16) {
+pub(crate) fn enter_fenced(in_flight: &AtomicU16) {
     let previous = in_flight.fetch_add(1, Ordering::SeqCst);
     debug_assert!(previous < u16::MAX, "appends in progress overflow");
+    fence(Ordering::SeqCst);
 }
 
 /// Mark an append done: its reservation failed, or its header, optional
@@ -148,6 +156,9 @@ pub(crate) fn leave(in_flight: &AtomicU16) {
 ///
 /// Waits for those appends. See the module docs for why the wait is bounded.
 pub(crate) fn settled_write_offset(write_offset: &AtomicU32, in_flight: &AtomicU16) -> u32 {
+    // Pairs with the fence in `enter_fenced`, for a sealer that sealed
+    // before calling this.
+    fence(Ordering::SeqCst);
     let mut spins = 0u32;
     loop {
         // Zero, then the offset, then zero again. The first zero is what a
@@ -263,6 +274,127 @@ mod loom_tests {
             let _ = segment.scan(bound);
 
             writer.join().unwrap();
+        });
+    }
+
+    const LIVE: u8 = 0;
+    const SEALED: u8 = 1;
+
+    /// A segment whose seal snapshots its items, as the io_uring disk tier's
+    /// flush does (CRUCIBLE-139).
+    struct SealableSegment {
+        state: loom::sync::atomic::AtomicU8,
+        write_offset: AtomicU32,
+        in_flight: AtomicU16,
+        slots: [UnsafeCell<u8>; SLOTS],
+    }
+
+    impl SealableSegment {
+        fn new() -> Self {
+            Self {
+                state: loom::sync::atomic::AtomicU8::new(LIVE),
+                write_offset: AtomicU32::new(0),
+                in_flight: AtomicU16::new(0),
+                slots: [UnsafeCell::new(0), UnsafeCell::new(0)],
+            }
+        }
+
+        /// `DiskSegmentMeta::append_item`: `enter_live`, reserve, write,
+        /// leave. The writer saw the segment `Live` before it got here, so
+        /// without `check_live` it appends whatever the state is now.
+        /// Without `fenced` it enters as a RAM append does.
+        fn append(&self, value: u8, check_live: bool, fenced: bool) -> Option<u32> {
+            if fenced {
+                enter_fenced(&self.in_flight);
+            } else {
+                enter(&self.in_flight);
+            }
+            if check_live && self.state.load(Ordering::SeqCst) != LIVE {
+                leave(&self.in_flight);
+                return None;
+            }
+            let slot = self.write_offset.fetch_add(1, Ordering::AcqRel);
+            self.slots[slot as usize].with_mut(|p| unsafe { *p = value });
+            leave(&self.in_flight);
+            Some(slot)
+        }
+
+        /// The seal and the flush's snapshot: seal, then copy every slot
+        /// below the bound `settle` returns.
+        fn seal(&self, settle: impl Fn(&AtomicU32, &AtomicU16) -> u32) -> u32 {
+            self.state
+                .compare_exchange(LIVE, SEALED, Ordering::SeqCst, Ordering::SeqCst)
+                .expect("one sealer");
+            let bound = settle(&self.write_offset, &self.in_flight);
+            for slot in 0..bound as usize {
+                self.slots[slot].with(|p| unsafe { *p });
+            }
+            bound
+        }
+    }
+
+    /// Runs one append against one seal, and fails if the append was
+    /// answered with a slot the snapshot does not cover.
+    fn append_against_seal(
+        check_live: bool,
+        fenced: bool,
+        settle: fn(&AtomicU32, &AtomicU16) -> u32,
+    ) {
+        bounded().check(move || {
+            let segment = Arc::new(SealableSegment::new());
+            let writer = {
+                let segment = Arc::clone(&segment);
+                thread::spawn(move || segment.append(1, check_live, fenced))
+            };
+            let bound = segment.seal(settle);
+            if let Some(slot) = writer.join().unwrap() {
+                assert!(
+                    slot < bound,
+                    "an append past the snapshot: {slot} >= {bound}"
+                );
+            }
+        });
+    }
+
+    /// An append that checks `Live` inside the gate either backs out or
+    /// lands below the snapshot the seal takes, and the snapshot reads it
+    /// whole.
+    #[test]
+    fn an_append_against_a_seal_lands_below_the_snapshot_or_backs_out() {
+        append_against_seal(true, true, settled_write_offset);
+    }
+
+    /// The control: an append that does not check appends past the
+    /// snapshot.
+    #[test]
+    #[should_panic(expected = "an append past the snapshot")]
+    fn an_append_that_does_not_check_live_lands_past_the_snapshot() {
+        append_against_seal(false, true, settled_write_offset);
+    }
+
+    /// The control: without the fence after the increment, the check can
+    /// read `Live` while the sealer's wait reads no append in progress.
+    #[test]
+    #[should_panic(expected = "an append past the snapshot")]
+    fn an_append_that_enters_without_the_fence_lands_past_the_snapshot() {
+        append_against_seal(true, false, settled_write_offset);
+    }
+
+    /// The control: a sealer that loads the offset before the count -- as
+    /// `settled_write_offset` did -- misses an append that enters before
+    /// the seal and leaves between its loads, fence or no fence.
+    #[test]
+    #[should_panic(expected = "an append past the snapshot")]
+    fn a_snapshot_that_loads_the_offset_first_misses_an_append() {
+        append_against_seal(true, true, |write_offset, in_flight| {
+            fence(Ordering::SeqCst);
+            loop {
+                let offset = write_offset.load(Ordering::Acquire);
+                if in_flight.load(Ordering::Acquire) == 0 {
+                    return offset;
+                }
+                loom::thread::yield_now();
+            }
         });
     }
 
