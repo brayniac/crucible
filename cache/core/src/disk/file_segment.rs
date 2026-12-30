@@ -220,6 +220,16 @@ impl Segment for FileSegment<'_> {
         self.inner.ref_count_seqcst()
     }
 
+    /// The inner segment's: `DiskLayer`'s writer pins with
+    /// `try_pin_for_append`, so readers are not counted.
+    fn append_pins_seqcst(&self) -> u32 {
+        self.inner.append_pins_seqcst()
+    }
+
+    fn create_seq(&self) -> u32 {
+        self.inner.create_seq()
+    }
+
     #[inline]
     fn state(&self) -> State {
         self.inner.state()

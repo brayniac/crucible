@@ -42,6 +42,11 @@ impl KeyLocks {
 
 /// The stripe for `key`.
 fn stripe(key: &[u8]) -> usize {
+    (key_hash(key) as usize) % STRIPES
+}
+
+/// A hash of `key` that is the same on every call and in every cache.
+pub(crate) fn key_hash(key: &[u8]) -> u64 {
     // Fixed seeds, so a key maps to the same stripe on every call. ahash
     // reads the key a word or more at a time; a byte-at-a-time hash costs
     // more per byte of key.
@@ -51,7 +56,7 @@ fn stripe(key: &[u8]) -> usize {
         0xa409_3822_299f_31d0,
         0x082e_fa98_ec4e_6c89,
     );
-    (HASHER.hash_one(key) as usize) % STRIPES
+    HASHER.hash_one(key)
 }
 
 impl Default for KeyLocks {

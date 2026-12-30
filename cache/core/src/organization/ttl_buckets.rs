@@ -104,6 +104,16 @@ pub struct TtlBuckets {
     /// runs, machines and builds. A counter stepped by the cache's own
     /// operations gives the same spread and replays identically (#156).
     rng: AtomicU64,
+
+    /// Nonzero once a write found its bucket's tail full and the pool empty,
+    /// until a sole segment is next evicted or the buckets are reset. See
+    /// [`Self::evict_oldest_sole_segment_if_refused`].
+    ///
+    /// Nothing else clears it: it outlives an ordinary eviction or an
+    /// expiry that freed a segment after the refusal. That costs at most
+    /// one sole eviction later, once the layer has no free segment again and
+    /// no bucket holds two, and the one that eviction clears it.
+    refused: AtomicU32,
 }
 
 impl TtlBuckets {
@@ -149,7 +159,22 @@ impl TtlBuckets {
         Self {
             buckets,
             rng: AtomicU64::new(seed),
+            refused: AtomicU32::new(0),
         }
+    }
+
+    /// Record that a write into this layer was refused for want of a
+    /// segment: its bucket's tail had no room and the pool had no free
+    /// segment. Not for any other refusal: the io_uring tier's want of a
+    /// write buffer is answered by a flush, not an eviction.
+    pub fn note_refused(&self) {
+        self.refused.store(1, Ordering::Relaxed);
+    }
+
+    /// Whether a write was refused since a sole segment was last evicted
+    /// (or the buckets were reset).
+    pub fn refused(&self) -> bool {
+        self.refused.load(Ordering::Relaxed) != 0
     }
 
     /// The next value in this instance's eviction randomness stream.
@@ -264,6 +289,87 @@ impl TtlBuckets {
         None
     }
 
+    /// Detach the oldest segment that is its bucket's only one, when no
+    /// bucket holds two or more, leaving it `Draining` for the caller to
+    /// sweep and free. Returns `None` when some bucket holds two (ordinary
+    /// eviction can take from it), when every bucket is empty, and when the
+    /// chosen segment could not be taken.
+    ///
+    /// [`Self::select_bucket_for_eviction`] picks only from buckets holding
+    /// two or more segments, so when each segment in use is the only one of
+    /// a different TTL bucket, it finds nothing and a full layer can evict
+    /// nothing until one of those segments expires. A segment of items with
+    /// no TTL never does. Items whose TTLs drift (each APPEND files its item
+    /// one bucket lower) or a workload with many TTLs reach that state.
+    ///
+    /// Age is [`Segment::create_seq`]. A segment with an append pin is
+    /// skipped, and [`TtlBucket::evict_sole_segment`] checks again after
+    /// sealing. That protects a writer only while it holds its pin until its
+    /// entry is published, as the RAM layers' writers do. The disk layers
+    /// drop it when their append returns, so a demotion into a disk tier can
+    /// publish after the sweep passed its item; `TieredCache`'s demoter then
+    /// sees the segment taken and unlinks the entry, and the item is lost as
+    /// the rest of the segment is.
+    pub fn evict_oldest_sole_segment<P: RamPool>(&self, pool: &P) -> Option<u32>
+    where
+        P::Segment: Segment,
+    {
+        let mut oldest: Option<(u32, usize, u32)> = None;
+        for (index, bucket) in self.buckets.iter().enumerate() {
+            match bucket.segment_count() {
+                0 => continue,
+                1 => {}
+                _ => return None,
+            }
+            let Some(head) = bucket.head() else {
+                continue;
+            };
+            let Some(segment) = pool.get(head) else {
+                continue;
+            };
+            if segment.append_pins_seqcst() > 0 {
+                continue;
+            }
+            let seq = segment.create_seq();
+            if oldest.is_none_or(|(best, _, _)| crate::slice_segment::is_older(seq, best)) {
+                oldest = Some((seq, index, head));
+            }
+        }
+        let (_, index, head) = oldest?;
+        let evicted = self
+            .get_bucket_by_index(index)
+            .evict_sole_segment(pool, head)
+            .ok();
+        if evicted.is_some() {
+            self.refused.store(0, Ordering::Relaxed);
+        }
+        evicted
+    }
+
+    /// As [`Self::evict_oldest_sole_segment`], only when a write was refused
+    /// since a sole segment was last evicted ([`Self::note_refused`]).
+    ///
+    /// For a layer that is written to when it is full: layer 1 and the disk
+    /// tiers. A layer with no free segment can still take writes while its
+    /// buckets' tails have room, so "no free segment" is not a reason to
+    /// evict a segment that is its bucket's only one: with items spread over
+    /// as many TTL ranges as there are segments, every such pass would evict
+    /// the oldest, hot items included, and a disk tier with free segments
+    /// would be emptied by a pass that found nothing in RAM. A refused write
+    /// is: without the eviction every later one is refused too. The record
+    /// is not cleared by an ordinary eviction or an expiry (see the field
+    /// `refused`), so it can allow one sole eviction more than the refusals
+    /// since need, or one per thread when several evict at once.
+    pub fn evict_oldest_sole_segment_if_refused<P: RamPool>(&self, pool: &P) -> Option<u32>
+    where
+        P::Segment: Segment,
+    {
+        if !self.refused() {
+            return None;
+        }
+        self.evict_oldest_sole_segment(pool)
+    }
+
     /// Return every bucket to its freshly constructed state.
     ///
     /// For a reset only. The caller must have already made the segments
@@ -274,6 +380,8 @@ impl TtlBuckets {
         for bucket in self.buckets.iter() {
             bucket.reset();
         }
+        // A write refused before the reset says nothing of the empty layer.
+        self.refused.store(0, Ordering::Relaxed);
     }
 
     /// Select merge candidates from a bucket.

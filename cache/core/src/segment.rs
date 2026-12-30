@@ -371,12 +371,24 @@ pub(crate) mod interpose {
     /// `TtlBucket::remove_locked`: between the check of the segment's state
     /// and the check of its bucket id.
     pub(crate) const REMOVE_BETWEEN_CHECKS: u8 = 14;
+    /// `TieredCache::unpublish_if_condemned`: after the segment's state and
+    /// incarnation were read and the entry unlinked, before the item is
+    /// marked deleted. A disk segment, which the writer does not pin, can be
+    /// swept, freed and reused here (CRUCIBLE-138).
+    pub(crate) const UNPUBLISH_BEFORE_MARK: u8 = 18;
     /// The RAM and mmap layers' `get_item` and `TieredCache`'s zero-copy
     /// read: after the location was unpacked and the segment's state checked,
     /// before the segment is pinned. Also `layer::read_if_current`, before
     /// its pin. A reader stalled here holds a location whose
     /// segment may be evicted and reused before the pin (CRUCIBLE-129).
     pub(crate) const GET_BEFORE_PIN: u8 = 15;
+    /// `TieredCache::cas`: after the token matched, before the new value is
+    /// written (and the write makes space).
+    pub(crate) const CAS_BEFORE_WRITE: u8 = 16;
+    /// `TieredCache::cas`: its own write evicted the item read, and it has
+    /// published the new item as an ADD; before it checks for a DELETE or
+    /// a flush since.
+    pub(crate) const CAS_AFTER_FALLBACK: u8 = 17;
 
     /// What a test installs: called with the phase.
     pub(crate) type Hook = Box<dyn FnMut(u8)>;
@@ -716,6 +728,19 @@ pub trait Segment: SegmentKeyVerify + Send + Sync {
     /// over-counts and never under-counts.
     fn append_pins_seqcst(&self) -> u32 {
         self.ref_count_seqcst()
+    }
+
+    /// The order this segment last entered service: a ticket drawn when it
+    /// is reserved, from one counter shared by every pool, and compared with
+    /// wrapping arithmetic (the lower of two tickets drawn within 2^31 of
+    /// each other is the older). 0 for a segment never reserved.
+    ///
+    /// Eviction of a segment that is its TTL bucket's only one takes the
+    /// oldest by this ticket. The default returns 0, which makes every
+    /// segment equally old: such an eviction then takes the one of the
+    /// lowest TTL bucket.
+    fn create_seq(&self) -> u32 {
+        0
     }
 
     // ========== State Machine ==========

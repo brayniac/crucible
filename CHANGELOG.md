@@ -54,8 +54,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - On the segment backend's direct-I/O or NVMe disk tier, a key whose item is already written
     to disk answers `-ERR cache error`, as `INCR` does, and keeps its TTL. A key on the mmap tier,
     or not yet written to disk, gets its new TTL and moves to RAM.
-  - On the segment backend, with the cache full, the write of the value can evict the key's own
-    segment; the key is then gone and EXPIRE answers `:0`
 - `cache-core` library: `Cache::expire`, a new TTL for a stored key, as Redis `EXPIRE` gives one,
   and `TieredCache::expire_key`, which the segment backend's uses: the value is written again
   with a compare-and-swap on the item read, retried as `increment` retries. The slab backend's
@@ -223,6 +221,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   24 bits were truncated in the segment chain. `SegmentIter::for_each_item` passes a deleted item
   with an empty value, so `count_items` leaves the values out of its `deleted_bytes`; both, and the
   `SegmentPrune` methods, now wait for appends that are still writing a header or key
+- `cache-core` library: `Segment` has a new method, `create_seq`, the order a segment entered
+  service, by which the eviction of a segment that is its TTL bucket's only one takes the oldest.
+  It has a default, 0, which makes every segment equally old; the crate's segments draw it from
+  one counter shared by every pool. `TtlBuckets` has `evict_oldest_sole_segment` and
+  `evict_oldest_sole_segment_if_refused`, with `note_refused` and `refused` for the record of a
+  write refused for want of a segment, which `reset` clears; `TtlLayer`, `DiskLayer`,
+  `IoUringDiskLayer` and `CacheLayer` have `write_refused`, and `CacheLayer` has
+  `segment_state_and_incarnation`, which also reads a disk tier's segments
 - Once the hashtable is full, each eviction from it lowers by one the frequency of the other
   entries in the key's candidate buckets, so keys that are no longer read give up their slots to
   new ones. Demotion and merge retention read the same frequency, so while
@@ -282,6 +288,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   client saw it; a memcache one would now be answered `NOT_STORED`, or the binary protocol's
   "key exists" or "key not found" status, the latter for a quiet
   request too. Not in a release
+- With the segment backend and the cache full, INCR, DECR, INCRBY and DECRBY (RESP) and incr,
+  decr and cas (memcache) could lose the key when the write of the new value evicted the segment
+  holding it, most often under `policy = "fifo"`, where the segment evicted is the oldest. INCR
+  then started the counter again from 0 and answered 1 (memcache incr answered `NOT_FOUND`), and a
+  memcache cas answered `EXISTS` without storing. The write now reports when its own eviction took
+  the item read, and the new value is stored; a DEL, flush or expiry of the key by another client
+  in between still wins. The same fault in APPEND and PREPEND (which answered `NOT_STORED` over
+  memcache, while RESP APPEND created the key with only the appended bytes) and in EXPIRE (which
+  answered `:0`) was in no release. Affects v0.5.0 and v0.5.1 for INCR, DECR, INCRBY, DECRBY, incr
+  and decr; memcache cas answered `NOT_FOUND` in this case from v0.2.0 to v0.4.1, and `EXISTS` in
+  v0.5.0 and v0.5.1
 - Proxy: an unknown command, or a known one with a number of arguments the proxy does not accept
   (such as `PING message` or `DEL k1 k2`), was answered `-ERR protocol error` and the client was
   disconnected, with the commands pipelined after it lost. It is now answered with an error,
@@ -312,6 +329,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Proxy: PING was answered only after a connection to node 0 was made, so with node 0 down a
   health check got `-ERR backend unavailable` and was disconnected. PING is now answered without a
   backend. Affects v0.4.0 to v0.5.1, and v0.3.5 to v0.3.8 run with `--async`
+- With the segment backend and `policy = "s3fifo"`, the main cache could stop evicting for good once
+  each of its segments held items of a different TTL range. Every item the small queue promoted was
+  then discarded (counted in `demotion_failures`), nothing reached the disk tier, whose `evictions`
+  counter froze, and the hit rate fell to what the small queue holds. A disk tier, mmap or io_uring,
+  whose segments were spread the same way refused every demotion into it. Many TTLs lead there, and
+  so do APPENDs, which file each item they rewrite one TTL range lower. Now, when a write into the
+  main cache or a disk tier is refused for want of a segment and no TTL range has two segments, the
+  oldest segment that is its range's only one is evicted. Only then: a main cache that is full but
+  whose segments still have room keeps its items. With 16 MiB of RAM over a 64 MiB mmap tier, 10 KB
+  values, and random GETs with an APPEND on each hit and a SET on each miss, 15 of 20 runs of
+  300,000 operations stopped evicting, with 45,104 to 139,735 hits (median 80,778); now none of 20
+  do, with 133,075 to 146,116 (median 140,126). Affects v0.2.0 to v0.5.1 (the io_uring tier since
+  v0.3.6)
 - **Heap backend: a slot freed and reused 512 times let a stale location reach another key's item.**
   A location carries 9 bits of its slot's generation, so a command that looked a key up, then
   was delayed while the slot was freed and reused a multiple of 512 times, matched the slot again.
@@ -552,9 +582,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of the item read, retried when the entry changed, as INCR does since v0.5.0. As before, the new
   value takes the time left of the item read. An item on the disk tier can still be appended to
   on the mmap tier, and on the direct-I/O or NVMe tier until it is written to disk; one already
-  written there answers an error, as before. Unlike before, with the cache full, the write of the
-  new value can evict the key's own item; the APPEND then finds the key absent, and a RESP APPEND
-  creates it with only the appended bytes. Affects v0.2.0 to v0.5.1
+  written there answers an error, as before. Affects v0.2.0 to v0.5.1
 - With the segment backend's disk tier, a memcache `gets` of a key whose item was on the mmap
   tier, or on the direct-I/O or NVMe tier but not yet written to disk, answered as for an absent
   key, and a `cas` of such a key answered `NOT_FOUND`. They now find the item, with a token that
