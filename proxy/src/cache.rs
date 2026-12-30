@@ -109,6 +109,15 @@ impl SharedCache {
         }
     }
 
+    /// Remove every value: `FLUSHALL` and `FLUSHDB` do this, though they are
+    /// sent to the first backend node only.
+    #[inline]
+    pub fn clear(&self) {
+        if let Some(cache) = &self.inner {
+            segcache::Cache::flush(cache);
+        }
+    }
+
     /// Expire stale segments. Call periodically.
     ///
     /// Returns the number of segments expired.
@@ -182,6 +191,21 @@ mod tests {
 
         cache.delete(b"key");
         assert!(get_value(&cache, b"key").is_none());
+    }
+
+    #[test]
+    fn test_cache_clear() {
+        let cache = SharedCache::new(&test_config());
+
+        cache.set(b"a", b"1");
+        cache.set(b"b", b"2");
+        cache.clear();
+        assert!(get_value(&cache, b"a").is_none());
+        assert!(get_value(&cache, b"b").is_none());
+
+        // The cache stays usable after a clear.
+        cache.set(b"a", b"3");
+        assert_eq!(get_value(&cache, b"a"), Some(b"3".to_vec()));
     }
 
     #[test]

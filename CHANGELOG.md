@@ -21,8 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `slab-cache` library: `SlabCacheConfig::max_value_len`, the longest value a cache of that
   configuration stores with a key of a given length, and the constants `MAX_KEY_LEN` and
   `MAX_VALUE_LEN`
-- `cache-core` library: `KeyLocks`, striped mutexes keyed by a key's hash. The slab and heap
-  backends take one around each ADD's hashtable insert
+- `cache-core` library: `KeyLocks`, striped mutexes keyed by a key's hash. The segment, slab and
+  heap backends take one around each ADD's hashtable insert
 - RESP `PTTL key` and `TTL key` on `crucible-server`, answered as Redis does: -2 when the key is
   absent, -1 when it has no expiry, else the time left in milliseconds or whole seconds, rounded
   down. A SET without `EX` or `PX` stores the key with the default TTL of one hour, so it answers
@@ -50,8 +50,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     into, as for a SET, so a time under 8 s expires it within the second.
   - A time beyond a backend's furthest deadline is cut to it: about 96 days from now on segment,
     mid-2032 on slab, 2106 on heap.
-  - On the segment backend's disk tier, a key whose item is on disk answers `-ERR cache error`,
-    as `INCR` does, and keeps its TTL.
+  - On the segment backend's direct-I/O or NVMe disk tier, a key whose item is already written
+    to disk answers `-ERR cache error`, as `INCR` does, and keeps its TTL. A key on the mmap tier,
+    or not yet written to disk, gets its new TTL and moves to RAM.
   - On the segment backend, with the cache full, the write of the value can evict the key's own
     segment; the key is then gone and EXPIRE answers `:0`
 - `cache-core` library: `Cache::expire`, a new TTL for a stored key, as Redis `EXPIRE` gives one,
@@ -59,8 +60,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with a compare-and-swap on the item read, retried as `increment` retries. The slab backend's
   writes it again with the read-modify-write APPEND uses, and the heap backend's changes the
   deadline in place (now atomic in the entry), for a key of any type. The trait's default
-  returns `CacheError::Unsupported`. A key the call cannot read, such as one on the segment
-  backend's disk tier, returns `CacheError::SegmentNotAccessible`. `SegCache` has an inherent
+  returns `CacheError::Unsupported`. A key the call cannot read, one whose item on the segment
+  backend's direct-I/O or NVMe disk tier is already written to disk, returns
+  `CacheError::SegmentNotAccessible`. `SegCache` has an inherent
   `expire(&self)`, which expires segments, so on a `SegCache` call `Cache::expire(&cache, key,
   ttl)`
 - **RESP hash, list and set commands on the heap backend.** In v0.5.1 `crucible-server` answered
@@ -107,6 +109,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   With `s3fifo` the `set` can be stored in the main cache; with other policies it can still fail
   with `OutOfMemory`. `crucible-server` receives such a value into a buffer and stores it with
   `set`
+- **The proxy's `backend.read_timeout_ms` (default 500) now takes effect.** In v0.2.10 to v0.5.1
+  it was read and never used, so a backend that stopped answering blocked its client for ever. A
+  command whose reply does not arrive in that time is now answered `-ERR backend timed out` and not
+  sent again, since the backend may have applied it. So a command can now get that error although
+  the backend runs it: a slow one, such as `FLUSHALL` on a large database, one with a large reply,
+  such as an `LRANGE` or `HGETALL` of a big key, or any command while the backend stalls (on a fork
+  for a snapshot, or a slow command from another client). When a write or a flush times out, the
+  proxy waits up to 30 s for its late reply before it removes the key from the local cache (or
+  empties it) and closes the connection. Only 256 late replies are waited for at the same time per
+  worker; beyond them, the key is removed and the connection closed at once. A close waits for a
+  command that is still being sent, so a node that does not read keeps such a connection open until
+  it reads or closes. A write the backend applies after the proxy stopped waiting can leave the
+  old value in the local cache for up to `cache.ttl_ms`. Set `read_timeout_ms = 0` for no limit, as before
+- The proxy answers a GET its local cache holds without connecting to the backend, so such a GET
+  is answered while the backend is down; one the cache does not hold is answered
+  `-ERR backend unavailable`, as before
 - **`heap-cache` library: with `data_structures(true)`, the `Cache` methods see a hash, list or set
   under their key.** In v0.4.1, v0.5.0 and v0.5.1 they looked in string storage only. `set` and
   `add` indexed a string as a second entry for the key, beside the collection, which kept its memory
@@ -322,8 +340,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   seal now retries while the segment is still live. Affects v0.4.0 to v0.5.1
 - With the segment backend's disk tier, an `INCR`, `DECR`, `INCRBY` or `DECRBY`, or a memcache
   `incr` or `decr`, of a key whose item was on the disk tier could stop the worker that ran it: on
-  the mmap tier for any such item, on the direct-I/O tier for one not yet written to disk. It now
-  answers an error, as it did for an item already written to disk. Affects v0.5.0 and v0.5.1
+  the mmap tier for any such item, on the direct-I/O tier for one not yet written to disk. Such an
+  item is now read where it is and the new value written to RAM, with the same compare-and-swap as
+  for an item in RAM. An item already written to a direct-I/O or NVMe disk segment answers an
+  error, as before. Affects v0.5.0 and v0.5.1
 - A RESP `SET` with both `NX` and `XX` ran as a plain SET. It now answers `-ERR syntax error` and
   stores nothing, as Redis does. In every release from v0.2.0 to v0.5.1
 - A RESP `SET` with a value under 64 KiB and an option the server does not accept, such as an
@@ -350,6 +370,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   put back a value computed before a SET that ran at the same moment, undoing the SET. With the heap
   backend, several memcache CAS commands holding the same token could all store. Affects v0.2.0 to
   v0.5.1
+- With the segment backend, APPEND and PREPEND of one key from several connections at once could
+  lose updates: each read the value and stored the result as two steps, so of two APPENDs that
+  read the same value only one's bytes survived, and an APPEND could put back a value computed
+  before a SET or INCR that ran in between, undoing it. They now publish with a compare-and-swap
+  of the item read, retried when the entry changed, as INCR does since v0.5.0. As before, the new
+  value takes the time left of the item read. An item on the disk tier can still be appended to
+  on the mmap tier, and on the direct-I/O or NVMe tier until it is written to disk; one already
+  written there answers an error, as before. Unlike before, with the cache full, the write of the
+  new value can evict the key's own item; the APPEND then finds the key absent, and a RESP APPEND
+  creates it with only the appended bytes. Affects v0.2.0 to v0.5.1
+- With the segment backend's disk tier, a memcache `gets` of a key whose item was on the mmap
+  tier, or on the direct-I/O or NVMe tier but not yet written to disk, answered as for an absent
+  key, and a `cas` of such a key answered `NOT_FOUND`. They now find the item, with a token that
+  changes when its disk segment is reused. Affects v0.2.0 to v0.5.1
 - `heap-cache` library: `hincrby` of one field from several threads at once could lose increments.
   `hset`, `hmset`, `hsetnx`, `hincrby`, `lpush`, `rpush` and `sadd` on a key that did not exist
   could each create the key, and all but one lose what they wrote. Of several `hsetnx` of one
@@ -367,6 +401,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   v0.5.1
 - `heap-cache` library: a hash, list or set operation that ran while its key was deleted or evicted
   could read or change another key that had just been created. Affects v0.2.7 to v0.5.1
+- `heap-cache` library: `hdel`, `lpop`, `rpop`, `lpop_count`, `rpop_count`, `ltrim`, `srem`, `spop`
+  and `spop_count` that emptied a hash, list or set could delete a field, element or member another
+  thread had just written to it: the write was acknowledged and then freed with the collection. A
+  collection created again under the key in between could be removed instead. Affects v0.2.7 to
+  v0.5.1. The server's RESP hash, list and set commands on the heap backend, which run this code,
+  are unreleased
+- `heap-cache` library: `ltrim` did not subtract the bytes of the elements it removed, so
+  `bytes_used` kept counting them after the list was trimmed or deleted. Affects v0.2.7 to v0.5.1
 - With the slab and heap backends, RESP APPEND to a key that did not exist, from several
   connections at once, could keep only some of the appended values. Affects v0.2.0 to v0.5.1
 - With `backend = "slab"` and more than one worker, concurrent SETs could evict a whole slab of live
@@ -408,6 +450,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   them as a separate command. With the segment backend, a large SET with options is received into a
   buffer of the value's size and costs one copy of the value more than one without options. Affects
   v0.2.0 to v0.5.1
+- Proxy: `LPOP`, `RPOP` and `SPOP` with a count were sent without it, so they removed one element
+  and answered it as a bulk string instead of an array of up to that many. Affects v0.4.0 to
+  v0.5.1
+- Proxy: `SRANDMEMBER key` without a count was sent with count 1, so it answered an array instead
+  of a bulk string. Affects v0.4.0 to v0.5.1
+- Proxy: `LPUSHX` and `RPUSHX` with several elements pushed only the first, and answered the list's
+  length after that one. Affects v0.4.0 to v0.5.1
+- Proxy: with several backend nodes, `MGET` sent every key to the node of the first key, so keys
+  that other nodes hold were answered as missing. Each node is now sent an `MGET` of its own keys,
+  and the replies are merged in the order the client gave the keys. An `MGET` one of whose nodes
+  cannot be reached is answered `-ERR backend unavailable`, and the client's connection closed, as
+  for any command whose node cannot be reached. Affects v0.4.0 to v0.5.1
+- Proxy: `FLUSHALL` and `FLUSHDB` left the local cache as it was, so flushed keys were answered for
+  up to `cache.ttl_ms` (5 minutes by default). They now empty it. Affects v0.4.0 to v0.5.1
+- Proxy: `DEL`, `INCR`, `DECR`, `INCRBY`, `DECRBY` and `APPEND` removed the key from the local
+  cache only before they were sent, so a GET on another connection whose reply arrived while the
+  write was in flight cached the old value again, and it was answered for up to `cache.ttl_ms`. They
+  now remove the key again after the reply, as SET does. Affects v0.4.0 to v0.5.1; v0.2.10 to v0.3.8 had
+  this for `DEL`
+- Proxy: the example configuration `crucible-proxy --print-config` prints set `cache.max_items`,
+  which is not a configuration key and was ignored, and said `ttl_ms = 0` means no expiry, which
+  the proxy refuses at startup since v0.5.0. Both are gone. Affects v0.2.10 to v0.5.1
 - Proxy: a SET with `NX` was sent to the backend as `SET key value NX`, without its `EX`, `PX` or
   `XX`, so a key set with `NX EX n` or `NX PX n`, such as a lock, did not expire. A SET with both
   `EX` and `PX` was sent with `EX` only and answered `OK`. The proxy now sends every option the

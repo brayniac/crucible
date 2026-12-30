@@ -481,9 +481,9 @@ pub trait Cache: Send + Sync + 'static {
     ///
     /// Returns `Ok(true)` if the key was found and its expiry set, and
     /// `Ok(false)` if the key is absent (or has expired). On the segment
-    /// backend a key whose item is on the disk tier returns
-    /// `Err(CacheError::SegmentNotAccessible)` and keeps its TTL: the
-    /// compare-and-swap that writes it again reads only RAM items.
+    /// backend a key whose item is already written to an io_uring disk
+    /// segment returns `Err(CacheError::SegmentNotAccessible)` and keeps its
+    /// TTL: this call cannot read the item.
     ///
     /// A write, DEL or flush of the key concurrent with `expire` is not
     /// undone by it: the segment and slab backends, which cannot change an

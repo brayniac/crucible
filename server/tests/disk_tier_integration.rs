@@ -718,12 +718,14 @@ fn send_line(stream: &mut TcpStream, args: &[&str]) -> String {
     String::from_utf8(read_until(stream, b"\r\n")).unwrap()
 }
 
-/// EXPIRE of a live key never answers `:0`, as for an absent key. A key on
-/// the disk tier, which EXPIRE cannot write again under a compare-and-swap,
-/// answers the error INCR answers for a key it cannot read, and keeps its
-/// value; any other key answers `:1` and takes the new TTL. Before
-/// CRUCIBLE-77's fix most keys only on disk answered `:0` and kept their old
-/// TTL.
+/// EXPIRE of a live key never answers `:0`, as for an absent key. A key
+/// already written to the disk tier, which EXPIRE cannot read
+/// synchronously, answers the error INCR answers for a key it cannot read,
+/// and keeps its value; any other key, including one still in a disk write
+/// buffer, answers `:1` and takes the new TTL.
+///
+/// Each EXPIRE that takes effect writes its key into RAM, which can evict
+/// keys not yet visited, so liveness is checked just before each EXPIRE.
 #[test]
 #[serial]
 fn test_disk_tier_expire_never_answers_zero_for_a_live_key() {
@@ -743,6 +745,9 @@ fn test_disk_tier_expire_never_answers_zero_for_a_live_key() {
         .collect();
     let (mut set, mut on_disk, mut key_reads) = (0, 0, 0);
     for &i in &live {
+        if send_line(&mut stream, &["TTL", &key(i)]) == ":-2\r\n" {
+            continue;
+        }
         let key_reads_before = server::metrics::DISK_KEY_READS.value();
         let reply = send_line(&mut stream, &["EXPIRE", &key(i), "50000"]);
         key_reads += server::metrics::DISK_KEY_READS.value() - key_reads_before;

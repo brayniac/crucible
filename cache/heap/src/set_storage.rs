@@ -363,17 +363,26 @@ impl SetStorage {
     /// counts them: the sum of what the writes to it added less what the
     /// removals took. It is read under the lock that clears the data, so a
     /// write that lands before the clear is counted, and one after it fails.
-    pub fn deallocate(&self, idx: u32) -> usize {
+    ///
+    /// The second value is whether the slot held a live set: one with
+    /// at least one element that has not expired. A DEL answers by it, so
+    /// one that frees an empty set another command has not yet
+    /// unlinked answers that the key was absent.
+    pub fn deallocate(&self, idx: u32) -> (usize, bool) {
         if idx as usize >= self.slots.len() {
-            return 0;
+            return (0, false);
         }
 
         let slot = &self.slots[idx as usize];
 
         // Clear the data
-        let freed = {
+        let (freed, live) = {
             let mut guard = slot.data.write();
-            guard.take().map_or(0, |data| data.size())
+            guard.take().map_or((0, false), |data| {
+                let live = !data.members.is_empty()
+                    && !(data.expire_at != 0 && is_expired(data.expire_at));
+                (data.size(), live)
+            })
         };
 
         // Increment generation for ABA protection
@@ -399,7 +408,7 @@ impl SetStorage {
                 Err(_) => spin_loop(),
             }
         }
-        freed
+        (freed, live)
     }
 
     /// Get a slot by index.
@@ -808,21 +817,46 @@ impl SetStorage {
         }
     }
 
-    /// Check if the set is empty.
-    pub fn is_empty(&self, idx: u32, expected_gen: u16) -> Option<bool> {
+    /// Remove the set at a slot if it is empty, with the check and the
+    /// unlinking of its entry both under the slot's lock, so that no write
+    /// can land between them. `unlink` removes the slot's hashtable entry by
+    /// its exact location. It runs under the lock, so it must not take it;
+    /// the hashtable's remove is a compare-and-swap and takes no lock. If it
+    /// succeeds the data is taken: the slot keeps its generation, with no
+    /// data and no entry, until the caller frees it with [`Self::deallocate`],
+    /// which then finds no bytes to free. A write whose lookup found the
+    /// entry before fails on the missing data, as for a freed slot, and looks
+    /// the key up again.
+    ///
+    /// Returns the bytes the set was counted as holding, which the caller
+    /// subtracts from `bytes_used` before freeing the slot. `None`, with
+    /// nothing changed, if the set is not empty, the slot no longer holds
+    /// `expected_gen` or any data, or `unlink` fails: another caller has
+    /// unlinked the entry and frees the slot itself.
+    pub fn remove_if_empty(
+        &self,
+        idx: u32,
+        expected_gen: u16,
+        unlink: impl FnOnce() -> bool,
+    ) -> Option<usize> {
         let slot = self.get(idx)?;
         if slot.generation() != expected_gen {
             return None;
         }
 
-        let guard = slot.data.read();
+        let mut guard = slot.data.write();
         // Checked again under the lock: the slot may have been freed and
         // reused for another key since the check above.
         if slot.generation() != expected_gen {
             return None;
         }
-        let data = guard.as_ref()?;
-        Some(data.members.is_empty())
+        if !guard.as_ref()?.members.is_empty() {
+            return None;
+        }
+        if !unlink() {
+            return None;
+        }
+        guard.take().map(|data| data.size())
     }
 }
 

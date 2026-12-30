@@ -303,6 +303,28 @@ fn wait_for_server(addr: &str) {
     panic!("server did not start on {addr}");
 }
 
+/// Wait until the proxy started in `proxy` listens on `addr`.
+///
+/// A debug build of the proxy can take several seconds to start on a loaded
+/// machine, so there is no fixed window for it: the wait ends when the proxy
+/// listens, or fails when its thread has exited, as one that could not bind
+/// its port does. The limit only keeps a proxy that hangs from hanging the
+/// test.
+fn wait_for_proxy(addr: &str, proxy: &std::thread::JoinHandle<()>) {
+    let start = Instant::now();
+    while TcpStream::connect(addr).is_err() {
+        assert!(
+            !proxy.is_finished(),
+            "the proxy exited before it listened on {addr}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "the proxy did not listen on {addr} within 60 s"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// A fake backend and a proxy in front of it, stopped on drop.
 struct Setup {
     stream: TcpStream,
@@ -365,6 +387,8 @@ listen = "127.0.0.1:{proxy_port}"
 
 [backend]
 nodes = ["{backend_addr}"]
+# These tests hold replies back on purpose.
+read_timeout_ms = 30000
 
 [workers]
 threads = 1
@@ -392,7 +416,7 @@ level = "warn"
             run_async(&proxy_config, flag).unwrap();
         });
         let proxy_addr = format!("127.0.0.1:{proxy_port}");
-        wait_for_server(&proxy_addr);
+        wait_for_proxy(&proxy_addr, &proxy);
 
         // Connections made by wait_for_server never sent a command, so the
         // backend has not been reached yet.
