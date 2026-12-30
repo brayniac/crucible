@@ -188,7 +188,7 @@ impl Fallbacks {
 }
 
 /// A key other than `key` whose DELETEs raise `key`'s kill word.
-#[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+#[cfg(all(test, not(feature = "loom")))]
 pub(crate) fn same_stripe(key: &[u8]) -> Vec<u8> {
     let target = stripe(crate::key_locks::key_hash(key));
     (0u32..)
