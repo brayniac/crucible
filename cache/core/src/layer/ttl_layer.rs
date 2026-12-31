@@ -1502,9 +1502,9 @@ impl TtlLayer {
         self.buckets.refused()
     }
 
-    /// Evict a segment that is its bucket's only one
-    /// ([`Self::review_sole_segments`]). Items whose fate is `Demote` are
-    /// unlinked.
+    /// Evict a segment that is its bucket's only one: an old one whose items
+    /// are not read, or, when no bucket holds two, the least read of a few.
+    /// Items whose fate is `Demote` are unlinked.
     ///
     /// For `TieredCache::ensure_space`, after ordinary eviction freed too
     /// little. Returns whether a segment was evicted.
