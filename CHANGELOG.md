@@ -299,6 +299,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   memcached closes it. Affects v0.2.0 to v0.5.1
 
 ### Fixed
+- Proxy: a request with a value longer than 1 MiB, such as a SET, was refused as a protocol error
+  and the client's connection closed. A client's values may now be up to 512 MiB, Redis's default
+  `proto-max-bulk-len`. A command longer than 64 KB is now sent to the backend in pieces, so that
+  one longer than the worker's send pool (16 MB) can be sent at all, and a long one no longer takes
+  the pool from the worker's other connections. This covers SET, APPEND, HSET, HSETNX, LSET, LPUSH,
+  RPUSH, LPUSHX, RPUSHX, SADD and SREM; these now pass on the backend's reply as it is.
+  `read_timeout_ms` (500 by default) includes the time to send the command, so values of tens of
+  megabytes may need a higher one. Affects v0.2.10 to v0.5.1
 - With the segment backend and `policy = "fifo"`, `"random"`, `"randomfifo"` or `"cte"`, up to 4
   segments of the heap never held an item: the main cache kept 4 spare segments (fewer when the heap
   has under 7 segments, so that 3 stay free), and only a merge pass takes a spare. That was 4 of 64
