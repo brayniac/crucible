@@ -291,7 +291,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rest of the cache has turned over around it, if its items were not read and the range wrote
   nothing to it meanwhile; one whose items are read gets a second chance, and one that its range
   still writes to is kept. When a write needs a segment and every range has only one, the one taken
-  is the least read rather than the oldest. Items keep their TTL. Affects v0.2.0 to v0.5.1
+  is the least read of those their ranges no longer write to, rather than the oldest. Items keep their TTL. Affects v0.2.0 to v0.5.1
 - Server: a worker could run out of timer slots (256 per worker), and the next wait for one then
   panicked, which in a release build ends the whole server and every client's connection. A SET
   that found the cache full and waited to retry, a wait for a disk read buffer, and the worker's

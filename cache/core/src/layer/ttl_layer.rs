@@ -1312,9 +1312,8 @@ impl TtlLayer {
     /// turnovers. Without `forced` and with no bucket of two, nothing is
     /// reviewed: each bucket's tail can still have room, and the layer is
     /// not stuck. With `forced` and no bucket of two (stuck: a write needs a
-    /// segment), one is detached whatever its reads and writes: the least
-    /// read of those already sealed, or the oldest if none is (CRUCIBLE-138
-    /// took the oldest).
+    /// segment), one is detached whatever its reads: the least read of those
+    /// idle, else the least read (CRUCIBLE-138 took the oldest).
     ///
     /// A segment with an append pin is skipped, and
     /// [`TtlBucket::evict_sole_segment`] checks again after sealing (see
@@ -1399,7 +1398,8 @@ impl TtlLayer {
         let mut reads = [u64::MAX; SOLE_REVIEW_MAX];
         let mut marks = [0u64; SOLE_REVIEW_MAX];
         let mut idle = [false; SOLE_REVIEW_MAX];
-        let mut least_sealed: Option<usize> = None;
+        let mut least_idle: Option<usize> = None;
+        let mut least: Option<usize> = None;
         for i in 0..found {
             let (_, index, id) = oldest[i];
             let Some(segment) = self.pool.get(id) else {
@@ -1417,8 +1417,11 @@ impl TtlLayer {
                     .review_mark()
                     == marks[i];
             let fewer = |l: Option<usize>| l.is_none_or(|l| reads[i] < reads[l]);
-            if sealed && fewer(least_sealed) {
-                least_sealed = Some(i);
+            if idle[i] && fewer(least_idle) {
+                least_idle = Some(i);
+            }
+            if fewer(least) {
+                least = Some(i);
             }
         }
         // The oldest that could be read; none if every one was freed since
@@ -1434,14 +1437,15 @@ impl TtlLayer {
         let mut take = [false; SOLE_REVIEW_MAX];
         if stuck {
             // A write needs a segment and nothing else can give one: the
-            // least read of those sealed, else the oldest. A tail that still
-            // takes writes is the segment its range asks for again at once,
-            // so taking the least read of those, often one of a few items,
-            // frees nothing for long and doubles the evictions. With a fixed
-            // or changing hot set over 9 or 10 TTL ranges in a 16 MiB s3fifo
-            // main cache that cost 0.01 to 0.016 of the hit rate, against a
-            // gain of 0.06 to 0.16 over 11 to 16 ranges.
-            take[least_sealed.unwrap_or(oldest_read)] = true;
+            // least read of those idle (sealed, or not written since their
+            // last review), else the least read. A tail still taking writes
+            // is the segment its range asks for again at once, so taking it
+            // frees nothing for long: with a hot set over 9 or 10 TTL ranges
+            // in a 16 MiB s3fifo main cache, taking the least read whatever
+            // its writes doubled the evictions and cost 0.01 to 0.016 of the
+            // hit rate. The oldest, as CRUCIBLE-138 took, keeps far fewer
+            // items once more ranges are in use than there are segments.
+            take[least_idle.or(least).unwrap_or(oldest_read)] = true;
         } else {
             for i in 0..found {
                 take[i] = reads[i] != u64::MAX && idle[i] && cold(reads[i]);
@@ -7529,9 +7533,10 @@ mod sole_segment_review {
     }
 
     /// With no bucket of two, the segment taken for a write that needs one
-    /// is the least read of the oldest, not the oldest.
+    /// is the least read of the oldest idle ones, not the oldest. Sealed
+    /// segments are idle: their ranges' next writes append after them.
     #[test]
-    fn stuck_the_least_read_sealed_sole_segment_goes() {
+    fn stuck_the_least_read_idle_sole_segment_goes() {
         let _clock = crate::clock::TestClock::start();
         let layer = layer_with(EvictionStrategy::Fifo);
         let hashtable = MultiChoiceHashtable::new(8);
@@ -7573,5 +7578,38 @@ mod sole_segment_review {
         assert!(alive(0), "the oldest, all read, was taken");
         assert!(alive(1), "the second, half read, was taken");
         assert!(!alive(2), "the least read was kept");
+    }
+
+    /// Stuck, a tail its range is still writing to is passed over for an
+    /// idle segment, even one more read: it is the segment its range would
+    /// ask for again at once.
+    #[test]
+    fn stuck_a_tail_still_written_to_is_passed_over() {
+        let _clock = crate::clock::TestClock::start();
+        let layer = layer_with(EvictionStrategy::Fifo);
+        let hashtable = MultiChoiceHashtable::new(8);
+        write(&layer, &hashtable, &keys("full_", 8), 40_000);
+        let full = layer
+            .buckets
+            .get_bucket(Duration::from_secs(40_000))
+            .head()
+            .expect("head");
+        let seg = layer.pool.get(full).expect("segment");
+        seg.cas_metadata(State::Live, State::Sealed, None, None);
+        for key in keys("full_", 8) {
+            let _ = location(&layer, &hashtable, &key);
+        }
+        // An unread tail of two items, not reviewed yet: not known idle.
+        write(&layer, &hashtable, &keys("tail_", 2), 50_000);
+
+        assert!(layer.evict_sole_segment(&hashtable), "nothing evicted");
+        assert!(
+            location(&layer, &hashtable, "tail_00000").is_some(),
+            "the tail still written to was taken"
+        );
+        assert!(
+            location(&layer, &hashtable, "full_00000").is_none(),
+            "the idle segment was kept"
+        );
     }
 }
