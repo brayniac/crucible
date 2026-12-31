@@ -296,6 +296,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   memcached closes it. Affects v0.2.0 to v0.5.1
 
 ### Fixed
+- Server: RESP `FLUSHALL` and `FLUSHDB` with an argument, such as `FLUSHALL ASYNC`, got two replies:
+  the flush's, then `-ERR Protocol error: expected Redis RESP protocol` for the argument, which a
+  client could take for the reply to its next command. The commands pipelined after it in the same
+  read were discarded, and a flush ran before its argument had arrived. A flush is now answered
+  once, when all of it has arrived, and the commands after it run. `ASYNC` and `SYNC`, in any case,
+  flush at once, as no argument does; any other argument, or more than one, is answered
+  `-ERR syntax error` and flushes nothing. Affects v0.2.0 to v0.5.1
 - Server: a worker could run out of timer slots (256 per worker), and the next wait for one then
   panicked, which in a release build ends the whole server and every client's connection. A SET
   that found the cache full and waited to retry, a wait for a disk read buffer, and the worker's
