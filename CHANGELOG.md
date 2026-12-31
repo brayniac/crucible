@@ -280,6 +280,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   too. Affects v0.2.0 to v0.5.1
 
 ### Fixed
+- Server: a worker could run out of timer slots (256 per worker), and the next wait for one then
+  panicked, which in a release build ends the whole server and every client's connection. A SET
+  that found the cache full and waited to retry, a wait for a disk read buffer, and the worker's
+  disk flush task each hold a slot while they wait. More than 256 such waits at once on one worker
+  used them up, and so did 256 clients over the life of the process that disconnected while their
+  command waited, as the slot of such a wait was never given back. Now a wait takes a slot when one
+  is free and otherwise waits without one, for up to about a millisecond longer, and the slot of a
+  client that left is given back. A wait for a disk read buffer is now bounded by time (one
+  second), not by a count of tries. Affects v0.4.0 to v0.5.1 (the read buffer wait from v0.5.0)
 - `heap-cache` library: with `data_structures(true)`, hashes, lists and sets passed `memory_limit`
   and could not all be evicted. Their writes never made room, so HSET, HMSET, HSETNX, HINCRBY,
   LPUSH, RPUSH, LPUSHX, RPUSHX, LSET and SADD stored past the limit; under `EvictionPolicy::S3Fifo`,

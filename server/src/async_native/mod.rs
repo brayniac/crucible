@@ -5,6 +5,7 @@
 
 mod handler;
 mod send_pool;
+mod timer;
 
 pub use server::{run, run_shared};
 

@@ -1,0 +1,8 @@
+# ringline's timers panic when the worker has no free timer slot, and the
+# release profile aborts on a panic.
+disallowed-methods = [
+    { path = "ringline::sleep", reason = "panics when the worker has no free timer slot: use async_native::timer::pause" },
+    { path = "ringline::sleep_until", reason = "panics when the worker has no free timer slot" },
+    { path = "ringline::timeout", reason = "panics when the worker has no free timer slot" },
+    { path = "ringline::timeout_at", reason = "panics when the worker has no free timer slot" },
+]
