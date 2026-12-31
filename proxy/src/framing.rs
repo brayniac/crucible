@@ -16,9 +16,9 @@ const MAX_ARRAY_LEN: usize = 1024 * 1024;
 
 /// The longest bulk string a client's request may hold: 512 MiB, Redis's
 /// default `proto-max-bulk-len`, so that the proxy takes the values its
-/// backends take. (`resp_proto`'s default, 1 MiB, refused a SET of a longer
-/// value as a protocol error.) A request is also limited as a whole by
-/// `max_request`, which holds the memory a client can make the proxy keep.
+/// backends take. A request is also limited as a whole by `max_request`. A
+/// client can make the proxy keep about twice that: a long command is encoded
+/// again to be sent to the backend, while the request is still held.
 pub(crate) const MAX_BULK_LEN: usize = 512 << 20;
 
 /// The options a client's request is parsed with: `resp_proto`'s defaults,

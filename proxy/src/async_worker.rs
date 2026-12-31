@@ -303,13 +303,12 @@ impl AsyncEventHandler for AsyncProxyHandler {
 /// backend longer than this are sent in such pieces too (see [`forward`]).
 ///
 /// So about 256 clients of a worker that do not read (more when a stuck
-/// piece holds fewer than its 4 slots) fill the pool, and every other
-/// client of the worker is then disconnected once its reply has waited
-/// [`SEND_WAIT`], whatever the reply's length. The proxy cannot take the
+/// piece holds fewer than its 4 slots) fill the pool, and a client whose
+/// reply then finds no room for [`SEND_WAIT`] is disconnected. The proxy cannot take the
 /// slots back: ringline 0.6.8 defers the close of a connection, and a
 /// `shutdown_write`, until its sends have drained, which a peer that does not
 /// read never lets them do. Pieces of one slot (16 KB) would take 1024 such
-/// clients, but made a 20 MB reply about 1.5 to 2 times slower.
+/// clients, but makes long replies slower.
 const SEND_PIECE: usize = 64 * 1024;
 
 /// How long a piece may wait for the worker's send pool to have room for it,
@@ -1838,25 +1837,15 @@ async fn process_command(
         }
         Command::LPushX { key, values } => {
             cache.delete(key);
-            // The typed client only supports single-value LPUSHX, so several
-            // values are sent as a raw command.
-            if let [value] = values[..] {
-                let result = backend.lpushx(*key, value).await.map(Value::Integer);
-                send_result(client, result)
-            } else {
-                let result = forward_raw_value(backend, cmd).await;
-                send_result(client, result)
-            }
+            let req = key_request(b"LPUSHX", key, values.iter().copied());
+            let result = forward(backend, &req).await;
+            send_result(client, result)
         }
         Command::RPushX { key, values } => {
             cache.delete(key);
-            if let [value] = values[..] {
-                let result = backend.rpushx(*key, value).await.map(Value::Integer);
-                send_result(client, result)
-            } else {
-                let result = forward_raw_value(backend, cmd).await;
-                send_result(client, result)
-            }
+            let req = key_request(b"RPUSHX", key, values.iter().copied());
+            let result = forward(backend, &req).await;
+            send_result(client, result)
         }
 
         // ── Set commands ────────────────────────────────────────────
@@ -2225,7 +2214,9 @@ async fn forward_raw_value(
 /// The errors are those `Client::cmd` returns: `Io` if nothing of the command
 /// was sent, so that it may be sent again over another connection, and
 /// `ConnectionClosed` if part of it may have been, with the connection closed,
-/// since the backend would read what is sent next as the rest of it.
+/// since the backend would read what is sent next as the rest of it. If the
+/// backend had answered with an error before the send failed, such as for a
+/// value over its limit, the error is that one.
 async fn forward(
     backend: &mut Client,
     req: &resp_proto::Request<'_>,
@@ -2236,7 +2227,17 @@ async fn forward(
     let mut encoded = vec![0u8; req.encoded_len()];
     req.encode(&mut encoded);
     let conn = backend.conn();
+    // Dropped before the last piece, as at a timeout, this closes the
+    // connection: the backend holds part of a command, so no late reply can
+    // come, and [`abandon`] would wait for one.
+    let mut unfinished = Some(CloseIfDropped(Some(conn.token())));
+    let last = encoded.len().div_ceil(SEND_PIECE) - 1;
     for (i, piece) in encoded.chunks(SEND_PIECE).enumerate() {
+        if i == last
+            && let Some(guard) = unfinished.take()
+        {
+            guard.disarm();
+        }
         let sent = match send_piece(conn, piece).await {
             Ok(sending) => sending.await,
             Err(e) if i == 0 => return Err(ringline_redis::Error::Io(e)),
@@ -2246,7 +2247,11 @@ async fn forward(
             if conn.is_alive() {
                 conn.close();
             }
-            return Err(ringline_redis::Error::ConnectionClosed);
+            // What the backend sent before it closed can still be read.
+            return match read_backend_reply(conn).await {
+                Err(e @ ringline_redis::Error::Redis(_)) => Err(e),
+                _ => Err(ringline_redis::Error::ConnectionClosed),
+            };
         }
     }
     drop(encoded);

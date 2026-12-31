@@ -170,6 +170,9 @@ pub struct BackendConfig {
     /// once. A close waits for a command that is still being sent, so a node
     /// that does not read keeps such a connection until it reads or closes.
     ///
+    /// The limit includes the time to send the command, so long values need a
+    /// higher one.
+    ///
     /// The limit covers the wait for one reply from one node: an MGET over
     /// several nodes, and a FLUSHALL, FLUSHDB, CONFIG SET, CONFIG RESETSTAT or
     /// CONFIG REWRITE (which go to every node, one after the other), can wait

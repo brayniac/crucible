@@ -304,8 +304,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `proto-max-bulk-len`. A command longer than 64 KB is now sent to the backend in pieces, so that
   one longer than the worker's send pool (16 MB) can be sent at all, and a long one no longer takes
   the pool from the worker's other connections. This covers SET, APPEND, HSET, HSETNX, LSET, LPUSH,
-  RPUSH, LPUSHX, RPUSHX, SADD and SREM; these now pass on the backend's reply as it is. Affects
-  v0.2.10 to v0.5.1
+  RPUSH, LPUSHX, RPUSHX, SADD and SREM; these now pass on the backend's reply as it is.
+  `read_timeout_ms` (500 by default) includes the time to send the command, so values of tens of
+  megabytes may need a higher one. Affects v0.2.10 to v0.5.1
+- With the segment backend and `policy = "fifo"`, `"random"`, `"randomfifo"` or `"cte"`, up to 4
+  segments of the heap never held an item: the main cache kept 4 spare segments (fewer when the heap
+  has under 7 segments, so that 3 stay free), and only a merge pass takes a spare. That was 4 of 64
+  segments, and 4 of 8 on a small heap, which then held items in 2. A layer now keeps spares only
+  when its eviction strategy merges (`merge`, and the `s3fifo` main cache). `TtlLayerBuilder` keeps
+  none for another strategy unless `spare_capacity` is called. Affects v0.2.13 to v0.5.1, and
+  `randomfifo` from v0.5.0, when it became a policy. From v0.2.13 to v0.4.0 no strategy took a
+  spare, so `merge` and the `s3fifo` main cache lost them too
 - With the segment backend, the cache could keep almost nothing once its items used more TTL
   ranges than it had segments, or after a few SETs whose TTLs no other item shared. Each TTL range
   in use holds a segment of its own, and eviction took a range's only segment only when no range
