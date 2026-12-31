@@ -1157,6 +1157,7 @@ impl ReplySender {
         match r {
             Ok(_) => Ok(()),
             Err(e) => {
+                eprintln!("C83DIAG send failed: {e} ({:?})", e.raw_os_error());
                 if counts_as_send_failure(e) {
                     SEND_FAILURES.increment();
                 }
