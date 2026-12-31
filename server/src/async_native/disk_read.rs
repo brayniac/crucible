@@ -14,8 +14,9 @@
 //! dropped before the read completes, it hands the read and the buffer to
 //! [`ORPHANED`]. [`tick`], from `on_tick`, runs a task that awaits each
 //! orphaned read's completion and only then returns its buffer to the pool,
-//! or frees it. A buffer is never in the pool, nor freed, while a read that
-//! writes into it is in flight.
+//! or frees it. While the worker runs, a buffer is never in the pool, nor
+//! freed, while a read that writes into it is in flight. At its exit the pool
+//! frees its memory without waiting for reads in flight.
 
 use super::handler::AsyncDiskIo;
 use crate::disk_io::LargeReadBuffer;
@@ -27,7 +28,7 @@ use std::io;
 use std::mem::ManuallyDrop;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll};
 
 /// The memory a disk read writes into.
 pub(super) enum ReadBuffer {
@@ -55,9 +56,12 @@ impl ReadBuffer {
     /// The first `len` bytes, `len` no more than the capacity.
     pub(super) fn as_slice(&self, len: usize) -> &[u8] {
         match self {
-            // SAFETY: `len` is within the buffer, whose bytes are all
-            // initialized: the pool zeroes its memory.
-            ReadBuffer::Pooled(b) => unsafe { b.as_slice(len.min(b.capacity())) },
+            ReadBuffer::Pooled(b) => {
+                assert!(len <= b.capacity());
+                // SAFETY: `len` is within the buffer, whose bytes are all
+                // initialized: the pool zeroes its memory.
+                unsafe { b.as_slice(len) }
+            }
             ReadBuffer::Large(b) => &b.as_slice()[..len],
         }
     }
@@ -78,8 +82,9 @@ pub(super) fn release(disk_io: &Mutex<Option<AsyncDiskIo>>, buffer: ReadBuffer) 
 
 /// A read whose task was dropped while it was in flight, and the buffer it
 /// writes into. The buffer is in a `ManuallyDrop` so that an orphan dropped
-/// before its read completes, as at the worker's exit, leaks its buffer
-/// rather than freeing memory the kernel may still write into.
+/// before its read completes, as at the worker's exit, leaks a large buffer
+/// rather than freeing memory the kernel may still write into. (A pooled
+/// buffer's memory belongs to the pool.)
 struct Orphan {
     read: Pin<Box<dyn Future<Output = io::Result<i32>>>>,
     buffer: ManuallyDrop<ReadBuffer>,
@@ -90,8 +95,6 @@ thread_local! {
     static ORPHANED: RefCell<Vec<Orphan>> = const { RefCell::new(Vec::new()) };
     /// Whether an orphan was added since the reaper last polled.
     static ADDED: Cell<bool> = const { Cell::new(false) };
-    /// The running reaper's waker, if one runs.
-    static REAPER: RefCell<Option<Waker>> = const { RefCell::new(None) };
     /// Whether a reaper task runs.
     static REAPING: Cell<bool> = const { Cell::new(false) };
 }
@@ -154,16 +157,11 @@ pub(super) async fn read<F: Future<Output = io::Result<i32>> + Unpin + 'static>(
 }
 
 /// From `on_tick`: see that the reads of dropped tasks are awaited. Starts
-/// the reaper if orphans wait and none runs, and wakes it when orphans were
-/// added since it last looked.
+/// the reaper if orphans were added and none runs. A running one waits for
+/// the read of an earlier orphan, and takes up the new ones when that read
+/// completes.
 pub(super) fn tick(disk_io: &Arc<Mutex<Option<AsyncDiskIo>>>) {
-    if !ADDED.with(Cell::get) {
-        return;
-    }
-    if REAPING.with(Cell::get) {
-        if let Some(waker) = REAPER.with(|r| r.borrow().clone()) {
-            waker.wake();
-        }
+    if !ADDED.with(Cell::get) || REAPING.with(Cell::get) {
         return;
     }
     let disk_io = Arc::clone(disk_io);
@@ -177,12 +175,7 @@ pub(super) fn tick(disk_io: &Arc<Mutex<Option<AsyncDiskIo>>>) {
 /// Await the orphaned reads, returning each one's buffer once it completes,
 /// until none is left.
 async fn reap(disk_io: Arc<Mutex<Option<AsyncDiskIo>>>) {
-    std::future::poll_fn(|cx| {
-        REAPER.with(|r| *r.borrow_mut() = Some(cx.waker().clone()));
-        poll_orphans(cx, |buffer| release(&disk_io, buffer))
-    })
-    .await;
-    REAPER.with(|r| *r.borrow_mut() = None);
+    std::future::poll_fn(|cx| poll_orphans(cx, |buffer| release(&disk_io, buffer))).await;
     REAPING.with(|r| r.set(false));
 }
 

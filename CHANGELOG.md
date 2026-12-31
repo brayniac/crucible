@@ -281,15 +281,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - Server: clients that disconnected while their GET waited for a disk read turned the disk tier
-  off for that worker until the server restarted (v0.3.6 through v0.5.1). Each such disconnect
-  lost one of the worker's 64 disk read buffers, which was kept out of the pool because the kernel
-  could still write into it; once all were gone, every disk read on the worker was answered as a
-  miss and counted in `disk_read_errors`, with nothing logged; in v0.5.0 and v0.5.1, so did every
-  write that had to read a key from disk. A dropped read now keeps its buffer only until the read completes, and the
-  buffer then goes back to the pool. The buffer of an item longer than a pooled one, which v0.5.0
-  and v0.5.1 leaked the same way, is freed then. A disk GET that finds all buffers in use now waits up to 1 s
-  for one, as a key read already did, instead of missing at once, and a read that gets none is
-  logged, at most once every 10 s per worker
+  off for that worker until the server restarted. Each disconnect during a read lost one of the
+  worker's 64 disk read buffers. Once all were gone, every disk read on the worker was a miss, with
+  nothing logged (counted in `disk_read_errors` from v0.4.0). In v0.5.0 and v0.5.1 a write that had
+  to read a key from disk then failed with an error. A read whose client left now keeps its buffer
+  only until the read completes, and the buffer then goes back to the pool. The larger buffer of an
+  item that does not fit in a pooled one, which v0.5.0 and v0.5.1 leaked in the same way, is freed
+  then. A disk read that finds no free buffer is now logged, at most once every 10 s per worker.
+  Affects v0.3.6 to v0.5.1
 - Server: a worker could run out of timer slots (256 per worker), and the next wait for one then
   panicked, which in a release build ends the whole server and every client's connection. A SET
   that found the cache full and waited to retry, a wait for a disk read buffer, and the worker's

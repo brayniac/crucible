@@ -8,9 +8,11 @@
 //! disconnect, and once all were gone answer every disk read as a miss.
 //!
 //! The test counts the reads abandoned this way from the server's counters:
-//! a read counted in `disk_reads` whose GET was never answered, as a hit, a
-//! miss or an error, was abandoned by its dropped task. Values fit in one
-//! block, so each GET reads once.
+//! a read counted in `disk_reads` whose GET was never answered, as a hit or a
+//! miss, was abandoned by its dropped task. Values fit in one block, so each
+//! GET reads once. A GET that finds all buffers in use is a miss counted in
+//! `disk_read_errors` and submits no read, so it is not in `disk_reads`. That
+//! may happen here for a moment, but must pass.
 
 use serial_test::serial;
 use std::io::{Read, Write};
@@ -34,6 +36,9 @@ const CLIENTS_PER_ROUND: usize = 50;
 const GETS_PER_CLIENT: usize = 16;
 /// Rounds before the test gives up staging the abandoned reads.
 const MAX_ROUNDS: usize = 400;
+/// How long disk reads may go on missing before the buffers count as lost.
+/// Only a failing test waits this long.
+const RECOVERY: Duration = Duration::from_secs(60);
 
 const VALUE_SIZE: usize = 2 * 1024;
 const NUM_KEYS: usize = 3000;
@@ -190,7 +195,7 @@ fn set(s: &mut TcpStream, i: usize) {
 /// Disk reads submitted and not answered: the reads of tasks dropped
 /// mid-read.
 fn abandoned() -> u64 {
-    let answered = DISK_READ_HITS.value() + DISK_READ_MISSES.value() + DISK_READ_ERRORS.value();
+    let answered = DISK_READ_HITS.value() + DISK_READ_MISSES.value();
     DISK_READS.value().saturating_sub(answered)
 }
 
@@ -234,6 +239,21 @@ fn probe(s: &mut TcpStream, keys: &[usize]) -> (usize, u64) {
         }
     }
     (hits, DISK_READ_HITS.value() - disk_hits)
+}
+
+/// Whether a GET of key `i` hits before `deadline`, trying again at a miss.
+fn hits_by(s: &mut TcpStream, i: usize, deadline: Instant) -> bool {
+    loop {
+        s.write_all(&get_cmd(&key(i))).unwrap();
+        if let Some(v) = read_bulk(s) {
+            assert_eq!(v, value(i), "key {i} came back wrong");
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// More clients than a worker has disk read buffers disconnect while their
@@ -281,12 +301,9 @@ fn disk_reads_hit_after_more_disconnects_mid_read_than_read_buffers() {
     assert_eq!(disk_hits, on_disk.len() as u64);
 
     // Disconnect mid-read until well over a pool's worth of reads have been
-    // abandoned, or until disk reads start failing.
+    // abandoned.
     let abandoned_before = abandoned();
-    let errors_before = DISK_READ_ERRORS.value();
-    // Meanwhile a client reads keys on disk and checks every value: a read
-    // given a buffer that a dropped task's read still writes into could
-    // come back with another key's bytes.
+    // Meanwhile a client reads keys on disk and checks the values it gets.
     let stop = Arc::new(AtomicBool::new(false));
     let checker = {
         let stop = Arc::clone(&stop);
@@ -307,9 +324,8 @@ fn disk_reads_hit_after_more_disconnects_mid_read_than_read_buffers() {
         })
     };
     let mut rounds = 0;
-    while abandoned() - abandoned_before < ABANDONED_TARGET
-        && DISK_READ_ERRORS.value() == errors_before
-    {
+    while abandoned() - abandoned_before < ABANDONED_TARGET {
+        let errors_before = DISK_READ_ERRORS.value();
         assert!(
             rounds < MAX_ROUNDS,
             "only {} reads abandoned in {MAX_ROUNDS} rounds",
@@ -326,23 +342,28 @@ fn disk_reads_hit_after_more_disconnects_mid_read_than_read_buffers() {
             h.join().unwrap();
         }
         rounds += 1;
+        // Reads that found no buffer: the buffers must come back.
+        if DISK_READ_ERRORS.value() > errors_before {
+            assert!(
+                hits_by(&mut s, on_disk[0], Instant::now() + RECOVERY),
+                "disk reads still miss {RECOVERY:?} after {} reads were abandoned",
+                abandoned() - abandoned_before
+            );
+        }
     }
     let abandoned_reads = abandoned() - abandoned_before;
     stop.store(true, Ordering::Relaxed);
     let checked = checker.join().expect("a value came back wrong");
     eprintln!("{checked} values checked during the disconnects");
 
-    let (hits, disk_hits) = probe(&mut s, &on_disk);
-    let errors = DISK_READ_ERRORS.value() - errors_before;
-    eprintln!(
-        "{rounds} rounds, {abandoned_reads} reads abandoned, {errors} read errors; \
-         after the disconnects {hits} hit, {disk_hits} from disk"
-    );
-    assert_eq!(
-        hits,
-        on_disk.len(),
-        "after {abandoned_reads} reads were abandoned, keys on disk missed"
-    );
-    assert_eq!(disk_hits, on_disk.len() as u64);
-    assert_eq!(errors, 0, "disk reads failed");
+    let disk_hits_before = DISK_READ_HITS.value();
+    for &i in &on_disk {
+        assert!(
+            hits_by(&mut s, i, Instant::now() + RECOVERY),
+            "key {i} on disk missed after {abandoned_reads} reads were abandoned"
+        );
+    }
+    let disk_hits = DISK_READ_HITS.value() - disk_hits_before;
+    eprintln!("{rounds} rounds, {abandoned_reads} reads abandoned, then {disk_hits} disk hits");
+    assert!(disk_hits >= on_disk.len() as u64);
 }
