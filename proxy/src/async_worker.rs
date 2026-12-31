@@ -10,7 +10,8 @@
 use crate::cache::SharedCache;
 use crate::config::Config;
 use crate::framing::{
-    FLUSH_SYNTAX_ERROR, Framing, MAX_BULK_LEN, Scan, elements, error_reply, flush_args_valid,
+    FLUSH_SYNTAX_ERROR, Framing, MAX_BULK_LEN, PARSE_OPTIONS, Scan, elements, error_reply,
+    flush_args_valid,
 };
 use crate::pttl::{self, Outcome, PttlSupport};
 
@@ -298,7 +299,16 @@ impl AsyncEventHandler for AsyncProxyHandler {
 /// send pool's default 16 KB slots. A connection has one piece in flight at a
 /// time (see [`Downstream`]), so a client that does not read holds this much
 /// of its worker's pool, and no more. A reply longer than the whole pool
-/// (16 MB by default) could never be sent in one piece.
+/// (16 MB by default) could never be sent in one piece. Commands to a
+/// backend longer than this are sent in such pieces too (see [`forward`]).
+///
+/// So about 256 clients of a worker that do not read (more when a stuck
+/// piece holds fewer than its 4 slots) fill the pool, and a client whose
+/// reply then finds no room for [`SEND_WAIT`] is disconnected. The proxy cannot take the
+/// slots back: ringline 0.6.12 defers the close of a connection, and a
+/// `shutdown_write`, until its sends have drained, which a peer that does not
+/// read never lets them do. Pieces of one slot (16 KB) would take 1024 such
+/// clients, but makes long replies slower.
 const SEND_PIECE: usize = 64 * 1024;
 
 /// How long a piece may wait for the worker's send pool to have room for it,
@@ -413,21 +423,8 @@ impl Downstream {
                 return false;
             }
             let piece = &data[sent_up_to..data.len().min(sent_up_to + SEND_PIECE)];
-            let mut deadline = None;
-            let sending = loop {
-                match self.conn.send(piece) {
-                    Ok(sending) => break sending,
-                    // The pool has no room now: nothing of it was sent.
-                    Err(e) if e.kind() == std::io::ErrorKind::Other => {
-                        let now = Instant::now();
-                        if now >= *deadline.get_or_insert(now + SEND_WAIT) {
-                            debug!("Client send waited too long for the send pool");
-                            return false;
-                        }
-                        let _ = bounded(Some(SEND_RETRY), std::future::pending::<()>()).await;
-                    }
-                    Err(_) => return false,
-                }
+            let Ok(sending) = send_piece(self.conn, piece).await else {
+                return false;
             };
             *self.in_flight.borrow_mut() = Some(sending);
             sent_up_to += piece.len();
@@ -435,6 +432,28 @@ impl Downstream {
         // Nothing else sends on this connection, so `pending` is still empty.
         *self.pending.borrow_mut() = reusable(data);
         true
+    }
+}
+
+/// Hand `piece`, at most [`SEND_PIECE`] long, to ringline on `conn`, waiting
+/// up to [`SEND_WAIT`] for the worker's send pool to have room for it. On
+/// `Err` nothing of it was sent.
+async fn send_piece(conn: ConnCtx, piece: &[u8]) -> std::io::Result<ringline::SendFuture> {
+    let mut deadline = None;
+    loop {
+        match conn.send(piece) {
+            Ok(sending) => return Ok(sending),
+            // The pool has no room now: nothing of it was sent.
+            Err(e) if e.kind() == std::io::ErrorKind::Other => {
+                let now = Instant::now();
+                if now >= *deadline.get_or_insert(now + SEND_WAIT) {
+                    debug!("Send waited too long for the send pool");
+                    return Err(e);
+                }
+                let _ = bounded(Some(SEND_RETRY), std::future::pending::<()>()).await;
+            }
+            Err(e) => return Err(e),
+        }
     }
 }
 
@@ -625,7 +644,9 @@ async fn next_request(
     ring: &ketama::Ring,
     cache: &Arc<SharedCache>,
 ) -> Step {
-    match head_request(buf, scan, Command::parse) {
+    match head_request(buf, scan, |data| {
+        Command::parse_with_options(data, &PARSE_OPTIONS)
+    }) {
         Head::Run(Command::FlushAll | Command::FlushDb, end) if !flush_args_valid(&buf[..end]) => {
             client.send(FLUSH_SYNTAX_ERROR);
             Step::Done(end)
@@ -1590,7 +1611,7 @@ async fn process_command(
             // from storing the value it read: see `SharedCache::store`.
             cache.delete(key);
             let delete_again = DeleteOnDrop { cache, key };
-            let result = backend.cmd(&req).await;
+            let result = forward(backend, &req).await;
             drop(delete_again);
             send_result(client, result)
         }
@@ -1639,7 +1660,8 @@ async fn process_command(
         Command::Append { key, value } => {
             cache.delete(key);
             let delete_again = DeleteOnDrop { cache, key };
-            let result = backend.append(*key, *value).await.map(Value::Integer);
+            let req = key_request(b"APPEND", key, [*value]);
+            let result = forward(backend, &req).await;
             drop(delete_again);
             send_result(client, result)
         }
@@ -1652,21 +1674,12 @@ async fn process_command(
             });
             send_result(client, result)
         }
-        Command::HSet { key, fields } => {
+        Command::HSet { key, .. } => {
             cache.delete(key);
-            // The typed client only supports single field hset, so use raw cmd
-            // for multi-field HSET to send it in one round trip.
-            if fields.len() == 1 {
-                let (field, value) = fields[0];
-                let result = backend
-                    .hset(*key, field, value)
-                    .await
-                    .map(|is_new| Value::Integer(if is_new { 1 } else { 0 }));
-                send_result(client, result)
-            } else {
-                let result = forward_raw_value(backend, cmd).await;
-                send_result(client, result)
-            }
+            // Sent as a raw command, so that several fields go in one round
+            // trip and a long value in pieces.
+            let result = forward_raw_value(backend, cmd).await;
+            send_result(client, result)
         }
         Command::HGetAll { key } => {
             let result = backend.hgetall(*key).await.map(|pairs| {
@@ -1726,10 +1739,8 @@ async fn process_command(
         }
         Command::HSetNx { key, field, value } => {
             cache.delete(key);
-            let result = backend
-                .hsetnx(*key, *field, *value)
-                .await
-                .map(|is_new| Value::Integer(if is_new { 1 } else { 0 }));
+            let req = key_request(b"HSETNX", key, [*field, *value]);
+            let result = forward(backend, &req).await;
             send_result(client, result)
         }
         Command::HIncrBy { key, field, delta } => {
@@ -1744,14 +1755,14 @@ async fn process_command(
         // ── List commands ───────────────────────────────────────────
         Command::LPush { key, values } => {
             cache.delete(key);
-            let val_slices: Vec<&[u8]> = values.to_vec();
-            let result = backend.lpush(*key, &val_slices).await.map(Value::Integer);
+            let req = key_request(b"LPUSH", key, values.iter().copied());
+            let result = forward(backend, &req).await;
             send_result(client, result)
         }
         Command::RPush { key, values } => {
             cache.delete(key);
-            let val_slices: Vec<&[u8]> = values.to_vec();
-            let result = backend.rpush(*key, &val_slices).await.map(Value::Integer);
+            let req = key_request(b"RPUSH", key, values.iter().copied());
+            let result = forward(backend, &req).await;
             send_result(client, result)
         }
         // LPOP, RPOP and SPOP answer a bulk string without a count and an
@@ -1813,46 +1824,35 @@ async fn process_command(
         }
         Command::LSet { key, index, value } => {
             cache.delete(key);
-            let result = backend
-                .lset(*key, *index, *value)
-                .await
-                .map(|()| Value::SimpleString(Bytes::from_static(b"OK")));
+            let index = index.to_string();
+            let req = key_request(b"LSET", key, [index.as_bytes(), *value]);
+            let result = forward(backend, &req).await;
             send_result(client, result)
         }
         Command::LPushX { key, values } => {
             cache.delete(key);
-            // The typed client only supports single-value LPUSHX, so several
-            // values are sent as a raw command.
-            if let [value] = values[..] {
-                let result = backend.lpushx(*key, value).await.map(Value::Integer);
-                send_result(client, result)
-            } else {
-                let result = forward_raw_value(backend, cmd).await;
-                send_result(client, result)
-            }
+            let req = key_request(b"LPUSHX", key, values.iter().copied());
+            let result = forward(backend, &req).await;
+            send_result(client, result)
         }
         Command::RPushX { key, values } => {
             cache.delete(key);
-            if let [value] = values[..] {
-                let result = backend.rpushx(*key, value).await.map(Value::Integer);
-                send_result(client, result)
-            } else {
-                let result = forward_raw_value(backend, cmd).await;
-                send_result(client, result)
-            }
+            let req = key_request(b"RPUSHX", key, values.iter().copied());
+            let result = forward(backend, &req).await;
+            send_result(client, result)
         }
 
         // ── Set commands ────────────────────────────────────────────
         Command::SAdd { key, members } => {
             cache.delete(key);
-            let mem_slices: Vec<&[u8]> = members.to_vec();
-            let result = backend.sadd(*key, &mem_slices).await.map(Value::Integer);
+            let req = key_request(b"SADD", key, members.iter().copied());
+            let result = forward(backend, &req).await;
             send_result(client, result)
         }
         Command::SRem { key, members } => {
             cache.delete(key);
-            let mem_slices: Vec<&[u8]> = members.to_vec();
-            let result = backend.srem(*key, &mem_slices).await.map(Value::Integer);
+            let req = key_request(b"SREM", key, members.iter().copied());
+            let result = forward(backend, &req).await;
             send_result(client, result)
         }
         Command::SMembers { key } => {
@@ -2159,6 +2159,20 @@ fn set_request<'a>(
     req
 }
 
+/// `NAME key args...`, for a write whose arguments, values or members, may
+/// be long: it is sent with [`forward`], which sends a long command in pieces.
+fn key_request<'a>(
+    name: &'static [u8],
+    key: &'a [u8],
+    args: impl IntoIterator<Item = &'a [u8]>,
+) -> resp_proto::Request<'a> {
+    let mut req = resp_proto::Request::cmd(name).arg(key);
+    for arg in args {
+        req = req.arg(arg);
+    }
+    req
+}
+
 /// `NAME key count`: an LPOP, RPOP, SPOP or SRANDMEMBER with the count the
 /// client gave.
 fn count_request<'a>(
@@ -2177,8 +2191,109 @@ async fn forward_raw_value(
     backend: &mut Client,
     cmd: &Command<'_>,
 ) -> Result<Value, ringline_redis::Error> {
-    let req = build_request(cmd);
-    backend.cmd(&req).await
+    forward(backend, &build_request(cmd)).await
+}
+
+/// Send `req` to the backend and read its reply, as [`Client::cmd`] does,
+/// whatever its length.
+///
+/// `Client::cmd` hands the whole command to ringline in one send, which the
+/// worker's send pool must hold at once: one longer than the pool (16 MB by
+/// default) is refused, and one nearly as long takes the pool from every other
+/// connection of the worker until it has been sent. A command longer than
+/// [`SEND_PIECE`] is sent here instead, a piece at a time, each once the one
+/// before it has been taken by the socket, as the replies to a client are (see
+/// [`Downstream`]); it holds at most a piece of the pool.
+///
+/// The errors are those `Client::cmd` returns: `Io` if nothing of the command
+/// was sent, so that it may be sent again over another connection, and
+/// `ConnectionClosed` if part of it may have been, with the connection closed,
+/// since the backend would read what is sent next as the rest of it. If the
+/// backend had answered with an error before the send failed, such as for a
+/// value over its limit, the error is that one.
+async fn forward(
+    backend: &mut Client,
+    req: &resp_proto::Request<'_>,
+) -> Result<Value, ringline_redis::Error> {
+    if req.encoded_len() <= SEND_PIECE {
+        return backend.cmd(req).await;
+    }
+    let mut encoded = vec![0u8; req.encoded_len()];
+    req.encode(&mut encoded);
+    let conn = backend.conn();
+    // Dropped before the last piece, as at a timeout, this closes the
+    // connection: the backend holds part of a command, so no late reply can
+    // come, and [`abandon`] would wait for one.
+    let mut unfinished = Some(CloseIfDropped(Some(conn.token())));
+    let last = encoded.len().div_ceil(SEND_PIECE) - 1;
+    for (i, piece) in encoded.chunks(SEND_PIECE).enumerate() {
+        if i == last
+            && let Some(guard) = unfinished.take()
+        {
+            guard.disarm();
+        }
+        let sent = match send_piece(conn, piece).await {
+            Ok(sending) => sending.await,
+            Err(e) if i == 0 => return Err(ringline_redis::Error::Io(e)),
+            Err(e) => Err(e),
+        };
+        if sent.is_err() {
+            if conn.is_alive() {
+                conn.close();
+            }
+            // What the backend sent before it closed can still be read.
+            return match read_backend_reply(conn).await {
+                Err(e @ ringline_redis::Error::Redis(_)) => Err(e),
+                _ => Err(ringline_redis::Error::ConnectionClosed),
+            };
+        }
+    }
+    drop(encoded);
+    read_backend_reply(conn).await
+}
+
+/// Read one reply from the backend on `conn`, as `Client::cmd` reads it after
+/// its send: a RESP error is `Error::Redis`, and a reply that cannot be parsed
+/// closes the connection, whose stream is then out of step.
+async fn read_backend_reply(conn: ConnCtx) -> Result<Value, ringline_redis::Error> {
+    // The limits `ringline_redis` reads replies with: the backend is trusted
+    // on the length of a value.
+    const MAX_COLLECTION: usize = 1 << 20;
+    let options = resp_proto::ParseOptions::new()
+        .max_bulk_string_len(usize::MAX)
+        .max_collection_elements(MAX_COLLECTION)
+        .max_total_items(MAX_COLLECTION);
+    let mut result = None;
+    let n = conn
+        .with_bytes(|bytes| {
+            let len = bytes.len();
+            match Value::parse_bytes_with_options(bytes, &options) {
+                Ok((value, consumed)) => {
+                    result = Some(Ok(value));
+                    ringline::ParseResult::Consumed(consumed)
+                }
+                Err(e) if e.is_incomplete() => ringline::ParseResult::Consumed(0),
+                Err(e) => {
+                    result = Some(Err(ringline_redis::Error::Protocol(e)));
+                    ringline::ParseResult::Consumed(len)
+                }
+            }
+        })
+        .await;
+    if n == 0 {
+        return result.unwrap_or(Err(ringline_redis::Error::ConnectionClosed));
+    }
+    match result {
+        Some(Ok(Value::Error(msg))) => Err(ringline_redis::Error::Redis(
+            String::from_utf8_lossy(&msg).into_owned(),
+        )),
+        Some(Ok(value)) => Ok(value),
+        Some(Err(e)) => {
+            conn.close();
+            Err(e)
+        }
+        None => Err(ringline_redis::Error::ConnectionClosed),
+    }
 }
 
 /// Build a `resp_proto::Request` from a parsed `Command`.

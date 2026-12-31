@@ -48,6 +48,9 @@ struct NodeState {
     never_answer: Mutex<Option<Vec<u8>>>,
     /// The next command of this name closes its connection, unanswered.
     close_on_next: Mutex<Option<Vec<u8>>>,
+    /// What to do once with a connection on which a command longer than 64 KB
+    /// has begun to arrive, before it is all there.
+    on_long: Mutex<Option<Long>>,
     /// Set to stop listening: connecting to the node is then refused.
     down: AtomicBool,
     /// Set when a test ends, to release every held reply.
@@ -58,7 +61,21 @@ struct NodeState {
     short_mget: AtomicBool,
 }
 
+/// See [`NodeState::on_long`].
+enum Long {
+    /// Close the connection.
+    Close,
+    /// Answer with an error, then close the connection without reading on.
+    Refuse,
+    /// Read no more until the gate is released.
+    Stall(u32),
+}
+
 impl NodeState {
+    fn on_long(&self, what: Long) {
+        *self.on_long.lock().unwrap() = Some(what);
+    }
+
     fn commands_named(&self, name: &[u8]) -> Vec<Vec<Vec<u8>>> {
         self.log
             .lock()
@@ -294,6 +311,9 @@ fn respond(store: &mut Store, name: &[u8], args: &[Vec<u8>]) -> Vec<u8> {
             b"+OK\r\n".to_vec()
         }
         b"CONFIG" if args[1].eq_ignore_ascii_case(b"GET") => array(&[&args[2], b"0"]),
+        // Answered, not stored.
+        b"HSET" | b"HSETNX" | b"SREM" => b":1\r\n".to_vec(),
+        b"LSET" => b"+OK\r\n".to_vec(),
         _ => b"-ERR unknown command\r\n".to_vec(),
     }
 }
@@ -389,6 +409,22 @@ fn serve(mut stream: TcpStream, node: Arc<NodeState>) {
         while let Some((args, len)) = parse_command(&buf) {
             buf.drain(..len);
             replies.push(execute(&node, args));
+        }
+        if buf.len() > 64 * 1024 {
+            let long = node.on_long.lock().unwrap().take();
+            match long {
+                Some(Long::Close) => return,
+                Some(Long::Refuse) => {
+                    let _ = stream.write_all(b"-ERR value too long\r\n");
+                    return;
+                }
+                Some(Long::Stall(gate)) => {
+                    while !node.released(gate) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                None => {}
+            }
         }
         for reply in replies {
             match reply {
@@ -1991,7 +2027,7 @@ fn a_long_pipeline_of_cached_gets_is_answered_in_full() {
 fn a_value_longer_than_the_send_pool_is_answered() {
     let mut setup = Setup::new(false, 1);
     let value = vec![b'v'; 20 << 20];
-    // Put in the node's store: the proxy cannot forward a SET this long.
+    // Put in the node's store: a SET this long would only take time.
     setup.nodes[0]
         .store
         .lock()
@@ -2002,6 +2038,116 @@ fn a_value_longer_than_the_send_pool_is_answered() {
     assert_eq!(replies[0].len(), value.len() + 13);
     assert!(replies[0].starts_with("$20971520\r\nvvv"));
     assert_eq!(replies[1], "+PONG\r\n");
+}
+
+/// A pool of 128 KB: two pieces of a long command fill it.
+fn small_send_pool() -> Tuning {
+    Tuning {
+        send_pool: Some((8, 16 * 1024)),
+        ..Tuning::default()
+    }
+}
+
+/// 2 MB, longer than [`small_send_pool`] and than a value could be when the
+/// proxy parsed requests with `resp_proto`'s default limits.
+fn long_value() -> Vec<u8> {
+    (0..2u32 << 20).map(|i| (i % 251) as u8).collect()
+}
+
+/// Every command whose value may be long reaches the backend as the client
+/// sent it when it is longer than the worker's whole send pool, with the
+/// local cache off and on, and the connection stays open.
+#[test]
+fn commands_longer_than_the_send_pool_are_forwarded() {
+    let value = long_value();
+    let long = &value[..];
+    let commands: [(&[&[u8]], &str); 13] = [
+        (&[b"SET", b"key", long], "+OK\r\n"),
+        // The options go after the value.
+        (&[b"SET", b"key2", long, b"EX", b"100"], "+OK\r\n"),
+        (&[b"APPEND", b"key3", long], ":2097152\r\n"),
+        (&[b"HSET", b"hash", b"field", long], ":1\r\n"),
+        (&[b"HSETNX", b"hash", b"field", long], ":1\r\n"),
+        (&[b"LPUSH", b"list", long], ":1\r\n"),
+        (&[b"RPUSH", b"list", long], ":2\r\n"),
+        (&[b"LPUSHX", b"list", long], ":3\r\n"),
+        (&[b"RPUSHX", b"list", long], ":4\r\n"),
+        (&[b"RPUSHX", b"list", b"a", long], ":6\r\n"),
+        (&[b"LSET", b"list", b"0", long], "+OK\r\n"),
+        (&[b"SADD", b"set", long], ":1\r\n"),
+        (&[b"SREM", b"set", long], ":1\r\n"),
+    ];
+    for cache in [false, true] {
+        let mut setup = Setup::tuned(cache, 1, 30_000, small_send_pool());
+        for (args, reply) in commands {
+            let what = format!("{}, cache {cache}", String::from_utf8_lossy(args[0]));
+            let replies = pipeline(&mut setup.stream, &[args, &[b"PING"]]);
+            assert_eq!(replies, [reply, "+PONG\r\n"], "{what}");
+            let got = setup.commands_named(args[0]);
+            // Not `assert_eq!`, which would print the values.
+            assert!(got.last().unwrap() == args, "{what}");
+        }
+        write_command(&mut setup.stream, &[b"GET", b"key"]);
+        let want = bulk(&value);
+        let mut got = vec![0u8; want.len()];
+        setup.stream.read_exact(&mut got).unwrap();
+        assert!(got == want, "cache {cache}");
+        assert_eq!(setup.send(&[b"PING"]), "+PONG\r\n");
+    }
+}
+
+/// A backend that closes in the middle of a long command: the client is told,
+/// the command is not sent again, and the next one uses a new connection.
+#[test]
+fn a_backend_that_closes_during_a_long_command_is_reported() {
+    let mut setup = Setup::tuned(false, 1, 30_000, small_send_pool());
+    setup.nodes[0].on_long(Long::Close);
+    assert_eq!(
+        setup.send(&[b"SET", b"key", &long_value()]),
+        "-ERR backend disconnected\r\n"
+    );
+    let mut stream = setup.connect();
+    assert_eq!(send(&mut stream, &[b"SET", b"key", b"b"]), "+OK\r\n");
+    // Neither the long SET nor a second copy of it arrived.
+    assert_eq!(got(&setup, 0, b"SET"), [["SET", "key", "b"]]);
+}
+
+/// A backend that refuses a long command before it has read it all, and
+/// closes: the client gets the backend's error, and its next command works.
+#[test]
+fn a_backends_early_error_for_a_long_command_reaches_the_client() {
+    let mut setup = Setup::tuned(false, 1, 30_000, small_send_pool());
+    for _ in 0..10 {
+        setup.nodes[0].on_long(Long::Refuse);
+        assert_eq!(
+            setup.send(&[b"SET", b"key", &long_value()]),
+            "-ERR redis error: ERR value too long\r\n"
+        );
+        assert_eq!(setup.send(&[b"SET", b"key", b"b"]), "+OK\r\n");
+    }
+    assert_eq!(got(&setup, 0, b"SET").len(), 10);
+}
+
+/// A long command that times out before all of it was sent: its connection is
+/// closed as soon as the backend has read what was sent, not kept for a late
+/// reply that cannot come, and the command is not applied.
+#[test]
+fn a_long_command_that_times_out_half_sent_frees_its_connection() {
+    let mut setup = Setup::tuned(false, 1, 1000, Tuning::default());
+    setup.nodes[0].on_long(Long::Stall(1));
+    // More than the sockets' buffers take from a node that does not read.
+    let value = vec![b'v'; 24 << 20];
+    assert_eq!(
+        setup.send(&[b"SET", b"key", &value]),
+        "-ERR backend timed out\r\n"
+    );
+    let open = || setup.nodes[0].open.load(Ordering::SeqCst);
+    assert_eq!(open(), 1);
+    setup.release(1);
+    // `wait_until` gives up long before the 30 s a late reply is waited for.
+    wait_until("the connection to close", || open() == 0);
+    assert!(got(&setup, 0, b"SET").is_empty());
+    assert_eq!(setup.send(&[b"SET", b"key", b"b"]), "+OK\r\n");
 }
 
 /// A `FLUSHALL ASYNC` whose argument arrives in a second write is answered
@@ -2194,7 +2340,7 @@ fn the_replies_before_a_close_are_sent() {
     }
 }
 
-/// A request with an argument longer than the parser takes (1 MiB) is a
+/// A request with an argument longer than the proxy takes (512 MiB) is a
 /// protocol error and closes the connection, after the replies before it,
 /// as soon as its length is read: where it ends is not known without reading
 /// it all. (Only the start of the argument is sent: the rest would be unread
@@ -2204,7 +2350,7 @@ fn an_argument_over_the_limit_closes_the_connection() {
     let setup = Setup::new(false, 1);
     let mut stream = setup.connect();
     let mut bytes = request(&[b"PING"]);
-    bytes.extend(format!("*2\r\n$3\r\nFOO\r\n${}\r\naaaa", (1 << 20) + 1).as_bytes());
+    bytes.extend(format!("*2\r\n$3\r\nFOO\r\n${}\r\naaaa", (512 << 20) + 1).as_bytes());
     stream.write_all(&bytes).unwrap();
     assert_eq!(
         read_until_closed(&mut stream),

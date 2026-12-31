@@ -9,13 +9,22 @@
 //! arrives in pieces has all arrived, before it is parsed. The scan follows
 //! `framed_request_len` in `crucible-server`'s `connection.rs`.
 
-use resp_proto::{DEFAULT_MAX_BULK_STRING_LEN, ParseError};
+use resp_proto::{ParseError, ParseOptions};
 
 /// The most elements `resp_proto` accepts in a request array.
 const MAX_ARRAY_LEN: usize = 1024 * 1024;
 
-/// The longest bulk string `Command::parse` accepts with its default options.
-pub(crate) const MAX_BULK_LEN: usize = DEFAULT_MAX_BULK_STRING_LEN;
+/// The longest bulk string a client's request may hold: 512 MiB, Redis's
+/// default `proto-max-bulk-len`, so that the proxy takes the values its
+/// backends take. A request is also limited as a whole by `max_request`. A
+/// client can make the proxy keep about twice that: a long command is encoded
+/// again to be sent to the backend, while the request is still held.
+pub(crate) const MAX_BULK_LEN: usize = 512 << 20;
+
+/// The options a client's request is parsed with: `resp_proto`'s defaults,
+/// but bulk strings up to [`MAX_BULK_LEN`].
+pub(crate) const PARSE_OPTIONS: ParseOptions =
+    ParseOptions::new().max_bulk_string_len(MAX_BULK_LEN);
 
 /// How far the RESP request at the start of a buffer has arrived.
 #[derive(Debug, PartialEq, Eq)]
