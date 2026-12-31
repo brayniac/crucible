@@ -269,6 +269,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `smoketest.toml` 17, was 14. `heap.toml` is 20, was 24, and sets `small_queue_percent = 50`, so
   that memory and not the small queue's size limits what it holds. The default of 26 is unchanged
 
+### Security
+- Server: the RESP error reply to an unknown command repeated the command's name as the client sent
+  it, and the reply to a refused SET or HELLO option repeated the option. A name or option holding
+  line breaks made that one error read as several replies, so a client that passes untrusted text
+  as a command name or option could be led to read the wrong reply for the commands after it.
+  Text from the request in an error reply now has its control characters replaced by spaces and is
+  cut to 128 bytes, and an unknown command is answered `-ERR unknown command 'NAME'`, as the proxy
+  answers it. The proxy, which already replaced line breaks, now replaces every control character
+  too. Affects v0.2.0 to v0.5.1
+
 ### Fixed
 - `heap-cache` library: with `data_structures(true)`, hashes, lists and sets passed `memory_limit`
   and could not all be evicted. Their writes never made room, so HSET, HMSET, HSETNX, HINCRBY,
@@ -286,6 +296,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   larger. `Lfu` and `Random` never evict the collection being written, so a write that would need to
   returns `OutOfMemory`; `S3Fifo` can: a write that creates its collection then creates it again
   with only what it writes, and LPUSHX, RPUSHX and LSET find no key. Affects v0.3.0 to v0.5.1
+- Server: a memcache ASCII command that does not parse, such as an unknown command or `get` with no
+  key, was answered `ERROR ...` and every command after it in the same read was dropped unanswered.
+  Now only its line is consumed and the commands after it run, as memcached runs them. A storage
+  command whose line does not parse is still answered and closes the connection, since where the
+  request ends is unknown. A line over the parser's length limit, one that holds a bare LF, and an
+  HTTP request now close it too, and nothing after them is run. Affects v0.2.0 to v0.5.1
+- Server: `TTL`, `PTTL`, `EXPIRE` and `PEXPIRE` whose array count had 9 or more digits, with leading
+  zeros, got no reply and the connection read nothing more from them. They are now answered as GET
+  is: the parser accepts a count of up to 19 digits. Not in a release
+- Server: a SET retried after the cache was full, and refused by its condition, answered a RESP
+  null on any connection. Only a RESP SET with `NX` or `XX` makes such a retry, so no memcache
+  client saw it; a memcache one would now be answered `NOT_STORED`, or the binary protocol's
+  "key exists" or "key not found" status (to a quiet request too). Not in a release
 - With the segment backend and the cache full, INCR, DECR, INCRBY and DECRBY (RESP) and incr,
   decr and cas (memcache) could lose the key when the write of the new value evicted the segment
   holding it, most often under `policy = "fifo"`, where the segment evicted is the oldest. INCR

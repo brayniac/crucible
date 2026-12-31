@@ -447,9 +447,11 @@ fn parse_resp_integer(bytes: &[u8]) -> Option<i64> {
 /// `max_len`. `Command::parse` has already read its array header and command
 /// name.
 fn scan_resp_args<const N: usize>(data: &[u8], max_len: usize) -> ArgScan<'_, N> {
-    // `*`, at most 7 digits (`Command::parse` refuses more than 2^20
-    // elements), `\r\n`.
-    let Some(cr) = data.iter().take(10).position(|&b| b == b'\r') else {
+    // `*`, the count, `\r\n`. `Command::parse` accepts a count of up to 19
+    // digits, leading zeros among them, and no more than 2^20: the line it
+    // read is found however many zeros it holds. A shorter scan answered
+    // nothing to such a request, and waited for ever.
+    let Some(cr) = data.iter().take(1 + 19 + 1).position(|&b| b == b'\r') else {
         return ArgScan::Incomplete;
     };
     let Some(count) = std::str::from_utf8(&data[1..cr])
@@ -596,9 +598,10 @@ pub struct Connection {
     retry_on_eviction: bool,
 }
 
-/// Whether `buf` starts with a memcache ASCII command that a value follows.
-fn starts_with_storage_command(buf: &[u8]) -> bool {
-    let verb = buf
+/// Whether `line` is a memcache ASCII command that a value follows. Pass one
+/// line only: a blank one must not take its verb from the line after it.
+fn starts_with_storage_command(line: &[u8]) -> bool {
+    let verb = line
         .trim_ascii_start()
         .split(|b| b.is_ascii_whitespace())
         .next()
@@ -614,6 +617,18 @@ fn starts_with_storage_command(buf: &[u8]) -> bool {
     ]
     .iter()
     .any(|v| verb.eq_ignore_ascii_case(v))
+}
+
+/// Whether `line` is an HTTP request line or a `Host` header. An HTTP client
+/// is at the wrong port, and nothing that it sends may run as a command. The
+/// header is needed for `GET / HTTP/1.1`, which parses as a `get` of two keys.
+fn is_http_line(line: &[u8]) -> bool {
+    line.rsplit(|&b| b == b' ')
+        .next()
+        .is_some_and(|last| last.starts_with(b"HTTP/"))
+        || line
+            .get(..5)
+            .is_some_and(|name| name.eq_ignore_ascii_case(b"host:"))
 }
 
 /// Whether the command line at the start of `data` ends with `noreply`.
@@ -751,6 +766,18 @@ fn redis_argument_error(e: &resp_proto::ParseError) -> Option<Vec<u8>> {
     }
 }
 
+/// `text` from a client, made safe to put in a one-line error reply: cut to
+/// 128 bytes, and each control character, CR and LF among them, replaced by
+/// a space. Text that is not UTF-8 is replaced as `from_utf8_lossy` does.
+/// The proxy's `client_text` in `proxy/src/framing.rs` does the same.
+fn client_text(text: &[u8]) -> String {
+    const MAX: usize = 128;
+    String::from_utf8_lossy(&text[..text.len().min(MAX)])
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
 /// The RESP reply for a large SET whose commit failed: the error's text
 /// for a client error, and `-ERR Failed to store value` for any other error.
 fn write_resp_commit_error(write_buf: &mut BytesMut, e: &CacheError) {
@@ -850,13 +877,13 @@ impl Connection {
             SetCondition::IfPresent => cache.replace(&retry.key, &retry.value, retry.ttl),
         };
         match result {
-            // NX found the key, or XX did not: the SET stores nothing.
-            Err(cache_core::CacheError::KeyExists | cache_core::CacheError::KeyNotFound) => {
-                if self.resp_version == RespVersion::Resp3 {
-                    self.write_buf.extend_from_slice(b"_\r\n");
-                } else {
-                    self.write_buf.extend_from_slice(b"$-1\r\n");
-                }
+            // The condition refused the store: NX (or ADD) found the key, or
+            // XX (or REPLACE) did not. Only a RESP SET with NX or XX can be
+            // here today, as only it makes a retry with a condition, but the
+            // reply is in the connection's protocol so that a memcache retry
+            // with one would be answered as memcached answers it.
+            Err(e @ (cache_core::CacheError::KeyExists | cache_core::CacheError::KeyNotFound)) => {
+                self.write_set_not_stored_response(&e);
                 self.pending_retry = None;
                 if self.key_memo.pending_resolve().is_some() {
                     self.suspended = Some(Suspended::Resolve);
@@ -934,6 +961,42 @@ impl Connection {
                     let opaque = retry.opaque;
                     push_binary_reply(&mut self.write_buf, |out| {
                         BinaryResponse::encode_stored(out, Opcode::Set, opaque, 0)
+                    });
+                }
+            }
+        }
+    }
+
+    /// Write the reply to a SET whose condition refused it, `e` being
+    /// `KeyExists` (the key was there) or `KeyNotFound` (it was not): a null
+    /// in RESP, `NOT_STORED` in memcache ASCII unless the request said
+    /// `noreply`, and in memcache binary the status "key exists" or "key not
+    /// found", for a quiet request too: quiet hides successes only.
+    fn write_set_not_stored_response(&mut self, e: &cache_core::CacheError) {
+        match self.protocol {
+            DetectedProtocol::Resp | DetectedProtocol::Unknown => {
+                if self.resp_version == RespVersion::Resp3 {
+                    self.write_buf.extend_from_slice(b"_\r\n");
+                } else {
+                    self.write_buf.extend_from_slice(b"$-1\r\n");
+                }
+            }
+            DetectedProtocol::MemcacheAscii => {
+                if !self.pending_retry.as_ref().is_some_and(|r| r.quiet) {
+                    self.write_buf.extend_from_slice(b"NOT_STORED\r\n");
+                }
+            }
+            DetectedProtocol::MemcacheBinary => {
+                if let Some(retry) = &self.pending_retry {
+                    use memcache_proto::binary::{BinaryResponse, Opcode, Status};
+                    let status = if matches!(e, cache_core::CacheError::KeyExists) {
+                        Status::KeyExists
+                    } else {
+                        Status::KeyNotFound
+                    };
+                    let opaque = retry.opaque;
+                    push_binary_reply(&mut self.write_buf, |out| {
+                        BinaryResponse::encode_error(out, Opcode::Set, opaque, status)
                     });
                 }
             }
@@ -1725,6 +1788,10 @@ impl Connection {
     }
 
     /// Write the reply to a RESP request that does not parse.
+    ///
+    /// An error's text can hold bytes of the request, such as an unknown
+    /// command's name or a SET option: they pass through [`client_text`], so
+    /// that the reply is one line.
     fn write_resp_parse_error(&mut self, e: &resp_proto::ParseError) {
         PROTOCOL_ERRORS.increment();
         let msg = e.to_string();
@@ -1733,9 +1800,16 @@ impl Connection {
                 .extend_from_slice(b"-ERR Protocol error: expected Redis RESP protocol\r\n");
         } else if let Some(reply) = redis_argument_error(e) {
             self.write_buf.extend_from_slice(&reply);
+        } else if let resp_proto::ParseError::UnknownCommand(name) = e {
+            // As the proxy answers it.
+            self.write_buf.extend_from_slice(b"-ERR unknown command '");
+            self.write_buf
+                .extend_from_slice(client_text(name.as_bytes()).as_bytes());
+            self.write_buf.extend_from_slice(b"'\r\n");
         } else {
             self.write_buf.extend_from_slice(b"-ERR ");
-            self.write_buf.extend_from_slice(msg.as_bytes());
+            self.write_buf
+                .extend_from_slice(client_text(msg.as_bytes()).as_bytes());
             self.write_buf.extend_from_slice(b"\r\n");
         }
     }
@@ -2159,19 +2233,44 @@ impl Connection {
                 Ok(MemcacheParseProgress::Incomplete) => break,
                 Err(e) => {
                     PROTOCOL_ERRORS.increment();
-                    // The value of a storage command follows its line. The parser
-                    // does not say how long it is, so it cannot be skipped, and
-                    // reading on would parse it as commands.
-                    if starts_with_storage_command(buf.as_slice()) {
-                        self.should_close = true;
-                    }
                     self.write_buf.extend_from_slice(b"ERROR ");
-                    self.write_buf.extend_from_slice(e.to_string().as_bytes());
+                    self.write_buf
+                        .extend_from_slice(client_text(e.to_string().as_bytes()).as_bytes());
                     self.write_buf.extend_from_slice(b"\r\n");
                     self.streaming_state = StreamingState::None;
-                    let len = buf.len();
-                    buf.consume(len);
-                    break;
+                    // The parser refuses a line only once its CRLF has
+                    // arrived, except a line over its length limit. A
+                    // refused command that carries no value ends at that
+                    // CRLF: skip the line and run the commands after it, as
+                    // memcached does. Close the connection, and run nothing
+                    // more, where what follows may not be commands:
+                    // - a storage command, whose value follows; the parser
+                    //   does not say how long it is;
+                    // - a line with a bare LF, which can hide a storage
+                    //   command and its value from this check;
+                    // - an HTTP request, as memcached does;
+                    // - no CRLF: where the line ends is unknown.
+                    let data = buf.as_slice();
+                    let line = data
+                        .windows(2)
+                        .position(|w| w == b"\r\n")
+                        .map(|cr| &data[..cr]);
+                    match line {
+                        Some(line)
+                            if !starts_with_storage_command(line)
+                                && !line.contains(&b'\n')
+                                && !is_http_line(line) =>
+                        {
+                            let line_len = line.len() + 2;
+                            buf.consume(line_len);
+                        }
+                        _ => {
+                            self.should_close = true;
+                            let len = buf.len();
+                            buf.consume(len);
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -6449,5 +6548,233 @@ mod tests {
             "-ERR value too large: 100000 bytes exceeds 80000 byte limit\r\n"
         );
         assert!(matches!(conn.streaming_state, StreamingState::None));
+    }
+
+    /// Bytes of a refused request that an error reply repeats, such as an
+    /// unknown command's name or a SET option, cannot end the reply's line
+    /// or start another reply: control characters are replaced and the text
+    /// is cut short. The request is answered once, and the next command runs.
+    #[test]
+    fn resp_error_text_from_the_request_stays_on_one_line() {
+        fn request(args: &[&[u8]]) -> Vec<u8> {
+            let mut req = format!("*{}\r\n", args.len()).into_bytes();
+            for arg in args {
+                req.extend_from_slice(format!("${}\r\n", arg.len()).as_bytes());
+                req.extend_from_slice(arg);
+                req.extend_from_slice(b"\r\n");
+            }
+            req
+        }
+        let long = vec![b'x'; 1000];
+        let cache = heap_cache();
+        for bad in [
+            request(&[b"foo\r\n+PONG"]),
+            request(&[b"foo\n:1\x00\x1b\x7f", b"k"]),
+            request(&["foo\u{85}bar".as_bytes()]),
+            request(&[&long]),
+            request(&[b"SET", b"k", b"v", b"EX\r\n+OK"]),
+            request(&[b"HELLO", b"3", b"BAD\r\n+OK"]),
+        ] {
+            let mut input = bad.clone();
+            input.extend_from_slice(RESP_PING);
+            for chunk in [1, input.len()] {
+                let out = replies_in_chunks(&cache, &input, chunk);
+                let lines: Vec<&[u8]> = out.split(|&b| b == b'\n').collect();
+                assert_eq!(
+                    lines.len(),
+                    3,
+                    "{}: {}",
+                    bad.escape_ascii(),
+                    out.escape_ascii()
+                );
+                let error = lines[0];
+                assert!(error.starts_with(b"-ERR "), "{}", out.escape_ascii());
+                assert!(error.ends_with(b"\r"), "{}", out.escape_ascii());
+                assert!(
+                    !String::from_utf8_lossy(&error[..error.len() - 1]).contains(char::is_control),
+                    "{}",
+                    out.escape_ascii()
+                );
+                assert!(error.len() < 200, "{}", out.escape_ascii());
+                assert_eq!(lines[1], b"+PONG\r");
+                assert!(lines[2].is_empty());
+            }
+        }
+        assert_eq!(
+            replies_in_chunks(&cache, &request(&[b"WHERE", b"x"]), 64),
+            b"-ERR unknown command 'WHERE'\r\n"
+        );
+    }
+
+    /// A memcache ASCII command that does not parse and carries no value is
+    /// answered, and the commands pipelined after it in the same read are
+    /// run, as memcached runs them; however the request is split across
+    /// reads.
+    #[test]
+    fn ascii_command_that_does_not_parse_does_not_discard_the_next_command() {
+        let cache = segment_cache();
+        cache.set(b"kept", b"1", Duration::from_secs(60)).unwrap();
+        for bad in [
+            &b"nonsense\r\n"[..],
+            b"get\r\n",
+            b"\r\n",
+            b" \r\n",
+            b"incr\r\n",
+            b"delete\r\n",
+        ] {
+            // The next command is a storage command: its verb must not be
+            // taken for the refused line's.
+            let mut input = bad.to_vec();
+            input.extend_from_slice(b"set new 0 0 1\r\nx\r\nget new\r\n");
+            for chunk in [1, 3, input.len()] {
+                let out = replies_in_chunks(&cache, &input, chunk);
+                let out = String::from_utf8_lossy(&out);
+                assert!(
+                    out.starts_with("ERROR ")
+                        && out.ends_with("\r\nSTORED\r\nVALUE new 0 1\r\nx\r\nEND\r\n"),
+                    "{} chunk {chunk}: {out:?}",
+                    bad.escape_ascii()
+                );
+            }
+
+            let mut input = bad.to_vec();
+            input.extend_from_slice(b"get kept\r\n");
+            for chunk in [1, 3, input.len()] {
+                let out = replies_in_chunks(&cache, &input, chunk);
+                let out = String::from_utf8_lossy(&out);
+                assert!(
+                    out.starts_with("ERROR "),
+                    "{} chunk {chunk}: {out:?}",
+                    bad.escape_ascii()
+                );
+                assert_eq!(out.matches("ERROR").count(), 1, "{out:?}");
+                assert!(
+                    out.ends_with("\r\nVALUE kept 0 1\r\n1\r\nEND\r\n"),
+                    "{} chunk {chunk}: {out:?}",
+                    bad.escape_ascii()
+                );
+            }
+        }
+
+        // A line over the parser's length limit cannot be delimited: it is
+        // answered and the connection closes.
+        let mut conn = Connection::new(1024 * 1024);
+        let input = vec![b'x'; 300 * 1024];
+        let mut buf = TestRecvBuf::new(&input);
+        conn.process_from(&mut buf, &cache);
+        assert!(conn.pending_write_data().starts_with(b"ERROR "));
+        assert!(conn.should_close());
+        assert!(buf.is_empty());
+    }
+
+    /// What follows a refused line is not run when it may not be commands:
+    /// after an HTTP request, and after a line in which a bare LF hides a
+    /// storage command.
+    #[test]
+    fn ascii_input_that_is_not_memcache_runs_nothing_and_closes() {
+        let cache = segment_cache();
+        cache.set(b"kept", b"1", Duration::from_secs(60)).unwrap();
+        for (input, commands_run) in [
+            (&b"POST / HTTP/1.1\r\nHost: a\r\n\r\ndelete kept\r\n"[..], 0),
+            // Parses as a `get` of two keys; the header closes.
+            (b"GET / HTTP/1.1\r\nhost: a\r\n\r\ndelete kept\r\n", 1),
+            (b"touch a 0\nset b 0 0 13\r\ndelete kept\r\n\r\n", 0),
+        ] {
+            for chunk in [1, 7, input.len()] {
+                let mut conn = Connection::new(1024 * 1024);
+                let mut buf = TestRecvBuf::new(b"");
+                for part in input.chunks(chunk) {
+                    if conn.should_close() {
+                        break;
+                    }
+                    buf.append(part);
+                    conn.process_from(&mut buf, &cache);
+                }
+                let out = String::from_utf8_lossy(conn.pending_write_data()).into_owned();
+                assert!(conn.should_close(), "{} {out:?}", input.escape_ascii());
+                assert_eq!(out.matches("ERROR ").count(), 1, "{out:?}");
+                assert_eq!(out.matches("END\r\n").count(), commands_run, "{out:?}");
+                assert!(cache.contains(b"kept"), "{}", input.escape_ascii());
+            }
+        }
+    }
+
+    /// `TTL`, `PTTL`, `EXPIRE` and `PEXPIRE` with an array count that has
+    /// leading zeros, which the parser accepts up to 19 digits, are answered
+    /// as GET is, not waited on for ever.
+    #[test]
+    fn ttl_and_expire_with_leading_zeros_in_the_count_are_answered() {
+        let cache = segment_cache();
+        cache.set(b"k", b"v", Duration::from_secs(60)).unwrap();
+        for zeros in [0, 1, 7, 8, 9, 12, 18] {
+            let z = "0".repeat(zeros);
+            for (command, reply) in [
+                (format!("*{z}2\r\n$3\r\nTTL\r\n$1\r\nk\r\n"), ":"),
+                (format!("*{z}2\r\n$4\r\nPTTL\r\n$1\r\nk\r\n"), ":"),
+                (
+                    format!("*{z}3\r\n$6\r\nEXPIRE\r\n$1\r\nk\r\n$2\r\n60\r\n"),
+                    ":1\r\n",
+                ),
+                (
+                    format!("*{z}3\r\n$7\r\nPEXPIRE\r\n$1\r\nk\r\n$5\r\n60000\r\n"),
+                    ":1\r\n",
+                ),
+            ] {
+                let mut input = command.clone().into_bytes();
+                input.extend_from_slice(RESP_PING);
+                let out = replies_in_chunks(&cache, &input, input.len());
+                let out = String::from_utf8_lossy(&out);
+                assert!(out.starts_with(reply), "{command:?}: {out:?}");
+                assert!(out.ends_with("\r\n+PONG\r\n"), "{command:?}: {out:?}");
+            }
+        }
+    }
+
+    /// A SET retry whose condition refuses the store is answered in the
+    /// connection's protocol: memcache gets its own "not stored" reply, not
+    /// a RESP null. Only RESP makes such a retry today.
+    #[test]
+    fn set_retry_refused_by_its_condition_answers_in_the_connections_protocol() {
+        let cache = segment_cache();
+        cache.set(b"there", b"1", Duration::from_secs(60)).unwrap();
+        for (key, condition, status) in [
+            (&b"there"[..], SetCondition::IfAbsent, 0x0002),
+            (b"absent", SetCondition::IfPresent, 0x0001),
+        ] {
+            for protocol in [
+                DetectedProtocol::MemcacheAscii,
+                DetectedProtocol::MemcacheBinary,
+            ] {
+                for quiet in [false, true] {
+                    let mut conn = Connection::new(1024 * 1024);
+                    conn.protocol = protocol;
+                    conn.pending_retry = Some(PendingSetRetry {
+                        key: key.to_vec(),
+                        value: b"v".to_vec(),
+                        ttl: None,
+                        opaque: 7,
+                        quiet,
+                        condition,
+                    });
+                    assert!(conn.retry_set(&cache));
+                    assert!(!conn.has_pending_retry());
+                    let out = conn.pending_write_data().to_vec();
+                    match (protocol, quiet) {
+                        (DetectedProtocol::MemcacheAscii, true) => {
+                            assert!(out.is_empty(), "{}", out.escape_ascii())
+                        }
+                        (DetectedProtocol::MemcacheAscii, false) => {
+                            assert_eq!(out, b"NOT_STORED\r\n")
+                        }
+                        _ => assert_eq!(binary_statuses(&out), [status]),
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            cache.with_value(b"there", |v| v.to_vec()),
+            Some(b"1".to_vec())
+        );
+        assert!(!cache.contains(b"absent"));
     }
 }
