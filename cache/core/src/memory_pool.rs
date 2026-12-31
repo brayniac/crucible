@@ -943,7 +943,7 @@ mod tests {
         #[cfg(not(miri))]
         const THREADS: usize = 16;
         #[cfg(not(miri))]
-        const ITERS: usize = 50_000;
+        const ITERS: usize = 100_000;
         #[cfg(miri)]
         const THREADS: usize = 3;
         #[cfg(miri)]
@@ -957,10 +957,13 @@ mod tests {
             .build()
             .expect("Failed to create pool");
         let misses = AtomicU32::new(0);
+        // Without it the first threads finish before the last ones start.
+        let start = std::sync::Barrier::new(THREADS);
 
         std::thread::scope(|s| {
             for _ in 0..THREADS {
                 s.spawn(|| {
+                    start.wait();
                     for _ in 0..ITERS {
                         match pool.reserve() {
                             Some(id) => pool.release(id),
