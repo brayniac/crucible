@@ -609,10 +609,10 @@ impl TtlLayer {
         self.evict_segment(segment_id, hashtable, None::<super::NoDemoter>)
     }
 
-    /// Try to compact a segment with its predecessor using a spare segment.
+    /// Try to compact a segment with its predecessor using a free segment.
     ///
     /// If the segment (src_b) and its predecessor (src_a) can fit their combined
-    /// live items in one segment, reserves a spare segment, copies all live items
+    /// live items in one segment, takes a free segment, copies all live items
     /// from both sources to the spare, updates the hashtable, and replaces the
     /// two sources in the chain with the spare.
     ///
@@ -684,7 +684,7 @@ impl TtlLayer {
             return false;
         }
 
-        // Try to reserve a spare segment (gracefully degrade if none available)
+        // Try to take a free segment (gracefully degrade if none available)
         let spare_id = match self.pool.reserve() {
             Some(id) => id,
             None => return false,
@@ -2590,7 +2590,7 @@ impl TtlLayerBuilder {
             heap_size: 256 * 1024 * 1024, // 256MB
             numa_node: None,
             hugepage_size: crate::hugepage::HugepageSize::None,
-            spare_capacity: None, // Use pool's default
+            spare_capacity: None, // By strategy; see `spare_capacity`
         }
     }
 
@@ -2636,7 +2636,17 @@ impl TtlLayerBuilder {
         self
     }
 
-    /// Set the spare capacity (segments reserved for compaction).
+    /// Set the spare capacity: segments held back for a merge pass to copy
+    /// into.
+    ///
+    /// The default depends on the eviction strategy. A merge pass
+    /// (`Merge`, `Clock`) is the only caller of `MemoryPool::reserve_spare`,
+    /// so those keep `MemoryPoolBuilder`'s default of 4 (capped so that 3
+    /// segments stay in the free queue), and every other strategy keeps
+    /// none: a spare is a segment normal allocation never hands out, and
+    /// they would never use it. Compaction after a DELETE or an overwrite
+    /// (`try_compact_segment`) takes its destination from the free queue,
+    /// so it does not need spares either.
     pub fn spare_capacity(mut self, capacity: u32) -> Self {
         self.spare_capacity = Some(capacity);
         self
@@ -2654,7 +2664,18 @@ impl TtlLayerBuilder {
             builder = builder.numa_node(node);
         }
 
-        if let Some(spare) = self.spare_capacity {
+        // Only a merge pass draws on the spare queue (`reserve_spare`), and
+        // `reserve` never hands a spare out, so for any other strategy the
+        // pool default of 4 spares would be segments no item can use: half
+        // of an 8-segment heap. See `spare_capacity`.
+        let spare = self.spare_capacity.or_else(|| {
+            self.config
+                .eviction_strategy
+                .merge_params()
+                .is_none()
+                .then_some(0)
+        });
+        if let Some(spare) = spare {
             builder = builder.spare_capacity(spare);
         }
 
