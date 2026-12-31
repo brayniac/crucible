@@ -296,6 +296,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   memcached closes it. Affects v0.2.0 to v0.5.1
 
 ### Fixed
+- Server: clients that disconnected while their GET waited for a disk read turned the disk tier
+  off for that worker until the server restarted. Each disconnect during a read lost one of the
+  worker's 64 disk read buffers. Once all were gone, every disk read on the worker was a miss, with
+  nothing logged (counted in `disk_read_errors` from v0.4.0). In v0.5.0 and v0.5.1 a write that had
+  to read a key from disk then failed with an error. A read whose client left now keeps its buffer
+  only until the read completes, and the buffer then goes back to the pool. The larger buffer of an
+  item that does not fit in a pooled one, which v0.5.0 and v0.5.1 leaked in the same way, is freed
+  then. A disk read that finds no free buffer is now logged, at most once every 10 s per worker.
+  Affects v0.3.6 to v0.5.1
 - Server: RESP `FLUSHALL` and `FLUSHDB` with an argument, such as `FLUSHALL ASYNC`, got two replies:
   the flush's, then `-ERR Protocol error: expected Redis RESP protocol` for the argument, which a
   client could take for the reply to its next command. The commands pipelined after it in the same
