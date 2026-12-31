@@ -365,17 +365,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   answered `:0`) was in no release. Affects v0.5.0 and v0.5.1 for INCR, DECR, INCRBY, DECRBY, incr
   and decr; memcache cas answered `NOT_FOUND` in this case from v0.2.0 to v0.4.1, and `EXISTS` in
   v0.5.0 and v0.5.1
-- With the slab backend and the cache full, a DEL or flush of a key could be undone by an INCR,
-  DECR, INCRBY, DECRBY, APPEND, PREPEND or EXPIRE of it (memcache incr, decr, append and prepend
-  too) whose own write evicted the slab holding the key. The command then stores its new value as
-  for an absent key; a DEL (or a SET then DEL) or flush by another client before that store found
-  nothing to remove and answered, and the store then brought the key back with the value computed
-  from the old one. In a test that raced one DEL, after a delay varied by round, against such a
-  command, 16 of 74 commands whose write evicted the key undid the DEL. Such a command now takes its value out again when a DEL of
-  the key or a flush ran meanwhile, and runs again as on an absent key: INCR creates the counter
-  from its initial value, EXPIRE answers `:0`. In no release: in v0.2.0 to v0.5.1 these commands
-  read the value and stored the new one with a SET, so a DEL or flush between the two was undone on
-  any cache, full or not, and a lone INCR whose write evicted the counter kept its count
+- With the slab backend, a DEL or flush by another client could be undone by an INCR, DECR, INCRBY,
+  DECRBY, APPEND, PREPEND or EXPIRE of the key (memcache incr, decr, append and prepend too) that
+  was running: the command stored the value it had computed from the deleted one. The command now
+  runs again as on an absent key: INCR creates the counter from its initial value, EXPIRE answers
+  `:0`. Affects v0.2.0 to v0.5.1
 - Proxy: an unknown command, or a known one with a number of arguments the proxy does not accept
   (such as `PING message` or `DEL k1 k2`), was answered `-ERR protocol error` and the client was
   disconnected, with the commands pipelined after it lost. It is now answered with an error,
