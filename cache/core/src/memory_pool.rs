@@ -20,10 +20,50 @@ use crate::segment::Segment;
 use crate::slice_segment::SliceSegment;
 use crate::sync::{AtomicU32, Ordering};
 
-/// Maximum number of steal retries before giving up. Bounds the retry loop
-/// in `reserve_spare` and `reserve` to prevent unbounded spinning under
-/// pathological contention.
-pub(crate) const MAX_STEAL_RETRIES: usize = 64;
+/// Take one segment id off `queue` and move that segment `Free -> Reserved`
+/// with `try_reserve`, or return `None` if the queue is empty.
+///
+/// This is the free-queue half of every pool's `reserve` (`MemoryPool`, both
+/// of `MemoryPool::reserve_spare`'s queues, `FilePool`, `IoUringPool`).
+///
+/// * `Steal::Retry` is not an attempt. `Injector::steal` returns it when its
+///   compare-and-swap on the queue head lost to another thread's steal (or, a
+///   weak CAS, failed spuriously), and says nothing about whether the queue
+///   holds anything. Counting it against a budget is what made the pools
+///   report "no free segment" while most of their segments were free: with 16
+///   threads in `reserve`/`release` on 256 segments, 1.6% of calls. The loop
+///   is still lock-free -- a real `Retry` means another thread's steal
+///   succeeded -- so it needs no bound.
+/// * An id whose segment is not `Free` is dropped, not pushed back. Every push
+///   onto a free queue follows that segment's own transition to `Free`, so
+///   such an entry is a stale duplicate: the segment was reserved through
+///   another entry, or directly (`recovery::warm_from_pool`), and will be
+///   pushed again when it is next freed. Pushing it back kept it cycling
+///   through the queue forever, and each `reserve` that met it again counted
+///   it against the same budget as `Retry`. Dropping it means each such entry
+///   is seen at most once, so this needs no bound either. `IoUringPool`
+///   already worked this way.
+///
+/// `try_reserve` is called once per id taken off the queue, whether or not
+/// it succeeds, so a caller that counts the queue's entries
+/// (`MemoryPool::spare_count`) can count them there.
+#[inline]
+pub(crate) fn reserve_from_queue(
+    queue: &crossbeam_deque::Injector<u32>,
+    mut try_reserve: impl FnMut(u32) -> bool,
+) -> Option<u32> {
+    loop {
+        match queue.steal() {
+            crossbeam_deque::Steal::Success(id) => {
+                if try_reserve(id) {
+                    return Some(id);
+                }
+            }
+            crossbeam_deque::Steal::Retry => continue,
+            crossbeam_deque::Steal::Empty => return None,
+        }
+    }
+}
 
 /// A pool of segments backed by in-memory allocation.
 ///
@@ -116,53 +156,21 @@ impl MemoryPool {
     /// # Returns
     /// `Some(segment_id)` if a segment was available, `None` otherwise.
     pub fn reserve_spare(&self) -> Option<u32> {
-        // Try spare queue first, with a bounded retry loop to avoid
-        // stack overflow under pathological contention.
-        for _ in 0..MAX_STEAL_RETRIES {
-            match self.spare_queue.steal() {
-                crossbeam_deque::Steal::Success(segment_id) => {
-                    let segment = &self.segments[segment_id as usize];
+        // Every id taken off the spare queue leaves it, reserved or dropped
+        // as stale, so `spare_count` goes down for each.
+        reserve_from_queue(&self.spare_queue, |id| {
+            self.spare_count.fetch_sub(1, Ordering::Relaxed);
+            self.segments[id as usize].try_reserve()
+        })
+        // Fall back to the main free queue if the spare queue is empty.
+        .or_else(|| self.reserve_normal())
+    }
 
-                    // Transition Free -> Reserved
-                    if !segment.try_reserve() {
-                        // Segment not in Free state - push back and retry
-                        self.spare_queue.push(segment_id);
-                        continue;
-                    }
-
-                    self.spare_count.fetch_sub(1, Ordering::Relaxed);
-                    return Some(segment_id);
-                }
-                crossbeam_deque::Steal::Retry => continue,
-                crossbeam_deque::Steal::Empty => break,
-            }
-        }
-
-        // Fallback: try main free queue if spare is empty. Bounded retry for
-        // the same reason as the loop above and as `reserve` -- a `Retry` from
-        // `Injector::steal` means "ask again", not "the queue is empty", and
-        // treating it as the latter reports the pool exhausted while segments
-        // are sitting in it.
-        for _ in 0..MAX_STEAL_RETRIES {
-            match self.free_queue.steal() {
-                crossbeam_deque::Steal::Success(segment_id) => {
-                    let segment = &self.segments[segment_id as usize];
-
-                    // Transition Free -> Reserved
-                    if !segment.try_reserve() {
-                        // Segment not in Free state - push back and retry
-                        self.free_queue.push(segment_id);
-                        continue;
-                    }
-
-                    return Some(segment_id);
-                }
-                crossbeam_deque::Steal::Retry => continue,
-                crossbeam_deque::Steal::Empty => return None,
-            }
-        }
-
-        None
+    /// Reserve a segment from the main free queue.
+    fn reserve_normal(&self) -> Option<u32> {
+        reserve_from_queue(&self.free_queue, |id| {
+            self.segments[id as usize].try_reserve()
+        })
     }
 
     /// Release a segment back to the appropriate queue with automatic balancing.
@@ -246,33 +254,7 @@ impl RamPool for MemoryPool {
 
     fn reserve(&self) -> Option<u32> {
         // Normal allocation only uses free_queue, never spare_queue.
-        //
-        // Bounded retry, matching `reserve_spare`. `Injector::steal` returns
-        // `Retry` transiently -- it means "another thread was mid-operation,
-        // ask again", NOT "the queue is empty". Returning `None` on it reports
-        // the pool exhausted while segments are sitting in the queue, which
-        // costs a spurious eviction or allocation failure. Only `Empty` is an
-        // answer about the queue's contents.
-        for _ in 0..MAX_STEAL_RETRIES {
-            match self.free_queue.steal() {
-                crossbeam_deque::Steal::Success(segment_id) => {
-                    let segment = &self.segments[segment_id as usize];
-
-                    // Transition Free -> Reserved
-                    if !segment.try_reserve() {
-                        // Segment not in Free state - push back and retry
-                        self.free_queue.push(segment_id);
-                        continue;
-                    }
-
-                    return Some(segment_id);
-                }
-                crossbeam_deque::Steal::Retry => continue,
-                crossbeam_deque::Steal::Empty => return None,
-            }
-        }
-
-        None
+        self.reserve_normal()
     }
 
     fn release(&self, id: u32) {
@@ -943,5 +925,124 @@ mod tests {
         assert_eq!(pool.spare_count(), 3);
         assert_eq!(pool.segment_count(), 6);
         assert_eq!(pool.free_count(), 3); // Only free_queue (6 - 3 spare)
+    }
+
+    /// `reserve` must not report the pool empty while it holds free segments,
+    /// however many threads are stealing from its queue at once.
+    ///
+    /// Each thread holds at most one segment, so at least
+    /// `SEGMENTS - THREADS` are free at every moment and every `reserve` must
+    /// return a segment. Before the fix, `Steal::Retry` -- which means only
+    /// that another thread's steal won the race -- counted against a budget of
+    /// 64, and running out of it returned `None`. On a 32-core machine this
+    /// test saw that in roughly 1 in 70 calls (16 threads, 256 segments, 1.4%
+    /// of 800K calls); it needs real parallelism, so under Miri it is a
+    /// smoke run.
+    #[test]
+    fn test_contended_reserve_never_reports_free_segments_missing() {
+        #[cfg(not(miri))]
+        const THREADS: usize = 16;
+        #[cfg(not(miri))]
+        const ITERS: usize = 50_000;
+        #[cfg(miri)]
+        const THREADS: usize = 3;
+        #[cfg(miri)]
+        const ITERS: usize = 20;
+        const SEGMENTS: usize = 256;
+
+        let pool = MemoryPoolBuilder::new(0)
+            .segment_size(4096)
+            .heap_size(SEGMENTS * 4096)
+            .spare_capacity(0)
+            .build()
+            .expect("Failed to create pool");
+        let misses = AtomicU32::new(0);
+
+        std::thread::scope(|s| {
+            for _ in 0..THREADS {
+                s.spawn(|| {
+                    for _ in 0..ITERS {
+                        match pool.reserve() {
+                            Some(id) => pool.release(id),
+                            None => {
+                                misses.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let misses = misses.load(Ordering::Relaxed);
+        assert_eq!(
+            misses,
+            0,
+            "reserve returned None {misses} times in {} calls with at least {} of {SEGMENTS} segments free",
+            THREADS * ITERS,
+            SEGMENTS - THREADS,
+        );
+        assert_eq!(pool.free_count(), SEGMENTS);
+    }
+
+    /// A queue entry whose segment is no longer `Free` is a stale duplicate:
+    /// the segment was reserved some other way and will be pushed again when
+    /// it is freed. `reserve` drops it and goes on to a free segment.
+    ///
+    /// Before the fix it pushed such an entry back and counted it against the
+    /// same 64-attempt budget as `Retry`, so 64 stale entries at the head of
+    /// the queue made `reserve` report the pool empty with segments free, and
+    /// the entries stayed in the queue to do it again.
+    #[test]
+    fn test_reserve_skips_stale_entries_to_reach_a_free_segment() {
+        const SEGMENTS: u32 = 80;
+        const STALE: u32 = 70;
+
+        let pool = MemoryPoolBuilder::new(0)
+            .segment_size(4096)
+            .heap_size(SEGMENTS as usize * 4096)
+            .spare_capacity(0)
+            .build()
+            .expect("Failed to create pool");
+
+        // Reserve the segments at the head of the queue without taking their
+        // ids off it, as `recovery::warm_from_pool` does on a `FilePool`.
+        for id in 0..STALE {
+            assert!(pool.get(id).unwrap().try_reserve());
+        }
+
+        for _ in STALE..SEGMENTS {
+            let id = pool.reserve().expect("free segments remain");
+            assert!(
+                id >= STALE,
+                "reserve handed out segment {id}, which is reserved"
+            );
+        }
+        assert!(pool.reserve().is_none());
+        assert_eq!(pool.free_queue.len(), 0, "stale entries are dropped");
+
+        // A stale segment freed the normal way is pushed again and reserved.
+        pool.release(0);
+        assert_eq!(pool.reserve(), Some(0));
+    }
+
+    /// The spare queue drops stale entries too, and `spare_count` follows the
+    /// queue's length, not the number of segments it handed out.
+    #[test]
+    fn test_reserve_spare_drops_stale_entries_and_keeps_spare_count() {
+        let pool = MemoryPoolBuilder::new(0)
+            .segment_size(64 * 1024)
+            .heap_size(640 * 1024) // 10 segments
+            .spare_capacity(3)
+            .build()
+            .expect("Failed to create pool");
+        assert_eq!(pool.spare_count(), 3);
+
+        // Segments 0..3 are the spare queue's; make the first two stale.
+        assert!(pool.get(0).unwrap().try_reserve());
+        assert!(pool.get(1).unwrap().try_reserve());
+
+        assert_eq!(pool.reserve_spare(), Some(2));
+        assert_eq!(pool.spare_count(), 0);
+        assert_eq!(pool.spare_queue.len(), 0);
     }
 }

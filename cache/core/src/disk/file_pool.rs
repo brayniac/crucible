@@ -300,31 +300,11 @@ impl RamPool for FilePool {
     }
 
     fn reserve(&self) -> Option<u32> {
-        use crate::memory_pool::MAX_STEAL_RETRIES;
-
-        // Bounded retry: `Injector::steal` returns `Retry` transiently, meaning
-        // "another thread was mid-operation, ask again", NOT "the queue is
-        // empty". Only `Empty` answers the question. See `MemoryPool::reserve`.
-        for _ in 0..MAX_STEAL_RETRIES {
-            match self.free_queue.steal() {
-                crossbeam_deque::Steal::Success(segment_id) => {
-                    let segment = &self.segments[segment_id as usize];
-
-                    // Transition Free -> Reserved
-                    if !segment.try_reserve() {
-                        // Segment not in Free state - push back and retry
-                        self.free_queue.push(segment_id);
-                        continue;
-                    }
-
-                    return Some(segment_id);
-                }
-                crossbeam_deque::Steal::Retry => continue,
-                crossbeam_deque::Steal::Empty => return None,
-            }
-        }
-
-        None
+        // See `reserve_from_queue` for why neither `Retry` nor a stale entry
+        // is counted against a budget.
+        crate::memory_pool::reserve_from_queue(&self.free_queue, |id| {
+            self.segments[id as usize].try_reserve()
+        })
     }
 
     fn release(&self, id: u32) {

@@ -277,19 +277,12 @@ impl RamPool for IoUringPool {
     }
 
     fn reserve(&self) -> Option<u32> {
-        loop {
-            match self.free_queue.steal() {
-                crossbeam_deque::Steal::Success(id) => {
-                    let segment = &self.segments[id as usize];
-                    if segment.try_reserve() {
-                        return Some(id);
-                    }
-                    // Someone else grabbed it, try again
-                }
-                crossbeam_deque::Steal::Empty => return None,
-                crossbeam_deque::Steal::Retry => continue,
-            }
-        }
+        // Unbounded, and cannot spin on one segment: an id whose segment is
+        // not `Free` is dropped rather than pushed back. See
+        // `reserve_from_queue`.
+        crate::memory_pool::reserve_from_queue(&self.free_queue, |id| {
+            self.segments[id as usize].try_reserve()
+        })
     }
 
     fn release(&self, id: u32) {
