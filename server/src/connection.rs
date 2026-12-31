@@ -394,6 +394,17 @@ enum ArgScan<'a, const N: usize> {
     Malformed,
 }
 
+/// Whether the arguments of a FLUSHALL or FLUSHDB request of `count`
+/// elements are ones Redis accepts: none, or one of `ASYNC` and `SYNC` in
+/// any case. `arg` is its one argument, `None` unless `count` is 2. Either
+/// way the flush is the same.
+fn flush_args_valid(arg: Option<[&[u8]; 1]>, count: usize) -> bool {
+    match arg {
+        Some([arg]) => arg.eq_ignore_ascii_case(b"ASYNC") || arg.eq_ignore_ascii_case(b"SYNC"),
+        None => count == 1,
+    }
+}
+
 /// The command name a `TTL` or `PTTL` reply is for, or `None` for any other
 /// name: `Some(true)` for `PTTL`, whose reply is in milliseconds.
 fn ttl_command(name: &str) -> Option<bool> {
@@ -1438,7 +1449,41 @@ impl Connection {
             // Now safe to borrow data since streaming check is complete
             let data = buf.as_slice();
             match parse_streaming(data, &self.resp_parse_options, STREAMING_THRESHOLD) {
-                Ok(ParseProgress::Complete(cmd, consumed)) => {
+                Ok(ParseProgress::Complete(cmd, mut consumed)) => {
+                    // The parser returns FLUSHALL and FLUSHDB once it has
+                    // read their name, without reading their arguments, such
+                    // as the `ASYNC` of `FLUSHALL ASYNC`: the request ends
+                    // where its framing does, and it runs only once all of
+                    // it has arrived.
+                    if matches!(cmd, RespCommand::FlushAll | RespCommand::FlushDb) {
+                        match scan_resp_args::<1>(data, self.resp_parse_options.max_bulk_string_len)
+                        {
+                            ArgScan::Incomplete => break,
+                            ArgScan::Malformed => {
+                                // Where the request ends is unknown, as for
+                                // any request whose framing is not RESP.
+                                self.write_resp_parse_error(&resp_proto::ParseError::Protocol(
+                                    "Protocol error: invalid bulk string".to_string(),
+                                ));
+                                self.should_close = true;
+                                let len = buf.len();
+                                buf.consume(len);
+                                break;
+                            }
+                            ArgScan::Complete {
+                                args,
+                                consumed: end,
+                            } => {
+                                if !flush_args_valid(args, resp_array_len(data)) {
+                                    self.write_buf.extend_from_slice(b"-ERR syntax error\r\n");
+                                    buf.consume(end);
+                                    continue;
+                                }
+                                consumed = end;
+                            }
+                        }
+                    }
+
                     // Intercept GET for zero-copy path
                     if let RespCommand::Get { key } = cmd {
                         use crate::metrics::{GETS, HITS, MISSES};
@@ -4796,7 +4841,21 @@ mod tests {
 
     /// The replies to `input`, fed `chunk` bytes at a time.
     fn replies_in_chunks<C: Cache>(cache: &C, input: &[u8], chunk: usize) -> Vec<u8> {
-        let mut conn = Connection::with_options(8 * 1024 * 1024, false);
+        replies_in_chunks_with(
+            Connection::with_options(8 * 1024 * 1024, false),
+            cache,
+            input,
+            chunk,
+        )
+    }
+
+    /// [`replies_in_chunks`] through `conn`.
+    fn replies_in_chunks_with<C: Cache>(
+        mut conn: Connection,
+        cache: &C,
+        input: &[u8],
+        chunk: usize,
+    ) -> Vec<u8> {
         let mut buf = TestRecvBuf::new(b"");
         let mut out = Vec::new();
         for part in input.chunks(chunk) {
@@ -6501,6 +6560,90 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// FLUSHALL and FLUSHDB are returned by the parser without their
+    /// arguments: the whole request is consumed, so the commands pipelined
+    /// after it run. No argument, or `ASYNC` or `SYNC` in any case, flushes;
+    /// any other argument, or more than one, is answered `-ERR syntax error`
+    /// and flushes nothing. Each gets one reply, however the request is
+    /// split across reads, and the connection stays open.
+    #[test]
+    fn resp_flush_with_an_argument_is_consumed_whole() {
+        let cases: &[(&str, bool)] = &[
+            ("FLUSHALL", true),
+            ("FLUSHALL ASYNC", true),
+            ("flushall sync", true),
+            ("FLUSHDB SYNC", true),
+            ("FlushDb Async", true),
+            ("FLUSHALL LATER", false),
+            ("FLUSHDB ASYNC SYNC", false),
+            ("FLUSHDB ", false),
+        ];
+        for &(args, flushes) in cases {
+            let args: Vec<&str> = args.split(' ').collect();
+            let mut input = format!("*{}\r\n", args.len()).into_bytes();
+            for arg in &args {
+                input.extend_from_slice(format!("${}\r\n{arg}\r\n", arg.len()).as_bytes());
+            }
+            input.extend_from_slice(b"*2\r\n$3\r\nGET\r\n$1\r\nk\r\n");
+            input.extend_from_slice(RESP_PING);
+            for chunk in [1, 2, 7, input.len()] {
+                let cache = segment_cache();
+                cache.set(b"k", b"v", Duration::from_secs(60)).unwrap();
+                let conn = Connection::with_options(8 * 1024 * 1024, true);
+                let out = replies_in_chunks_with(conn, &cache, &input, chunk);
+                let expected: &[u8] = if flushes {
+                    b"+OK\r\n$-1\r\n+PONG\r\n"
+                } else {
+                    b"-ERR syntax error\r\n$1\r\nv\r\n+PONG\r\n"
+                };
+                assert_eq!(
+                    out.escape_ascii().to_string(),
+                    expected.escape_ascii().to_string(),
+                    "{args:?} chunk {chunk}"
+                );
+            }
+        }
+    }
+
+    /// A flush whose argument has not all arrived does not run: it waits
+    /// for the whole request.
+    #[test]
+    fn incomplete_resp_flush_does_not_run() {
+        let input = b"*2\r\n$8\r\nFLUSHALL\r\n$5\r\nASYNC\r\n";
+        for end in 1..input.len() {
+            let cache = segment_cache();
+            cache.set(b"k", b"v", Duration::from_secs(60)).unwrap();
+            let mut conn = Connection::with_options(8 * 1024 * 1024, true);
+            let mut buf = TestRecvBuf::new(&input[..end]);
+            conn.process_from(&mut buf, &cache);
+            assert!(!conn.has_pending_write(), "end {end}");
+            assert!(cache.contains(b"k"), "end {end}");
+            assert!(!conn.should_close(), "end {end}");
+            buf.append(&input[end..]);
+            conn.process_from(&mut buf, &cache);
+            assert_eq!(conn.pending_write_data(), b"+OK\r\n", "end {end}");
+            assert!(!cache.contains(b"k"), "end {end}");
+            assert!(buf.is_empty(), "end {end}");
+        }
+    }
+
+    /// A flush whose arguments are not bulk strings cannot be delimited: it
+    /// is answered with an error, flushes nothing, and the connection
+    /// closes.
+    #[test]
+    fn resp_flush_with_a_malformed_argument_closes_the_connection() {
+        let cache = segment_cache();
+        cache.set(b"k", b"v", Duration::from_secs(60)).unwrap();
+        let mut conn = Connection::with_options(8 * 1024 * 1024, true);
+        let mut buf = TestRecvBuf::new(b"*2\r\n$8\r\nFLUSHALL\r\n:5\r\n*1\r\n$4\r\nPING\r\n");
+        conn.process_from(&mut buf, &cache);
+        assert!(conn.pending_write_data().starts_with(b"-ERR "));
+        assert!(!conn.pending_write_data().ends_with(b"+PONG\r\n"));
+        assert!(conn.should_close());
+        assert!(buf.is_empty());
+        assert!(cache.contains(b"k"));
     }
 
     /// Bytes that are not an array of bulk strings cannot be delimited, so
