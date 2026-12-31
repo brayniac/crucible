@@ -299,16 +299,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   memcached closes it. Affects v0.2.0 to v0.5.1
 
 ### Fixed
-- Proxy: a SET whose value was longer than 1 MiB was refused as a protocol error and the client's
-  connection closed, usually reset, because the proxy parsed requests with `resp-proto`'s default
-  limit on a bulk string. A client's bulk strings may now be up to 512 MiB, Redis's default
-  `proto-max-bulk-len`. A command was also handed to ringline in one send, which the worker's
-  send pool (16 MB) must hold at once: one longer than the pool, such as a SET of a 20 MB value,
-  could never be sent, and one nearly as long took the pool from the worker's other connections. A
-  command longer than 64 KB is now sent to the backend in pieces of 64 KB, each once the one before
-  it has been taken by the socket. This covers SET, APPEND, HSET, HSETNX, LSET, LPUSH, RPUSH,
-  LPUSHX, RPUSHX, SADD and SREM; these now pass on the backend's reply as it is. Affects v0.2.10 to
-  v0.5.1
+- Proxy: a request with a value longer than 1 MiB, such as a SET, was refused as a protocol error
+  and the client's connection closed. A client's values may now be up to 512 MiB, Redis's default
+  `proto-max-bulk-len`. A command longer than 64 KB is now sent to the backend in pieces, so that
+  one longer than the worker's send pool (16 MB) can be sent at all, and a long one no longer takes
+  the pool from the worker's other connections. This covers SET, APPEND, HSET, HSETNX, LSET, LPUSH,
+  RPUSH, LPUSHX, RPUSHX, SADD and SREM; these now pass on the backend's reply as it is. Affects
+  v0.2.10 to v0.5.1
 - With the segment backend, the cache could keep almost nothing once its items used more TTL
   ranges than it had segments, or after a few SETs whose TTLs no other item shared. Each TTL range
   in use holds a segment of its own, and eviction took a range's only segment only when no range
