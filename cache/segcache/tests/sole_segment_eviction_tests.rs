@@ -3,11 +3,12 @@
 //!
 //! Eviction strategies take segments only from buckets holding two or more,
 //! and a SET at the free-segment threshold must evict before it writes. An
-//! eight-segment heap keeps four of its segments as merge spares, so three
-//! TTL buckets with one segment each leave one free segment and nothing an
-//! eviction strategy may take.
+//! eight-segment heap with `merge` keeps four of its segments as spares, so
+//! three TTL buckets with one segment each leave one free segment and
+//! nothing an eviction strategy may take; the strategies that never merge
+//! keep no spares, and get there at seven buckets.
 
-use segcache::{Cache, EvictionPolicy, MergeConfig, SegCache, SegCacheBuilder};
+use segcache::{Cache, CacheLayer, EvictionPolicy, MergeConfig, SegCache, SegCacheBuilder};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
@@ -114,8 +115,13 @@ fn items_that_fit_their_bucket_segment_are_kept() {
             // Its admission queue is not organised by TTL.
             continue;
         }
-        for (segments, buckets) in [(8usize, 3u64), (32, 27)] {
+        for segments in [8usize, 32] {
             let cache = cache(segments, policy.clone());
+            let Some(CacheLayer::Ttl(layer)) = cache.layer(0) else {
+                panic!("{name}: no TTL layer")
+            };
+            // All but the spares and the one segment kept free.
+            let buckets = segments as u64 - u64::from(layer.pool().spare_capacity()) - 1;
             for i in 0..1000u64 {
                 let key = format!("k{i}");
                 Cache::set(&cache, key.as_bytes(), &[1u8; 500], ttl(i % buckets)).expect("set");
@@ -138,9 +144,15 @@ fn the_oldest_sole_segment_is_evicted() {
             continue;
         }
         let cache = cache(8, policy);
-        // Three buckets fill the three segments the SET path may take before
-        // it must evict; the fourth SET evicts the first bucket's segment.
-        for i in 0..4u64 {
+        // The SET path may take all but one of the segments that are not
+        // spares before it must evict: three with merge's four spares, seven
+        // with none. That many buckets fill them; the next SET evicts the
+        // first bucket's segment.
+        let Some(CacheLayer::Ttl(layer)) = cache.layer(0) else {
+            panic!("{name}: no TTL layer")
+        };
+        let sole = 8 - u64::from(layer.pool().spare_capacity()) - 1;
+        for i in 0..=sole {
             let key = format!("k{i}");
             Cache::set(&cache, key.as_bytes(), b"value", ttl(10 - i)).expect("set");
         }
@@ -148,7 +160,7 @@ fn the_oldest_sole_segment_is_evicted() {
             !cache.contains(b"k0"),
             "{name}: k0's segment was the oldest"
         );
-        for i in 1..4u64 {
+        for i in 1..=sole {
             let key = format!("k{i}");
             assert_eq!(
                 cache.get(key.as_bytes()).as_deref(),
@@ -183,7 +195,9 @@ fn the_oldest_sole_segment_is_evicted() {
 fn concurrent_sets_are_readable_or_counted_as_evicted() {
     const THREADS: u64 = 4;
     const SETS: u64 = 5000;
-    let cache = Arc::new(cache(8, EvictionPolicy::RandomFifo));
+    // Four segments, all usable: `randomfifo` keeps no spares. Three
+    // buckets of one segment each leave one free.
+    let cache = Arc::new(cache(4, EvictionPolicy::RandomFifo));
     let failed = Arc::new(AtomicU64::new(0));
     let running = Arc::new(RwLock::new(()));
     let handles: Vec<_> = (0..THREADS)
