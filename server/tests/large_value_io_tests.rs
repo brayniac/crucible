@@ -100,7 +100,7 @@ fn start_test_server_with_metrics(
             heap_size = "{heap_size_mb}MB"
             segment_size = "{segment_size_mb}MB"
             max_value_size = "{max_value_size_mb}MB"
-            hashtable_power = 20
+            hashtable_power = 16
 
             [[listener]]
             protocol = "resp"
@@ -371,7 +371,7 @@ impl Default for LargeValueTestConfig {
     fn default() -> Self {
         Self {
             sizes: LARGE_SIZES,
-            heap_size_mb: 256,
+            heap_size_mb: 128,
             segment_size_mb: 32,
             max_value_size_mb: 31, // Must be less than segment_size
         }
@@ -799,7 +799,7 @@ fn test_uring_concurrent_large_values_4m() {
 #[test]
 #[serial]
 fn test_uring_rapid_large_value_cycles() {
-    let server = start_test_server_full(2, 256, 32);
+    let server = start_test_server_full(2, 128, 32);
     let addr = server.addr();
 
     let mut stream = TcpStream::connect(addr).expect("Failed to connect");
@@ -838,7 +838,7 @@ fn test_uring_rapid_large_value_cycles() {
 fn test_uring_increasing_value_sizes() {
     // Use larger segment/max_value to support up to 2MB values
     let server = start_test_server_full_with_max_value(
-        2, 256, 8, 7, // 8MB segment, 7MB max value
+        2, 64, 8, 7, // 8MB segment, 7MB max value
     );
     let addr = server.addr();
 
@@ -888,7 +888,7 @@ fn test_uring_increasing_value_sizes() {
 #[test]
 #[serial]
 fn test_uring_alternating_value_sizes() {
-    let server = start_test_server_full(2, 256, 32);
+    let server = start_test_server_full(2, 128, 32);
     let addr = server.addr();
 
     let mut stream = TcpStream::connect(addr).expect("Failed to connect");
@@ -929,7 +929,7 @@ fn test_uring_alternating_value_sizes() {
 #[test]
 #[serial]
 fn test_uring_buffer_boundary_sizes() {
-    let server = start_test_server_full(2, 256, 32);
+    let server = start_test_server_full(2, 128, 32);
     let addr = server.addr();
 
     let mut stream = TcpStream::connect(addr).expect("Failed to connect");

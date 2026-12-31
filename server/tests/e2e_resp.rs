@@ -28,9 +28,9 @@ fn start_segment_test_server(allow_flush: bool) -> TestServer {
 
             [cache]
             backend = "segment"
-            heap_size = "64MB"
+            heap_size = "16MB"
             segment_size = "1MB"
-            hashtable_power = 18
+            hashtable_power = 16
 
             [[listener]]
             protocol = "resp"
