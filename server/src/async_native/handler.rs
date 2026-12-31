@@ -5,6 +5,7 @@
 //! and command execution, then drains pending writes via copy sends (small
 //! protocol framing) and zero-copy guard sends (large values).
 
+use super::disk_read::{self, ReadBuffer};
 use super::send_pool::{self, LargeCopy};
 use super::timer;
 use crate::connection::{Connection, PendingDiskReadInfo, SliceRecvBuf, Suspended};
@@ -93,9 +94,9 @@ pub(crate) fn wait_for_workers() {
 ///
 /// Shared via `Rc<RefCell<...>>` so the per-connection async tasks can
 /// borrow it. This is safe because ringline is single-threaded per worker.
-struct AsyncDiskIo {
+pub(super) struct AsyncDiskIo {
     backend: DiskBackend,
-    read_buffer_pool: AlignedBufferPool,
+    pub(super) read_buffer_pool: AlignedBufferPool,
 }
 
 /// Krio async event handler for the cache server.
@@ -140,6 +141,7 @@ impl<C: Cache + 'static> AsyncEventHandler for AsyncServerHandler<C> {
         }
         send_pool::tick();
         timer::tick();
+        disk_read::tick(&self.disk_io);
     }
 
     fn on_start(&self) -> Option<Pin<Box<dyn Future<Output = ()> + 'static>>> {
@@ -669,13 +671,70 @@ enum KeyRead {
     Failed,
 }
 
-/// How long `read_key` waits between attempts to take a pooled read buffer.
+/// How long a disk read waits between attempts to take a pooled read buffer.
 const BUFFER_WAIT: std::time::Duration = std::time::Duration::from_micros(50);
 
-/// How long `read_key` tries to take a pooled read buffer before the read
-/// fails. A time and not a count of attempts: a wait without a timer slot
-/// can take a millisecond (see `timer::pause`).
+/// How long a disk read tries to take a pooled read buffer before it fails.
+/// A time and not a count of attempts: a wait without a timer slot can take
+/// a millisecond (see `timer::pause`).
 const BUFFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How often, at most, a worker logs that a disk read found no read buffer.
+const NO_BUFFER_LOG_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
+thread_local! {
+    /// When this worker last logged that a disk read found no read buffer,
+    /// and how many have failed so since.
+    static NO_BUFFER_LOG: std::cell::Cell<(Option<std::time::Instant>, u64)> =
+        const { std::cell::Cell::new((None, 0)) };
+}
+
+/// Take one of the worker's pooled read buffers, waiting up to
+/// [`BUFFER_TIMEOUT`] for one to be returned. `None` if disk I/O is not
+/// initialized or none came back in time; the latter is logged, at most once
+/// every [`NO_BUFFER_LOG_EVERY`].
+async fn take_read_buffer(
+    disk_io: &Arc<Mutex<Option<AsyncDiskIo>>>,
+) -> Option<cache_core::disk::AlignedBuffer> {
+    let mut deadline = None;
+    loop {
+        let allocated = match disk_io.lock().as_mut() {
+            Some(dio) => dio.read_buffer_pool.allocate(),
+            None => return None,
+        };
+        if allocated.is_some() {
+            return allocated;
+        }
+        let deadline = deadline.get_or_insert_with(|| ringline::Deadline::after(BUFFER_TIMEOUT));
+        if deadline.remaining().is_zero() {
+            log_no_read_buffer(disk_io);
+            return None;
+        }
+        timer::pause(BUFFER_WAIT).await;
+    }
+}
+
+/// Log that a disk read failed for want of a read buffer, unless this worker
+/// logged it less than [`NO_BUFFER_LOG_EVERY`] ago.
+fn log_no_read_buffer(disk_io: &Arc<Mutex<Option<AsyncDiskIo>>>) {
+    let now = std::time::Instant::now();
+    let (last, failed) = NO_BUFFER_LOG.with(std::cell::Cell::get);
+    let failed = failed + 1;
+    if last.is_some_and(|last| now.duration_since(last) < NO_BUFFER_LOG_EVERY) {
+        NO_BUFFER_LOG.with(|l| l.set((last, failed)));
+        return;
+    }
+    let total = disk_io
+        .lock()
+        .as_ref()
+        .map_or(0, |dio| dio.read_buffer_pool.total());
+    tracing::warn!(
+        buffers = total,
+        failed,
+        "disk read failed: no read buffer free on this worker within {BUFFER_TIMEOUT:?}"
+    );
+    NO_BUFFER_LOG.with(|l| l.set((Some(now), 0)));
+}
 
 /// Read the key stored at `location`, keeping its segment pin in `key_pins`.
 async fn read_key<'c, C: Cache>(
@@ -692,50 +751,25 @@ async fn read_key<'c, C: Cache>(
         segment_id: params.segment_id,
         pool_id: params.pool_id,
     };
-    let mut deadline = None;
-    let mut buffer = loop {
-        let allocated = match disk_io.lock().as_mut() {
-            Some(dio) => dio.read_buffer_pool.allocate(),
-            None => return KeyRead::Failed,
-        };
-        if let Some(buffer) = allocated {
-            break buffer;
-        }
-        let deadline = deadline.get_or_insert_with(|| ringline::Deadline::after(BUFFER_TIMEOUT));
-        if deadline.remaining().is_zero() {
-            return KeyRead::Failed;
-        }
-        timer::pause(BUFFER_WAIT).await;
-    };
-    let release_buffer = |buffer| {
-        if let Some(dio) = disk_io.lock().as_mut() {
-            dio.read_buffer_pool.release(buffer);
-        }
-    };
-    if params.read_len as usize > buffer.capacity() {
-        release_buffer(buffer);
+    let Some(buffer) = take_read_buffer(disk_io).await else {
         return KeyRead::Failed;
-    }
+    };
     DISK_KEY_READS.increment();
-    // SAFETY: `buffer` is a pooled read buffer of at least `read_len` bytes.
-    // If this future is dropped mid-read, `buffer` is never returned to the
-    // pool, so the kernel's write lands in memory nothing else uses.
-    let read = unsafe {
-        read_disk(
-            disk_io,
-            params.disk_offset,
-            buffer.as_mut_ptr(),
-            params.read_len as usize,
-        )
-    }
+    // If this future is dropped mid-read, `read_disk` keeps the buffer out
+    // of the pool until the read completes.
+    let (buffer, read) = read_disk(
+        disk_io,
+        params.disk_offset,
+        ReadBuffer::Pooled(buffer),
+        params.read_len as usize,
+    )
     .await;
     let key = read.ok().and_then(|valid_len| {
-        // SAFETY: the read returned `valid_len` bytes into `buffer`.
-        let data = unsafe { buffer.as_slice(valid_len) };
+        let data = buffer.as_slice(valid_len);
         crate::disk_io::stored_key_from_disk_read(data, params.item_offset as usize)
             .map(<[u8]>::to_vec)
     });
-    release_buffer(buffer);
+    disk_read::release(disk_io, buffer);
     match key {
         Some(key) => {
             key_pins.push(pin);
@@ -782,11 +816,7 @@ async fn submit_and_await_disk_read<'c, C: Cache>(
         pool_id,
     };
 
-    let release_buffer = |buffer| {
-        if let Some(dio) = disk_io.lock().as_mut() {
-            dio.read_buffer_pool.release(buffer);
-        }
-    };
+    let release_buffer = |buffer| disk_read::release(disk_io, buffer);
     let response_ctx = &pending_info.response_ctx;
     let miss_on_error = |connection: &mut Connection, e: &dyn std::fmt::Display| {
         connection.key_memo.clear();
@@ -796,23 +826,15 @@ async fn submit_and_await_disk_read<'c, C: Cache>(
         connection.write_miss_response(response_ctx);
     };
 
-    // 1. Allocate aligned read buffer.
-    let mut buffer: cache_core::disk::AlignedBuffer = {
-        let mut dio = disk_io.lock();
-        let dio = dio
-            .as_mut()
-            .expect("disk_io must be Some when submit_and_await_disk_read is called");
-        match dio.read_buffer_pool.allocate() {
-            Some(buf) => buf,
-            None => {
-                DISK_READ_ERRORS.increment();
-                MISSES.increment();
-                connection.key_memo.clear();
-                connection.write_miss_response(response_ctx);
-                return Ok(());
-            }
-        }
+    // 1. Take a pooled read buffer, waiting for one if all are in use.
+    let Some(buffer) = take_read_buffer(disk_io).await else {
+        DISK_READ_ERRORS.increment();
+        MISSES.increment();
+        connection.key_memo.clear();
+        connection.write_miss_response(response_ctx);
+        return Ok(());
     };
+    let buffer = ReadBuffer::Pooled(buffer);
 
     // A read longer than the buffer would have the kernel write past it.
     // `read_buffer_size` covers every read `lookup` asks for while the disk
@@ -838,27 +860,24 @@ async fn submit_and_await_disk_read<'c, C: Cache>(
     let read_len = pending_info.params.read_len as usize;
     let disk_offset = pending_info.params.disk_offset;
     DISK_READS.increment();
-    // SAFETY: `buffer` is a pooled read buffer of at least `read_len` bytes
-    // (checked above). If this future is dropped mid-read, `buffer` is never
-    // returned to the pool, so the kernel's write lands in memory nothing
-    // else uses.
-    let valid_len =
-        match unsafe { read_disk(disk_io, disk_offset, buffer.as_mut_ptr(), read_len) }.await {
-            Ok(n) => n,
-            Err(e) => {
-                miss_on_error(connection, &e);
-                release_buffer(buffer);
-                return Ok(());
-            }
-        };
+    // If this future is dropped mid-read, `read_disk` keeps the buffer out
+    // of the pool until the read completes.
+    let (buffer, read) = read_disk(disk_io, disk_offset, buffer, read_len).await;
+    let valid_len = match read {
+        Ok(n) => n,
+        Err(e) => {
+            miss_on_error(connection, &e);
+            release_buffer(buffer);
+            return Ok(());
+        }
+    };
 
     // 3. Locate the value. Only the first `valid_len` bytes of `buffer` come
     // from this read; the rest hold an earlier read's data. A value that fits
     // is copied out and the buffer returned to the pool at once. An item
     // longer than the first read is read again in full into a
     // `LargeReadBuffer`.
-    // SAFETY: the read returned `valid_len` bytes into `buffer`.
-    let first = unsafe { buffer.as_slice(valid_len) };
+    let first = buffer.as_slice(valid_len);
     let key = &pending_info.key;
 
     // The entry was matched without its key, which is only on disk. If the
@@ -932,56 +951,77 @@ async fn submit_and_await_disk_read<'c, C: Cache>(
 /// commands.
 const NVME_MAX_READ: usize = 128 * 1024;
 
-/// Read `len` bytes at `offset` into `buf`, returning how many bytes the read
-/// produced. A Direct I/O read can return fewer bytes than asked; an NVMe
-/// read either transfers everything or fails.
+/// Read `len` bytes at `offset` into `buffer`, returning the buffer and how
+/// many bytes the read produced. A Direct I/O read can return fewer bytes
+/// than asked; an NVMe read either transfers everything or fails. A read
+/// longer than the buffer fails without being submitted.
 ///
-/// # Safety
-///
-/// `buf` is valid, writable and aligned to the block size for `len` bytes
-/// until the kernel completes the read. Dropping the returned future does
-/// not cancel the read, so if it is dropped early the memory must be neither
-/// freed nor reused.
-async unsafe fn read_disk(
+/// If this future is dropped while a read is in flight, the buffer is
+/// neither returned to the pool nor freed until the read completes: see
+/// `disk_read`.
+async fn read_disk(
     disk_io: &Arc<Mutex<Option<AsyncDiskIo>>>,
     offset: u64,
-    buf: *mut u8,
+    buffer: ReadBuffer,
     len: usize,
-) -> std::io::Result<usize> {
-    let backend = disk_io
-        .lock()
-        .as_ref()
-        .map(|dio| dio.backend)
-        .ok_or_else(|| std::io::Error::other("disk I/O is not initialized"))?;
+) -> (ReadBuffer, std::io::Result<usize>) {
+    let Some(backend) = disk_io.lock().as_ref().map(|dio| dio.backend) else {
+        return (
+            buffer,
+            Err(std::io::Error::other("disk I/O is not initialized")),
+        );
+    };
+    if len > buffer.capacity() {
+        let capacity = buffer.capacity();
+        return (
+            buffer,
+            Err(std::io::Error::other(format!(
+                "disk read of {len} bytes into a buffer of {capacity}"
+            ))),
+        );
+    }
     match backend {
         DiskBackend::DirectIo { file, .. } => {
-            // SAFETY: the caller upholds this function's contract.
-            let read = unsafe { ringline::direct_io_read(file, offset, buf, len as u32) }?;
-            let n = read.await?;
-            Ok((n.max(0) as usize).min(len))
+            // SAFETY: the buffer is aligned to the block size and holds
+            // `len` bytes (checked above), and `disk_read::read` keeps it
+            // until the read completes.
+            let (buffer, read) = disk_read::read(buffer, |buf| unsafe {
+                ringline::direct_io_read(file, offset, buf, len as u32)
+            })
+            .await;
+            let read = read.map(|n| (n.max(0) as usize).min(len));
+            (buffer, read)
         }
         DiskBackend::Nvme { device, block_size } => {
+            let mut buffer = buffer;
             let mut done = 0;
             while done < len {
                 let chunk = (len - done).min(NVME_MAX_READ);
                 let lba = (offset + done as u64) / block_size as u64;
                 let num_blocks = (chunk / block_size as usize) as u16;
-                // SAFETY: the caller upholds this function's contract, and
-                // `done + chunk <= len`.
-                let read = unsafe {
+                // SAFETY: as for Direct I/O; `done + chunk <= len`.
+                let (b, read) = disk_read::read(buffer, |buf| unsafe {
                     ringline::nvme_read(device, lba, num_blocks, buf.add(done) as u64, chunk as u32)
-                }?;
+                })
+                .await;
+                buffer = b;
                 // Passthrough completes with the NVMe status: 0 is success,
                 // anything else is a device error.
-                let status = read.await?;
-                if status != 0 {
-                    return Err(std::io::Error::other(format!(
-                        "NVMe read status {status:#x}"
-                    )));
+                match read {
+                    Ok(0) => {}
+                    Ok(status) => {
+                        return (
+                            buffer,
+                            Err(std::io::Error::other(format!(
+                                "NVMe read status {status:#x}"
+                            ))),
+                        );
+                    }
+                    Err(e) => return (buffer, Err(e)),
                 }
                 done += chunk;
             }
-            Ok(len)
+            (buffer, Ok(len))
         }
     }
 }
@@ -1018,13 +1058,13 @@ async fn read_large_item(
     }
     let buffer = crate::disk_io::LargeReadBuffer::new(len, block)
         .ok_or_else(|| std::io::Error::other("disk read buffer allocation failed"))?;
-    let mut buffer = std::mem::ManuallyDrop::new(buffer);
-    // SAFETY: `buffer` holds `len` bytes aligned to the block size. It stays
-    // in a `ManuallyDrop` until the read completes, so if this future is
-    // dropped mid-read the buffer is leaked rather than freed while the
-    // kernel writes into it.
-    let read = unsafe { read_disk(disk_io, params.disk_offset, buffer.as_mut_ptr(), len) }.await;
-    let buffer = std::mem::ManuallyDrop::into_inner(buffer);
+    // If this future is dropped mid-read, `read_disk` frees the buffer only
+    // once the read completes.
+    let (buffer, read) =
+        read_disk(disk_io, params.disk_offset, ReadBuffer::Large(buffer), len).await;
+    let ReadBuffer::Large(buffer) = buffer else {
+        unreachable!("read_disk gives back the buffer it was given")
+    };
     let read = read?;
     if read < item_end {
         return Ok(None);
