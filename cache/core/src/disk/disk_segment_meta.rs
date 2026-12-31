@@ -621,6 +621,25 @@ impl SegmentKeyVerify for DiskSegmentMeta {
     }
 }
 
+impl DiskSegmentMeta {
+    /// Enter the append gate, and stay in it only if the segment is `Live`.
+    ///
+    /// Returns `false`, having left the gate, if the segment is sealed or
+    /// in any other state: the writer must choose another segment. That is
+    /// no want of space, so the caller must not count it as a refused write.
+    /// See "An append against a seal" in [`crate::append_gate`].
+    #[inline]
+    fn enter_live(&self) -> bool {
+        crate::append_gate::enter_fenced(&self.in_flight);
+        let state = Metadata::unpack(self.metadata.load(Ordering::SeqCst)).state;
+        if state != State::Live {
+            crate::append_gate::leave(&self.in_flight);
+            return false;
+        }
+        true
+    }
+}
+
 impl Segment for DiskSegmentMeta {
     #[inline]
     fn id(&self) -> u32 {
@@ -756,8 +775,8 @@ impl Segment for DiskSegmentMeta {
         // Retried while the state is still `expected_state`: a concurrent
         // change to another field (a chain pointer rewritten under the
         // bucket's chain mutex) is not a refusal. A caller that took it for
-        // one would lose its transition -- `IoUringDiskLayer::seal_and_queue_flush`
-        // would return without queueing the flush, and the segment, sealed
+        // one would lose its transition --
+        // `IoUringDiskLayer::seal_pinned_and_queue_flush` would return without queueing the flush, and the segment, sealed
         // later by the next append, would never reach the disk. The same loop
         // as `SliceSegment::cas_metadata`.
         let mut packed = self.metadata.load(Ordering::Acquire);
@@ -929,9 +948,17 @@ impl Segment for DiskSegmentMeta {
         // quantity, and a `Location` cannot name a finer offset.
         let padded_size = self.item_stride(item_size) as usize;
 
+        #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+        crate::segment::interpose::fire(crate::segment::interpose::APPEND_BEFORE_ENTER);
+
         // Reserve space atomically. The gate is held until the item is
-        // written, so a scan never reads it mid-copy (CRUCIBLE-80).
-        crate::append_gate::enter(&self.in_flight);
+        // written, so a scan never reads it mid-copy (CRUCIBLE-80), and the
+        // segment must still be `Live` inside it: a segment sealed since the
+        // writer looked has had its flush snapshot taken, and an item past
+        // the snapshot is lost when the flush completes (CRUCIBLE-139).
+        if !self.enter_live() {
+            return None;
+        }
         let Some(offset) = self.reserve_space(padded_size as u32) else {
             crate::append_gate::leave(&self.in_flight);
             return None;
@@ -1015,8 +1042,11 @@ impl Segment for DiskSegmentMeta {
         let padded_size = self.item_stride(item_size) as usize;
 
         // Held until the header and key are written, not across the value's
-        // receive; see `SliceSegment::begin_append`.
-        crate::append_gate::enter(&self.in_flight);
+        // receive; see `SliceSegment::begin_append`. `Live` inside the gate,
+        // as in `append_item`.
+        if !self.enter_live() {
+            return None;
+        }
         let Some(offset) = self.reserve_space(padded_size as u32) else {
             crate::append_gate::leave(&self.in_flight);
             return None;
@@ -1389,6 +1419,7 @@ mod tests {
     fn test_disk_appends_stride_by_the_pools_alignment() {
         let (meta, _pool, _injector) = segment_with_alignment(64 * 1024, 512);
         assert!(meta.try_reserve());
+        assert!(meta.cas_metadata(State::Reserved, State::Live, None, None));
 
         // Three small items, each far below the alignment factor.
         let mut offsets = Vec::new();
@@ -1462,11 +1493,31 @@ mod tests {
         });
     }
 
+    /// An append into a segment that is not `Live` reserves nothing and
+    /// leaves the gate: the seal took the flush's snapshot, and an item past
+    /// it would be lost when the flush completes (CRUCIBLE-139).
+    #[test]
+    fn an_append_into_a_segment_that_is_not_live_reserves_nothing() {
+        let (meta, _pool, _injector) = segment_with_alignment(4096, 8);
+        assert!(meta.try_reserve());
+        assert!(meta.append_item(b"k", b"v", &[]).is_none(), "Reserved");
+        assert!(meta.cas_metadata(State::Reserved, State::Live, None, None));
+        meta.append_item(b"k", b"v", &[]).expect("Live");
+        let sealed_at = meta.write_offset();
+        assert!(meta.cas_metadata(State::Live, State::Sealed, None, None));
+        assert!(meta.append_item(b"k", b"v", &[]).is_none(), "Sealed");
+        assert!(meta.begin_append(b"k", 1, &[]).is_none(), "Sealed");
+        assert_eq!(meta.write_offset(), sealed_at);
+        // Left the gate: a wait for it returns.
+        assert_eq!(meta.settled_write_offset(), sealed_at);
+    }
+
     /// Memory-style 8-byte alignment must be unaffected.
     #[test]
     fn test_disk_alignment_of_eight_is_unchanged() {
         let (meta, _pool, _injector) = segment_with_alignment(64 * 1024, 8);
         assert!(meta.try_reserve());
+        assert!(meta.cas_metadata(State::Reserved, State::Live, None, None));
         let a = meta.append_item(b"k1", b"v", &[]).expect("append");
         let b = meta.append_item(b"k2", b"v", &[]).expect("append");
         assert_eq!(a, 0);

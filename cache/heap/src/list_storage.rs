@@ -24,7 +24,7 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use crate::location::Unlink;
-use crate::sync::{AtomicU16, AtomicU32, AtomicU64, Ordering, spin_loop};
+use crate::sync::{AtomicU32, AtomicU64, Ordering, spin_loop};
 
 /// Sentinel value indicating an empty free list.
 const EMPTY_FREE_LIST: u32 = u32::MAX;
@@ -47,8 +47,9 @@ pub struct ListStorage {
 
 /// A single list slot with Mutex protection.
 pub struct ListSlot {
-    /// Generation counter for ABA protection.
-    generation: AtomicU16,
+    /// Generation counter for ABA protection. Counts every free of the slot in full; a location carries its low
+    /// 9 bits, and an S3-FIFO queue entry all 32 (see [`Self::stamp`]).
+    generation: AtomicU32,
     /// Next free slot index (when in free list).
     next_free: AtomicU32,
     /// List data protected by Mutex.
@@ -80,7 +81,7 @@ impl ListSlot {
     /// Create a new empty slot.
     fn new() -> Self {
         Self {
-            generation: AtomicU16::new(0),
+            generation: AtomicU32::new(0),
             next_free: AtomicU32::new(EMPTY_FREE_LIST),
             data: Mutex::new(None),
         }
@@ -89,7 +90,17 @@ impl ListSlot {
     /// Get the current generation (masked to 9 bits for TypedLocation compatibility).
     #[inline]
     pub fn generation(&self) -> u16 {
-        self.generation.load(Ordering::Acquire) & 0x1FF
+        (self.generation.load(Ordering::Acquire) & 0x1FF) as u16
+    }
+
+    /// The generation in full, of which a location carries the low 9 bits.
+    /// Read by the create that allocated the slot, before it publishes the
+    /// list, it names that list alone: the counter takes 2^32 frees of the
+    /// slot to come back to it. The S3-FIFO queues keep it with each entry;
+    /// see [`ListStorage::with_held`].
+    #[inline]
+    pub fn stamp(&self) -> u32 {
+        self.generation.load(Ordering::Acquire)
     }
 
     /// Increment generation (wraps at 9 bits via mask in `generation()`).
@@ -297,6 +308,32 @@ impl ListStorage {
         self.slots
             .get(idx as usize)
             .is_some_and(|slot| slot.is_occupied())
+    }
+
+    /// Run `f` while holding the list in slot `idx` if the slot still holds
+    /// the list whose full generation is `stamp` (see [`ListSlot::stamp`]).
+    /// The slot's lock is held while `f` runs, so the list cannot be freed
+    /// and the slot reused meanwhile. `None`, without running `f`, if the
+    /// slot holds another list or none.
+    ///
+    /// `f` must not take this slot's lock.
+    pub fn with_held<R>(&self, idx: u32, stamp: u32, f: impl FnOnce() -> R) -> Option<R> {
+        let slot = self.get(idx)?;
+        // A stale entry, the common case once its list has been freed,
+        // costs one load rather than a lock.
+        if slot.stamp() != stamp {
+            return None;
+        }
+        let guard = slot.data.lock();
+        // A free clears the data under the lock and only then counts the
+        // free, and a create stores its data after the count: so data
+        // present with the generation unchanged is the list stamped.
+        if slot.stamp() != stamp || guard.is_none() {
+            return None;
+        }
+        let result = f();
+        drop(guard);
+        Some(result)
     }
 
     /// Get the key stored in a slot (for eviction).
@@ -687,7 +724,10 @@ impl ListStorage {
 
     /// Set the value at a specific index.
     ///
-    /// Returns true if successful, false if index out of range.
+    /// Returns `Some(Some(delta))` on success, `delta` the change in the
+    /// bytes `bytes_used` counts for the list (negative for a shorter value);
+    /// `Some(None)` if the index is out of range; `None` if the slot is
+    /// invalid.
     pub fn lset(
         &self,
         idx: u32,
@@ -695,7 +735,7 @@ impl ListStorage {
         key: &[u8],
         index: i64,
         value: &[u8],
-    ) -> Option<bool> {
+    ) -> Option<Option<isize>> {
         let slot = self.get(idx)?;
         if slot.generation() != expected_gen {
             return None;
@@ -712,16 +752,17 @@ impl ListStorage {
 
         let len = data.items.len() as i64;
         if len == 0 {
-            return Some(false);
+            return Some(None);
         }
 
         let normalized = normalize_index(index, len);
         if normalized >= len as usize {
-            return Some(false);
+            return Some(None);
         }
 
-        data.items[normalized] = value.into();
-        Some(true)
+        let old = std::mem::replace(&mut data.items[normalized], value.into());
+        // Each element is counted as its length and 8 bytes; the 8 cancel.
+        Some(Some(value.len() as isize - old.len() as isize))
     }
 
     /// Trim a list to the specified range.
@@ -1110,7 +1151,10 @@ mod tests {
             .unwrap();
 
         // Set element
-        assert!(storage.lset(idx, generation, b"mylist", 2, b"X").unwrap());
+        assert_eq!(
+            storage.lset(idx, generation, b"mylist", 2, b"X").unwrap(),
+            Some(0)
+        );
         assert_eq!(storage.lindex(idx, generation, b"mylist", 2).unwrap(), b"X");
 
         // Trim

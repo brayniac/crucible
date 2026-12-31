@@ -26,7 +26,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use crate::location::Unlink;
-use crate::sync::{AtomicU16, AtomicU32, AtomicU64, Ordering, spin_loop};
+use crate::sync::{AtomicU32, AtomicU64, Ordering, spin_loop};
 
 /// Threshold for switching from SmallVec to HashSet.
 const SMALL_SET_THRESHOLD: usize = 16;
@@ -57,8 +57,9 @@ pub struct SetStorage {
 
 /// A single set slot with RwLock protection.
 pub struct SetSlot {
-    /// Generation counter for ABA protection.
-    generation: AtomicU16,
+    /// Generation counter for ABA protection. Counts every free of the slot in full; a location carries its low
+    /// 9 bits, and an S3-FIFO queue entry all 32 (see [`Self::stamp`]).
+    generation: AtomicU32,
     /// Next free slot index (when in free list).
     next_free: AtomicU32,
     /// Set data protected by RwLock.
@@ -235,7 +236,7 @@ impl SetSlot {
     /// Create a new empty slot.
     fn new() -> Self {
         Self {
-            generation: AtomicU16::new(0),
+            generation: AtomicU32::new(0),
             next_free: AtomicU32::new(EMPTY_FREE_LIST),
             data: RwLock::new(None),
         }
@@ -244,7 +245,17 @@ impl SetSlot {
     /// Get the current generation (masked to 9 bits for TypedLocation compatibility).
     #[inline]
     pub fn generation(&self) -> u16 {
-        self.generation.load(Ordering::Acquire) & 0x1FF
+        (self.generation.load(Ordering::Acquire) & 0x1FF) as u16
+    }
+
+    /// The generation in full, of which a location carries the low 9 bits.
+    /// Read by the create that allocated the slot, before it publishes the
+    /// set, it names that set alone: the counter takes 2^32 frees of the
+    /// slot to come back to it. The S3-FIFO queues keep it with each entry;
+    /// see [`SetStorage::with_held`].
+    #[inline]
+    pub fn stamp(&self) -> u32 {
+        self.generation.load(Ordering::Acquire)
     }
 
     /// Increment generation (wraps at 9 bits via mask in `generation()`).
@@ -452,6 +463,32 @@ impl SetStorage {
         self.slots
             .get(idx as usize)
             .is_some_and(|slot| slot.is_occupied())
+    }
+
+    /// Run `f` while holding the set in slot `idx` if the slot still holds
+    /// the set whose full generation is `stamp` (see [`SetSlot::stamp`]).
+    /// The slot's lock is held while `f` runs, so the set cannot be freed
+    /// and the slot reused meanwhile. `None`, without running `f`, if the
+    /// slot holds another set or none.
+    ///
+    /// `f` must not take this slot's lock.
+    pub fn with_held<R>(&self, idx: u32, stamp: u32, f: impl FnOnce() -> R) -> Option<R> {
+        let slot = self.get(idx)?;
+        // A stale entry, the common case once its set has been freed,
+        // costs one load rather than a lock.
+        if slot.stamp() != stamp {
+            return None;
+        }
+        let guard = slot.data.read();
+        // A free clears the data under the lock and only then counts the
+        // free, and a create stores its data after the count: so data
+        // present with the generation unchanged is the set stamped.
+        if slot.stamp() != stamp || guard.is_none() {
+            return None;
+        }
+        let result = f();
+        drop(guard);
+        Some(result)
     }
 
     /// Get the key stored in a slot (for eviction).
@@ -982,6 +1019,79 @@ unsafe impl Sync for SetStorage {}
 #[cfg(all(test, not(feature = "loom")))]
 mod tests {
     use super::*;
+
+    /// A set created in slot `idx` of a one-slot storage, and its stamp.
+    fn create(storage: &SetStorage, key: &[u8]) -> (u32, u32) {
+        let (idx, _) = storage.allocate().unwrap();
+        let stamp = storage.get(idx).unwrap().stamp();
+        storage.init_slot(idx, key, None, 1).unwrap();
+        (idx, stamp)
+    }
+
+    /// An S3-FIFO entry's stamp is the slot's generation in full: after 512
+    /// frees the slot's location names it again, but an entry queued before
+    /// them does not hold the set now there.
+    #[test]
+    fn with_held_names_a_set_by_its_full_generation() {
+        let storage = SetStorage::new(1);
+        let (idx, old) = create(&storage, b"a");
+        for _ in 0..512 {
+            storage.deallocate(idx);
+            create(&storage, b"b");
+        }
+        let slot = storage.get(idx).unwrap();
+        assert_eq!(u32::from(slot.generation()), old & 0x1FF);
+        assert_ne!(slot.stamp(), old);
+        assert_eq!(storage.with_held(idx, old, || ()), None);
+        assert_eq!(storage.with_held(idx, slot.stamp(), || ()), Some(()));
+    }
+
+    /// A slot allocated by a create that has not stored its set yet is not
+    /// held: its stamp is that create's, but there is no set to hold.
+    #[test]
+    fn with_held_passes_over_a_set_not_yet_stored() {
+        let storage = SetStorage::new(1);
+        let (idx, _) = storage.allocate().unwrap();
+        let stamp = storage.get(idx).unwrap().stamp();
+        assert_eq!(storage.with_held(idx, stamp, || ()), None);
+    }
+
+    /// The set is held under its lock while the policy decides: a free,
+    /// which takes the lock to clear it, waits.
+    #[test]
+    fn with_held_holds_the_lock_while_the_policy_decides() {
+        let storage = SetStorage::new(1);
+        let (idx, stamp) = create(&storage, b"a");
+        let slot = storage.get(idx).unwrap();
+        let locked = storage.with_held(idx, stamp, || slot.data.try_write().is_none());
+        assert_eq!(locked, Some(true));
+    }
+
+    /// The stamp is checked again once the lock is held: a set freed while
+    /// the policy waited for the lock is not held.
+    #[test]
+    fn with_held_rechecks_the_stamp_under_the_lock() {
+        let storage = SetStorage::new(1);
+        let (idx, stamp) = create(&storage, b"a");
+        let slot = storage.get(idx).unwrap();
+        let mut guard = slot.data.write();
+        std::thread::scope(|s| {
+            let holder = s.spawn(|| storage.with_held(idx, stamp, || ()));
+            // Let the holder pass its first check and wait on the lock.
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            // Freed as `deallocate` frees it, and the slot reused.
+            *guard = None;
+            slot.increment_generation();
+            *guard = Some(SetSlotData {
+                key: b"b".as_slice().into(),
+                members: SetMembers::new(),
+                expire_at: 0,
+                cas_token: 2,
+            });
+            drop(guard);
+            assert_eq!(holder.join().unwrap(), None);
+        });
+    }
 
     /// `set_expire_at` checks the generation again once it holds the lock:
     /// a slot freed and reused while it waited keeps the new key's expiry.
