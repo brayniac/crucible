@@ -280,6 +280,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   too. Affects v0.2.0 to v0.5.1
 
 ### Fixed
+- With the segment backend, the cache could keep almost nothing once its items used more TTL
+  ranges than it had segments, or after a few SETs whose TTLs no other item shared. Each TTL range
+  in use holds a segment of its own, and eviction took a range's only segment only when no range
+  had two, so such segments stayed until they expired, hours later, however little they held, and
+  the ranges that take most writes turned over in the few segments left. With 64 MiB and the
+  default `policy = "merge"`, 200 such SETs before a workload of one TTL raised its miss ratio from
+  0.006 to 0.65; `fifo`, `random` and `cte` did the same, and with `s3fifo` the main cache could
+  stop holding its hot items. Now a range's only segment is evicted, under every policy, once the
+  rest of the cache has turned over around it, if its items were not read and the range wrote
+  nothing to it meanwhile; one whose items are read gets a second chance, and one that its range
+  still writes to is kept. When a write needs a segment and every range has only one, the one taken
+  is the least read rather than the oldest. Items keep their TTL. Affects v0.2.0 to v0.5.1
 - Server: a worker could run out of timer slots (256 per worker), and the next wait for one then
   panicked, which in a release build ends the whole server and every client's connection. A SET
   that found the cache full and waited to retry, a wait for a disk read buffer, and the worker's

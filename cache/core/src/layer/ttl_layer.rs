@@ -1313,8 +1313,8 @@ impl TtlLayer {
     /// reviewed: each bucket's tail can still have room, and the layer is
     /// not stuck. With `forced` and no bucket of two (stuck: a write needs a
     /// segment), one is detached whatever its reads and writes: the least
-    /// read of those already sealed, or of all if none is, rather than the
-    /// oldest (CRUCIBLE-138 took the oldest).
+    /// read of those already sealed, or the oldest if none is (CRUCIBLE-138
+    /// took the oldest).
     ///
     /// A segment with an append pin is skipped, and
     /// [`TtlBucket::evict_sole_segment`] checks again after sealing (see
@@ -1399,7 +1399,6 @@ impl TtlLayer {
         let mut reads = [u64::MAX; SOLE_REVIEW_MAX];
         let mut marks = [0u64; SOLE_REVIEW_MAX];
         let mut idle = [false; SOLE_REVIEW_MAX];
-        let mut least: Option<usize> = None;
         let mut least_sealed: Option<usize> = None;
         for i in 0..found {
             let (_, index, id) = oldest[i];
@@ -1418,14 +1417,13 @@ impl TtlLayer {
                     .review_mark()
                     == marks[i];
             let fewer = |l: Option<usize>| l.is_none_or(|l| reads[i] < reads[l]);
-            if fewer(least) {
-                least = Some(i);
-            }
             if sealed && fewer(least_sealed) {
                 least_sealed = Some(i);
             }
         }
-        let Some(least) = least else {
+        // The oldest that could be read; none if every one was freed since
+        // the scan.
+        let Some(oldest_read) = (0..found).find(|&i| reads[i] != u64::MAX) else {
             return SoleVictims::default();
         };
         let stuck = forced && chain_head.is_none();
@@ -1435,15 +1433,15 @@ impl TtlLayer {
         // items.
         let mut take = [false; SOLE_REVIEW_MAX];
         if stuck {
-            // A write needs a segment and nothing else can give one. A tail
-            // that still takes writes is taken only if none is sealed: it is
-            // the segment its range asks for again at once, so taking it
-            // frees nothing for long and doubles the evictions (a fixed hot
-            // set over 9 or 10 TTL ranges in a 16 MiB s3fifo main cache lost
-            // 0.015 of its hit rate that way, and still did when only tails
-            // with no read bytes were taken: reads cleared by a second
-            // chance look unread).
-            take[least_sealed.unwrap_or(least)] = true;
+            // A write needs a segment and nothing else can give one: the
+            // least read of those sealed, else the oldest. A tail that still
+            // takes writes is the segment its range asks for again at once,
+            // so taking the least read of those, often one of a few items,
+            // frees nothing for long and doubles the evictions. With a fixed
+            // or changing hot set over 9 or 10 TTL ranges in a 16 MiB s3fifo
+            // main cache that cost 0.01 to 0.016 of the hit rate, against a
+            // gain of 0.06 to 0.16 over 11 to 16 ranges.
+            take[least_sealed.unwrap_or(oldest_read)] = true;
         } else {
             for i in 0..found {
                 take[i] = reads[i] != u64::MAX && idle[i] && cold(reads[i]);

@@ -3877,7 +3877,6 @@ mod tests {
 
     /// With each segment of layer 0 the only one of its TTL bucket, the
     /// sole segment `ensure_space` evicts demotes its read items to layer 1.
-    /// Every item is read, as an unread segment would be taken first.
     #[test]
     fn a_sole_segment_evicted_for_a_set_demotes_to_the_next_layer() {
         let cache = two_ttl_layer_cache();
@@ -3887,56 +3886,18 @@ mod tests {
                 .set(key.as_bytes(), b"value", b"", bucket_ttl(i))
                 .expect("set");
         }
-        for i in 0..3 {
-            for _ in 0..3 {
-                assert!(cache.get(format!("k{i}").as_bytes()).is_some());
-            }
+        for _ in 0..3 {
+            assert!(cache.get(b"k0").is_some());
         }
         // A fourth bucket needs a segment, and no bucket holds two.
         cache.set(b"k3", b"value", b"", bucket_ttl(3)).expect("set");
 
         assert_eq!(cache.stats().demotions.load(Ordering::Relaxed), 1);
+        assert_eq!(cache.get(b"k0").as_deref(), Some(&b"value"[..]));
         let verifier = cache.create_key_verifier();
-        let demoted = ["k0", "k1", "k2"]
-            .iter()
-            .filter(|key| {
-                let (location, _) = cache
-                    .hashtable
-                    .lookup(key.as_bytes(), &verifier)
-                    .expect("key kept");
-                ItemLocation::from_location(location).pool_id() == 1
-            })
-            .count();
-        assert_eq!(demoted, 1);
-        for key in ["k0", "k1", "k2", "k3"] {
-            assert_eq!(
-                cache.get(key.as_bytes()).as_deref(),
-                Some(&b"value"[..]),
-                "{key}"
-            );
-        }
-    }
-
-    /// Stuck as above, an unread sole segment goes before one whose item
-    /// was read, though it is younger.
-    #[test]
-    fn a_set_that_needs_a_sole_segment_takes_an_unread_one() {
-        let cache = two_ttl_layer_cache();
-        for i in 0..3 {
-            let key = format!("k{i}");
-            cache
-                .set(key.as_bytes(), b"value", b"", bucket_ttl(i))
-                .expect("set");
-        }
-        for key in ["k0", "k2"] {
-            for _ in 0..3 {
-                assert!(cache.get(key.as_bytes()).is_some());
-            }
-        }
-        cache.set(b"k3", b"value", b"", bucket_ttl(3)).expect("set");
-
-        assert!(!cache.contains(b"k1"), "the unread k1 was kept");
-        for key in ["k0", "k2", "k3"] {
+        let (location, _) = cache.hashtable.lookup(b"k0", &verifier).expect("k0");
+        assert_eq!(ItemLocation::from_location(location).pool_id(), 1);
+        for key in ["k1", "k2", "k3"] {
             assert!(cache.contains(key.as_bytes()), "{key}");
         }
     }
