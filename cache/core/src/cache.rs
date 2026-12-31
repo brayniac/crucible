@@ -7020,6 +7020,9 @@ mod tests {
                 .segment_size(SEGMENT)
                 .heap_size(8 * SEGMENT)
                 .config(LayerConfig::new().with_eviction_strategy(EvictionStrategy::Fifo))
+                // `fill_behind` is counted for four usable segments of the
+                // eight.
+                .spare_capacity(4)
                 .build()
                 .expect("ttl layer");
             // A small table: Miri takes seconds to make a large one.

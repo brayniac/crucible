@@ -307,6 +307,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   memcached closes it. Affects v0.2.0 to v0.5.1
 
 ### Fixed
+- With the segment backend and `policy = "fifo"`, `"random"`, `"randomfifo"` or `"cte"`, up to 4
+  segments of the heap never held an item: the main cache kept 4 spare segments (fewer when the heap
+  has under 7 segments, so that 3 stay free), and only a merge pass takes a spare. That was 4 of 64
+  segments, and 4 of 8 on a small heap, which then held items in 2. A layer now keeps spares only
+  when its eviction strategy merges (`merge`, and the `s3fifo` main cache). `TtlLayerBuilder` keeps
+  none for another strategy unless `spare_capacity` is called. Affects v0.2.13 to v0.5.1, and
+  `randomfifo` from v0.5.0, when it became a policy. From v0.2.13 to v0.4.0 no strategy took a
+  spare, so `merge` and the `s3fifo` main cache lost them too
 - With the segment backend, the cache could keep almost nothing once its items used more TTL
   ranges than it had segments, or after a few SETs whose TTLs no other item shared. Each TTL range
   in use holds a segment of its own, and eviction took a range's only segment only when no range
@@ -874,6 +882,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   made of the reused segment instead, and that segment's items written after it were lost too. A
   demotion now appends only to a segment that is not yet sealed, and a flush is made only of the
   segment that was sealed for it. Affects v0.4.0 to v0.5.1
+
+### Known issues
+- A client that half-closes its connection (`shutdown(SHUT_WR)`, as `nc -N` does at the end of its
+  input) after its requests, and then reads until the end of the stream, gets few or none of its
+  replies from `crucible-proxy` and `crucible-server`: the I/O runtime (ringline since v0.4.0)
+  closes the connection when the client's FIN arrives. A client that keeps its connection open
+  until it has read its replies is not affected. The fix has to come from ringline. Affects v0.2.0
+  to v0.5.1
 
 ## [0.5.1] - 2026-12-22
 

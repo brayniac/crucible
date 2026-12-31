@@ -14,6 +14,9 @@
 //! `disk_read_errors` and submits no read, so it is not in `disk_reads`. That
 //! may happen here for a moment, but must pass.
 
+mod common;
+
+use common::TestServer;
 use serial_test::serial;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -43,14 +46,6 @@ const RECOVERY: Duration = Duration::from_secs(60);
 const VALUE_SIZE: usize = 2 * 1024;
 const NUM_KEYS: usize = 3000;
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 struct TempDiskFile(std::path::PathBuf);
 
 impl TempDiskFile {
@@ -72,10 +67,12 @@ impl Drop for TempDiskFile {
 }
 
 /// An in-process server, one worker, a 4MB RAM tier over an 8MB Direct I/O
-/// disk tier.
-fn start_server(port: u16, disk_path: &std::path::Path) {
-    let config_str = format!(
-        r#"
+/// disk tier, waited for until it answers.
+fn start_server(disk_path: &std::path::Path) -> TestServer {
+    let disk_path = disk_path.to_path_buf();
+    TestServer::start(common::resp_ping, move |port, shutdown| {
+        let config_str = format!(
+            r#"
         [workers]
         threads = 1
 
@@ -100,11 +97,11 @@ fn start_server(port: u16, disk_path: &std::path::Path) {
         [metrics]
         address = "127.0.0.1:0"
         "#,
-        disk_path.display(),
-    );
-    thread::spawn(move || {
-        let config: server::Config = toml::from_str(&config_str).unwrap();
-        let segment_count = config.cache.disk.as_ref().unwrap().size / config.cache.segment_size;
+            disk_path.display(),
+        );
+        let config = common::config(&config_str)?;
+        let segment_count =
+            config.cache.disk.as_ref().ok_or("no [cache.disk]")?.size / config.cache.segment_size;
         let cache = segcache::SegCache::builder()
             .heap_size(config.cache.heap_size)
             .segment_size(config.cache.segment_size)
@@ -116,10 +113,9 @@ fn start_server(port: u16, disk_path: &std::path::Path) {
                 ..Default::default()
             })
             .build()
-            .unwrap();
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let _ = server::async_native::run(&config, cache, shutdown, Duration::from_secs(5));
-    });
+            .map_err(|e| format!("cache: {e:?}"))?;
+        common::run(&config, cache, shutdown, Duration::from_secs(5))
+    })
 }
 
 fn connect(addr: SocketAddr) -> TcpStream {
@@ -261,10 +257,9 @@ fn hits_by(s: &mut TcpStream, i: usize, deadline: Instant) -> bool {
 #[test]
 #[serial]
 fn disk_reads_hit_after_more_disconnects_mid_read_than_read_buffers() {
-    let port = free_port();
-    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let disk_file = TempDiskFile::new();
-    start_server(port, &disk_file.0);
+    let server = start_server(&disk_file.0);
+    let addr = server.addr();
 
     // 6MB of values through a 4MB RAM tier: the first ones are demoted.
     let mut s = connect(addr);

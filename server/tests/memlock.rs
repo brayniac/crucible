@@ -11,11 +11,14 @@
 //! passes; a process with `CAP_IPC_LOCK` is not charged at all, and the
 //! tests skip themselves there.
 
+mod common;
+
+use common::PortReservation;
 use serial_test::serial;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::process::CommandExt;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 const SERVER: &str = env!("CARGO_BIN_EXE_crucible-server");
@@ -53,19 +56,15 @@ fn skip() -> bool {
     false
 }
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 struct Server {
     child: Child,
     addr: SocketAddr,
     metrics: SocketAddr,
     config: std::path::PathBuf,
+    /// The server's stdout and stderr.
+    output: std::path::PathBuf,
+    // Held for as long as the server runs: see `common`.
+    _ports: [PortReservation; 2],
 }
 
 impl Drop for Server {
@@ -73,6 +72,7 @@ impl Drop for Server {
         let _ = self.child.kill();
         let _ = self.child.wait();
         let _ = std::fs::remove_file(&self.config);
+        let _ = std::fs::remove_file(&self.output);
     }
 }
 
@@ -118,25 +118,36 @@ const SMALL_SEGMENTS: Sizes = ("64MB", "1MB", "900KB");
 /// Start the server with `env` set, the cache's `sizes`, and soft and hard
 /// `RLIMIT_MEMLOCK` of `memlock` bytes when given.
 fn start_with(memlock: Option<u64>, env: &[(&str, &str)], sizes: Sizes) -> Server {
-    // A connection attempt before the server listens can connect to itself
-    // when the kernel picks the server's port as the source port, and the
-    // server then cannot bind. Start again on other ports when it exits.
+    // The ports are reserved (see `common`), so no other test takes them,
+    // and a connection attempt before the server listens cannot be given
+    // the server's port as its source port and connect to itself. A server
+    // that cannot bind anyway, to a port some other process picked by hand,
+    // is started again on other ports; any other failure fails the test.
+    let started = Instant::now();
     for _ in 0..5 {
-        if let Some(server) = try_start(memlock, env, sizes) {
-            return server;
+        match try_start(memlock, env, sizes, started) {
+            Ok(server) => return server,
+            Err(e) if common::is_bind_failure(&e) => eprintln!("{e}; trying other ports"),
+            Err(e) => panic!("{e}"),
         }
     }
-    panic!("server did not come up");
+    panic!("server could not bind a port in 5 attempts");
 }
 
-fn try_start(memlock: Option<u64>, env: &[(&str, &str)], sizes: Sizes) -> Option<Server> {
+fn try_start(
+    memlock: Option<u64>,
+    env: &[(&str, &str)],
+    sizes: Sizes,
+    started: Instant,
+) -> Result<Server, String> {
     let (heap_size, segment_size, max_value_size) = sizes;
-    let port = free_port();
-    let metrics = free_port();
+    let ports = [PortReservation::new(), PortReservation::new()];
+    let (port, metrics) = (ports[0].port(), ports[1].port());
     let config = std::env::temp_dir().join(format!(
         "crucible-memlock-{}-{port}.toml",
         std::process::id()
     ));
+    let output_path = config.with_extension("out");
     std::fs::write(
         &config,
         format!(
@@ -163,7 +174,9 @@ address = "127.0.0.1:{metrics}"
     )
     .unwrap();
     let mut cmd = Command::new(SERVER);
-    cmd.arg(&config).stdout(Stdio::null()).stderr(Stdio::null());
+    // The server logs its error to stdout, and `eprintln!`s some to stderr.
+    let (stdout, stderr) = common::child_output(&output_path);
+    cmd.arg(&config).stdout(stdout).stderr(stderr);
     cmd.env_remove("CRUCIBLE_ZERO_COPY_BUDGET")
         .env_remove("CRUCIBLE_SEND_POOL_SLOTS");
     for (k, v) in env {
@@ -191,26 +204,17 @@ address = "127.0.0.1:{metrics}"
         addr,
         metrics: format!("127.0.0.1:{metrics}").parse().unwrap(),
         config,
+        output: output_path,
+        _ports: ports,
     };
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        if let Ok(mut s) = TcpStream::connect(addr)
-            && s.local_addr().ok() != Some(addr)
-        {
-            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            let mut b = [0u8; 7];
-            if s.write_all(b"*1\r\n$4\r\nPING\r\n").is_ok()
-                && s.read_exact(&mut b).is_ok()
-                && &b == b"+PONG\r\n"
-            {
-                return Some(server);
-            }
-        }
-        if server.child.try_wait().unwrap().is_some() || Instant::now() > deadline {
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    common::wait_for_child(
+        addr,
+        common::resp_ping,
+        started,
+        &mut server.child,
+        &server.output,
+    )?;
+    Ok(server)
 }
 
 fn cmd(parts: &[&[u8]]) -> Vec<u8> {
