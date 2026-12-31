@@ -7,6 +7,7 @@ mod common;
 use common::{PortReservation, TestServer, accepts, panic_message};
 use std::net::TcpStream;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -61,6 +62,36 @@ fn a_server_that_never_answers_fails_at_the_limit() {
         message.contains("did not answer within") && message.contains("still running"),
         "message: {message}"
     );
+}
+
+/// A server that cannot bind its port is started again on another one, and
+/// that server is not told to stop because the first was given up.
+#[test]
+fn a_server_that_cannot_bind_is_started_on_another_port() {
+    let ports = Arc::new(Mutex::new(Vec::new()));
+    let seen = ports.clone();
+    let server = TestServer::start(accepts, move |port, shutdown| {
+        let attempt = {
+            let mut seen = seen.lock().unwrap();
+            seen.push(port);
+            seen.len()
+        };
+        if attempt == 1 {
+            return Err("Address already in use (os error 98)".to_string());
+        }
+        let _listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        while !shutdown.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    });
+    assert_eq!(ports.lock().unwrap().len(), 2);
+    assert_eq!(server.port(), ports.lock().unwrap()[1]);
+    assert!(
+        !server.wait_finished(Duration::from_millis(200)),
+        "the second server was stopped"
+    );
+    assert!(server.stop(Duration::from_secs(5)));
 }
 
 /// A reserved port is not handed to another bind of port 0, but a listener

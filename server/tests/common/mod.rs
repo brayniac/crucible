@@ -184,10 +184,12 @@ impl TestServer {
         F: Fn(u16, Arc<AtomicBool>) -> Result<(), String> + Send + Sync + 'static,
     {
         let run: Arc<ServerFn> = Arc::new(run);
-        let shutdown = Arc::new(AtomicBool::new(false));
         let started = Instant::now();
         let mut attempt = 1;
         loop {
+            // One flag per attempt: dropping a server that could not bind
+            // sets its flag.
+            let shutdown = Arc::new(AtomicBool::new(false));
             let port = PortReservation::new();
             let addr = port.addr();
             let handle = {
@@ -201,7 +203,7 @@ impl TestServer {
             };
             let mut server = TestServer {
                 addr,
-                shutdown: shutdown.clone(),
+                shutdown,
                 handle: Some(handle),
                 _port: port,
             };
