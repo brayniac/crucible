@@ -13,13 +13,18 @@ const POLICIES: [EvictionPolicy; 3] = [
 const LIMIT: usize = 4 * 1024 * 1024;
 
 fn cache(policy: EvictionPolicy, power: u8, limit: usize) -> HeapCache {
-    HeapCache::builder()
+    let cache = HeapCache::builder()
         .eviction_policy(policy)
         .hashtable_power(power)
         .memory_limit(limit)
         .data_structures(true)
         .build()
-        .expect("cache")
+        .expect("cache");
+    // Past the calibration of the first write: with the `jemalloc` feature it
+    // reads the statistics of an allocator these tests do not use, and sets
+    // the ratio to its most, 300%.
+    cache.ops_counter.store(1, Ordering::Relaxed);
+    cache
 }
 
 /// The most the estimate may pass the limit by after single-threaded writes:
@@ -598,7 +603,6 @@ fn a_write_that_cannot_fit_with_its_base_bytes_evicts_nothing() {
             for i in 0..50 {
                 Cache::set(&cache, format!("s{i}").as_bytes(), &[1u8; 10_000], None).expect("SET");
             }
-            // The first write calibrates it, with the `jemalloc` feature.
             cache.set_fragmentation_ratio(100);
             for over in [1, base / 2, base] {
                 assert_eq!(
