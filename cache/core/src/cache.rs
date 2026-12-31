@@ -1647,7 +1647,10 @@ impl<H: Hashtable> TieredCache<H> {
 
     /// Update an existing item (REPLACE semantics).
     ///
-    /// Returns error if key doesn't exist.
+    /// Returns error if key doesn't exist. On a full cache the write makes
+    /// space first, and can evict the item the lookup found: the key is
+    /// then stored if it is still absent, as an ADD, and a DELETE or a
+    /// flush meanwhile still wins (see the `own_eviction` module).
     pub fn replace(
         &self,
         key: &[u8],
@@ -1658,26 +1661,37 @@ impl<H: Hashtable> TieredCache<H> {
         if let Some(e) = crate::key_memo::refusal() {
             return Err(e);
         }
-        // Before the lookup, for `store_again`; see `own_eviction`.
+        // Before the lookup, for the fallback and `store_again`; see
+        // `own_eviction`.
         let flushes_seen = self.fallbacks.flushes_finished();
         let verifier = self.create_key_verifier();
 
         // Check if key exists. An expired entry is still indexed, and storing
         // over it would bring the key back.
-        let present = self.hashtable.contains(key, &verifier);
+        let present = self.hashtable.locate(key, &verifier);
         if let Some(e) = self.unresolved(&verifier) {
             return Err(e);
         }
-        if !present || self.remove_if_expired(key) {
+        let Some(read_location) = present else {
+            return Err(CacheError::KeyNotFound);
+        };
+        if self.remove_if_expired(key) {
             return Err(CacheError::KeyNotFound);
         }
         if let Some(e) = crate::key_memo::refusal() {
             return Err(e);
         }
+        #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+        crate::segment::interpose::fire(crate::segment::interpose::CAS_BEFORE_WRITE);
 
-        // Ensure we have space in Layer 0
-        // Write to Layer 0
-        let (layer, location, pin) = self.write_layer0_pinned(key, value, optional, ttl)?;
+        // Write to Layer 0. On a full cache the write evicts, and the watch
+        // tells whether that eviction took the item found; see
+        // `own_eviction`. A move of it needs nothing: the update below
+        // replaces whatever entry the key has.
+        let watch = crate::own_eviction::watch(read_location, key, &self.fallbacks, flushes_seen);
+        let written = self.write_layer0_pinned(key, value, optional, ttl);
+        let ended = watch.end();
+        let (layer, location, pin) = written?;
         #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
         crate::segment::interpose::fire(crate::segment::interpose::SET_BEFORE_PUBLISH);
 
@@ -1688,6 +1702,10 @@ impl<H: Hashtable> TieredCache<H> {
             .update_if_present(key, location.to_location(), &verifier);
         match updated {
             Ok(displaced) => {
+                // Another write created the key again after this write's
+                // own eviction, and this replaced it: nothing to fall back
+                // to, and the window `ended.pending` held is closed.
+                drop(ended);
                 // The key was replaced; if the segment was taken before the
                 // publish, it is stored again; see `store_again`.
                 let (condemned, pending) =
@@ -1700,6 +1718,35 @@ impl<H: Hashtable> TieredCache<H> {
                         Ok(false) => Err(CacheError::KeyNotFound),
                         Err(e) => Err(e),
                     };
+                }
+                Ok(())
+            }
+            Err(CacheError::KeyNotFound) if ended.taken => {
+                // Making room for the new item evicted the item found, and
+                // nothing created the key since: no other client removed
+                // it. Without this the REPLACE answered that the key was
+                // absent and the key was gone. Store as an ADD, as `cas`
+                // does: a write that created the key since keeps its value,
+                // and the REPLACE, ordered before it, answers that it
+                // stored.
+                let pending = ended
+                    .pending
+                    .expect("the hashtable announces an unlink before it");
+                let published = match self
+                    .publish_if_absent(layer, key, value, optional, ttl, location, pin, &verifier)
+                {
+                    Ok(location) => location,
+                    Err(CacheError::KeyExists) => return Ok(()),
+                    Err(e) => return Err(e),
+                };
+                #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+                crate::segment::interpose::fire(crate::segment::interpose::CAS_AFTER_FALLBACK);
+                // A DELETE or a flush that found the key absent between the
+                // eviction and the ADD wins: the entry is taken out again,
+                // and the REPLACE answers as one that ran after it.
+                if pending.removed_meanwhile() {
+                    self.take_back(key, value, published, &verifier);
+                    return Err(CacheError::KeyNotFound);
                 }
                 Ok(())
             }

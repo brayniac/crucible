@@ -248,3 +248,32 @@ fn cas_stores_when_its_write_demotes_the_item_under_s3fifo() {
         demotion_threshold: 1,
     });
 }
+
+/// memcache `replace`, and RESP `SET XX`, which the server runs as one
+/// (CRUCIBLE-155): the write evicts the item the lookup found. The update
+/// then found no entry, answered `KeyNotFound`, and the key was gone.
+fn replace_stores_on_full_caches(ghosts: bool) {
+    on_full_caches_of(
+        || cache_of(EvictionPolicy::Fifo, ghosts),
+        |cache| cache.set(KEY, b"41", TTL).unwrap(),
+        2,
+        |cache| assert_eq!(cache.replace(KEY, b"43", TTL), Ok(())),
+        |cache, fillers| {
+            assert_eq!(
+                cache.get(KEY).as_deref(),
+                Some(&b"43"[..]),
+                "{fillers} fillers"
+            );
+        },
+    );
+}
+
+#[test]
+fn replace_stores_when_its_write_evicts_the_item() {
+    replace_stores_on_full_caches(false);
+}
+
+#[test]
+fn replace_stores_when_its_write_turns_the_item_into_a_ghost() {
+    replace_stores_on_full_caches(true);
+}

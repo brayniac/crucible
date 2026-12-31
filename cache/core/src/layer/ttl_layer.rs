@@ -4996,8 +4996,8 @@ mod merge_retention_budget {
             self.inner.lookup(key, verifier)
         }
 
-        fn contains(&self, key: &[u8], verifier: &impl KeyVerifier) -> bool {
-            self.inner.contains(key, verifier)
+        fn locate(&self, key: &[u8], verifier: &impl KeyVerifier) -> Option<Location> {
+            self.inner.locate(key, verifier)
         }
 
         fn insert_pinned<G>(
