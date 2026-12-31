@@ -619,9 +619,89 @@ fn starts_with_storage_command(line: &[u8]) -> bool {
     .any(|v| verb.eq_ignore_ascii_case(v))
 }
 
-/// Whether `line` is an HTTP request line or a `Host` header. An HTTP client
-/// is at the wrong port, and nothing that it sends may run as a command. The
-/// header is needed for `GET / HTTP/1.1`, which parses as a `get` of two keys.
+/// Whether `b` is an ASCII control byte. The memcache protocol document
+/// forbids them in a key (memcached itself does not check), and a command
+/// line holds none but the CRLF that ends it.
+#[inline]
+fn is_control_byte(b: u8) -> bool {
+    b < 0x20 || b == 0x7f
+}
+
+/// The length of the command line at the start of `data`, without its CRLF,
+/// if the line holds no control byte; `None` if it holds one. Pass data the
+/// parser read a command from: it starts with a whole line. The parser ends a
+/// line only at CRLF, so a line with a bare LF in it holds what memcached
+/// reads as two lines; such a line must not run, and a key with any control
+/// byte in it must not be stored, since the `VALUE` line of a later `get`
+/// would repeat it.
+#[inline]
+fn clean_command_line_len(data: &[u8]) -> Option<usize> {
+    let end = first_control_byte(data)?;
+    (data.get(end..end + 2) == Some(&b"\r\n"[..])).then_some(end)
+}
+
+/// The position of the first control byte in `data` (see
+/// [`is_control_byte`]). Eight bytes are tested at a time: this runs on every
+/// memcache ASCII command line.
+#[inline]
+fn first_control_byte(data: &[u8]) -> Option<usize> {
+    const ONES: u64 = u64::from_ne_bytes([0x01; 8]);
+    const HIGH: u64 = u64::from_ne_bytes([0x80; 8]);
+    let (chunks, rest) = data.as_chunks::<8>();
+    let mut at = 0;
+    for chunk in chunks {
+        let w = u64::from_le_bytes(*chunk);
+        // The high bit of each byte below 0x20, and of each byte equal to
+        // 0x7f. A borrow can also set it in a byte after one that matched,
+        // never before, so the lowest bit set is the first match.
+        let below = w.wrapping_sub(ONES * 0x20) & !w & HIGH;
+        let del = w ^ (ONES * 0x7f);
+        let del = del.wrapping_sub(ONES) & !del & HIGH;
+        let found = below | del;
+        if found != 0 {
+            return Some(at + (found.trailing_zeros() / 8) as usize);
+        }
+        at += 8;
+    }
+    rest.iter()
+        .position(|&b| is_control_byte(b))
+        .map(|p| at + p)
+}
+
+/// Whether the command line at the start of `data`, an incomplete command,
+/// holds a control byte other than the CRLF that ends it, or a CR at the end
+/// of `data`, which may be the start of one. Such a line is refused once the
+/// command is complete; this refuses it without waiting for a value, or for
+/// a CRLF that a client at the wrong port, such as a TLS client, may never
+/// send.
+fn incomplete_command_has_control_byte(data: &[u8]) -> bool {
+    first_control_byte(data).is_some_and(|at| {
+        let rest = &data[at..];
+        rest != b"\r" && !rest.starts_with(b"\r\n")
+    })
+}
+
+/// Whether `line`, a command line that parsed as a memcache command, is an
+/// HTTP request line: its verb starts with an upper-case letter, as an HTTP
+/// method does, and its last token starts with `HTTP/`. memcached closes the
+/// connection on such a line, because its verbs are lower case and it knows
+/// no upper-case one; the parser takes `GET` and `DELETE` as `get` and
+/// `delete`.
+#[inline]
+fn is_parsed_http_request_line(line: &[u8]) -> bool {
+    line.first().is_some_and(|b| b.is_ascii_uppercase())
+        && line
+            .rsplit(|&b| b == b' ')
+            .next()
+            .is_some_and(|last| last.starts_with(b"HTTP/"))
+}
+
+/// Whether `line`, a command line the parser refused, is an HTTP request line
+/// or a `Host` header. An HTTP client is at the wrong port, and nothing that
+/// it sends may run as a command. The header is needed for a request whose
+/// line the parser refuses for another reason than its last token; a request
+/// line that parses is refused by [`is_parsed_http_request_line`] before it
+/// runs.
 fn is_http_line(line: &[u8]) -> bool {
     line.rsplit(|&b| b == b' ')
         .next()
@@ -2060,6 +2140,10 @@ impl Connection {
                 MEMCACHE_STREAMING_THRESHOLD,
             ) {
                 Ok(MemcacheParseProgress::Complete(cmd, consumed)) => {
+                    if !Self::memcache_line_may_run(data) {
+                        self.refuse_memcache_line(buf);
+                        break;
+                    }
                     // Intercept GET for zero-copy path
                     if let memcache_proto::Command::Get { key } = cmd {
                         use crate::metrics::{GETS, HITS, MISSES};
@@ -2151,6 +2235,10 @@ impl Connection {
                     value_prefix,
                     header_consumed,
                 }) => {
+                    if !Self::memcache_line_may_run(data) {
+                        self.refuse_memcache_line(buf);
+                        break;
+                    }
                     // Extract values before consuming buffer
                     let key = header.key.to_vec();
                     let prefix_len = value_prefix.len();
@@ -2230,7 +2318,14 @@ impl Connection {
                         }
                     }
                 }
-                Ok(MemcacheParseProgress::Incomplete) => break,
+                Ok(MemcacheParseProgress::Incomplete) => {
+                    // A line that already holds a control byte is refused
+                    // now, and does not wait for the rest of the command.
+                    if incomplete_command_has_control_byte(data) {
+                        self.refuse_memcache_line(buf);
+                    }
+                    break;
+                }
                 Err(e) => {
                     PROTOCOL_ERRORS.increment();
                     self.write_buf.extend_from_slice(b"ERROR ");
@@ -2246,8 +2341,10 @@ impl Connection {
                     // more, where what follows may not be commands:
                     // - a storage command, whose value follows; the parser
                     //   does not say how long it is;
-                    // - a line with a bare LF, which can hide a storage
-                    //   command and its value from this check;
+                    // - a line with a control byte: a bare LF can hide a
+                    //   storage command and its value from this check, and
+                    //   any other is sent by a client that is not speaking
+                    //   memcache ASCII, such as a TLS client;
                     // - an HTTP request, as memcached does;
                     // - no CRLF: where the line ends is unknown.
                     let data = buf.as_slice();
@@ -2258,7 +2355,7 @@ impl Connection {
                     match line {
                         Some(line)
                             if !starts_with_storage_command(line)
-                                && !line.contains(&b'\n')
+                                && !line.iter().any(|&b| is_control_byte(b))
                                 && !is_http_line(line) =>
                         {
                             let line_len = line.len() + 2;
@@ -2274,6 +2371,28 @@ impl Connection {
                 }
             }
         }
+    }
+
+    /// Whether the memcache ASCII command line at the start of `data`, which
+    /// the parser took as a command, may run: it holds no control byte (see
+    /// [`clean_command_line_len`]) and is not an HTTP request line (see
+    /// [`is_parsed_http_request_line`]).
+    #[inline]
+    fn memcache_line_may_run(data: &[u8]) -> bool {
+        clean_command_line_len(data).is_some_and(|len| !is_parsed_http_request_line(&data[..len]))
+    }
+
+    /// Refuse a memcache ASCII command line that must not run, and close the
+    /// connection: nothing after the line is run, since where it ends, or
+    /// whether what follows it is memcache at all, is not known.
+    fn refuse_memcache_line(&mut self, buf: &mut dyn RecvBuf) {
+        PROTOCOL_ERRORS.increment();
+        self.write_buf
+            .extend_from_slice(b"CLIENT_ERROR bad command line format\r\n");
+        self.streaming_state = StreamingState::None;
+        self.should_close = true;
+        let len = buf.len();
+        buf.consume(len);
     }
 
     /// Continue receiving value data for a memcache ASCII streaming SET.
@@ -6667,6 +6786,39 @@ mod tests {
         assert!(buf.is_empty());
     }
 
+    /// `first_control_byte` finds the first control byte, as a byte-by-byte
+    /// search does, wherever it is and whatever is around it.
+    #[test]
+    fn first_control_byte_matches_a_bytewise_search() {
+        let naive = |d: &[u8]| d.iter().position(|&b| is_control_byte(b));
+        let fillers = [b'a', b' ', 0x20, 0x21, 0x7e, 0x80, 0x9f, 0xff];
+        for len in 0..40 {
+            for &filler in &fillers {
+                let clean = vec![filler; len];
+                assert_eq!(first_control_byte(&clean), naive(&clean));
+                for at in 0..len {
+                    for control in [0x00, 0x01, b'\t', b'\n', b'\r', 0x1f, 0x7f] {
+                        let mut d = clean.clone();
+                        d[at] = control;
+                        assert_eq!(first_control_byte(&d), Some(at), "{d:?}");
+                        // A second one after it does not move the first.
+                        if at + 1 < len {
+                            d[len - 1] = 0x00;
+                            assert_eq!(first_control_byte(&d), Some(at), "{d:?}");
+                        }
+                    }
+                }
+            }
+        }
+        // Every byte value, alone and after a control byte's borrow.
+        for b in 0..=255u8 {
+            let d = [b'x', b, b'x', b'x', b'x', b'x', b'x', b'x', b'x'];
+            assert_eq!(first_control_byte(&d), naive(&d), "{b:#x}");
+            let d = [0x1f, b, 0x20, b, b, b, b, b];
+            assert_eq!(first_control_byte(&d), Some(0), "{b:#x}");
+        }
+    }
+
     /// What follows a refused line is not run when it may not be commands:
     /// after an HTTP request, and after a line in which a bare LF hides a
     /// storage command.
@@ -6676,8 +6828,8 @@ mod tests {
         cache.set(b"kept", b"1", Duration::from_secs(60)).unwrap();
         for (input, commands_run) in [
             (&b"POST / HTTP/1.1\r\nHost: a\r\n\r\ndelete kept\r\n"[..], 0),
-            // Parses as a `get` of two keys; the header closes.
-            (b"GET / HTTP/1.1\r\nhost: a\r\n\r\ndelete kept\r\n", 1),
+            // Parses as a `get` of two keys, and is refused before it runs.
+            (b"GET / HTTP/1.1\r\nhost: a\r\n\r\ndelete kept\r\n", 0),
             (b"touch a 0\nset b 0 0 13\r\ndelete kept\r\n\r\n", 0),
         ] {
             for chunk in [1, 7, input.len()] {

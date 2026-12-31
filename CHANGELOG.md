@@ -278,6 +278,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cut to 128 bytes, and an unknown command is answered `-ERR unknown command 'NAME'`, as the proxy
   answers it. The proxy, which already replaced line breaks, now replaces every control character
   too. Affects v0.2.0 to v0.5.1
+- Server: memcache ASCII took a line to end only at CRLF, where memcached ends one at LF, and
+  allowed any control character in a key. A key holding a line break could be stored, and the
+  `VALUE` line of a later `get` repeated it, so one reply could read as several; and a line that
+  memcached reads as several commands ran as one, with what followed it read as commands. A
+  command line that holds a control character, a key with one included, is now answered
+  `CLIENT_ERROR bad command line format` (or `ERROR`, for a line that does not parse) and the
+  connection is closed, with nothing in the line or after it run; so is a line that holds one
+  before its CRLF has arrived, as a TLS client at the memcache port sends. This includes keys with
+  a tab or another control character that memcached itself accepts, although its protocol forbids
+  them: a key stored with one, by any client, can no longer be read or deleted over memcache
+  ASCII, and no reply there repeats it. Affects v0.2.0 to v0.5.1
+- Server: an upper-case HTTP `GET` or `DELETE` request line sent to a memcache port parsed as a
+  memcache `get` or `delete` and ran, so a `DELETE` deleted a key named like its path, and the
+  connection stayed open for what followed. A line whose verb starts with an upper-case letter and
+  whose last token starts with `HTTP/` is now refused before it runs and closes the connection, as
+  memcached closes it. Affects v0.2.0 to v0.5.1
 
 ### Fixed
 - Server: a worker could run out of timer slots (256 per worker), and the next wait for one then
@@ -309,8 +325,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   key, was answered `ERROR ...` and every command after it in the same read was dropped unanswered.
   Now only its line is consumed and the commands after it run, as memcached runs them. A storage
   command whose line does not parse is still answered and closes the connection, since where the
-  request ends is unknown. A line over the parser's length limit, one that holds a bare LF, and an
-  HTTP request now close it too, and nothing after them is run. Affects v0.2.0 to v0.5.1
+  request ends is unknown. A line over the parser's length limit, one that holds a control
+  character, and an HTTP request line or `Host` header now close it too, and nothing after them is
+  run. Affects v0.2.0 to v0.5.1
 - Server: `TTL`, `PTTL`, `EXPIRE` and `PEXPIRE` whose array count had 9 or more digits, with leading
   zeros, got no reply and the connection read nothing more from them. They are now answered as GET
   is: the parser accepts a count of up to 19 digits. Not in a release
