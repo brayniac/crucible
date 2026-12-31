@@ -300,9 +300,8 @@ impl CacheLayer {
         }
     }
 
-    /// Evict the oldest segment that is its TTL bucket's only one, when no
-    /// bucket holds two. Only a TTL layer has buckets; every other layer
-    /// returns `false`. See [`TtlLayer::evict_sole_segment`].
+    /// Evict a segment that is its TTL bucket's only one. Only a TTL layer
+    /// has buckets; every other layer returns `false`. See [`TtlLayer::evict_sole_segment`].
     pub fn evict_sole_segment<H: Hashtable>(&self, hashtable: &H) -> bool {
         match self {
             CacheLayer::Ttl(layer) => layer.evict_sole_segment(hashtable),
@@ -2841,8 +2840,7 @@ impl<H: Hashtable> TieredCache<H> {
         }
     }
 
-    /// Evict layer 0's sole bucket segments, oldest first, until it has more
-    /// than `eviction_threshold` free segments, for at most
+    /// Evict layer 0's sole bucket segments until it has more than `eviction_threshold` free segments, for at most
     /// `max_eviction_attempts` segments. Returns whether it got there.
     ///
     /// For `ensure_space` once ordinary eviction has freed too little. Every
@@ -2927,13 +2925,13 @@ impl<H: Hashtable> TieredCache<H> {
             //
             //    When layer 1's strategy finds nothing, because each of its
             //    segments is the only one of its TTL bucket, and a demotion
-            //    into it was refused, its oldest such segment is evicted (and
+            //    into it was refused, one such segment is evicted (and
             //    demoted, if there is a disk tier) instead. Otherwise layer 1
             //    never frees a segment again: every promotion is discarded,
             //    nothing reaches a disk tier, and the hit rate falls to what
             //    layer 0 holds (CRUCIBLE-138). Not for being full alone: each
-            //    range's one segment can still have room, and evicting the
-            //    oldest every pass loses hot items of a cache that is not
+            //    range's one segment can still have room, and evicting
+            //    one every pass loses hot items of a cache that is not
             //    stuck.
             if self.layers.len() > 1
                 && let Some(layer1) = self.layers.get(1)
@@ -2962,9 +2960,8 @@ impl<H: Hashtable> TieredCache<H> {
         self.evict_from_layer_by(layer_idx, false)
     }
 
-    /// As [`Self::evict_from_layer`]; with `sole`, the segment evicted is
-    /// the oldest that is its TTL bucket's only one, and only when no bucket
-    /// holds two ([`CacheLayer::evict_sole_segment`]).
+    /// As [`Self::evict_from_layer`]; with `sole`, the segment evicted is one
+    /// that is its TTL bucket's only one ([`CacheLayer::evict_sole_segment`]).
     fn evict_from_layer_by(&self, layer_idx: usize, sole: bool) -> bool {
         let layer = match self.layers.get(layer_idx) {
             Some(l) => l,

@@ -60,28 +60,20 @@ pub struct TtlLayer {
     current_write_segments: Vec<std::sync::atomic::AtomicU32>,
 }
 
-/// The most segments that are their TTL bucket's only one a review reads
-/// ([`TtlLayer::review_sole_segments`]). Each costs a hashtable probe per
-/// item, as a merge candidate does.
+/// The most segments that are their TTL bucket's only one that a review
+/// looks at ([`TtlLayer::review_sole_segments`]).
 const SOLE_REVIEW_MAX: usize = 4;
 
-/// A reviewed sole segment whose read bytes are at most 1/this of a
-/// segment counts as not read, and is evicted although other buckets hold
-/// two or more segments.
+/// A reviewed sole segment counts as read if more than 1/this of its live
+/// bytes were.
 const SOLE_COLD_DIVISOR: u64 = 8;
 
-/// The segments a review of sole segments detached, left `Draining` for
-/// the caller to sweep ([`TtlLayer::review_sole_segments`]).
-#[derive(Default)]
-struct SoleVictims {
-    ids: [u32; SOLE_REVIEW_MAX],
-    len: usize,
-}
-
-impl SoleVictims {
-    fn ids(&self) -> &[u32] {
-        &self.ids[..self.len]
-    }
+/// A segment that is its TTL bucket's only one, as a review found it.
+#[derive(Clone, Copy, Default)]
+struct SoleSegment {
+    seq: u32,
+    bucket: u16,
+    id: u32,
 }
 
 /// Helper struct for verifying keys in segments
@@ -1068,8 +1060,8 @@ impl TtlLayer {
     /// - still carrying a bucket id, so there is a chain to unlink it from;
     /// - in a bucket holding at least two segments. A bucket's only segment
     ///   is usually its Live tail, which the `Sealed` check already
-    ///   excludes; a sole segment that is `Sealed` is left to expiry, or to
-    ///   [`Self::evict_sole_segment`] once no bucket holds two.
+    ///   excludes; a sole segment, `Sealed` or not, is left to expiry and to
+    ///   [`Self::review_sole_segments`].
     ///
     /// The scan is over the pool rather than the chains, because `Random`,
     /// `Fifo` and `Cte` all rank segments layer-wide and a chain walk would
@@ -1195,136 +1187,214 @@ impl TtlLayer {
         }
     }
 
-    /// Detach a segment that is its bucket's only one, when no bucket holds
-    /// two or more: the least read of the oldest few
-    /// ([`Self::review_sole_segments`] with `forced`), or else the oldest
+    /// Detach a segment that is its bucket's only one, for a write that needs
+    /// a segment: the one [`Self::review_sole_segments`] chooses, or else,
+    /// when no bucket holds two or more, the oldest
     /// ([`TtlBuckets::evict_oldest_sole_segment`]).
     fn detach_sole_segment<H: Hashtable>(&self, hashtable: &H) -> Option<u32> {
         self.review_sole_segments(hashtable, true)
-            .ids()
-            .first()
-            .copied()
             .or_else(|| self.buckets.evict_oldest_sole_segment(&self.pool))
     }
 
-    /// Sweep the segments an unforced [`Self::review_sole_segments`]
+    /// Sweep the segment an unforced [`Self::review_sole_segments`]
     /// detaches, passing items whose fate is `Demote` to `demoter`.
-    /// Returns `None` if it detached none, else whether every one was
-    /// freed (a segment with readers is freed when they finish).
-    fn evict_reviewed<H, F>(&self, hashtable: &H, mut demoter: Option<F>) -> Option<bool>
+    /// Returns `None` if it detached none, else whether it was freed (a
+    /// segment with readers is freed when they finish).
+    fn evict_reviewed<H, F>(&self, hashtable: &H, demoter: Option<F>) -> Option<bool>
     where
         H: Hashtable,
         F: FnMut(&[u8], &[u8], &[u8], Duration, Location),
     {
-        let victims = self.review_sole_segments(hashtable, false);
-        if victims.len == 0 {
-            return None;
-        }
-        let mut freed = true;
-        for &id in victims.ids() {
-            freed &= self.evict_segment(id, hashtable, demoter.as_mut());
-        }
-        Some(freed)
+        let id = self.review_sole_segments(hashtable, false)?;
+        Some(self.evict_segment(id, hashtable, demoter))
     }
 
-    /// The live bytes of `segment` whose items were read since they were
-    /// written or since the segment's last review, and its live bytes.
-    ///
-    /// One `get_item_frequency` probe per live item, as a merge pass makes
-    /// for each candidate. An item the hashtable no longer indexes counts
-    /// as neither.
+    /// Visit the items of a segment that are not marked deleted, with their
+    /// locations and strides, until `f` returns false. Holds a reference on
+    /// the segment meanwhile, so that it is not reused under the reads;
+    /// returns whether it could take one.
+    fn for_each_live_item<F>(&self, segment_id: u32, mut f: F) -> bool
+    where
+        F: FnMut(&[u8], Location, u32) -> bool,
+    {
+        let Some(segment) = self.pool.get(segment_id) else {
+            return false;
+        };
+        let incarnation = segment.incarnation();
+        crate::layer::read_if_current(segment, incarnation, || {
+            let mut offset = 0u32;
+            let write_offset = segment.settled_write_offset();
+            while offset < write_offset {
+                let Some(span) = BasicItemSpan::parse(segment, offset) else {
+                    break;
+                };
+                if !span.deleted {
+                    let Some(key) = segment.data_slice(span.key_start, span.key_len) else {
+                        break;
+                    };
+                    let location = ItemLocation::new(
+                        self.pool.layout(),
+                        self.pool.pool_id(),
+                        segment_id,
+                        incarnation,
+                        offset,
+                    )
+                    .to_location();
+                    if !f(key, location, span.stride) {
+                        break;
+                    }
+                }
+                offset += span.stride;
+            }
+            Some(())
+        })
+        .is_some()
+    }
+
+    /// The bytes of a segment's items whose frequency is not 0, counted
+    /// until they pass `enough`. `None` if the segment is gone.
     fn sole_read_bytes<H: Hashtable>(
         &self,
         segment_id: u32,
+        hashtable: &H,
+        enough: u64,
+    ) -> Option<u64> {
+        let mut read = 0u64;
+        self.for_each_live_item(segment_id, |key, location, stride| {
+            if hashtable
+                .get_item_frequency(key, location)
+                .is_some_and(|freq| freq > 0)
+            {
+                read += stride as u64;
+            }
+            read <= enough
+        })
+        .then_some(read)
+    }
+
+    /// The most read bytes with which a sole segment counts as not read.
+    fn sole_cold_bytes(segment: &SliceSegment<'static>) -> u64 {
+        segment.live_bytes() as u64 / SOLE_COLD_DIVISOR
+    }
+
+    /// What tells a later review that a sole segment took no writes: its
+    /// age, which no other segment has, and how far it is written.
+    fn sole_mark(segment: &SliceSegment<'static>) -> u64 {
+        ((segment.create_seq() as u64) << 32) | segment.settled_write_offset() as u64
+    }
+
+    /// Whether `sole`'s range has stopped writing to it: it is sealed, so the
+    /// range's next write appends a segment after it, or it took no writes
+    /// since its last review.
+    fn sole_is_idle(&self, sole: SoleSegment, segment: &SliceSegment<'static>) -> bool {
+        let bucket = self.buckets.get_bucket_by_index(sole.bucket as usize);
+        segment.state() == State::Sealed || bucket.review_mark() == Self::sole_mark(segment)
+    }
+
+    /// Keep a reviewed segment until the layer has turned over around it
+    /// again: make it the layer's youngest, and mark it for
+    /// [`Self::sole_is_idle`]. With `clear_reads`, set its items'
+    /// frequencies to 0, so that the next review sees only later reads.
+    fn sole_second_chance<H: Hashtable>(
+        &self,
+        sole: SoleSegment,
         segment: &SliceSegment<'static>,
         hashtable: &H,
-    ) -> (u64, u64) {
-        let (mut read, mut live) = (0u64, 0u64);
-        self.for_each_indexed_item(segment_id, segment, |key, location, stride| match hashtable
-            .get_item_frequency(key, location)
-        {
-            Some(0) => live += stride as u64,
-            Some(_) => {
-                read += stride as u64;
-                live += stride as u64;
-            }
-            None => {}
-        });
-        (read, live)
-    }
-
-    /// Visit each item of `segment` not marked deleted, with its location.
-    fn for_each_indexed_item<F>(&self, segment_id: u32, segment: &SliceSegment<'static>, mut f: F)
-    where
-        F: FnMut(&[u8], Location, u32),
-    {
-        let mut offset = 0u32;
-        let write_offset = segment.settled_write_offset();
-        while offset < write_offset {
-            let Some(span) = BasicItemSpan::parse(segment, offset) else {
-                break;
-            };
-            if !span.deleted {
-                let Some(key) = segment.data_slice(span.key_start, span.key_len) else {
-                    break;
-                };
-                let location = ItemLocation::new(
-                    self.pool.layout(),
-                    self.pool.pool_id(),
-                    segment_id,
-                    segment.incarnation(),
-                    offset,
-                )
-                .to_location();
-                f(key, location, span.stride);
-            }
-            offset += span.stride;
+        clear_reads: bool,
+    ) {
+        if clear_reads {
+            self.for_each_live_item(sole.id, |key, location, _| {
+                hashtable.clear_item_frequency(key, location);
+                true
+            });
         }
+        segment.renew_create_seq();
+        self.buckets
+            .get_bucket_by_index(sole.bucket as usize)
+            .set_review_mark(Self::sole_mark(segment));
     }
 
-    /// Review the oldest segments that are their TTL bucket's only one,
-    /// and detach those whose items are not read and that took no writes
-    /// for a turnover, leaving them `Draining` for the caller to sweep.
+    fn detach_sole(&self, sole: SoleSegment) -> Option<u32> {
+        let id = self
+            .buckets
+            .get_bucket_by_index(sole.bucket as usize)
+            .evict_sole_segment(&self.pool, sole.id)
+            .ok()?;
+        self.buckets.note_sole_evicted();
+        Some(id)
+    }
+
+    /// Detach one old segment that is its TTL bucket's only one, if its
+    /// items are not read and its range no longer writes to it. The caller
+    /// sweeps it.
     ///
-    /// Every eviction strategy takes segments only from buckets that hold
-    /// two or more, so a TTL range's only segment used to stay until it
-    /// expired however little it held: a few SETs with TTLs of their own
-    /// left the ranges that take most writes to turn over in the few
-    /// segments left, and the cache held almost nothing (CRUCIBLE-165).
-    /// Here such a segment is reviewed once it is older than the oldest
-    /// head of any bucket of two or more (or than the segment after a head,
-    /// which a merge pass leaves older than the destination it puts at the
-    /// head), that is, once the layer has turned over around it:
+    /// The eviction strategies take segments only from buckets that hold two
+    /// or more. Without this, a range's only segment stays until it expires,
+    /// however little it holds, and enough of them leave the other ranges
+    /// almost no segments (CRUCIBLE-165).
     ///
-    /// - the up to [`SOLE_REVIEW_MAX`] oldest are read, counting the live
-    ///   bytes of items read since they were written or last reviewed;
-    /// - each is detached if those bytes are at most 1/[`SOLE_COLD_DIVISOR`]
-    ///   of a segment and it took no writes since its last review (its
-    ///   bucket's [`TtlBucket::review_mark`]): a range still written to
-    ///   takes a new segment as soon as its only one goes, so evicting that
-    ///   frees nothing and loses its items;
-    /// - every other one reviewed gets a second chance: its age renewed, so
-    ///   it is not reviewed again for a whole turnover of the layer, its
-    ///   mark recorded, and its reads cleared if it had any.
+    /// A sole segment is due once it is older than the oldest segment the
+    /// strategy could take next. Of the [`SOLE_REVIEW_MAX`] oldest that are
+    /// due, in order of age:
     ///
-    /// A segment full of read items is therefore never the first victim,
-    /// and one of items no longer read or written leaves after two
-    /// turnovers. Without `forced` and with no bucket of two, nothing is
-    /// reviewed: each bucket's tail can still have room, and the layer is
-    /// not stuck. With `forced` and no bucket of two (stuck: a write needs a
-    /// segment), one is detached whatever its reads: the least read of those
-    /// idle, else the least read (CRUCIBLE-138 took the oldest).
+    /// - one its range still writes to is kept: the range would take a new
+    ///   segment at once, so evicting it frees nothing;
+    /// - the first that is idle has its items' frequencies looked up. It is
+    ///   detached if at most 1/[`SOLE_COLD_DIVISOR`] of its live bytes were
+    ///   read, and kept otherwise. Either way the review ends, so that an
+    ///   eviction looks at the items of one segment at most.
     ///
-    /// A segment with an append pin is skipped, and
-    /// [`TtlBucket::evict_sole_segment`] checks again after sealing (see
-    /// [`TtlBuckets::evict_oldest_sole_segment`]). Items keep their TTL:
-    /// nothing is moved between buckets.
-    fn review_sole_segments<H: Hashtable>(&self, hashtable: &H, forced: bool) -> SoleVictims {
-        // The oldest sole segments, oldest first, and the oldest head of a
-        // bucket of two or more.
-        let mut oldest: [(u32, u16, u32); SOLE_REVIEW_MAX] = [(0, 0, u32::MAX); SOLE_REVIEW_MAX];
+    /// One that is kept is not due again until the layer has turned over
+    /// around it. Under `merge` that can be soon: its destinations go to the
+    /// front of the chain, so the segments that tell the age are young.
+    ///
+    /// When no bucket holds two, nothing is due. With `forced`, for a write
+    /// that needs a segment, one is then detached all the same
+    /// ([`Self::detach_least_read_sole`]).
+    fn review_sole_segments<H: Hashtable>(&self, hashtable: &H, forced: bool) -> Option<u32> {
+        let (oldest, found, chain) = self.oldest_sole_segments();
+        let oldest = &oldest[..found];
+        let Some(chain) = chain else {
+            return if forced {
+                self.detach_least_read_sole(oldest, hashtable)
+            } else {
+                None
+            };
+        };
+        for &sole in oldest {
+            if !crate::slice_segment::is_older(sole.seq, chain) {
+                return None;
+            }
+            let Some(segment) = self.pool.get(sole.id) else {
+                continue;
+            };
+            if !self.sole_is_idle(sole, segment) {
+                self.sole_second_chance(sole, segment, hashtable, false);
+                continue;
+            }
+            let cold = Self::sole_cold_bytes(segment);
+            let Some(read) = self.sole_read_bytes(sole.id, hashtable, cold) else {
+                continue;
+            };
+            if read <= cold {
+                return self.detach_sole(sole);
+            }
+            self.sole_second_chance(sole, segment, hashtable, true);
+            return None;
+        }
+        None
+    }
+
+    /// The oldest [`SOLE_REVIEW_MAX`] sole segments with no append pin,
+    /// oldest first, how many there are, and the age of the oldest segment
+    /// the strategy could take next: `None` when no bucket holds two.
+    fn oldest_sole_segments(&self) -> ([SoleSegment; SOLE_REVIEW_MAX], usize, Option<u32>) {
+        use crate::slice_segment::is_older;
+        let cte = matches!(self.config.eviction_strategy, EvictionStrategy::Cte);
+        let mut oldest = [SoleSegment::default(); SOLE_REVIEW_MAX];
         let mut found = 0usize;
-        let mut chain_head: Option<u32> = None;
+        // The expiry, under `cte` only, and the age.
+        let mut chain: Option<(u32, u32)> = None;
         for (index, bucket) in self.buckets.iter().enumerate() {
             let count = bucket.segment_count();
             if count == 0 {
@@ -1338,160 +1408,91 @@ impl TtlLayer {
             };
             let seq = segment.create_seq();
             if count >= 2 {
-                // A merge pass puts its destination at the head with a new
-                // ticket, so the head can be the youngest in its chain; the
-                // segment after it is then the oldest the pass left.
-                let next = segment
-                    .next()
-                    .and_then(|id| self.pool.get(id))
-                    .map(|s| s.create_seq());
-                let seq = match next {
-                    Some(n) if crate::slice_segment::is_older(n, seq) => n,
+                // A merge pass puts its destination, which is new, at the
+                // head. The segment after it is then the older one.
+                let next = segment.next().and_then(|id| self.pool.get(id));
+                let seq = match next.map(|next| next.create_seq()) {
+                    Some(next) if is_older(next, seq) => next,
                     _ => seq,
                 };
-                if chain_head.is_none_or(|best| crate::slice_segment::is_older(seq, best)) {
-                    chain_head = Some(seq);
+                // `cte` takes the segment that expires first, and may never
+                // get to the oldest.
+                let expiry = match segment.expire_at() {
+                    at if cte && at != 0 => at,
+                    _ => u32::MAX,
+                };
+                if chain.is_none_or(|(best_expiry, best)| {
+                    expiry < best_expiry || (expiry == best_expiry && is_older(seq, best))
+                }) {
+                    chain = Some((expiry, seq));
                 }
                 continue;
             }
             if segment.append_pins_seqcst() > 0 {
                 continue;
             }
-            // Insert into the sorted array of the oldest `SOLE_REVIEW_MAX`.
             let mut at = found;
-            while at > 0 && crate::slice_segment::is_older(seq, oldest[at - 1].0) {
+            while at > 0 && is_older(seq, oldest[at - 1].seq) {
                 at -= 1;
             }
             if at < SOLE_REVIEW_MAX {
                 let end = found.min(SOLE_REVIEW_MAX - 1);
                 oldest.copy_within(at..end, at + 1);
-                oldest[at] = (seq, index as u16, head);
+                oldest[at] = SoleSegment {
+                    seq,
+                    bucket: index as u16,
+                    id: head,
+                };
                 found = (found + 1).min(SOLE_REVIEW_MAX);
             }
         }
-        // Only those the layer has turned over around. With no bucket of
-        // two, nothing has, and a layer whose tails have room is not stuck:
-        // that is for `forced`, when a write needs a segment.
-        match chain_head {
-            Some(chain) => {
-                found = oldest[..found]
-                    .iter()
-                    .position(|&(seq, _, _)| !crate::slice_segment::is_older(seq, chain))
-                    .unwrap_or(found);
-            }
-            None if !forced => return SoleVictims::default(),
-            None => {}
-        }
-        if found == 0 {
-            return SoleVictims::default();
-        }
+        (oldest, found, chain.map(|(_, seq)| seq))
+    }
 
-        let capacity = self.pool.segment_size() as u64;
-        let cold = |read: u64| read * SOLE_COLD_DIVISOR <= capacity;
-        // Which segment, at which incarnation, written how far: a review
-        // that finds its bucket's mark unchanged knows it took no writes.
-        let mark_of = |id: u32, segment: &SliceSegment<'static>| {
-            ((id as u64 ^ ((segment.generation() as u64) << 24)) << 32)
-                | segment.settled_write_offset() as u64
-                | 1 << 63
+    /// Detach the least read of `soles` that are idle, or of all if none is,
+    /// and give the others that are read or written a second chance.
+    fn detach_least_read_sole<H: Hashtable>(
+        &self,
+        soles: &[SoleSegment],
+        hashtable: &H,
+    ) -> Option<u32> {
+        // With a hot set over 9 or 10 TTL ranges in a 16-segment main cache,
+        // taking the least read whether idle or not doubled the evictions.
+        let idle = |sole: SoleSegment| {
+            self.pool
+                .get(sole.id)
+                .is_some_and(|segment| self.sole_is_idle(sole, segment))
         };
-        let mut reads = [u64::MAX; SOLE_REVIEW_MAX];
-        let mut marks = [0u64; SOLE_REVIEW_MAX];
-        let mut idle = [false; SOLE_REVIEW_MAX];
-        let mut least_idle: Option<usize> = None;
-        let mut least: Option<usize> = None;
-        for i in 0..found {
-            let (_, index, id) = oldest[i];
-            let Some(segment) = self.pool.get(id) else {
-                continue;
-            };
-            reads[i] = self.sole_read_bytes(id, segment, hashtable).0;
-            marks[i] = mark_of(id, segment);
-            let sealed = segment.state() == State::Sealed;
-            // A sealed sole segment takes no writes: its range's next write
-            // appends a segment after it.
-            idle[i] = sealed
-                || self
-                    .buckets
-                    .get_bucket_by_index(index as usize)
-                    .review_mark()
-                    == marks[i];
-            let fewer = |l: Option<usize>| l.is_none_or(|l| reads[i] < reads[l]);
-            if idle[i] && fewer(least_idle) {
-                least_idle = Some(i);
-            }
-            if fewer(least) {
-                least = Some(i);
-            }
+        let mut is_idle = [false; SOLE_REVIEW_MAX];
+        for (i, &sole) in soles.iter().enumerate() {
+            is_idle[i] = idle(sole);
         }
-        // The oldest that could be read; none if every one was freed since
-        // the scan.
-        let Some(oldest_read) = (0..found).find(|&i| reads[i] != u64::MAX) else {
-            return SoleVictims::default();
-        };
-        let stuck = forced && chain_head.is_none();
-        // Unforced: every one unread, and written to by nothing since its
-        // last review. A range still written to takes a new segment as soon
-        // as its only one goes, so evicting that frees nothing and loses its
-        // items.
-        let mut take = [false; SOLE_REVIEW_MAX];
-        if stuck {
-            // A write needs a segment and nothing else can give one: the
-            // least read of those idle (sealed, or not written since their
-            // last review), else the least read. A tail still taking writes
-            // is the segment its range asks for again at once, so taking it
-            // frees nothing for long: with a hot set over 9 or 10 TTL ranges
-            // in a 16 MiB s3fifo main cache, taking the least read whatever
-            // its writes doubled the evictions and cost 0.01 to 0.016 of the
-            // hit rate. The oldest, as CRUCIBLE-138 took, keeps far fewer
-            // items once more ranges are in use than there are segments.
-            take[least_idle.or(least).unwrap_or(oldest_read)] = true;
-        } else {
-            for i in 0..found {
-                take[i] = reads[i] != u64::MAX && idle[i] && cold(reads[i]);
-            }
-        }
-
-        let mut evicted = SoleVictims::default();
-        for i in 0..found {
-            if !take[i] {
+        let any_idle = is_idle.contains(&true);
+        let mut reads = [None; SOLE_REVIEW_MAX];
+        let mut least: Option<(u64, usize)> = None;
+        for (i, &sole) in soles.iter().enumerate() {
+            if any_idle && !is_idle[i] {
                 continue;
             }
-            let (_, index, id) = oldest[i];
-            if let Ok(id) = self
-                .buckets
-                .get_bucket_by_index(index as usize)
-                .evict_sole_segment(&self.pool, id)
+            reads[i] = self.sole_read_bytes(sole.id, hashtable, u64::MAX);
+            if let Some(read) = reads[i]
+                && least.is_none_or(|(best, _)| read < best)
             {
-                evicted.ids[evicted.len] = id;
-                evicted.len += 1;
+                least = Some((read, i));
             }
         }
-        if evicted.len > 0 {
-            self.buckets.note_sole_evicted();
-        }
-        // Second chances for the others reviewed: an age renewed, so the
-        // next review is a turnover away, the mark to tell then whether it
-        // was written, and reads cleared, to tell whether it was read.
-        for i in 0..found {
-            if take[i] || reads[i] == u64::MAX || (idle[i] && cold(reads[i])) {
-                continue;
-            }
-            let (_, index, id) = oldest[i];
-            let Some(segment) = self.pool.get(id) else {
+        let (_, victim) = least?;
+        let detached = self.detach_sole(soles[victim]);
+        for (i, &sole) in soles.iter().enumerate() {
+            let Some(segment) = self.pool.get(sole.id) else {
                 continue;
             };
-            if !cold(reads[i]) {
-                self.for_each_indexed_item(id, segment, |key, location, _| {
-                    hashtable.clear_item_frequency(key, location)
-                });
+            let hot = reads[i].is_some_and(|read| read > Self::sole_cold_bytes(segment));
+            if i != victim && (hot || !is_idle[i]) {
+                self.sole_second_chance(sole, segment, hashtable, hot);
             }
-            self.buckets
-                .get_bucket_by_index(index as usize)
-                .set_review_mark(marks[i]);
-            segment.renew_create_seq();
         }
-        evicted
+        detached
     }
 
     /// Whether a write into this layer found its bucket's tail full and the
@@ -1501,8 +1502,9 @@ impl TtlLayer {
         self.buckets.refused()
     }
 
-    /// Evict the oldest segment that is its bucket's only one, when no
-    /// bucket holds two. Items whose fate is `Demote` are unlinked.
+    /// Evict a segment that is its bucket's only one
+    /// ([`Self::review_sole_segments`]). Items whose fate is `Demote` are
+    /// unlinked.
     ///
     /// For `TieredCache::ensure_space`, after ordinary eviction freed too
     /// little. Returns whether a segment was evicted.
@@ -7294,9 +7296,7 @@ mod merge_demotion {
     }
 }
 
-/// A segment that is its TTL bucket's only one is evicted once it is old
-/// and its items are not read, though other buckets hold two or more
-/// (CRUCIBLE-165), and one whose items are read gets a second chance.
+/// [`TtlLayer::review_sole_segments`] (CRUCIBLE-165).
 #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
 mod sole_segment_review {
     use super::*;
@@ -7368,12 +7368,12 @@ mod sole_segment_review {
             .get_bucket(Duration::from_secs(RARE_TTL))
             .head()
             .expect("rare segment");
-        let segment = layer.pool.get(id).expect("segment");
         let mut found = None;
-        layer.for_each_indexed_item(id, segment, |k, location, _| {
+        layer.for_each_live_item(id, |k, location, _| {
             if k == key.as_bytes() {
                 found = Some(location);
             }
+            true
         });
         found.expect("key in the rare segment")
     }
@@ -7408,7 +7408,22 @@ mod sole_segment_review {
         rounds: usize,
         key: &str,
         at: Location,
+        also: impl FnMut(usize),
+    ) -> Option<usize> {
+        turn_over_by(layer, hashtable, rounds, key, at, also, |layer, ht| {
+            layer.evict(ht)
+        })
+    }
+
+    /// [`turn_over`], evicting with `evict`.
+    fn turn_over_by(
+        layer: &TtlLayer,
+        hashtable: &MultiChoiceHashtable,
+        rounds: usize,
+        key: &str,
+        at: Location,
         mut also: impl FnMut(usize),
+        evict: fn(&TtlLayer, &MultiChoiceHashtable) -> bool,
     ) -> Option<usize> {
         for round in 0..rounds {
             write(
@@ -7418,7 +7433,7 @@ mod sole_segment_review {
                 CHAIN_TTL,
             );
             also(round);
-            assert!(layer.evict(hashtable), "nothing evicted");
+            assert!(evict(layer, hashtable), "nothing evicted");
             if hashtable.get_item_frequency(key.as_bytes(), at).is_none() {
                 return Some(round);
             }
@@ -7432,27 +7447,158 @@ mod sole_segment_review {
     #[test]
     fn an_idle_unread_sole_segment_goes_after_a_turnover() {
         let _clock = crate::clock::TestClock::start();
+        type Evict = fn(&TtlLayer, &MultiChoiceHashtable) -> bool;
+        let ways: [(&str, Evict); 4] = [
+            ("evict", |layer, ht| layer.evict(ht)),
+            ("evict_with_demoter", |layer, ht| {
+                layer.evict_with_demoter(ht, |key, _, _, _, at| {
+                    ht.remove(key, at);
+                })
+            }),
+            ("evict_nonblocking", |layer, ht| {
+                matches!(layer.evict_nonblocking(ht), EvictResult::Freed)
+            }),
+            ("evict_nonblocking_with_demoter", |layer, ht| {
+                let demote = |key: &[u8], _: &[u8], _: &[u8], _, at| {
+                    ht.remove(key, at);
+                };
+                matches!(
+                    layer.evict_nonblocking_with_demoter(ht, demote),
+                    EvictResult::Freed
+                )
+            }),
+        ];
+        for strategy in strategies() {
+            for (way, evict) in ways {
+                let layer = layer_with(strategy);
+                let hashtable = MultiChoiceHashtable::new(8);
+                write(&layer, &hashtable, &keys("rare", 1), RARE_TTL);
+                write(&layer, &hashtable, &keys("chain", 8 * 3), CHAIN_TTL);
+                let at = location_unread(&layer, "rare00000");
+                layer.buckets.note_refused();
+
+                // Random evicts from anywhere in a chain, so a chain head can
+                // be older than the rare segment for a while.
+                let gone = turn_over_by(&layer, &hashtable, 24, "rare00000", at, |_| {}, evict);
+                assert!(gone.is_some(), "{strategy:?}, {way}: it stayed");
+                assert!(
+                    layer
+                        .buckets
+                        .get_bucket(Duration::from_secs(RARE_TTL))
+                        .is_empty(),
+                    "{strategy:?}, {way}"
+                );
+                assert!(!layer.write_refused(), "{strategy:?}, {way}");
+            }
+        }
+    }
+
+    /// `cte` never takes an older chain whose items expire later than
+    /// others, and that chain does not keep the sole segments.
+    #[test]
+    fn under_cte_an_old_chain_that_expires_late_keeps_no_sole_segment() {
+        let _clock = crate::clock::TestClock::start();
+        let layer = layer_with(EvictionStrategy::Cte);
+        let hashtable = MultiChoiceHashtable::new(8);
+        write(&layer, &hashtable, &keys("late", 8 * 2), 600_000);
+        write(&layer, &hashtable, &keys("rare", 1), RARE_TTL);
+        write(&layer, &hashtable, &keys("chain", 8 * 3), CHAIN_TTL);
+        let at = location_unread(&layer, "rare00000");
+        let gone = turn_over(&layer, &hashtable, 24, "rare00000", at, |_| {});
+        assert!(gone.is_some(), "it stayed");
+    }
+
+    /// How little a range holds does not matter: read all the time, it stays.
+    #[test]
+    fn a_sole_segment_of_one_item_read_all_the_time_is_kept() {
+        let _clock = crate::clock::TestClock::start();
         for strategy in strategies() {
             let layer = layer_with(strategy);
             let hashtable = MultiChoiceHashtable::new(8);
             write(&layer, &hashtable, &keys("rare", 1), RARE_TTL);
             write(&layer, &hashtable, &keys("chain", 8 * 3), CHAIN_TTL);
             let at = location_unread(&layer, "rare00000");
+            let gone = turn_over(&layer, &hashtable, 24, "rare00000", at, |_| {
+                location(&layer, &hashtable, "rare00000");
+            });
+            assert_eq!(gone, None, "{strategy:?}");
+        }
+    }
 
-            // Random evicts from anywhere in a chain, so a chain head can be
-            // older than the rare segment for a while.
-            let gone = turn_over(&layer, &hashtable, 24, "rare00000", at, |_| {});
-            assert!(
-                gone.is_some(),
-                "{strategy:?}: an idle unread sole segment stayed"
-            );
-            assert!(
-                layer
-                    .buckets
-                    .get_bucket(Duration::from_secs(RARE_TTL))
-                    .is_empty(),
-                "{strategy:?}"
-            );
+    fn draining(layer: &TtlLayer) -> usize {
+        (0..layer.pool.segment_count() as u32)
+            .filter(|&id| layer.pool.get(id).unwrap().state() == State::Draining)
+            .count()
+    }
+
+    /// Another thread can give a bucket a second segment before a forced
+    /// eviction, which then frees every segment it detaches.
+    #[test]
+    fn a_forced_eviction_frees_what_it_detaches() {
+        let _clock = crate::clock::TestClock::start();
+        let layer = layer_with(EvictionStrategy::Fifo);
+        let hashtable = MultiChoiceHashtable::new(8);
+        for ttl in [40_000u64, 50_000, 60_000, 70_000] {
+            write(&layer, &hashtable, &keys(&format!("k{ttl}_"), 1), ttl);
+            let bucket = layer.buckets.get_bucket(Duration::from_secs(ttl));
+            let segment = layer.pool.get(bucket.head().unwrap()).unwrap();
+            segment.cas_metadata(State::Live, State::Sealed, None, None);
+        }
+        write(&layer, &hashtable, &keys("chain", 8 * 3), CHAIN_TTL);
+        let free = layer.free_segment_count();
+        assert!(layer.evict_sole_segment(&hashtable));
+        assert_eq!(layer.free_segment_count(), free + 1);
+        assert_eq!(draining(&layer), 0);
+    }
+
+    /// Reviews against evictions, reuse and writes in other threads: no
+    /// segment is lost, and under ThreadSanitizer no read of a segment races
+    /// with its next use.
+    #[test]
+    #[cfg_attr(miri, ignore = "too slow")]
+    fn reviews_race_evictions_and_writes() {
+        const THREADS: usize = 4;
+        const WRITES: usize = 4_000;
+        for strategy in strategies() {
+            let layer = layer_with(strategy);
+            let hashtable = MultiChoiceHashtable::new(12);
+            std::thread::scope(|s| {
+                for thread in 0..THREADS {
+                    let (layer, hashtable) = (&layer, &hashtable);
+                    s.spawn(move || {
+                        let verifier = SinglePoolVerifier { pool: &layer.pool };
+                        for i in 0..WRITES {
+                            // Every fifth write to one of 8 rare ranges.
+                            let ttl = match i % 5 {
+                                0 => RARE_TTL + 5_000 * (i as u64 / 5 % 8),
+                                _ => CHAIN_TTL,
+                            };
+                            let key = format!("k{thread}_{:03}", i % 500);
+                            let ttl = Duration::from_secs(ttl);
+                            for _ in 0..8 {
+                                match layer.write_item(key.as_bytes(), &[b'v'; 100], b"", ttl) {
+                                    Ok(at) => {
+                                        let _ = hashtable.insert(
+                                            key.as_bytes(),
+                                            at.to_location(),
+                                            &verifier,
+                                        );
+                                        break;
+                                    }
+                                    Err(_) => {
+                                        let _ = layer.evict(hashtable)
+                                            || layer.evict_sole_segment(hashtable);
+                                    }
+                                }
+                            }
+                            if i % 3 == 0 {
+                                let _ = hashtable.lookup(key.as_bytes(), &verifier);
+                            }
+                        }
+                    });
+                }
+            });
+            assert_eq!(draining(&layer), 0, "{strategy:?}: segments lost");
         }
     }
 
@@ -7495,6 +7641,8 @@ mod sole_segment_review {
             let hashtable = MultiChoiceHashtable::new(8);
             let rare = rare_then_chain(&layer, &hashtable);
             let seg = layer.pool.get(rare).expect("segment");
+            // Its range's next write would append after it.
+            seg.cas_metadata(State::Live, State::Sealed, None, None);
             // Each lookup counts a read.
             for key in keys("rare", 4) {
                 location(&layer, &hashtable, &key).expect("rare item");
@@ -7520,7 +7668,7 @@ mod sole_segment_review {
                 "{strategy:?}: the second chance did not clear its reads"
             );
             // Younger than every chain segment now, so not reviewed.
-            assert_eq!(layer.review_sole_segments(&hashtable, false).len, 0);
+            assert_eq!(layer.review_sole_segments(&hashtable, false), None);
 
             // Unread since its second chance and not written, it goes once
             // the layer has turned over around it.

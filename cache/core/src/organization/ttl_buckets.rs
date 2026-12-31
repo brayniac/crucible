@@ -830,8 +830,8 @@ impl TtlBucket {
     ///
     /// The head must be `Sealed` and must not be the bucket's only segment:
     /// a sole segment is the newest in the bucket, and only expiry
-    /// ([`Self::evict_expired_head`]) or, when no bucket holds two segments,
-    /// [`Self::evict_sole_segment`] takes it.
+    /// ([`Self::evict_expired_head`]) or [`Self::evict_sole_segment`] takes
+    /// it.
     ///
     /// Returns the segment ID in Draining state (ready for clearing).
     /// The caller is responsible for waiting for readers, clearing items,
@@ -913,8 +913,7 @@ impl TtlBucket {
     /// Evict `segment_id` if it is this bucket's only segment, sealing it
     /// first if it is the Live write target.
     ///
-    /// For eviction when no bucket holds two segments. A writer that finds
-    /// the segment sealed allocates a new one for the bucket.
+    /// A writer that finds the segment sealed allocates a new one for the bucket.
     ///
     /// A writer holds an append pin from its append until its hashtable
     /// entry is published; a sweep in between would leave that entry naming

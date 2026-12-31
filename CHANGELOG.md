@@ -303,12 +303,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the ranges that take most writes turned over in the few segments left. With 64 MiB and the
   default `policy = "merge"`, 200 such SETs before a workload of one TTL raised its miss ratio from
   0.006 to 0.65; `fifo`, `random` and `cte` did the same, and with `s3fifo` the main cache could
-  stop holding its hot items. Now a range's only segment is evicted, under every policy, once the
-  rest of the cache has turned over around it, if its items were not read and the range wrote
-  nothing to it meanwhile; one whose items are read gets a second chance, and one that its range
-  still writes to is kept. When a write needs a segment and every range has only one, the one taken
-  is the least read of those their ranges no longer write to, rather than the oldest. Items keep
-  their TTL. Affects v0.2.0 to v0.5.1
+  stop holding its hot items. In RAM, a range's only segment is now evicted once segments written
+  after it are, if few of its items were read and nothing was written to it lately. When a write
+  needs a segment and every range has only one, the one taken is the least read of the oldest that
+  their ranges no longer write to, rather than the oldest. So items of a rare TTL that are read
+  less often than the cache turns over can now be evicted before they expire. Items keep their
+  TTL. Affects v0.2.0 to v0.5.1
 - Server: clients that disconnected while their GET waited for a disk read turned the disk tier
   off for that worker until the server restarted. Each disconnect during a read lost one of the
   worker's 64 disk read buffers. Once all were gone, every disk read on the worker was a miss, with
