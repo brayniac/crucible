@@ -6467,6 +6467,80 @@ mod tests {
         assert_eq!(cache.inner.with_value(b"k", |v| v.len()), Some(1000));
     }
 
+    /// RESP `SET XX` and memcache `replace` of a present key on a full
+    /// `fifo` cache, whose own write evicts the key's segment, store the value
+    /// and keep the key (CRUCIBLE-155). They answered null and `NOT_STORED`,
+    /// and the key was gone. Each fill opens one segment more behind the
+    /// key's, so that for one of them the command's write is the one that
+    /// evicts it.
+    #[test]
+    fn set_xx_and_replace_keep_the_key_when_their_write_evicts_it() {
+        use segcache::{EvictionPolicy, SegCache};
+        const SEGMENT: usize = 64 * 1024;
+        const TTL: Duration = Duration::from_secs(3600);
+        const KEY: &[u8] = b"target";
+        let requests: [(&[u8], &[u8]); 2] = [
+            (
+                b"*6\r\n$3\r\nSET\r\n$6\r\ntarget\r\n$2\r\n43\r\n$2\r\nEX\r\n$4\r\n3600\r\n$2\r\nXX\r\n",
+                b"+OK\r\n",
+            ),
+            (b"replace target 0 3600 2\r\n43\r\n", b"STORED\r\n"),
+        ];
+        for (request, reply) in requests {
+            let mut own_evictions = 0;
+            for opened in 0..16 {
+                let cache = SegCache::builder()
+                    .heap_size(8 * SEGMENT)
+                    .segment_size(SEGMENT)
+                    .hashtable_power(8)
+                    .eviction_policy(EvictionPolicy::Fifo)
+                    .build()
+                    .unwrap();
+                let evictions = |cache: &SegCache| {
+                    let stats = cache.internal_stats().unwrap();
+                    stats.evictions + stats.hashtable_evictions + stats.demotions
+                };
+                SegCache::set(&cache, KEY, b"41", TTL).unwrap();
+                // As segcache's `own_eviction_tests::fill_behind`: fill the
+                // key's segment, then open `opened` more, filling each but
+                // the last, with items of keys as long as the key's.
+                let layer = cache.layer(0).unwrap();
+                let mut i = 0;
+                let mut set = |len: usize| {
+                    let key = format!("f{i:05}");
+                    SegCache::set(&cache, key.as_bytes(), &vec![b'x'; len], TTL).unwrap();
+                    i += 1;
+                };
+                for round in 0..=opened {
+                    if round > 0 {
+                        set(2);
+                        if round == opened {
+                            break;
+                        }
+                    }
+                    for len in [6000, 2] {
+                        while layer.write_segment_has_room(TTL, KEY.len(), len, 0) {
+                            set(len);
+                        }
+                    }
+                }
+                if evictions(&cache) > 0 || !Cache::contains(&cache, KEY) {
+                    break;
+                }
+                let mut conn = Connection::with_options(1024 * 1024, false);
+                conn.process_from(&mut TestRecvBuf::new(request), &cache);
+                own_evictions += usize::from(evictions(&cache) > 0);
+                assert_eq!(conn.pending_write_data(), reply, "{opened} opened");
+                assert_eq!(
+                    cache.get(KEY).as_deref(),
+                    Some(&b"43"[..]),
+                    "{opened} opened"
+                );
+            }
+            assert!(own_evictions > 0, "no command's write evicted");
+        }
+    }
+
     /// `NX` with `XX` is a syntax error, as in Redis, and stores nothing.
     #[test]
     fn resp_set_with_nx_and_xx_is_a_syntax_error() {
