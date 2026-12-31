@@ -246,3 +246,188 @@ fn quit_closes_the_connection_without_a_delay() {
         assert!(elapsed < Duration::from_secs(2), "closed after {elapsed:?}");
     }
 }
+
+/// Send `input` on a new connection and read until the server closes it or
+/// three seconds pass. Returns what was read and whether the server closed
+/// the connection. The server may close before it has read all of `input`,
+/// so a failed write is not an error.
+fn exchange(server: &TestServer, input: &[u8]) -> (Vec<u8>, bool) {
+    let mut stream = server.connect();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let _ = stream.write_all(input);
+    let mut out = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => return (out, true),
+            Ok(n) => out.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == ErrorKind::ConnectionReset => return (out, true),
+            Err(_) => return (out, false),
+        }
+    }
+}
+
+/// The reply to `get key` on a new connection.
+fn get_reply(server: &TestServer, key: &[u8]) -> Vec<u8> {
+    let mut stream = server.connect();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut request = b"get ".to_vec();
+    request.extend_from_slice(key);
+    request.extend_from_slice(b"\r\n");
+    stream.write_all(&request).unwrap();
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while !out.ends_with(b"END\r\n") {
+        let n = stream.read(&mut chunk).expect("a reply to get");
+        assert_ne!(n, 0, "closed before the reply to get");
+        out.extend_from_slice(&chunk[..n]);
+    }
+    out
+}
+
+/// Store `kept`, which no refused command may delete or change.
+fn store_kept(server: &TestServer) {
+    let (out, _) = exchange(server, b"set kept 0 0 1\r\n1\r\nquit\r\n");
+    assert_eq!(out, b"STORED\r\n");
+}
+
+fn assert_kept(server: &TestServer, what: &str) {
+    assert_eq!(
+        get_reply(server, b"kept"),
+        b"VALUE kept 0 1\r\n1\r\nEND\r\n",
+        "{what}"
+    );
+}
+
+/// `out` is one error reply: one line, with no other reply after it. A line
+/// the parser takes as a command is answered `CLIENT_ERROR`, one it refuses
+/// (an unknown verb, say) `ERROR`.
+fn assert_one_error_line(out: &[u8], what: &str) {
+    assert!(
+        (out.starts_with(b"CLIENT_ERROR ") || out.starts_with(b"ERROR "))
+            && out.ends_with(b"\r\n")
+            && out.iter().filter(|&&b| b == b'\n').count() == 1,
+        "{what}: {}",
+        out.escape_ascii()
+    );
+}
+
+/// A memcache ASCII command whose key holds a control byte is refused and
+/// the connection closed: the protocol allows no control byte in a key, and
+/// memcached ends a line at a bare LF, so such a line may be more than one command.
+/// Nothing in the line or in its value runs, nothing is stored, and no reply
+/// holds a line break from a key, even for a key a binary client stored.
+#[test]
+#[serial]
+fn ascii_key_with_a_control_byte_is_refused_and_closes() {
+    let server = TestServer::start(segment_cache());
+    store_kept(&server);
+    // A value that holds commands; a large one, over the 64 KiB streaming
+    // threshold, is received by streaming.
+    let small = b"delete kept\r\n".to_vec();
+    let large = b"delete kept\r\n".repeat(10_000);
+    let mut cases: Vec<Vec<u8>> = Vec::new();
+    for control in [b'\n', b'\r', b'\t', 0x00, 0x01, 0x1b, 0x7f] {
+        for value in [&small, &large] {
+            let mut input = b"set a".to_vec();
+            input.push(control);
+            input.extend_from_slice(format!("b 0 0 {}\r\n", value.len()).as_bytes());
+            input.extend_from_slice(value);
+            input.extend_from_slice(b"\r\nget kept\r\n");
+            cases.push(input);
+        }
+        for verb in ["get", "gets", "delete", "touch", "incr"] {
+            let mut input = format!("{verb} a").into_bytes();
+            input.push(control);
+            input.extend_from_slice(b"b 1\r\ndelete kept\r\n");
+            cases.push(input);
+        }
+        // A key that ends with the control byte.
+        let mut input = b"get kept".to_vec();
+        input.push(control);
+        input.extend_from_slice(b"\r\ndelete kept\r\n");
+        cases.push(input);
+    }
+    // A control byte in the line before its CRLF has arrived, as a TLS
+    // client at the wrong port sends.
+    cases.push(b"\x16\x03\x01\x02\x00\x01\x00\x01\xfc\x03\x03".to_vec());
+    cases.push(b"get a\nb".to_vec());
+    // A whole line whose value has not arrived.
+    cases.push(b"set a\nb 0 0 100\r\n".to_vec());
+    cases.push(b"append a\tb 0 0 100\r\n".to_vec());
+
+    for input in &cases {
+        let what = input.escape_ascii().to_string();
+        let (out, closed) = exchange(&server, input);
+        assert!(closed, "{what}: not closed, {}", out.escape_ascii());
+        assert_one_error_line(&out, &what);
+        assert_kept(&server, &what);
+    }
+    for key in [&b"a"[..], b"b", b"ab"] {
+        assert_eq!(get_reply(&server, key), b"END\r\n");
+    }
+
+    // A key a binary client stored with a line break in it cannot be named
+    // in memcache ASCII, so no `VALUE` line repeats it.
+    let mut binary = binary_set(b"x\nVALUE y", b"v");
+    binary.extend_from_slice(&[0x80, 0x07, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    binary.extend_from_slice(&[0; 8]);
+    let (out, _) = exchange(&server, &binary);
+    assert_eq!(
+        out.first(),
+        Some(&0x81),
+        "binary set: {}",
+        out.escape_ascii()
+    );
+    for request in [&b"get x\nVALUE y\r\n"[..], b"get z x\nVALUE y\r\n"] {
+        let (out, closed) = exchange(&server, request);
+        assert!(closed);
+        assert_one_error_line(&out, &request.escape_ascii().to_string());
+    }
+}
+
+/// An HTTP request line that parses as a memcache command, an upper-case
+/// `GET` or `DELETE` with no `Host` header after it, runs nothing, deletes
+/// nothing and closes the connection, as memcached does.
+#[test]
+#[serial]
+fn http_request_line_that_parses_runs_nothing_and_closes() {
+    let server = TestServer::start(segment_cache());
+    store_kept(&server);
+    let (out, _) = exchange(&server, b"set /kept 0 0 1\r\n1\r\nquit\r\n");
+    assert_eq!(out, b"STORED\r\n");
+    for input in [
+        &b"GET /kept HTTP/1.1\r\n\r\ndelete kept\r\n"[..],
+        b"GET /kept HTTP/1.0\r\nget kept\r\n",
+        b"DELETE /kept HTTP/1.1\r\n\r\ndelete kept\r\n",
+        b"DELETE kept HTTP/1.1\r\n\r\n",
+    ] {
+        let what = input.escape_ascii().to_string();
+        let (out, closed) = exchange(&server, input);
+        assert!(closed, "{what}: not closed, {}", out.escape_ascii());
+        assert_eq!(
+            out,
+            b"CLIENT_ERROR bad command line format\r\n",
+            "{what}: {}",
+            out.escape_ascii()
+        );
+        assert_kept(&server, &what);
+        assert_eq!(
+            get_reply(&server, b"/kept"),
+            b"VALUE /kept 0 1\r\n1\r\nEND\r\n",
+            "{what}"
+        );
+    }
+    // A lower-case `get` whose last key starts with `HTTP/` is a memcache
+    // command, as it is in memcached.
+    let (out, _) = exchange(&server, b"get kept HTTP/1.1\r\nquit\r\n");
+    assert!(
+        out.starts_with(b"VALUE kept 0 1") && out.ends_with(b"\r\n1\r\nEND\r\n"),
+        "{}",
+        out.escape_ascii()
+    );
+}

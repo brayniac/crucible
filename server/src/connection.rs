@@ -369,8 +369,8 @@ fn framed_request_len(data: &[u8], max_len: usize) -> OptionsScan {
     }
 }
 
-/// The number of elements in the RESP array that starts `data`, a request
-/// `parse_streaming` has read as far as a SET's value.
+/// The number of elements in the RESP array that starts `data`, whose header
+/// is well formed.
 fn resp_array_len(data: &[u8]) -> usize {
     data[1..]
         .iter()
@@ -378,8 +378,7 @@ fn resp_array_len(data: &[u8]) -> usize {
         .fold(0, |n, &b| n * 10 + usize::from(b - b'0'))
 }
 
-/// A request at the start of a read, run outside `resp_proto::Command`; see
-/// [`Connection::run_ttl_command`] and [`Connection::run_expire_command`].
+/// What [`scan_resp_args`] found of the request at the start of a read.
 #[derive(Debug, PartialEq, Eq)]
 enum ArgScan<'a, const N: usize> {
     /// More bytes are needed.
@@ -392,6 +391,17 @@ enum ArgScan<'a, const N: usize> {
     },
     /// The bytes are not an array of bulk strings.
     Malformed,
+}
+
+/// Whether the arguments of a FLUSHALL or FLUSHDB request of `count`
+/// elements are ones Redis accepts: none, or one of `ASYNC` and `SYNC` in
+/// any case. `arg` is its one argument, `None` unless `count` is 2. Either
+/// way the flush is the same.
+fn flush_args_valid(arg: Option<[&[u8]; 1]>, count: usize) -> bool {
+    match arg {
+        Some([arg]) => arg.eq_ignore_ascii_case(b"ASYNC") || arg.eq_ignore_ascii_case(b"SYNC"),
+        None => count == 1,
+    }
 }
 
 /// The command name a `TTL` or `PTTL` reply is for, or `None` for any other
@@ -619,9 +629,89 @@ fn starts_with_storage_command(line: &[u8]) -> bool {
     .any(|v| verb.eq_ignore_ascii_case(v))
 }
 
-/// Whether `line` is an HTTP request line or a `Host` header. An HTTP client
-/// is at the wrong port, and nothing that it sends may run as a command. The
-/// header is needed for `GET / HTTP/1.1`, which parses as a `get` of two keys.
+/// Whether `b` is an ASCII control byte. The memcache protocol document
+/// forbids them in a key (memcached itself does not check), and a command
+/// line holds none but the CRLF that ends it.
+#[inline]
+fn is_control_byte(b: u8) -> bool {
+    b < 0x20 || b == 0x7f
+}
+
+/// The length of the command line at the start of `data`, without its CRLF,
+/// if the line holds no control byte; `None` if it holds one. Pass data the
+/// parser read a command from: it starts with a whole line. The parser ends a
+/// line only at CRLF, so a line with a bare LF in it holds what memcached
+/// reads as two lines; such a line must not run, and a key with any control
+/// byte in it must not be stored, since the `VALUE` line of a later `get`
+/// would repeat it.
+#[inline]
+fn clean_command_line_len(data: &[u8]) -> Option<usize> {
+    let end = first_control_byte(data)?;
+    (data.get(end..end + 2) == Some(&b"\r\n"[..])).then_some(end)
+}
+
+/// The position of the first control byte in `data` (see
+/// [`is_control_byte`]). Eight bytes are tested at a time: this runs on every
+/// memcache ASCII command line.
+#[inline]
+fn first_control_byte(data: &[u8]) -> Option<usize> {
+    const ONES: u64 = u64::from_ne_bytes([0x01; 8]);
+    const HIGH: u64 = u64::from_ne_bytes([0x80; 8]);
+    let (chunks, rest) = data.as_chunks::<8>();
+    let mut at = 0;
+    for chunk in chunks {
+        let w = u64::from_le_bytes(*chunk);
+        // The high bit of each byte below 0x20, and of each byte equal to
+        // 0x7f. A borrow can also set it in a byte after one that matched,
+        // never before, so the lowest bit set is the first match.
+        let below = w.wrapping_sub(ONES * 0x20) & !w & HIGH;
+        let del = w ^ (ONES * 0x7f);
+        let del = del.wrapping_sub(ONES) & !del & HIGH;
+        let found = below | del;
+        if found != 0 {
+            return Some(at + (found.trailing_zeros() / 8) as usize);
+        }
+        at += 8;
+    }
+    rest.iter()
+        .position(|&b| is_control_byte(b))
+        .map(|p| at + p)
+}
+
+/// Whether the command line at the start of `data`, an incomplete command,
+/// holds a control byte other than the CRLF that ends it, or a CR at the end
+/// of `data`, which may be the start of one. Such a line is refused once the
+/// command is complete; this refuses it without waiting for a value, or for
+/// a CRLF that a client at the wrong port, such as a TLS client, may never
+/// send.
+fn incomplete_command_has_control_byte(data: &[u8]) -> bool {
+    first_control_byte(data).is_some_and(|at| {
+        let rest = &data[at..];
+        rest != b"\r" && !rest.starts_with(b"\r\n")
+    })
+}
+
+/// Whether `line`, a command line that parsed as a memcache command, is an
+/// HTTP request line: its verb starts with an upper-case letter, as an HTTP
+/// method does, and its last token starts with `HTTP/`. memcached closes the
+/// connection on such a line, because its verbs are lower case and it knows
+/// no upper-case one; the parser takes `GET` and `DELETE` as `get` and
+/// `delete`.
+#[inline]
+fn is_parsed_http_request_line(line: &[u8]) -> bool {
+    line.first().is_some_and(|b| b.is_ascii_uppercase())
+        && line
+            .rsplit(|&b| b == b' ')
+            .next()
+            .is_some_and(|last| last.starts_with(b"HTTP/"))
+}
+
+/// Whether `line`, a command line the parser refused, is an HTTP request line
+/// or a `Host` header. An HTTP client is at the wrong port, and nothing that
+/// it sends may run as a command. The header is needed for a request whose
+/// line the parser refuses for another reason than its last token; a request
+/// line that parses is refused by [`is_parsed_http_request_line`] before it
+/// runs.
 fn is_http_line(line: &[u8]) -> bool {
     line.rsplit(|&b| b == b' ')
         .next()
@@ -1358,7 +1448,41 @@ impl Connection {
             // Now safe to borrow data since streaming check is complete
             let data = buf.as_slice();
             match parse_streaming(data, &self.resp_parse_options, STREAMING_THRESHOLD) {
-                Ok(ParseProgress::Complete(cmd, consumed)) => {
+                Ok(ParseProgress::Complete(cmd, mut consumed)) => {
+                    // The parser returns FLUSHALL and FLUSHDB once it has
+                    // read their name, without reading their arguments, such
+                    // as the `ASYNC` of `FLUSHALL ASYNC`: the request ends
+                    // where its framing does, and it runs only once all of
+                    // it has arrived.
+                    if matches!(cmd, RespCommand::FlushAll | RespCommand::FlushDb) {
+                        match scan_resp_args::<1>(data, self.resp_parse_options.max_bulk_string_len)
+                        {
+                            ArgScan::Incomplete => break,
+                            ArgScan::Malformed => {
+                                // Where the request ends is unknown, as for
+                                // any request whose framing is not RESP.
+                                self.write_resp_parse_error(&resp_proto::ParseError::Protocol(
+                                    "invalid bulk string".to_string(),
+                                ));
+                                self.should_close = true;
+                                let len = buf.len();
+                                buf.consume(len);
+                                break;
+                            }
+                            ArgScan::Complete {
+                                args,
+                                consumed: end,
+                            } => {
+                                if !flush_args_valid(args, resp_array_len(data)) {
+                                    self.write_buf.extend_from_slice(b"-ERR syntax error\r\n");
+                                    buf.consume(end);
+                                    continue;
+                                }
+                                consumed = end;
+                            }
+                        }
+                    }
+
                     // Intercept GET for zero-copy path
                     if let RespCommand::Get { key } = cmd {
                         use crate::metrics::{GETS, HITS, MISSES};
@@ -2060,6 +2184,10 @@ impl Connection {
                 MEMCACHE_STREAMING_THRESHOLD,
             ) {
                 Ok(MemcacheParseProgress::Complete(cmd, consumed)) => {
+                    if !Self::memcache_line_may_run(data) {
+                        self.refuse_memcache_line(buf);
+                        break;
+                    }
                     // Intercept GET for zero-copy path
                     if let memcache_proto::Command::Get { key } = cmd {
                         use crate::metrics::{GETS, HITS, MISSES};
@@ -2151,6 +2279,10 @@ impl Connection {
                     value_prefix,
                     header_consumed,
                 }) => {
+                    if !Self::memcache_line_may_run(data) {
+                        self.refuse_memcache_line(buf);
+                        break;
+                    }
                     // Extract values before consuming buffer
                     let key = header.key.to_vec();
                     let prefix_len = value_prefix.len();
@@ -2230,7 +2362,14 @@ impl Connection {
                         }
                     }
                 }
-                Ok(MemcacheParseProgress::Incomplete) => break,
+                Ok(MemcacheParseProgress::Incomplete) => {
+                    // A line that already holds a control byte is refused
+                    // now, and does not wait for the rest of the command.
+                    if incomplete_command_has_control_byte(data) {
+                        self.refuse_memcache_line(buf);
+                    }
+                    break;
+                }
                 Err(e) => {
                     PROTOCOL_ERRORS.increment();
                     self.write_buf.extend_from_slice(b"ERROR ");
@@ -2246,8 +2385,10 @@ impl Connection {
                     // more, where what follows may not be commands:
                     // - a storage command, whose value follows; the parser
                     //   does not say how long it is;
-                    // - a line with a bare LF, which can hide a storage
-                    //   command and its value from this check;
+                    // - a line with a control byte: a bare LF can hide a
+                    //   storage command and its value from this check, and
+                    //   any other is sent by a client that is not speaking
+                    //   memcache ASCII, such as a TLS client;
                     // - an HTTP request, as memcached does;
                     // - no CRLF: where the line ends is unknown.
                     let data = buf.as_slice();
@@ -2258,7 +2399,7 @@ impl Connection {
                     match line {
                         Some(line)
                             if !starts_with_storage_command(line)
-                                && !line.contains(&b'\n')
+                                && !line.iter().any(|&b| is_control_byte(b))
                                 && !is_http_line(line) =>
                         {
                             let line_len = line.len() + 2;
@@ -2274,6 +2415,28 @@ impl Connection {
                 }
             }
         }
+    }
+
+    /// Whether the memcache ASCII command line at the start of `data`, which
+    /// the parser took as a command, may run: it holds no control byte (see
+    /// [`clean_command_line_len`]) and is not an HTTP request line (see
+    /// [`is_parsed_http_request_line`]).
+    #[inline]
+    fn memcache_line_may_run(data: &[u8]) -> bool {
+        clean_command_line_len(data).is_some_and(|len| !is_parsed_http_request_line(&data[..len]))
+    }
+
+    /// Refuse a memcache ASCII command line that must not run, and close the
+    /// connection: nothing after the line is run, since where it ends, or
+    /// whether what follows it is memcache at all, is not known.
+    fn refuse_memcache_line(&mut self, buf: &mut dyn RecvBuf) {
+        PROTOCOL_ERRORS.increment();
+        self.write_buf
+            .extend_from_slice(b"CLIENT_ERROR bad command line format\r\n");
+        self.streaming_state = StreamingState::None;
+        self.should_close = true;
+        let len = buf.len();
+        buf.consume(len);
     }
 
     /// Continue receiving value data for a memcache ASCII streaming SET.
@@ -4677,7 +4840,21 @@ mod tests {
 
     /// The replies to `input`, fed `chunk` bytes at a time.
     fn replies_in_chunks<C: Cache>(cache: &C, input: &[u8], chunk: usize) -> Vec<u8> {
-        let mut conn = Connection::with_options(8 * 1024 * 1024, false);
+        replies_in_chunks_with(
+            Connection::with_options(8 * 1024 * 1024, false),
+            cache,
+            input,
+            chunk,
+        )
+    }
+
+    /// [`replies_in_chunks`] through `conn`.
+    fn replies_in_chunks_with<C: Cache>(
+        mut conn: Connection,
+        cache: &C,
+        input: &[u8],
+        chunk: usize,
+    ) -> Vec<u8> {
         let mut buf = TestRecvBuf::new(b"");
         let mut out = Vec::new();
         for part in input.chunks(chunk) {
@@ -6384,6 +6561,92 @@ mod tests {
         }
     }
 
+    /// FLUSHALL and FLUSHDB are returned by the parser without their
+    /// arguments: the whole request is consumed, so the commands pipelined
+    /// after it run. No argument, or `ASYNC` or `SYNC` in any case, flushes;
+    /// any other argument, or more than one, is answered `-ERR syntax error`
+    /// and flushes nothing. Each gets one reply, however the request is
+    /// split across reads, and the connection stays open.
+    #[test]
+    fn resp_flush_with_an_argument_is_consumed_whole() {
+        let cases: &[(&str, bool)] = &[
+            ("FLUSHALL", true),
+            ("FLUSHALL ASYNC", true),
+            ("flushall sync", true),
+            ("FLUSHDB SYNC", true),
+            ("FlushDb Async", true),
+            ("FLUSHALL LATER", false),
+            ("FLUSHDB ASYNC SYNC", false),
+            ("FLUSHDB ", false),
+        ];
+        for &(args, flushes) in cases {
+            let args: Vec<&str> = args.split(' ').collect();
+            let mut input = format!("*{}\r\n", args.len()).into_bytes();
+            for arg in &args {
+                input.extend_from_slice(format!("${}\r\n{arg}\r\n", arg.len()).as_bytes());
+            }
+            input.extend_from_slice(b"*2\r\n$3\r\nGET\r\n$1\r\nk\r\n");
+            input.extend_from_slice(RESP_PING);
+            for chunk in [1, 2, 7, input.len()] {
+                let cache = segment_cache();
+                cache.set(b"k", b"v", Duration::from_secs(60)).unwrap();
+                let conn = Connection::with_options(8 * 1024 * 1024, true);
+                let out = replies_in_chunks_with(conn, &cache, &input, chunk);
+                let expected: &[u8] = if flushes {
+                    b"+OK\r\n$-1\r\n+PONG\r\n"
+                } else {
+                    b"-ERR syntax error\r\n$1\r\nv\r\n+PONG\r\n"
+                };
+                assert_eq!(
+                    out.escape_ascii().to_string(),
+                    expected.escape_ascii().to_string(),
+                    "{args:?} chunk {chunk}"
+                );
+            }
+        }
+    }
+
+    /// A flush whose argument has not all arrived does not run: it waits
+    /// for the whole request.
+    #[test]
+    fn incomplete_resp_flush_does_not_run() {
+        let input = b"*2\r\n$8\r\nFLUSHALL\r\n$5\r\nASYNC\r\n";
+        for end in 1..input.len() {
+            let cache = segment_cache();
+            cache.set(b"k", b"v", Duration::from_secs(60)).unwrap();
+            let mut conn = Connection::with_options(8 * 1024 * 1024, true);
+            let mut buf = TestRecvBuf::new(&input[..end]);
+            conn.process_from(&mut buf, &cache);
+            assert!(!conn.has_pending_write(), "end {end}");
+            assert!(cache.contains(b"k"), "end {end}");
+            assert!(!conn.should_close(), "end {end}");
+            buf.append(&input[end..]);
+            conn.process_from(&mut buf, &cache);
+            assert_eq!(conn.pending_write_data(), b"+OK\r\n", "end {end}");
+            assert!(!cache.contains(b"k"), "end {end}");
+            assert!(buf.is_empty(), "end {end}");
+        }
+    }
+
+    /// A flush whose arguments are not bulk strings cannot be delimited: it
+    /// is answered with an error, flushes nothing, and the connection
+    /// closes.
+    #[test]
+    fn resp_flush_with_a_malformed_argument_closes_the_connection() {
+        let cache = segment_cache();
+        cache.set(b"k", b"v", Duration::from_secs(60)).unwrap();
+        let mut conn = Connection::with_options(8 * 1024 * 1024, true);
+        let mut buf = TestRecvBuf::new(b"*2\r\n$8\r\nFLUSHALL\r\n:5\r\n*1\r\n$4\r\nPING\r\n");
+        conn.process_from(&mut buf, &cache);
+        assert_eq!(
+            conn.pending_write_data(),
+            b"-ERR protocol error: invalid bulk string\r\n"
+        );
+        assert!(conn.should_close());
+        assert!(buf.is_empty());
+        assert!(cache.contains(b"k"));
+    }
+
     /// Bytes that are not an array of bulk strings cannot be delimited, so
     /// nothing after them can be run: the error is answered and the
     /// connection closes.
@@ -6667,6 +6930,39 @@ mod tests {
         assert!(buf.is_empty());
     }
 
+    /// `first_control_byte` finds the first control byte, as a byte-by-byte
+    /// search does, wherever it is and whatever is around it.
+    #[test]
+    fn first_control_byte_matches_a_bytewise_search() {
+        let naive = |d: &[u8]| d.iter().position(|&b| is_control_byte(b));
+        let fillers = [b'a', b' ', 0x20, 0x21, 0x7e, 0x80, 0x9f, 0xff];
+        for len in 0..40 {
+            for &filler in &fillers {
+                let clean = vec![filler; len];
+                assert_eq!(first_control_byte(&clean), naive(&clean));
+                for at in 0..len {
+                    for control in [0x00, 0x01, b'\t', b'\n', b'\r', 0x1f, 0x7f] {
+                        let mut d = clean.clone();
+                        d[at] = control;
+                        assert_eq!(first_control_byte(&d), Some(at), "{d:?}");
+                        // A second one after it does not move the first.
+                        if at + 1 < len {
+                            d[len - 1] = 0x00;
+                            assert_eq!(first_control_byte(&d), Some(at), "{d:?}");
+                        }
+                    }
+                }
+            }
+        }
+        // Every byte value, alone and after a control byte's borrow.
+        for b in 0..=255u8 {
+            let d = [b'x', b, b'x', b'x', b'x', b'x', b'x', b'x', b'x'];
+            assert_eq!(first_control_byte(&d), naive(&d), "{b:#x}");
+            let d = [0x1f, b, 0x20, b, b, b, b, b];
+            assert_eq!(first_control_byte(&d), Some(0), "{b:#x}");
+        }
+    }
+
     /// What follows a refused line is not run when it may not be commands:
     /// after an HTTP request, and after a line in which a bare LF hides a
     /// storage command.
@@ -6676,8 +6972,8 @@ mod tests {
         cache.set(b"kept", b"1", Duration::from_secs(60)).unwrap();
         for (input, commands_run) in [
             (&b"POST / HTTP/1.1\r\nHost: a\r\n\r\ndelete kept\r\n"[..], 0),
-            // Parses as a `get` of two keys; the header closes.
-            (b"GET / HTTP/1.1\r\nhost: a\r\n\r\ndelete kept\r\n", 1),
+            // Parses as a `get` of two keys, and is refused before it runs.
+            (b"GET / HTTP/1.1\r\nhost: a\r\n\r\ndelete kept\r\n", 0),
             (b"touch a 0\nset b 0 0 13\r\ndelete kept\r\n\r\n", 0),
         ] {
             for chunk in [1, 7, input.len()] {
