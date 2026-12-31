@@ -7469,7 +7469,11 @@ mod tests {
         /// memo, and the command would be run again after the read, its
         /// DELETE then answering that there was no key. The key was removed,
         /// so the DELETE clears that record and answers true.
+        ///
+        /// Not under Miri: finding the second key takes about a million
+        /// hashes, more than an hour there.
         #[test]
+        #[cfg_attr(miri, ignore = "about a million hashes to find the key")]
         fn a_delete_whose_second_lookup_meets_an_unread_entry_answers_once() {
             use crate::disk::IoUringDiskLayerBuilder;
 
