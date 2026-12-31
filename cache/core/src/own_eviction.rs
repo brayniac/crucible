@@ -180,7 +180,7 @@ impl Fallbacks {
     }
 
     /// Called by a read-modify-write before its first lookup; pass the
-    /// result to [`watch`].
+    /// result to `watch`, or to [`Self::enter`].
     #[inline]
     pub fn flushes_finished(&self) -> u64 {
         self.flushes_finished.0.load(Ordering::SeqCst)
@@ -188,7 +188,7 @@ impl Fallbacks {
 
     /// Open a fallback's window by hand, for a backend whose write removes
     /// the read item's entry itself rather than through the hashtable's
-    /// reports to a [`watch`]: call it just before that removal, and drop
+    /// reports to a `watch`: call it just before that removal, and drop
     /// the result if the removal finds the entry gone. `flushes_seen` is
     /// [`Self::flushes_finished`], loaded before the command's first lookup.
     /// After the ADD publishes, [`Pending::removed_meanwhile`] tells
