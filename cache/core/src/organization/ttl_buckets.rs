@@ -524,6 +524,10 @@ pub struct TtlBucket {
     /// [`TtlBuckets::select_merge_candidates`], and the only cost of getting
     /// it wrong is starting a merge in the wrong place.
     next_to_merge: AtomicU64,
+    /// What a TTL layer's review of this bucket's only segment last saw of
+    /// it, so the next review can tell whether it took writes since: see
+    /// [`Self::review_mark`]. 0 when none.
+    review_mark: AtomicU64,
     /// Mutex for serializing chain modifications.
     chain_mutex: Mutex<()>,
 }
@@ -554,6 +558,7 @@ impl TtlBucket {
             tail: AtomicU32::new(INVALID_SEGMENT_ID),
             segment_count: AtomicU32::new(0),
             next_to_merge: AtomicU64::new(NO_MERGE_CURSOR),
+            review_mark: AtomicU64::new(0),
             chain_mutex: Mutex::new(()),
         }
     }
@@ -637,7 +642,26 @@ impl TtlBucket {
         self.head.store(INVALID_SEGMENT_ID, Ordering::Release);
         self.tail.store(INVALID_SEGMENT_ID, Ordering::Release);
         self.next_to_merge.store(NO_MERGE_CURSOR, Ordering::Release);
+        self.review_mark.store(0, Ordering::Relaxed);
         self.segment_count.store(0, Ordering::Relaxed);
+    }
+
+    /// The mark the last review of this bucket's only segment left
+    /// ([`Self::set_review_mark`]), or 0.
+    ///
+    /// A TTL layer records which segment it reviewed and how far it was
+    /// written, and evicts a sole segment only when a later review finds
+    /// the same mark: a range still written to would take a new segment as
+    /// soon as its only one went, so evicting it frees nothing and loses
+    /// its items. A hint only: it is read and written without the chain
+    /// mutex, and a stale mark costs a review.
+    pub fn review_mark(&self) -> u64 {
+        self.review_mark.load(Ordering::Relaxed)
+    }
+
+    /// Record the mark for [`Self::review_mark`].
+    pub fn set_review_mark(&self, mark: u64) {
+        self.review_mark.store(mark, Ordering::Relaxed);
     }
 
     /// Append a segment to the tail of this bucket's chain.
