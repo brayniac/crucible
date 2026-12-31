@@ -671,7 +671,7 @@ impl IoUringDiskLayer {
     /// Seal a segment and queue it for flushing to disk, as a writer that
     /// found it full does.
     #[cfg(all(test, not(feature = "loom")))]
-    fn seal_and_queue_flush(&self, segment_id: u32) {
+    pub(crate) fn seal_and_queue_flush(&self, segment_id: u32) {
         let Some(segment) = self.pool.get(segment_id) else {
             return;
         };

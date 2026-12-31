@@ -520,3 +520,97 @@ mod tests {
         assert!(!pending.removed_meanwhile(), "both flushes ended before");
     }
 }
+
+/// The exchange between a fallback and a DELETE or a flush, with the
+/// hashtable reduced to one slot whose orderings are `hashtable_impl`'s: 1
+/// is the item the command read, 2 the fallback's ADD, 0 absent. Every
+/// interleaving ends with the slot empty, whichever side's check sees the
+/// other.
+///
+/// Without these, a `delete_must_look_again` that never asked for the
+/// second look failed no test: the fallback's own check sees a DELETE of
+/// its key in most interleavings, and a test drives only those.
+#[cfg(all(test, feature = "loom"))]
+mod loom_tests {
+    use super::*;
+    use loom::sync::Arc;
+    use loom::thread;
+
+    /// A DELETE's removal: unlink whatever the slot holds.
+    fn unlink(slot: &AtomicU64) {
+        loop {
+            let v = slot.load(Ordering::Relaxed);
+            if v == 0
+                || slot
+                    .compare_exchange(v, 0, Ordering::Release, Ordering::Relaxed)
+                    .is_ok()
+            {
+                return;
+            }
+        }
+    }
+
+    /// A read-modify-write whose own eviction unlinks the item it read, then
+    /// publishes as an ADD and takes the entry back if a removal ran since.
+    fn fallback(fallbacks: &Fallbacks, slot: &AtomicU64, key: &[u8]) {
+        let flushes_seen = fallbacks.flushes_finished();
+        if slot.load(Ordering::Acquire) != 1 {
+            return;
+        }
+        // As `enter`, from `before_remove`.
+        fallbacks.started.0.fetch_add(1, Ordering::SeqCst);
+        let kills_seen =
+            fallbacks.kills[stripe(crate::key_locks::key_hash(key))].load(Ordering::SeqCst);
+        let pending = Pending {
+            fallbacks,
+            key,
+            kills_seen,
+            flushes_seen,
+        };
+        if slot
+            .compare_exchange(1, 0, Ordering::Release, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        if slot
+            .compare_exchange(0, 2, Ordering::Release, Ordering::Relaxed)
+            .is_ok()
+            && pending.removed_meanwhile()
+        {
+            let _ = slot.compare_exchange(2, 0, Ordering::Release, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn loom_a_delete_wins_over_a_fallback() {
+        loom::model(|| {
+            let shared = Arc::new((Fallbacks::new(), AtomicU64::new(1)));
+            let theirs = shared.clone();
+            let t = thread::spawn(move || fallback(&theirs.0, &theirs.1, b"k"));
+            let (fallbacks, slot) = &*shared;
+            let begun = fallbacks.delete_begin();
+            unlink(slot);
+            if fallbacks.delete_must_look_again(begun, b"k") {
+                unlink(slot);
+            }
+            t.join().unwrap();
+            assert_eq!(slot.load(Ordering::SeqCst), 0, "the deleted key came back");
+        });
+    }
+
+    #[test]
+    fn loom_a_flush_wins_over_a_fallback() {
+        loom::model(|| {
+            let shared = Arc::new((Fallbacks::new(), AtomicU64::new(1)));
+            let theirs = shared.clone();
+            let t = thread::spawn(move || fallback(&theirs.0, &theirs.1, b"k"));
+            let (fallbacks, slot) = &*shared;
+            fallbacks.flush_begin();
+            slot.store(0, Ordering::Release);
+            fallbacks.flush_end();
+            t.join().unwrap();
+            assert_eq!(slot.load(Ordering::SeqCst), 0, "the flushed key came back");
+        });
+    }
+}

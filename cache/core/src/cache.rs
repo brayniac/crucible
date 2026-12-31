@@ -2176,8 +2176,11 @@ impl<H: Hashtable> TieredCache<H> {
     ///
     /// An entry that holds another value is a later write's, and stays. One
     /// that holds the same value cannot be told from this thread's own, and
-    /// one whose item is only on disk cannot be read here: both are removed,
-    /// which an eviction could have done too.
+    /// is removed, which an eviction could have done too. One whose item is
+    /// only on a flushed io_uring segment cannot be read here: it is removed
+    /// only if the key memo holds its key, read for this command; otherwise
+    /// the lookup finds nothing (it records the entry as unresolved) and the
+    /// entry stays.
     fn take_back(
         &self,
         key: &[u8],
@@ -7457,6 +7460,94 @@ mod tests {
                 },
             );
             assert!(fallbacks > 0);
+        }
+
+        /// A DELETE that removed its key while a fallback may be running
+        /// looks the key up again. On the io_uring tier that second lookup
+        /// can meet another key's entry with the same tag whose key is on a
+        /// flushed segment and not yet read: the lookup records it in the key
+        /// memo, and the command would be run again after the read, its
+        /// DELETE then answering that there was no key. The key was removed,
+        /// so the DELETE clears that record and answers true.
+        #[test]
+        fn a_delete_whose_second_lookup_meets_an_unread_entry_answers_once() {
+            use crate::disk::IoUringDiskLayerBuilder;
+
+            // Two keys of one tag and bucket, hashed as the table hashes
+            // them: its tag is bits 32..44 of the hash and, with one
+            // choice, its bucket the low bits.
+            let seeds = [1, 2, 3, 4];
+            let power = 8;
+            let state = ahash::RandomState::with_seeds(seeds[0], seeds[1], seeds[2], seeds[3]);
+            let slot = |key: &[u8]| {
+                let hash = state.hash_one(key);
+                (((hash >> 32) & 0xFFF).max(1), hash & ((1 << power) - 1))
+            };
+            let other = (0u32..)
+                .map(|i| format!("twin{i:05}").into_bytes())
+                .find(|k| slot(k) == slot(KEY))
+                .expect("a key with KEY's tag and bucket");
+
+            let ram = TtlLayerBuilder::new()
+                .layer_id(0)
+                .pool_id(0)
+                .segment_size(SEGMENT)
+                .heap_size(8 * SEGMENT)
+                .config(LayerConfig::new().with_eviction_strategy(EvictionStrategy::Fifo))
+                .build()
+                .expect("ttl layer");
+            let disk = IoUringDiskLayerBuilder::new()
+                .layer_id(1)
+                .pool_id(2)
+                .segment_size(SEGMENT)
+                .segment_count(4)
+                .build();
+            let cache = TieredCacheBuilder::new(Arc::new(MultiChoiceHashtable::with_seeds(
+                power, 1, seeds,
+            )))
+            .with_ttl_layer(ram)
+            .with_io_uring_disk_layer(disk)
+            .build();
+
+            // `KEY` first, so that a lookup of it meets its own entry before
+            // the other key's.
+            cache.set(KEY, b"v", b"", TTL).expect("set");
+            let Some(CacheLayer::IoUringDisk(disk)) = cache.layer(1) else {
+                panic!("no io_uring tier");
+            };
+            let unread = disk
+                .write_item_with_buffers(&other, b"o", b"", TTL)
+                .expect("write");
+            let displaced = cache
+                .hashtable
+                .insert(&other, unread.to_location(), &cache.create_key_verifier())
+                .expect("insert");
+            assert_eq!(displaced, crate::Displaced::new());
+            let segment_id = unread.segment_id(disk.pool().layout());
+            disk.seal_and_queue_flush(segment_id);
+            assert_eq!(disk.take_flush_queue().len(), 1);
+            disk.complete_flush(segment_id);
+
+            // A fallback in its window, so that the DELETE looks twice.
+            let watch = crate::own_eviction::watch(
+                Location::new(3),
+                KEY,
+                &cache.fallbacks,
+                cache.fallbacks.flushes_finished(),
+            );
+            crate::own_eviction::before_remove(Location::new(3).as_raw());
+            let pending = watch.end().pending.expect("entered");
+
+            let memo = crate::KeyMemo::new();
+            let deleted = crate::with_key_memo(&memo, || cache.delete(KEY));
+            drop(pending);
+            assert!(deleted, "the DELETE removed the key");
+            assert_eq!(memo.unresolved(), None, "the DELETE would be run again");
+
+            // Not vacuous: a lookup of the key now meets the unread entry.
+            let memo = crate::KeyMemo::new();
+            assert_eq!(crate::with_key_memo(&memo, || cache.get(KEY)), None);
+            assert_eq!(memo.unresolved(), Some(unread.to_location()));
         }
 
         /// memcache `replace` and RESP `SET XX` (CRUCIBLE-155): the update
