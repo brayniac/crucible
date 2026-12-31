@@ -3,6 +3,7 @@
 //! Uses `AsyncEventHandler` with one async task per connection, reusing
 //! `Connection::process_from()` for protocol parsing and command execution.
 
+mod disk_read;
 mod handler;
 mod send_pool;
 mod timer;

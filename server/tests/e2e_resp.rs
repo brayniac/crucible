@@ -39,6 +39,15 @@ fn wait_for_server(addr: SocketAddr, timeout: Duration) -> bool {
 
 /// Start a test server and return the shutdown flag.
 fn start_test_server(cache_port: u16) -> (thread::JoinHandle<()>, Arc<AtomicBool>) {
+    start_segment_test_server(cache_port, false)
+}
+
+/// Start a test server on the segment backend, its listener taking FLUSHALL
+/// and FLUSHDB if `allow_flush`, and return the shutdown flag.
+fn start_segment_test_server(
+    cache_port: u16,
+    allow_flush: bool,
+) -> (thread::JoinHandle<()>, Arc<AtomicBool>) {
     let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_clone = shutdown.clone();
 
@@ -56,12 +65,12 @@ fn start_test_server(cache_port: u16) -> (thread::JoinHandle<()>, Arc<AtomicBool
 
             [[listener]]
             protocol = "resp"
-            address = "127.0.0.1:{}"
+            address = "127.0.0.1:{cache_port}"
+            allow_flush = {allow_flush}
 
             [metrics]
             address = "127.0.0.1:0"
-            "#,
-            cache_port
+            "#
         );
 
         let config: server::Config = toml::from_str(&config_str).unwrap();
@@ -550,4 +559,101 @@ fn test_heap_hashes_past_the_memory_limit_are_evicted() {
         drop(conn);
         stop_test_server(handle, shutdown);
     }
+}
+
+/// Read from `stream` until `len` bytes have arrived, the server closes the
+/// connection, or a read waits 10 seconds.
+fn read_reply(stream: &mut TcpStream, len: usize) -> Vec<u8> {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut reply = Vec::new();
+    let mut buf = [0u8; 4096];
+    while reply.len() < len {
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => reply.extend_from_slice(&buf[..n]),
+        }
+    }
+    reply
+}
+
+/// FLUSHALL and FLUSHDB with `ASYNC` or `SYNC`, in any case, flush; with any
+/// other argument they are answered `-ERR syntax error` and flush nothing.
+/// Each gets one reply, the commands pipelined after it are answered in
+/// order, and the connection stays open, whether the request arrives whole
+/// or in pieces. A flush whose argument has not all arrived does not run.
+#[test]
+#[serial]
+fn test_flush_with_an_argument() {
+    let cache_port = get_available_port();
+    let (handle, shutdown) = start_segment_test_server(cache_port, true);
+    let addr: SocketAddr = format!("127.0.0.1:{cache_port}").parse().unwrap();
+    assert!(
+        wait_for_server(addr, Duration::from_secs(60)),
+        "Server failed to start within timeout"
+    );
+
+    let cases: &[(&str, bool)] = &[
+        ("FLUSHALL ASYNC", true),
+        ("FLUSHALL SYNC", true),
+        ("flushall async", true),
+        ("FLUSHDB ASYNC", true),
+        ("FLUSHDB SYNC", true),
+        ("FLUSHALL", true),
+        ("FLUSHDB", true),
+        ("FLUSHALL LATER", false),
+        ("FLUSHDB NOW", false),
+        ("FLUSHALL ASYNC SYNC", false),
+    ];
+    for &(args, flushes) in cases {
+        let flush = request(args);
+        // Pieces: whole; cut inside the argument; and cut after the name,
+        // before the argument's length line.
+        // `*N\r\n` has as many bytes for each count here.
+        let name_end = request(args.split(' ').next().unwrap()).len();
+        let cuts = [flush.len(), flush.len() - 3, name_end];
+        for cut in cuts {
+            let mut conn = TcpStream::connect(addr).expect("Failed to connect");
+            conn.set_nodelay(true).unwrap();
+            let mut other = TcpStream::connect(addr).expect("Failed to connect");
+            other.set_nodelay(true).unwrap();
+
+            other.write_all(&set_cmd("k", "v")).unwrap();
+            assert_eq!(read_reply(&mut other, 5), b"+OK\r\n");
+
+            let mut rest = flush[cut..].to_vec();
+            rest.extend_from_slice(&get_cmd("k"));
+            rest.extend_from_slice(b"*1\r\n$4\r\nPING\r\n");
+            conn.write_all(&flush[..cut]).unwrap();
+            if cut < flush.len() {
+                // The flush has not all arrived: it has not run.
+                other.write_all(&get_cmd("k")).unwrap();
+                assert_eq!(
+                    read_reply(&mut other, 7),
+                    b"$1\r\nv\r\n",
+                    "{args} cut {cut}: ran before it all arrived"
+                );
+            }
+            conn.write_all(&rest).unwrap();
+
+            let expected: &[u8] = if flushes {
+                b"+OK\r\n$-1\r\n+PONG\r\n"
+            } else {
+                b"-ERR syntax error\r\n$1\r\nv\r\n+PONG\r\n"
+            };
+            let reply = read_reply(&mut conn, expected.len());
+            assert_eq!(
+                reply.escape_ascii().to_string(),
+                expected.escape_ascii().to_string(),
+                "{args} cut {cut}"
+            );
+
+            // The connection is still open.
+            conn.write_all(b"*1\r\n$4\r\nPING\r\n").unwrap();
+            assert_eq!(read_reply(&mut conn, 7), b"+PONG\r\n", "{args} cut {cut}");
+        }
+    }
+
+    stop_test_server(handle, shutdown);
 }
