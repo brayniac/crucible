@@ -934,10 +934,11 @@ mod tests {
     /// `SEGMENTS - THREADS` are free at every moment and every `reserve` must
     /// return a segment. Before the fix, `Steal::Retry` -- which means only
     /// that another thread's steal won the race -- counted against a budget of
-    /// 64, and running out of it returned `None`. On a 32-core machine this
-    /// test saw that in roughly 1 in 70 calls (16 threads, 256 segments, 1.4%
-    /// of 800K calls); it needs real parallelism, so under Miri it is a
-    /// smoke run.
+    /// 64, and running out of it returned `None`: measured at 1.6% of calls
+    /// with 16 threads on 256 segments and enough idle cores. It needs threads
+    /// that really run at once, so on a loaded or small machine it can pass
+    /// without the fix (0 misses in 280M calls with 12 CPUs at a load average
+    /// of 200), and under Miri it is a smoke run.
     #[test]
     fn test_contended_reserve_never_reports_free_segments_missing() {
         #[cfg(not(miri))]
