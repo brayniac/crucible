@@ -5,7 +5,8 @@
 //! has read the command's name. It also returns FLUSHALL and FLUSHDB without
 //! reading their arguments. The proxy uses the framing to answer such a
 //! request with an error and go on with the requests pipelined after it, as
-//! Redis does, and to consume a flush's arguments. The scan follows
+//! Redis does, to consume a flush's arguments, and to tell when a request that
+//! arrives in pieces has all arrived, before it is parsed. The scan follows
 //! `framed_request_len` in `crucible-server`'s `connection.rs`.
 
 use resp_proto::{DEFAULT_MAX_BULK_STRING_LEN, ParseError};
@@ -32,41 +33,97 @@ pub(crate) enum Framing {
 /// The framing of the request at the start of `data`: an array of bulk
 /// strings, each no longer than `max_len`. Inline commands and negative array
 /// lengths are `Malformed`.
+#[cfg(test)]
 pub(crate) fn framed_request(data: &[u8], max_len: usize) -> Framing {
-    let Some(rest) = data.strip_prefix(b"*") else {
-        return if data.is_empty() {
-            Framing::Incomplete
-        } else {
-            Framing::Malformed
-        };
-    };
-    let Some(count) = read_len(rest, MAX_ARRAY_LEN) else {
-        return Framing::Malformed;
-    };
-    let Some((count, mut pos)) = count else {
-        return Framing::Incomplete;
-    };
-    pos += 1;
-    for _ in 0..count {
-        match data.get(pos) {
-            None => return Framing::Incomplete,
-            Some(b'$') => {}
-            Some(_) => return Framing::Malformed,
-        }
-        let Some(len) = read_len(&data[pos + 1..], max_len) else {
-            return Framing::Malformed;
-        };
-        let Some((len, header)) = len else {
-            return Framing::Incomplete;
-        };
-        pos += 1 + header + len;
-        match data.get(pos..pos + 2) {
-            None => return Framing::Incomplete,
-            Some(b"\r\n") => pos += 2,
-            Some(_) => return Framing::Malformed,
-        }
+    Scan::default().resume(data, max_len)
+}
+
+/// How far the scan of the incomplete request at the start of a client's
+/// buffer has got, kept between reads so that each read resumes the scan
+/// where it stopped rather than at the start of the request. Scanning a
+/// request read in many pieces then costs in proportion to its length, not
+/// to its square.
+///
+/// A scan stops at the start of an element whose length line, contents or
+/// end have not all arrived, so what it resumes on is that element's length
+/// line, at most 22 bytes.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Scan {
+    /// The request's element count and how many of its elements are left,
+    /// once its header has been read.
+    elements: Option<(usize, usize)>,
+    /// The offset of the next element, once the header has been read.
+    pos: usize,
+}
+
+impl Scan {
+    /// Whether nothing of the request has been scanned: the scan would
+    /// start at its start.
+    pub(crate) fn is_fresh(&self) -> bool {
+        self.elements.is_none()
     }
-    Framing::Complete { end: pos, count }
+
+    /// Scan on from where the last scan stopped. `data` is the buffer the
+    /// last scan was given, with more bytes after it: the request starts at
+    /// its start. `Incomplete` keeps where the scan stopped; `Complete` and
+    /// `Malformed` start the next scan afresh, for the next request.
+    pub(crate) fn resume(&mut self, data: &[u8], max_len: usize) -> Framing {
+        let framing = self.scan(data, max_len);
+        if framing != Framing::Incomplete {
+            *self = Scan::default();
+        }
+        framing
+    }
+
+    fn scan(&mut self, data: &[u8], max_len: usize) -> Framing {
+        let (count, mut left) = match self.elements {
+            Some(elements) => elements,
+            None => {
+                let Some(rest) = data.strip_prefix(b"*") else {
+                    return if data.is_empty() {
+                        Framing::Incomplete
+                    } else {
+                        Framing::Malformed
+                    };
+                };
+                let Some(count) = read_len(rest, MAX_ARRAY_LEN) else {
+                    return Framing::Malformed;
+                };
+                let Some((count, header)) = count else {
+                    return Framing::Incomplete;
+                };
+                self.pos = 1 + header;
+                (count, count)
+            }
+        };
+        let mut pos = self.pos;
+        let framing = loop {
+            if left == 0 {
+                break Framing::Complete { end: pos, count };
+            }
+            match data.get(pos) {
+                None => break Framing::Incomplete,
+                Some(b'$') => {}
+                Some(_) => break Framing::Malformed,
+            }
+            let Some(len) = read_len(&data[pos + 1..], max_len) else {
+                break Framing::Malformed;
+            };
+            let Some((len, header)) = len else {
+                break Framing::Incomplete;
+            };
+            let end = pos + 1 + header + len;
+            match data.get(end..end + 2) {
+                None => break Framing::Incomplete,
+                Some(b"\r\n") => pos = end + 2,
+                Some(_) => break Framing::Malformed,
+            }
+            left -= 1;
+        };
+        self.elements = Some((count, left));
+        self.pos = pos;
+        framing
+    }
 }
 
 /// Read a decimal length ended by `\r\n` at the start of `data`, no greater
@@ -94,7 +151,7 @@ fn read_len(data: &[u8], max: usize) -> Option<Option<(usize, usize)>> {
     Some(Some((len, digits + 2)))
 }
 
-/// The bulk strings of a well-framed request, as `framed_request` found it
+/// The bulk strings of a well-framed request, as [`Scan`] found it
 /// complete: its command name, then each argument.
 pub(crate) fn elements(request: &[u8]) -> impl Iterator<Item = &[u8]> {
     // Skip the array header.
@@ -200,6 +257,64 @@ mod tests {
                 "{len}"
             );
         }
+    }
+
+    #[test]
+    fn a_resumed_scan_finds_what_a_whole_scan_does() {
+        let mut data = request(&[b"MGET", b"a", b"bb", b"a value\r\nwith a break", b""]);
+        let end = data.len();
+        data.extend_from_slice(&request(&[b"PING"]));
+        for step in 1..8 {
+            let mut scan = Scan::default();
+            let mut len = 0;
+            let framing = loop {
+                len = (len + step).min(data.len());
+                match scan.resume(&data[..len], MAX_BULK_LEN) {
+                    Framing::Incomplete => assert!(len < end, "{step} {len}"),
+                    framing => break framing,
+                }
+            };
+            assert_eq!(framing, Framing::Complete { end, count: 5 }, "{step}");
+            assert!(scan.is_fresh());
+        }
+    }
+
+    #[test]
+    fn a_scan_stops_at_the_element_that_has_not_arrived() {
+        let data = request(&[b"MGET", b"a", b"bb"]);
+        let third = data.len() - b"$2\r\nbb\r\n".len();
+        let mut scan = Scan::default();
+        // Into the third element's contents.
+        assert_eq!(
+            scan.resume(&data[..third + 5], MAX_BULK_LEN),
+            Framing::Incomplete
+        );
+        assert_eq!(
+            scan,
+            Scan {
+                elements: Some((3, 1)),
+                pos: third
+            }
+        );
+        // The bytes before the third element are not looked at again.
+        let mut garbled = data.clone();
+        garbled[..third].fill(b'x');
+        assert_eq!(
+            scan.resume(&garbled, MAX_BULK_LEN),
+            Framing::Complete {
+                end: data.len(),
+                count: 3
+            }
+        );
+    }
+
+    #[test]
+    fn a_resumed_scan_finds_broken_framing() {
+        let data = b"*2\r\n$3\r\nGET\r\n:1\r\n";
+        let mut scan = Scan::default();
+        assert_eq!(scan.resume(&data[..13], MAX_BULK_LEN), Framing::Incomplete);
+        assert_eq!(scan.resume(data, MAX_BULK_LEN), Framing::Malformed);
+        assert!(scan.is_fresh());
     }
 
     #[test]
