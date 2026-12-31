@@ -5,8 +5,9 @@
 mod common;
 
 use common::{PortReservation, TestServer, accepts, panic_message};
-use std::net::TcpStream;
-use std::sync::atomic::Ordering;
+use std::net::{SocketAddr, TcpStream};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -94,16 +95,57 @@ fn a_server_that_cannot_bind_is_started_on_another_port() {
     assert!(server.stop(Duration::from_secs(5)));
 }
 
-/// A reserved port is not handed to another bind of port 0, but a listener
-/// with `SO_REUSEADDR` (std's, like ringline's) can listen on it, and a
+/// Dropping the server stops it and waits for it to end.
+#[test]
+fn a_dropped_server_has_stopped() {
+    let ended = Arc::new(AtomicBool::new(false));
+    let seen = ended.clone();
+    let server = TestServer::start(accepts, move |port, shutdown| {
+        let _listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        while !shutdown.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        seen.store(true, Ordering::SeqCst);
+        Ok(())
+    });
+    drop(server);
+    assert!(ended.load(Ordering::SeqCst), "still running after the drop");
+}
+
+/// Bind `addr` with a socket that does not set `SO_REUSEADDR`.
+fn bind_without_reuseaddr(addr: SocketAddr) -> std::io::Result<()> {
+    let SocketAddr::V4(v4) = addr else {
+        panic!("not IPv4: {addr}")
+    };
+    // SAFETY: plain socket calls on a socket this function owns; the address
+    // is a local `sockaddr_in` of the length given.
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        assert!(fd >= 0, "socket: {}", std::io::Error::last_os_error());
+        let socket = OwnedFd::from_raw_fd(fd);
+        let mut sin: libc::sockaddr_in = std::mem::zeroed();
+        sin.sin_family = libc::AF_INET as libc::sa_family_t;
+        sin.sin_addr.s_addr = u32::from(*v4.ip()).to_be();
+        sin.sin_port = v4.port().to_be();
+        let len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+        let addr = &sin as *const _ as *const libc::sockaddr;
+        if libc::bind(socket.as_raw_fd(), addr, len) < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+/// A reserved port is refused to a bind without `SO_REUSEADDR`, but a
+/// listener with it (std's, like ringline's) can listen on the port, and a
 /// second listener cannot.
 #[test]
 fn a_reserved_port_is_held_but_a_server_can_listen_on_it() {
     let reserved = PortReservation::new();
-    for _ in 0..2000 {
-        let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        assert_ne!(other.local_addr().unwrap().port(), reserved.port());
-    }
+    assert_eq!(
+        bind_without_reuseaddr(reserved.addr()).unwrap_err().kind(),
+        std::io::ErrorKind::AddrInUse
+    );
     let listener = std::net::TcpListener::bind(reserved.addr()).expect("listen");
     assert!(std::net::TcpListener::bind(reserved.addr()).is_err());
     let _client = TcpStream::connect(reserved.addr()).expect("connect");

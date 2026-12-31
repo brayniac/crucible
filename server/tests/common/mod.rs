@@ -1,15 +1,15 @@
 //! Start-up of a server for an integration test: one port per server that no
 //! other test process can take, and one wait for the server to answer.
 //!
-//! Every test file that starts a server uses [`TestServer::start`]. It runs
-//! the server on a thread of its own and polls until the server answers a
-//! probe, for up to [`START_LIMIT`]: on a loaded machine a server can take
-//! many seconds to start (the test runner starts one test binary per crate,
-//! each with its threads, beside whatever else the machine runs), so the
-//! limit is long, and the wait returns as soon as the server answers. A
-//! server thread that ends before it answers, with an error or a panic,
-//! fails the test at once with that error, so a server that cannot start
-//! does not cost the test the whole limit.
+//! A test file that runs a server in its own process uses
+//! [`TestServer::start`]; one that runs `crucible-server` as a child process
+//! uses [`wait_for_child`]. `TestServer::start` runs the server on a thread
+//! of its own and polls until the server answers a probe, for up to
+//! [`START_LIMIT`]: on a loaded machine a server can take many seconds to
+//! start, so the limit is long, and the wait returns as soon as the server
+//! answers. A server thread that ends before it answers, with an error or a
+//! panic, fails the test at once with that error, so a server that cannot
+//! start does not cost the test the whole limit.
 //!
 //! Ports: a port picked by binding port 0 and closing the socket can be
 //! picked again by another test process before the server binds it. Here the
@@ -21,6 +21,7 @@
 //! listening. A server whose bind fails anyway (a process that picked the
 //! port by hand) is started again on another port.
 
+// Each test file compiles its own copy and uses part of it.
 #![allow(dead_code)]
 
 use std::io::{Read, Write};
@@ -263,11 +264,6 @@ impl TestServer {
             .unwrap_or_else(|e| panic!("connect to {}: {e}", self.addr));
         stream.set_nodelay(true).unwrap();
         stream
-    }
-
-    /// The server's shutdown flag.
-    pub fn shutdown_flag(&self) -> &Arc<AtomicBool> {
-        &self.shutdown
     }
 
     /// Set the shutdown flag; the server stops on its own after that.
