@@ -879,6 +879,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   demotion now appends only to a segment that is not yet sealed, and a flush is made only of the
   segment that was sealed for it. Affects v0.4.0 to v0.5.1
 
+### Known issues
+- A client that half-closes its connection (`shutdown(SHUT_WR)`, as `nc -N` does at the end of its
+  input) after its requests, and then reads until the end of the stream, gets few or none of its
+  replies from `crucible-proxy` and `crucible-server`: the I/O runtime (ringline since v0.4.0)
+  closes the connection when the client's FIN arrives. A client that keeps its connection open
+  until it has read its replies is not affected. The fix has to come from ringline. Affects v0.2.0
+  to v0.5.1
+
 ## [0.5.1] - 2026-12-22
 
 ### Upgrading
