@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use proxy::async_worker::run_async;
+use proxy::async_worker::{Tuning, run_async_tuned};
 
 static TEST_MUTEX: Mutex<()> = Mutex::new(());
 
@@ -515,6 +515,11 @@ impl Setup {
     }
 
     fn with_read_timeout(cache_enabled: bool, num_nodes: usize, read_timeout_ms: u64) -> Self {
+        Self::tuned(cache_enabled, num_nodes, read_timeout_ms, Tuning::default())
+    }
+
+    /// A proxy whose workers have the limits in `tuning`.
+    fn tuned(cache_enabled: bool, num_nodes: usize, read_timeout_ms: u64, tuning: Tuning) -> Self {
         let lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
 
         let (node_addrs, nodes): (Vec<_>, Vec<_>) = (0..num_nodes).map(|_| start_node()).unzip();
@@ -557,7 +562,7 @@ level = "warn"
         let proxy_shutdown = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&proxy_shutdown);
         let proxy = std::thread::spawn(move || {
-            run_async(&proxy_config, flag).unwrap();
+            run_async_tuned(&proxy_config, flag, tuning).unwrap();
         });
         let proxy_addr = format!("127.0.0.1:{proxy_port}");
         wait_for_proxy(&proxy_addr, &proxy);
@@ -2250,4 +2255,312 @@ fn a_mixed_pipeline_is_answered_in_order() {
         assert_eq!(got, want, "reply {i}");
     }
     assert_eq!(setup.send(&[b"PING"]), "+PONG\r\n");
+}
+
+// ── A request that arrives in pieces, and the limit on its length ──
+
+/// An MGET that arrives in many pieces, each read on its own, is answered
+/// once, when it has all arrived, with each key's value.
+#[test]
+fn an_mget_in_pieces_is_answered_once() {
+    let mut setup = Setup::new(false, 1);
+    assert_eq!(setup.send(&[b"SET", b"k7", b"seven"]), "+OK\r\n");
+    let keys: Vec<String> = (0..2000).map(|i| format!("k{i}")).collect();
+    let mut args: Vec<&[u8]> = vec![b"MGET"];
+    args.extend(keys.iter().map(|k| k.as_bytes()));
+    let mut bytes = request(&args);
+    bytes.extend(request(&[b"PING"]));
+    for piece in bytes.chunks(bytes.len() / 50 + 1) {
+        setup.stream.write_all(piece).unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let replies = read_replies(&mut setup.stream, 2);
+    let mut want = "*2000\r\n".to_string();
+    for i in 0..2000 {
+        want.push_str(if i == 7 { "$5\r\nseven\r\n" } else { "$-1\r\n" });
+    }
+    assert_eq!(replies, [want, "+PONG\r\n".to_string()]);
+    assert_eq!(got(&setup, 0, b"MGET").len(), 1);
+}
+
+/// Write `bytes` in pieces of `piece` bytes until the proxy stops taking
+/// them, and return what it sent before it closed the connection.
+fn write_until_closed(stream: &mut TcpStream, bytes: &[u8], piece: usize) -> String {
+    let mut writer = stream.try_clone().unwrap();
+    let bytes = bytes.to_vec();
+    let write = std::thread::spawn(move || {
+        for chunk in bytes.chunks(piece) {
+            if writer.write_all(chunk).is_err() {
+                return;
+            }
+        }
+    });
+    let got = read_until_closed(stream);
+    write.join().unwrap();
+    got
+}
+
+/// A request that has not all arrived in the proxy's limit (64 KB here, 1 GiB
+/// by default) is answered with an error, after the replies before it, and
+/// the connection closed: a valid MGET and an unknown command alike. A
+/// request of the limit's length is answered, and so are requests pipelined
+/// one after another that are longer than the limit together.
+#[test]
+fn a_request_longer_than_the_limit_closes_the_connection() {
+    const LIMIT: usize = 64 * 1024;
+    let tuning = Tuning {
+        max_request: LIMIT,
+        ..Tuning::default()
+    };
+    let mut setup = Setup::tuned(false, 1, 30_000, tuning);
+    for name in [b"MGET".as_slice(), b"NOSUCH"] {
+        let mut stream = setup.connect();
+        let mut bytes = request(&[b"PING"]);
+        bytes.extend(format!("*100000\r\n${}\r\n", name.len()).as_bytes());
+        bytes.extend(name);
+        bytes.extend(b"\r\n");
+        // A little more than the limit, so that the proxy has read all of it
+        // when it closes: unread bytes would reset the connection.
+        while bytes.len() < LIMIT + 1000 {
+            bytes.extend(b"$1\r\nk\r\n");
+        }
+        assert_eq!(
+            write_until_closed(&mut stream, &bytes, 1400),
+            "+PONG\r\n-ERR request too large\r\n",
+            "{}",
+            String::from_utf8_lossy(name)
+        );
+    }
+    assert!(got(&setup, 0, b"MGET").is_empty());
+
+    // A SET one byte longer than the limit, whole when it is refused.
+    let head = request(&[b"SET", b"key", b""]).len();
+    let mut value = vec![b'v'; LIMIT - head - (LIMIT - head).to_string().len() + 2];
+    let set = request(&[b"SET", b"key", &value]);
+    assert_eq!(set.len(), LIMIT + 1);
+    let mut stream = setup.connect();
+    assert_eq!(
+        write_until_closed(&mut stream, &set, set.len()),
+        "-ERR request too large\r\n"
+    );
+    assert!(got(&setup, 0, b"SET").is_empty());
+
+    // A SET of exactly the limit, then many SETs pipelined.
+    value.pop();
+    let set = request(&[b"SET", b"key", &value]);
+    assert_eq!(set.len(), LIMIT);
+    let mut bytes = set.clone();
+    let small = request(&[b"SET", b"other", &[b'w'; 30_000]]);
+    for _ in 0..10 {
+        bytes.extend(&small);
+    }
+    let replies = pipeline_bytes(&mut setup.stream, bytes, 11);
+    assert!(replies.iter().all(|r| r == "+OK\r\n"), "{replies:?}");
+    assert_eq!(setup.send(&[b"PING"]), "+PONG\r\n");
+}
+
+/// A request whose framing is broken is refused when the broken line is read,
+/// although the line has not ended: the parser would wait for its end.
+#[test]
+fn a_broken_length_line_closes_the_connection_before_it_ends() {
+    let setup = Setup::new(false, 1);
+    let mut stream = setup.connect();
+    stream.write_all(b"*3\r\n$4\r\nMGET\r\n$1").unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    stream.write_all(b"x").unwrap();
+    assert_eq!(read_until_closed(&mut stream), "-ERR protocol error\r\n");
+}
+
+/// Idle clients that each read long replies do not keep the memory of them
+/// in the proxy.
+#[test]
+fn idle_clients_do_not_keep_the_memory_of_long_replies() {
+    const CLIENTS: usize = 300;
+    let mut setup = Setup::new(true, 1);
+    let value = "v".repeat(50_000);
+    assert_eq!(setup.send(&[b"SET", b"key", value.as_bytes()]), "+OK\r\n");
+    let reply = format!("$50000\r\n{value}\r\n");
+    get_until_kept(&mut setup, "key", &reply);
+    let mut clients: Vec<TcpStream> = (0..CLIENTS).map(|_| setup.connect()).collect();
+    for client in &mut clients {
+        assert_eq!(send(client, &[b"PING"]), "+PONG\r\n");
+    }
+    // One client at a time, so that the memory one gives back serves the
+    // next. Two replies are sent as one piece: 30 MB if all were kept.
+    let gets = request(&[b"GET", b"key"]).repeat(2);
+    let before = resident_bytes();
+    for client in &mut clients {
+        client.write_all(&gets).unwrap();
+        assert!(read_replies(client, 2).iter().all(|r| *r == reply));
+    }
+    let grown = resident_bytes().saturating_sub(before);
+    eprintln!("grew by {grown} bytes");
+    assert!(grown < 10 << 20, "grew by {grown} bytes");
+}
+
+// ── When the replies to a client are sent ─────────────────────────────
+
+/// The bytes of this process in memory, the proxy's among them.
+fn resident_bytes() -> usize {
+    let statm = std::fs::read_to_string("/proc/self/statm").unwrap();
+    let pages: usize = statm.split_whitespace().nth(1).unwrap().parse().unwrap();
+    pages * 4096
+}
+
+/// A client that sends 20000 GETs of a 16 KB value the local cache answers,
+/// 320 MB of replies, and does not read them, does not make the proxy keep
+/// those replies: once a piece of replies waits to be sent, the proxy sends
+/// it before it runs the next request, and so stops while the client does not
+/// read.
+#[test]
+fn the_replies_to_a_client_that_does_not_read_are_not_kept() {
+    let mut setup = Setup::new(true, 1);
+    let value = vec![b'v'; 16_000];
+    assert_eq!(setup.send(&[b"SET", b"key", &value]), "+OK\r\n");
+    let reply = format!("$16000\r\n{}\r\n", "v".repeat(16_000));
+    get_until_kept(&mut setup, "key", &reply);
+
+    let before = resident_bytes();
+    let mut stalled = setup.connect();
+    stalled
+        .write_all(&request(&[b"GET", b"key"]).repeat(20_000))
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    let grown = resident_bytes().saturating_sub(before);
+    assert!(grown < 100 << 20, "grew by {grown} bytes");
+    // The proxy still answers.
+    assert_eq!(setup.send(&[b"PING"]), "+PONG\r\n");
+}
+
+/// The replies before a request that waits for a backend are sent before it
+/// waits: a GET the local cache answers, then a SET whose reply the node
+/// holds, get the GET's value first.
+#[test]
+fn the_replies_before_a_wait_for_a_backend_are_sent_first() {
+    let mut setup = Setup::new(true, 1);
+    assert_eq!(setup.send(&[b"SET", b"key", b"value"]), "+OK\r\n");
+    get_until_kept(&mut setup, "key", "$5\r\nvalue\r\n");
+    setup.hold_next(b"SET", 1);
+    let mut bytes = request(&[b"GET", b"key"]);
+    bytes.extend(request(&[b"SET", b"other", b"x"]));
+    setup.stream.write_all(&bytes).unwrap();
+    setup.wait_for_arrival(1);
+    assert_eq!(read_reply(&mut setup.stream), "$5\r\nvalue\r\n");
+    setup.release(1);
+    assert_eq!(read_reply(&mut setup.stream), "+OK\r\n");
+}
+
+/// Keep `stream`'s receive buffer small (64 KB, which the kernel doubles),
+/// rather than let the kernel grow it.
+fn small_receive_buffer(stream: &TcpStream) {
+    use std::os::fd::AsRawFd;
+    let size: libc::c_int = 64 * 1024;
+    // SAFETY: `size` outlives the call, and its length is the one passed.
+    let rc = unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            (&size as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+}
+
+/// A proxy whose send pool has room for one piece of replies (64 KB), and
+/// a client that has filled it with replies it does not read. The value of
+/// `key`, 16 KB, is in the local cache.
+fn fill_the_send_pool() -> (Setup, TcpStream) {
+    let tuning = Tuning {
+        // One slot: ringline sends each slot of a piece on its own, so with
+        // four 16 KB slots a stalled piece can hold fewer than all four.
+        send_pool: Some((1, 64 * 1024)),
+        ..Tuning::default()
+    };
+    let mut setup = Setup::tuned(true, 1, 30_000, tuning);
+    let value = vec![b'v'; 16_000];
+    assert_eq!(setup.send(&[b"SET", b"key", &value]), "+OK\r\n");
+    let reply = format!("$16000\r\n{}\r\n", "v".repeat(16_000));
+    get_until_kept(&mut setup, "key", &reply);
+    // 32 MB of replies, more than the sockets hold: loopback can buffer
+    // tens of MB for a connection whose receive buffer the kernel sizes, so
+    // this client's is set small.
+    let mut stalled = setup.connect();
+    small_receive_buffer(&stalled);
+    stalled
+        .write_all(&request(&[b"GET", b"key"]).repeat(2000))
+        .unwrap();
+    // The pool is full once a PING is not answered at once. On a loaded
+    // machine the proxy can take a while to get there.
+    let start = Instant::now();
+    loop {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "the send pool did not fill"
+        );
+        let mut probe = setup.connect();
+        probe
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        write_command(&mut probe, &[b"PING"]);
+        let mut buf = [0u8; 16];
+        match probe.read(&mut buf) {
+            Ok(n) if n > 0 => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                break;
+            }
+            other => panic!("probe: {other:?}"),
+        }
+    }
+    (setup, stalled)
+}
+
+/// A reply that waits for room in the send pool is sent when the pool has
+/// room within 5 s.
+#[test]
+fn a_reply_waits_for_room_in_the_send_pool() {
+    let (setup, mut stalled) = fill_the_send_pool();
+    let mut other = setup.connect();
+    let start = Instant::now();
+    write_command(&mut other, &[b"PING"]);
+    let reader = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(1));
+        let mut buf = vec![0u8; 1 << 16];
+        let mut got = 0;
+        while got < 2000 * 16_010 {
+            let n = stalled.read(&mut buf).unwrap();
+            assert!(n > 0, "closed after {got} bytes");
+            got += n;
+        }
+    });
+    assert_eq!(read_reply(&mut other), "+PONG\r\n");
+    assert!(
+        start.elapsed() > Duration::from_millis(500),
+        "answered before the pool had room: {:?}",
+        start.elapsed()
+    );
+    reader.join().unwrap();
+    assert_eq!(send(&mut other, &[b"PING"]), "+PONG\r\n");
+}
+
+/// A reply that waits for room in the send pool for 5 s is not sent: its
+/// client is disconnected.
+#[test]
+fn a_reply_that_waits_too_long_for_the_send_pool_disconnects() {
+    let (setup, _stalled) = fill_the_send_pool();
+    let mut other = setup.connect();
+    let start = Instant::now();
+    write_command(&mut other, &[b"PING"]);
+    assert_eq!(read_until_closed(&mut other), "");
+    let waited = start.elapsed();
+    assert!(
+        waited > Duration::from_millis(4500) && waited < Duration::from_secs(9),
+        "disconnected after {waited:?}"
+    );
 }

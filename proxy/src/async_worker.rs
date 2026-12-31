@@ -10,8 +10,7 @@
 use crate::cache::SharedCache;
 use crate::config::Config;
 use crate::framing::{
-    FLUSH_SYNTAX_ERROR, Framing, MAX_BULK_LEN, elements, error_reply, flush_args_valid,
-    framed_request,
+    FLUSH_SYNTAX_ERROR, Framing, MAX_BULK_LEN, Scan, elements, error_reply, flush_args_valid,
 };
 use crate::pttl::{self, Outcome, PttlSupport};
 
@@ -40,6 +39,8 @@ pub struct AsyncProxyWorkerConfig {
     pub(crate) pttl: Arc<PttlSupport>,
     pub shutdown: Arc<AtomicBool>,
     pub cpu_id: Option<usize>,
+    /// The longest incomplete request a client may send: see [`MAX_REQUEST`].
+    pub(crate) max_request: usize,
 }
 
 static ASYNC_CONFIG_CHANNEL: Mutex<Option<crossbeam_channel::Receiver<AsyncProxyWorkerConfig>>> =
@@ -66,6 +67,8 @@ pub struct AsyncProxyHandler {
     cache: Arc<SharedCache>,
     backends: Arc<Backends>,
     ring: ketama::Ring,
+    /// See [`MAX_REQUEST`].
+    max_request: usize,
 }
 
 /// The backend nodes and how to connect to them.
@@ -229,7 +232,13 @@ impl AsyncEventHandler for AsyncProxyHandler {
         let cache = Arc::clone(&self.cache);
         let backends = Arc::clone(&self.backends);
         let ring = self.ring.clone();
-        Box::pin(handle_client(client, ring, backends, cache))
+        Box::pin(handle_client(
+            client,
+            ring,
+            backends,
+            cache,
+            self.max_request,
+        ))
     }
 
     fn on_tick(&mut self, ctx: &mut DriverCtx<'_>) {
@@ -278,6 +287,7 @@ impl AsyncEventHandler for AsyncProxyHandler {
                 pttl: cfg.pttl,
             }),
             ring,
+            max_request: cfg.max_request,
         }
     }
 }
@@ -301,8 +311,22 @@ const SEND_WAIT: Duration = Duration::from_secs(5);
 const SEND_RETRY: Duration = Duration::from_millis(1);
 
 /// A kept reply buffer of at most this capacity is reused for the next
-/// replies; a larger one, left by a long reply, is freed once sent.
-const KEEP_CAPACITY: usize = 2 * SEND_PIECE;
+/// replies; a larger one, left by a long reply, is freed once sent. An idle
+/// client holds at most this much for its replies (2000 of them at most
+/// 32 MB). [`free_if_drained`] applies the same limit to the proxy's buffer
+/// of its requests; what ringline's receive buffer keeps is not counted.
+const KEEP_CAPACITY: usize = 16 * 1024;
+
+/// The longest incomplete request a client may send, as in `crucible-server`:
+/// a client whose request has not all arrived in this many bytes is answered
+/// `-ERR request too large` and disconnected. The proxy keeps what a client
+/// sends until a request has all arrived, so without a limit a client could
+/// take all of its memory. Requests pipelined after one another are not
+/// counted together: each is taken out of the buffer once it has run.
+pub const MAX_REQUEST: usize = 1 << 30;
+
+/// The reply to a request longer than [`MAX_REQUEST`].
+const REQUEST_TOO_LARGE: &[u8] = b"-ERR request too large\r\n";
 
 /// The client connection, and the replies to it not yet sent.
 ///
@@ -377,7 +401,7 @@ impl Downstream {
     /// room for a piece for [`SEND_WAIT`].
     async fn flush(&self) -> bool {
         // Taken out, so that a long reply's memory is freed once sent.
-        let mut data = self.pending.take();
+        let data = self.pending.take();
         let mut sent_up_to = 0;
         while sent_up_to < data.len() {
             // Taken out of the cell, so that no borrow is held across the
@@ -408,13 +432,33 @@ impl Downstream {
             *self.in_flight.borrow_mut() = Some(sending);
             sent_up_to += piece.len();
         }
-        // Nothing else sends on this connection, so `pending` is still empty;
-        // a small buffer is put back to be reused.
-        if data.capacity() <= KEEP_CAPACITY {
-            data.clear();
-            *self.pending.borrow_mut() = data;
-        }
+        // Nothing else sends on this connection, so `pending` is still empty.
+        *self.pending.borrow_mut() = reusable(data);
         true
+    }
+}
+
+/// What is kept of a reply buffer once it has been sent: the buffer itself,
+/// emptied, if its capacity is at most [`KEEP_CAPACITY`], so that the next
+/// replies reuse it; else an empty buffer with no memory.
+fn reusable(mut data: BytesMut) -> BytesMut {
+    if data.capacity() <= KEEP_CAPACITY {
+        data.clear();
+        data
+    } else {
+        BytesMut::new()
+    }
+}
+
+/// Free the memory of `buf`, a client's requests, if all of them have run and
+/// it has held more than [`KEEP_CAPACITY`] since it was allocated: the
+/// proxy's buffer does not keep the memory of a client's longest request while
+/// it is idle. `held` is the most it has held; its capacity does not tell, as
+/// it leaves out what was split off.
+fn free_if_drained(buf: &mut BytesMut, held: &mut usize) {
+    if buf.is_empty() && *held > KEEP_CAPACITY {
+        *buf = BytesMut::new();
+        *held = 0;
     }
 }
 
@@ -425,21 +469,30 @@ async fn handle_client(
     ring: ketama::Ring,
     backends: Arc<Backends>,
     cache: Arc<SharedCache>,
+    max_request: usize,
 ) {
     let client = Downstream::new(client);
     let mut conns = BackendConns::default();
     let mut buf = BytesMut::with_capacity(4096);
+    // Where the scan of the incomplete request at the head of `buf` stopped.
+    let mut scan = Scan::default();
+    // The most `buf` has held since it was last allocated.
+    let mut held = 0;
 
     loop {
-        // Wait for client data.
+        // Wait for client data. At most `max_request` bytes are kept: what
+        // does not fit is left with ringline, and taken once the requests
+        // before it have run. `buf` holds less than `max_request` here (see
+        // below), so something is taken.
         let got = client
             .conn
             .with_data(|data| {
                 if data.is_empty() {
                     return ringline::ParseResult::Consumed(0);
                 }
-                buf.extend_from_slice(data);
-                ringline::ParseResult::Consumed(data.len())
+                let take = data.len().min(max_request - buf.len());
+                buf.extend_from_slice(&data[..take]);
+                ringline::ParseResult::Consumed(take)
             })
             .await;
 
@@ -448,6 +501,7 @@ async fn handle_client(
             conns.close_all();
             break;
         }
+        held = held.max(buf.len());
 
         // Parse and process all complete commands in the buffer.
         while !buf.is_empty() {
@@ -456,7 +510,11 @@ async fn handle_client(
                 conns.close_all();
                 return;
             }
-            match next_request(&buf, &client, &mut conns, &backends, &ring, &cache).await {
+            match next_request(
+                &buf, &mut scan, &client, &mut conns, &backends, &ring, &cache,
+            )
+            .await
+            {
                 Step::Done(consumed) => {
                     let _ = buf.split_to(consumed);
                 }
@@ -467,6 +525,16 @@ async fn handle_client(
                     return;
                 }
             }
+        }
+        free_if_drained(&mut buf, &mut held);
+        // What is left is one incomplete request: one that has not all
+        // arrived in `max_request` bytes is longer than the limit.
+        if buf.len() >= max_request {
+            warn!(limit = max_request, "Client request too large");
+            client.send(REQUEST_TOO_LARGE);
+            client.flush().await;
+            conns.close_all();
+            return;
         }
         // No complete request is left: send the replies before waiting for
         // the client.
@@ -487,111 +555,164 @@ enum Step {
     Close,
 }
 
+/// The request at the head of a client's buffer, as [`head_request`] finds it.
+enum Head<'a> {
+    /// A command to run, and where its request ends.
+    Run(Command<'a>, usize),
+    /// A well-framed request of `count` elements, ending at `end`, that the
+    /// parser refused with `error`.
+    Refused {
+        end: usize,
+        count: usize,
+        error: ParseError,
+    },
+    /// It has not all arrived.
+    Incomplete,
+    /// Where it ends is unknown, so nothing after it can be run.
+    Malformed,
+}
+
+/// Find the request at the head of `buf`, with `parse` for its command.
+///
+/// A request that has all arrived when it is first seen, the usual case, is
+/// parsed once. One that has not is parsed again only once its framing,
+/// scanned with `scan` from where the last read's scan stopped, says it has
+/// all arrived: the parser starts at the start of the request each time, so
+/// parsing it after each read would cost in proportion to the square of its
+/// length.
+fn head_request<'a>(
+    buf: &'a [u8],
+    scan: &mut Scan,
+    parse: impl Fn(&'a [u8]) -> Result<(Command<'a>, usize), ParseError>,
+) -> Head<'a> {
+    // Nothing of the request is scanned yet: it is new, or its header, at most
+    // 23 bytes, has not all arrived.
+    if scan.is_fresh() {
+        match parse(buf) {
+            // The parser returns a flush without reading its arguments, such
+            // as `FLUSHALL ASYNC`: the request ends where its framing does.
+            Ok((Command::FlushAll | Command::FlushDb, _)) => {}
+            Ok((cmd, consumed)) => return Head::Run(cmd, consumed),
+            // The parser refuses an unknown command, or wrong arguments, as
+            // soon as it reads them, which can be before the whole request
+            // has arrived, and does not say where the request ends; its
+            // framing does.
+            Err(_) => {}
+        }
+    }
+    match scan.resume(buf, MAX_BULK_LEN) {
+        // Answering now could answer one request twice.
+        Framing::Incomplete => Head::Incomplete,
+        Framing::Complete { end, count } => match parse(&buf[..end]) {
+            Ok((cmd, _)) => Head::Run(cmd, end),
+            // Not expected: the parser reads no further than the framing.
+            Err(ParseError::Incomplete) => Head::Malformed,
+            Err(error) => Head::Refused { end, count, error },
+        },
+        // The parser refuses every such request too, but can still be waiting
+        // for the end of a line, so it is not asked.
+        Framing::Malformed => Head::Malformed,
+    }
+}
+
 /// Run the request at the head of `buf` and answer it.
 async fn next_request(
     buf: &[u8],
+    scan: &mut Scan,
     client: &Downstream,
     conns: &mut BackendConns,
     backends: &Arc<Backends>,
     ring: &ketama::Ring,
     cache: &Arc<SharedCache>,
 ) -> Step {
-    match Command::parse(buf) {
-        Ok((cmd, mut consumed)) => {
-            // The parser returns a flush without reading its arguments, such
-            // as `FLUSHALL ASYNC`: the request ends where its framing does.
-            if matches!(cmd, Command::FlushAll | Command::FlushDb) {
-                match framed_request(buf, MAX_BULK_LEN) {
-                    Framing::Complete { end, .. } => consumed = end,
-                    Framing::Incomplete => return Step::Incomplete,
-                    Framing::Malformed => {
-                        warn!("Client parse error: malformed flush");
-                        client.send(b"-ERR protocol error\r\n");
-                        return Step::Close;
-                    }
-                }
-                if !flush_args_valid(&buf[..consumed]) {
-                    client.send(FLUSH_SYNTAX_ERROR);
-                    return Step::Done(consumed);
-                }
-            }
-            // PING is answered here, so that it needs no backend.
-            if let Command::Ping = cmd {
-                client.send(Value::PONG);
-                return Step::Done(consumed);
-            }
-            // A GET the local cache answers does not reach a backend.
-            if let Command::Get { key } = &cmd
-                && let Some(data) = cache.with_value(key, Bytes::copy_from_slice)
-            {
-                send_bulk_string(client, &data);
-                return Step::Done(consumed);
-            }
-            // The replies before this request are sent before it waits for a
-            // backend.
-            if !client.flush().await {
-                return Step::Close;
-            }
-            let ok = match &cmd {
-                // Each key of an MGET goes to its own node.
-                Command::MGet { keys } => run_mget(keys, client, conns, backends, ring).await,
-                // A flush, and a CONFIG that changes a node, go to every
-                // node.
-                _ if backends.nodes.len() > 1 && for_every_node(&cmd) => {
-                    run_on_every_node(&cmd, client, conns, backends, cache).await
-                }
-                _ => {
-                    // Route the command to the appropriate backend.
-                    let endpoint_idx = route_command(&cmd, ring, backends.nodes.len());
-                    let node = Node {
-                        backends,
-                        idx: endpoint_idx,
-                    };
-                    run_command(&cmd, client, conns, node, cache).await
-                }
-            };
-            if !ok {
-                client.send(b"-ERR backend unavailable\r\n");
-                return Step::Close;
-            }
-            Step::Done(consumed)
+    match head_request(buf, scan, Command::parse) {
+        Head::Run(Command::FlushAll | Command::FlushDb, end) if !flush_args_valid(&buf[..end]) => {
+            client.send(FLUSH_SYNTAX_ERROR);
+            Step::Done(end)
         }
-        Err(ParseError::Incomplete) => Step::Incomplete,
-        // The parser refuses an unknown command, or wrong arguments, as soon
-        // as it reads them, which can be before the whole request has
-        // arrived, and does not say where the request ends; its framing does.
-        Err(e) => match framed_request(buf, MAX_BULK_LEN) {
-            // QUIT, which the parser does not know, is answered and the
-            // connection closed, after the replies before it, as in Redis.
-            Framing::Complete { end, .. }
-                if elements(&buf[..end])
-                    .next()
-                    .is_some_and(|name| name.eq_ignore_ascii_case(b"QUIT")) =>
-            {
-                client.send(Value::OK);
-                Step::Close
-            }
-            // A well-framed request is answered with an error, and the
-            // requests pipelined after it are run, as Redis does. An empty
-            // array holds no command and gets no reply, as in Redis.
-            Framing::Complete { end, count } => {
-                debug!(error = ?e, "Client command refused");
-                if count > 0 {
-                    client.send(&error_reply(&buf[..end], &e));
-                }
-                Step::Done(end)
-            }
-            // Answering now could answer one request twice.
-            Framing::Incomplete => Step::Incomplete,
-            // Where the request ends is unknown, so nothing after it can be
-            // run.
-            Framing::Malformed => {
-                warn!(error = ?e, "Client parse error");
-                client.send(b"-ERR protocol error\r\n");
-                Step::Close
-            }
-        },
+        Head::Run(cmd, end) => run_request(&cmd, end, client, conns, backends, ring, cache).await,
+        Head::Refused { end, count, error } => refused(&buf[..end], count, &error, client),
+        Head::Incomplete => Step::Incomplete,
+        Head::Malformed => {
+            warn!("Client parse error: malformed request");
+            client.send(b"-ERR protocol error\r\n");
+            Step::Close
+        }
     }
+}
+
+/// Answer the well-framed request `request`, of `count` elements, that the
+/// parser refused with `e`.
+fn refused(request: &[u8], count: usize, e: &ParseError, client: &Downstream) -> Step {
+    // QUIT, which the parser does not know, is answered and the connection
+    // closed, after the replies before it, as in Redis.
+    if elements(request)
+        .next()
+        .is_some_and(|name| name.eq_ignore_ascii_case(b"QUIT"))
+    {
+        client.send(Value::OK);
+        return Step::Close;
+    }
+    // A well-framed request is answered with an error, and the requests
+    // pipelined after it are run, as Redis does. An empty array holds no
+    // command and gets no reply, as in Redis.
+    debug!(error = ?e, "Client command refused");
+    if count > 0 {
+        client.send(&error_reply(request, e));
+    }
+    Step::Done(request.len())
+}
+
+/// Run `cmd`, a request that ends `consumed` bytes into the buffer, and
+/// answer it.
+async fn run_request(
+    cmd: &Command<'_>,
+    consumed: usize,
+    client: &Downstream,
+    conns: &mut BackendConns,
+    backends: &Arc<Backends>,
+    ring: &ketama::Ring,
+    cache: &Arc<SharedCache>,
+) -> Step {
+    // PING is answered here, so that it needs no backend.
+    if let Command::Ping = cmd {
+        client.send(Value::PONG);
+        return Step::Done(consumed);
+    }
+    // A GET the local cache answers does not reach a backend.
+    if let Command::Get { key } = cmd
+        && let Some(data) = cache.with_value(key, Bytes::copy_from_slice)
+    {
+        send_bulk_string(client, &data);
+        return Step::Done(consumed);
+    }
+    // The replies before this request are sent before it waits for a
+    // backend.
+    if !client.flush().await {
+        return Step::Close;
+    }
+    let ok = match cmd {
+        // Each key of an MGET goes to its own node.
+        Command::MGet { keys } => run_mget(keys, client, conns, backends, ring).await,
+        // A flush, and a CONFIG that changes a node, go to every node.
+        _ if backends.nodes.len() > 1 && for_every_node(cmd) => {
+            run_on_every_node(cmd, client, conns, backends, cache).await
+        }
+        _ => {
+            // Route the command to the appropriate backend.
+            let endpoint_idx = route_command(cmd, ring, backends.nodes.len());
+            let node = Node {
+                backends,
+                idx: endpoint_idx,
+            };
+            run_command(cmd, client, conns, node, cache).await
+        }
+    };
+    if !ok {
+        client.send(b"-ERR backend unavailable\r\n");
+        return Step::Close;
+    }
+    Step::Done(consumed)
 }
 
 /// Run one command on its node and answer the client. Returns false, with the
@@ -2138,7 +2259,7 @@ pub fn run_async(
     config: &Config,
     shutdown: Arc<AtomicBool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    run_async_with_timer_slots(config, shutdown, TIMER_SLOTS)
+    run_async_tuned(config, shutdown, Tuning::default())
 }
 
 /// [`run_async`] with `timer_slots` timer slots per worker instead of one per
@@ -2149,6 +2270,48 @@ pub fn run_async_with_timer_slots(
     shutdown: Arc<AtomicBool>,
     timer_slots: u32,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    run_async_tuned(
+        config,
+        shutdown,
+        Tuning {
+            timer_slots,
+            ..Tuning::default()
+        },
+    )
+}
+
+/// Limits of the proxy's workers that tests set lower than the defaults, so
+/// that they can reach them. Not for production.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub struct Tuning {
+    /// Timer slots per worker: [`TIMER_SLOTS`] by default.
+    pub timer_slots: u32,
+    /// The longest incomplete request: [`MAX_REQUEST`] by default.
+    pub max_request: usize,
+    /// Each worker's send pool, as slots and the bytes of each, or `None`
+    /// for ringline's default (1024 slots of 16 KB).
+    pub send_pool: Option<(u16, u32)>,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Tuning {
+            timer_slots: TIMER_SLOTS,
+            max_request: MAX_REQUEST,
+            send_pool: None,
+        }
+    }
+}
+
+/// [`run_async`] with the limits in `tuning`. Not for production.
+#[doc(hidden)]
+pub fn run_async_tuned(
+    config: &Config,
+    shutdown: Arc<AtomicBool>,
+    tuning: Tuning,
+) -> Result<(), Box<dyn std::error::Error>> {
+    assert!(tuning.max_request > 0, "max_request must be positive");
     let num_workers = config.threads();
     let cpu_affinity = config.cpu_affinity();
     let listen_addr = config.proxy.listen;
@@ -2190,13 +2353,14 @@ pub fn run_async_with_timer_slots(
                 pttl: Arc::clone(&pttl),
                 shutdown: Arc::clone(&shutdown),
                 cpu_id,
+                max_request: tuning.max_request,
             })
             .expect("failed to queue worker config");
     }
     init_config_channel(config_rx);
 
     // Build ringline config.
-    let krio_config = ringline::ConfigBuilder::new()
+    let mut krio_config = ringline::ConfigBuilder::new()
         .recv_buffer(
             config.uring.buffer_count.next_power_of_two(),
             config.uring.buffer_size as u32,
@@ -2207,9 +2371,12 @@ pub fn run_async_with_timer_slots(
         .sq_entries(config.uring.sq_depth)
         .tcp_nodelay(true)
         .max_connections(MAX_CONNECTIONS)
-        .timer_slots(timer_slots)
-        .standalone_task_capacity(task_slots(config.backend.nodes.len()))
-        .build()?;
+        .timer_slots(tuning.timer_slots)
+        .standalone_task_capacity(task_slots(config.backend.nodes.len()));
+    if let Some((count, slot_size)) = tuning.send_pool {
+        krio_config = krio_config.send_pool(count, slot_size);
+    }
+    let krio_config = krio_config.build()?;
 
     // Launch ringline with async event handler.
     let (shutdown_handle, handles) = RinglineBuilder::new(krio_config)
@@ -2272,6 +2439,85 @@ mod tests {
             out.extend_from_slice(b"\r\n");
         }
         out
+    }
+
+    /// A request that arrives one byte at a time is parsed only while its
+    /// header is incomplete and once it has all arrived, not after each read,
+    /// whether the parser takes it or refuses it.
+    #[test]
+    fn a_request_in_pieces_is_not_parsed_after_each_read() {
+        for name in [b"MGET".as_slice(), b"NOSUCH", b"FLUSHALL"] {
+            let mut args = vec![name];
+            args.resize(1001, b"key");
+            let request = resp_array(&args);
+            let parses = std::cell::Cell::new(0);
+            let mut scan = Scan::default();
+            for len in 1..=request.len() {
+                let head = head_request(&request[..len], &mut scan, |data| {
+                    parses.set(parses.get() + 1);
+                    Command::parse(data)
+                });
+                match head {
+                    Head::Incomplete => assert!(len < request.len()),
+                    Head::Run(_, end) | Head::Refused { end, .. } => {
+                        assert_eq!((len, end), (request.len(), request.len()));
+                    }
+                    Head::Malformed => panic!("malformed at {len}"),
+                }
+            }
+            // `*1001\r\n` arrives in 7 reads.
+            assert!(parses.get() <= 8, "parsed {} times", parses.get());
+            assert_eq!(scan, Scan::default());
+        }
+    }
+
+    /// The memory of a client's requests is freed once they have all run, if
+    /// they were long, and not before.
+    #[test]
+    fn the_memory_of_long_requests_is_freed_once_they_have_run() {
+        let mut held = 100_000;
+        let mut buf = BytesMut::zeroed(held);
+        let _ = buf.split_to(99_999);
+        free_if_drained(&mut buf, &mut held);
+        assert_eq!((buf.len(), held), (1, 100_000));
+        let _ = buf.split_to(1);
+        free_if_drained(&mut buf, &mut held);
+        assert_eq!((buf.capacity(), held), (0, 0));
+
+        let mut held = KEEP_CAPACITY;
+        let mut buf = BytesMut::zeroed(held);
+        buf.clear();
+        free_if_drained(&mut buf, &mut held);
+        assert_eq!((buf.capacity(), held), (KEEP_CAPACITY, KEEP_CAPACITY));
+    }
+
+    /// The limit in production, which the tests of the limit set lower.
+    #[test]
+    fn a_request_may_be_a_gibibyte_long_by_default() {
+        assert_eq!(Tuning::default().max_request, 1 << 30);
+    }
+
+    /// A reply buffer of up to [`KEEP_CAPACITY`] is kept for the next
+    /// replies; the memory of a larger one is freed.
+    #[test]
+    fn a_small_reply_buffer_is_kept_and_a_large_one_freed() {
+        for (capacity, kept) in [
+            (4096, true),
+            (16 * 1024, true),
+            (16 * 1024 + 1, false),
+            (128 * 1024, false),
+        ] {
+            let mut data = BytesMut::with_capacity(capacity);
+            assert_eq!(data.capacity(), capacity);
+            data.extend_from_slice(b"reply");
+            let left = reusable(data);
+            assert!(left.is_empty());
+            assert_eq!(
+                left.capacity(),
+                if kept { capacity } else { 0 },
+                "{capacity}"
+            );
+        }
     }
 
     /// A dropped [`LateReplySlot`] is given back: with all
