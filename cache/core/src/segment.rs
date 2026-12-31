@@ -399,6 +399,13 @@ pub(crate) mod interpose {
     /// in its next incarnation (CRUCIBLE-139).
     pub(crate) const FLUSH_BEFORE_PIN: u8 = 22;
 
+    /// `MultiChoiceHashtable`'s ADD: after its check that the key is
+    /// absent, before it publishes its entry.
+    pub(crate) const ADD_AFTER_CHECK: u8 = 19;
+    /// `MultiChoiceHashtable`'s ADD: after it published its entry, before
+    /// it scans for the key's other entries (`settle_add`).
+    pub(crate) const ADD_BEFORE_SETTLE: u8 = 20;
+
     /// What a test installs: called with the phase.
     pub(crate) type Hook = Box<dyn FnMut(u8)>;
 

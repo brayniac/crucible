@@ -88,6 +88,23 @@ fn send_ping(stream: &mut TcpStream) -> bool {
     }
 }
 
+/// Wait until the server at `addr` answers a PING, for up to `timeout`, as
+/// `connection_reuse.rs` does: a fixed sleep before connecting is refused on
+/// a loaded machine, where the server takes longer to start listening.
+fn wait_for_server(addr: SocketAddr, timeout: Duration) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(100)) {
+            stream.set_nodelay(true).ok();
+            if send_ping(&mut stream) {
+                return true;
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
 /// Test that server responds before shutdown.
 #[test]
 #[serial]
@@ -97,10 +114,11 @@ fn test_server_responds_before_shutdown() {
 
     let (handle, shutdown) = start_test_server(cache_port, admin_port);
 
-    // Give server time to start
-    thread::sleep(Duration::from_millis(200));
-
     let addr: SocketAddr = format!("127.0.0.1:{}", cache_port).parse().unwrap();
+    assert!(
+        wait_for_server(addr, Duration::from_secs(30)),
+        "server did not start"
+    );
 
     // Verify we can connect before shutdown
     let mut conn = TcpStream::connect(addr).expect("Should connect before shutdown");
@@ -137,8 +155,11 @@ fn test_shutdown_timeout() {
 
     let (handle, shutdown) = start_test_server(cache_port, admin_port);
 
-    // Give server time to start
-    thread::sleep(Duration::from_millis(200));
+    let addr: SocketAddr = format!("127.0.0.1:{}", cache_port).parse().unwrap();
+    assert!(
+        wait_for_server(addr, Duration::from_secs(30)),
+        "server did not start"
+    );
 
     // Signal shutdown immediately
     let shutdown_time = Instant::now();
@@ -229,9 +250,11 @@ fn test_shutdown_with_background_maintenance() {
             let _ = server::async_native::run(&config, cache, shutdown, drain);
         })
     };
-    thread::sleep(Duration::from_millis(200));
-
     let addr: SocketAddr = format!("127.0.0.1:{cache_port}").parse().unwrap();
+    assert!(
+        wait_for_server(addr, Duration::from_secs(30)),
+        "server did not start"
+    );
     let mut conn = TcpStream::connect(addr).expect("connect");
     conn.set_nodelay(true).unwrap();
     conn.set_read_timeout(Some(Duration::from_secs(5))).ok();
