@@ -279,14 +279,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   command line that holds a control character, a key with one included, is now answered
   `CLIENT_ERROR bad command line format` (or `ERROR`, for a line that does not parse) and the
   connection is closed, with nothing in the line or after it run; so is a line that holds one
-  before its CRLF has arrived, as a TLS client at the memcache port sends. A key that a memcache
-  binary or RESP client stored with such a character cannot be named in memcache ASCII, so no
-  reply repeats it. Affects v0.2.0 to v0.5.1
+  before its CRLF has arrived, as a TLS client at the memcache port sends. This includes keys with
+  a tab or another control character that memcached itself accepts, although its protocol forbids
+  them: a key stored with one, by any client, can no longer be read or deleted over memcache
+  ASCII, and no reply there repeats it. Affects v0.2.0 to v0.5.1
 - Server: an upper-case HTTP `GET` or `DELETE` request line sent to a memcache port parsed as a
-  memcache `get` or `delete`, so without a `Host` header after it a `DELETE` deleted a key named
-  like its path, and what followed the request ran as commands. A line whose verb starts with an
-  upper-case letter and whose last token starts with `HTTP/` is now refused before it runs and
-  closes the connection, as memcached closes it. Affects v0.2.0 to v0.5.1
+  memcache `get` or `delete` and ran, so a `DELETE` deleted a key named like its path, and the
+  connection stayed open for what followed. A line whose verb starts with an upper-case letter and
+  whose last token starts with `HTTP/` is now refused before it runs and closes the connection, as
+  memcached closes it. Affects v0.2.0 to v0.5.1
 
 ### Fixed
 - Server: a memcache ASCII command that does not parse, such as an unknown command or `get` with no

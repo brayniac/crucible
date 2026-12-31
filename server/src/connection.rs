@@ -619,8 +619,9 @@ fn starts_with_storage_command(line: &[u8]) -> bool {
     .any(|v| verb.eq_ignore_ascii_case(v))
 }
 
-/// Whether `b` is an ASCII control byte. memcached allows none in a key, and
-/// a command line holds none but the CRLF that ends it.
+/// Whether `b` is an ASCII control byte. The memcache protocol document
+/// forbids them in a key (memcached itself does not check), and a command
+/// line holds none but the CRLF that ends it.
 #[inline]
 fn is_control_byte(b: u8) -> bool {
     b < 0x20 || b == 0x7f
@@ -667,14 +668,17 @@ fn first_control_byte(data: &[u8]) -> Option<usize> {
         .map(|p| at + p)
 }
 
-/// Whether `data`, which holds no CRLF, starts a command line with a control
-/// byte in it, other than a CR at its end, which may be the start of a CRLF.
-/// Such a line is refused once it ends; this refuses it without waiting for
+/// Whether the command line at the start of `data`, an incomplete command,
+/// holds a control byte other than the CRLF that ends it, or a CR at the end
+/// of `data`, which may be the start of one. Such a line is refused once the
+/// command is complete; this refuses it without waiting for a value, or for
 /// a CRLF that a client at the wrong port, such as a TLS client, may never
 /// send.
-fn partial_line_has_control_byte(data: &[u8]) -> bool {
-    let head = data.strip_suffix(b"\r").unwrap_or(data);
-    head.iter().any(|&b| is_control_byte(b))
+fn incomplete_command_has_control_byte(data: &[u8]) -> bool {
+    first_control_byte(data).is_some_and(|at| {
+        let rest = &data[at..];
+        rest != b"\r" && !rest.starts_with(b"\r\n")
+    })
 }
 
 /// Whether `line`, a command line that parsed as a memcache command, is an
@@ -2315,11 +2319,9 @@ impl Connection {
                     }
                 }
                 Ok(MemcacheParseProgress::Incomplete) => {
-                    // A line still waiting for its CRLF that already holds a
-                    // control byte is refused now: see
-                    // `partial_line_has_control_byte`.
-                    if !data.windows(2).any(|w| w == b"\r\n") && partial_line_has_control_byte(data)
-                    {
+                    // A line that already holds a control byte is refused
+                    // now, and does not wait for the rest of the command.
+                    if incomplete_command_has_control_byte(data) {
                         self.refuse_memcache_line(buf);
                     }
                     break;

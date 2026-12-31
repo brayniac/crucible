@@ -317,8 +317,8 @@ fn assert_one_error_line(out: &[u8], what: &str) {
 }
 
 /// A memcache ASCII command whose key holds a control byte is refused and
-/// the connection closed: memcached allows no control byte in a key, and it
-/// ends a line at a bare LF, so such a line may be more than one command.
+/// the connection closed: the protocol allows no control byte in a key, and
+/// memcached ends a line at a bare LF, so such a line may be more than one command.
 /// Nothing in the line or in its value runs, nothing is stored, and no reply
 /// holds a line break from a key, even for a key a binary client stored.
 #[test]
@@ -326,9 +326,10 @@ fn assert_one_error_line(out: &[u8], what: &str) {
 fn ascii_key_with_a_control_byte_is_refused_and_closes() {
     let server = TestServer::start(segment_cache());
     store_kept(&server);
-    // A value that holds commands; a large one is received by streaming.
+    // A value that holds commands; a large one, over the 64 KiB streaming
+    // threshold, is received by streaming.
     let small = b"delete kept\r\n".to_vec();
-    let large = b"delete kept\r\n".repeat(1000);
+    let large = b"delete kept\r\n".repeat(10_000);
     let mut cases: Vec<Vec<u8>> = Vec::new();
     for control in [b'\n', b'\r', b'\t', 0x00, 0x01, 0x1b, 0x7f] {
         for value in [&small, &large] {
@@ -355,6 +356,9 @@ fn ascii_key_with_a_control_byte_is_refused_and_closes() {
     // client at the wrong port sends.
     cases.push(b"\x16\x03\x01\x02\x00\x01\x00\x01\xfc\x03\x03".to_vec());
     cases.push(b"get a\nb".to_vec());
+    // A whole line whose value has not arrived.
+    cases.push(b"set a\nb 0 0 100\r\n".to_vec());
+    cases.push(b"append a\tb 0 0 100\r\n".to_vec());
 
     for input in &cases {
         let what = input.escape_ascii().to_string();
