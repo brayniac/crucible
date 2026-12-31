@@ -1,5 +1,5 @@
 //! A client that half-closes (`shutdown(SHUT_WR)`) after its requests, and
-//! reads until the end of the stream, as `printf 'PING\r\n' | nc -N` does,
+//! reads until the end of the stream, as `nc -N` does,
 //! gets every reply before the proxy closes the connection. A client that is
 //! gone, by a reset or a full close, is still cleaned up.
 //!
@@ -11,11 +11,6 @@
 //! poll and is still lost. RINGLINE-215 asks for the fix on main, a FIN that
 //! closes nothing (#809), on the 0.6 line. Run them with
 //! `cargo test -p proxy --test half_close -- --include-ignored`.
-//!
-//! The backend's held replies (`Backend::hold`) count on ringline dropping a
-//! backend connection's task when the proxy closes that connection, which
-//! 0.6.8 does at the FIN. If the runtime keeps a connection open after the
-//! FIN, the held loop must also end when the proxy has gone.
 //!
 //! The backend is a small in-process RESP server with GET, SET and PTTL. Its
 //! state is process-global, so the tests hold `TEST_MUTEX`, as `run_async`'s
@@ -168,7 +163,11 @@ impl AsyncEventHandler for FakeRedis {
                 }
                 for (reply, held) in replies {
                     while held && !backend().released {
-                        ringline::sleep(Duration::from_millis(1)).await;
+                        // Ends if the proxy closes the connection meanwhile.
+                        let closed = conn.with_data(|_| ringline::ParseResult::NeedMore);
+                        if let Ok(0) = ringline::timeout(Duration::from_millis(1), closed).await {
+                            return;
+                        }
                     }
                     if conn.send(&reply).is_err() {
                         return;
@@ -411,8 +410,8 @@ fn assert_replies(got: &[u8], reply: &[u8], n: usize) {
     }
 }
 
-/// Each case runs on this many connections: the reply was lost on some
-/// connections and not others.
+/// Each case runs on this many connections: whether a reply is lost can
+/// depend on timing.
 const TRIES: usize = 10;
 
 // ── Clients that half-close ─────────────────────────────────────────
@@ -572,8 +571,9 @@ fn a_client_that_resets_is_cleaned_up() {
 }
 
 /// A client that closes its connection fully with a long pipeline of
-/// requests outstanding is cleaned up once a reply finds it gone: the proxy
-/// does not run the rest of the pipeline.
+/// requests outstanding is cleaned up, at its FIN (ringline 0.6.8) or once a
+/// reply finds it gone (a runtime that keeps the connection open after a FIN):
+/// the proxy does not run the rest of the pipeline.
 ///
 /// To the proxy a full close looks the same as a half-close until it sends:
 /// both are a FIN. The client's kernel answers the first reply after the full
