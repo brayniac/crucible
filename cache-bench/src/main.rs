@@ -386,6 +386,11 @@ fn run_trace_replay<C: Cache>(
     if let Some(note) = replay::no_eviction_note(&outcome.measured, internal.as_ref()) {
         println!("note: {note}");
     }
+    if internal.is_none() {
+        println!(
+            "note: this backend reports no internal stats, so whether the cache filled was not checked"
+        );
+    }
 
     // The envelope check is a hard gate, not a warning: a point that served
     // expired/unknown hits, refused writes, or never filled is not a weaker

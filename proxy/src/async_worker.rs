@@ -105,7 +105,7 @@ const MAX_CONNECTIONS: u32 = 16_000;
 /// uses a timespec of the connection's own, not this pool.) So the timers in
 /// use never outnumber the connections, as long as each timer is given back
 /// when its wait ends. A client that disconnects while its command waits
-/// would not give it back (ringline 0.6.8), so [`bounded`] hands such a timer
+/// would not give it back (ringline 0.6.12), so [`bounded`] hands such a timer
 /// to the worker's `on_tick`, which gives it back within a tick: see
 /// [`HeldTimer`]. Commands beyond the pool would wait without a limit.
 ///
@@ -197,7 +197,7 @@ async fn bounded<F: Future>(limit: Option<Duration>, fut: F) -> Option<F::Output
 /// When ringline drops a client's task, because the client disconnected while
 /// a command was in flight, its driver state is not installed, and
 /// `SleepFuture::drop` then returns without giving its slot back to the
-/// worker's timer pool (ringline 0.6.8), which would run out after
+/// worker's timer pool (ringline 0.6.12), which would run out after
 /// [`TIMER_SLOTS`] such disconnects. Dropping this while the wait is pending
 /// hands the timer to [`ORPHANED_TIMERS`], and the worker's `on_tick`, where
 /// the driver state is installed, drops it.
@@ -342,7 +342,7 @@ const REQUEST_TOO_LARGE: &[u8] = b"-ERR request too large\r\n";
 ///
 /// One send at a time is in flight on the connection, and nothing else sends
 /// on it. This is what makes the awaited [`ringline::SendFuture`] that send's:
-/// ringline 0.6.8 keeps one send result per connection, so with two sends in
+/// ringline 0.6.12 keeps one send result per connection, so with two sends in
 /// flight the first future could resolve with the second's result, or the
 /// second's with the first's.
 ///
@@ -1323,7 +1323,7 @@ impl Drop for CloseIfDropped {
 /// When ringline drops a client's task, because the client disconnected while
 /// it waited on a connect, its driver state is not installed, and
 /// `ConnectFuture::drop` then returns without clearing the waiter flag that
-/// tells ringline to close a connect nobody waits for (ringline 0.6.8). The
+/// tells ringline to close a connect nobody waits for (ringline 0.6.12). The
 /// connection would then complete and stay open until the node closed it.
 /// Dropping this while the connect is pending hands the `ConnectFuture` to
 /// [`ORPHANED_CONNECTS`], and the worker's `on_tick` polls it until it
@@ -1381,17 +1381,11 @@ fn finish_orphaned_connects(ctx: &mut DriverCtx<'_>) {
     ORPHANED_CONNECTS.with(|c| c.borrow_mut().extend(still));
 }
 
-/// Close a backend connection, unless it is closed already.
-///
-/// `ConnCtx::close` does not check the connection's generation: on a
-/// connection the backend has closed and ringline has released, it would
-/// close whatever connection now holds the slot, so `is_alive` is checked
-/// first.
+/// Close a backend connection. Does nothing if it is closed already, or if
+/// ringline has released it and its slot holds another connection:
+/// `ConnCtx::close` checks the generation (ringline 0.6.10 and later).
 fn close_backend(conn: &Client) {
-    let conn = conn.conn();
-    if conn.is_alive() {
-        conn.close();
-    }
+    conn.conn().close();
 }
 
 /// Close the backend connections of client tasks dropped on this worker.

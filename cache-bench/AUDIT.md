@@ -60,7 +60,7 @@ Non-TTL formats (`oracleGeneral`, `oracleGeneralCsv`, where `ttl_secs = 0` and `
 - **Fill-envelope check:** `replay::envelope_verdict` rejects runs with `total_segments > 0`, `free_segments > 8`, and `free_segments * 100 > total_segments * 25`. Both `SegCache` and `CacheRs` populate `CacheInternalStats::{free_segments, total_segments, live_bytes, written_bytes, capacity_bytes}`.
 - **Known gaps (follow-ups):**
   - `SlabCache` and `HeapCache` inherit the default `Cache::internal_stats() -> None`, so `envelope_verdict`'s fill check is skipped on `oracleGeneral` replays for those backends.
-  - `CacheRs::internal_stats()` reads metriken's process-global registry; if `cache-rs`'s `metrics` feature is disabled, `find_counter("segment_evict")` returns `None` and the fill check is skipped.
+  - `CacheRs::internal_stats()` reads metriken's process-global registry. `cache-rs`'s `metrics` feature is disabled (see `cache-bench/Cargo.toml`), so `find_counter("segment_evict")` returns `None` and the fill check is skipped; the replay prints a note that it was.
   - `cache.internal_stats()` is read once at the end of replay rather than differenced across the warmup boundary, so cumulative counters (`evictions`, `demotions`, `expirations`, `disk_hits`) include warmup activity even though `no_eviction_note` labels them "in the measured window".
 
 ## 5. OMR (`miss_ratio`) and BMR (`byte_miss_ratio`) Co-Reporting

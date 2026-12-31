@@ -214,11 +214,11 @@ mod adapter {
     /// read by name -- the same pattern crucible's admin endpoint uses at
     /// `server/src/admin/mod.rs:179`.
     ///
-    /// Returns `None` when the counter is absent, which it always is now:
-    /// cache-rs keeps its counters behind a `metrics` feature, and that is off
-    /// here (see `cache-bench/Cargo.toml`). The honest answer is then "no
-    /// stats", which `envelope_verdict` treats as un-checkable. Substituting a non-zero placeholder would defeat the
-    /// check this exists to feed.
+    /// Returns `None` when the counter is absent. It is always absent while
+    /// cache-rs's `metrics` feature is off, as it is here (see
+    /// `cache-bench/Cargo.toml`). The honest answer is then "no stats", which
+    /// `envelope_verdict` treats as un-checkable. Substituting a non-zero
+    /// placeholder would defeat the check this exists to feed.
     ///
     /// Shared by `internal_stats` (which needs presence/absence to decide
     /// `Some`/`None`) and `segment_evict_count` (the test's delta helper), so

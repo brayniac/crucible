@@ -3,10 +3,10 @@
 //! gets every reply before the proxy closes the connection. A client that is
 //! gone, by a reset or a full close, is still cleaned up.
 //!
-//! The half-close tests are ignored: on ringline 0.6.8 they all fail, with no
+//! The half-close tests are ignored: on ringline 0.6.12 they all fail, with no
 //! reply at all. At the client's FIN, ringline closes the connection and drops
 //! the connection's task, so the proxy cannot send what it has not sent yet.
-//! ringline's release/0.6.x (#1207, unreleased) delivers what the task sends
+//! ringline's release/0.6.x (#1207, not in 0.6.12) delivers what the task sends
 //! in the poll the FIN woke, but a reply from the backend comes in a later
 //! poll and is still lost. RINGLINE-215 asks for the fix on main, a FIN that
 //! closes nothing (#809), on the 0.6 line. Run them with
@@ -571,7 +571,7 @@ fn a_client_that_resets_is_cleaned_up() {
 }
 
 /// A client that closes its connection fully with a long pipeline of
-/// requests outstanding is cleaned up, at its FIN (ringline 0.6.8) or once a
+/// requests outstanding is cleaned up, at its FIN (ringline 0.6.12) or once a
 /// reply finds it gone (a runtime that keeps the connection open after a FIN):
 /// the proxy does not run the rest of the pipeline.
 ///

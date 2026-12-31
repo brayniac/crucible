@@ -8,7 +8,7 @@
 //! - **Tasks dropped mid-wait.** ringline drops the task of a connection
 //!   whose client leaves while the task waits, outside the poll where its
 //!   driver state is installed, and `SleepFuture::drop` then returns without
-//!   giving its slot back (ringline 0.6.8). Each such disconnect would lose
+//!   giving its slot back (ringline 0.6.12). Each such disconnect would lose
 //!   a slot for the life of the process.
 //!
 //! [`pause`] handles both. It takes a slot with `ringline::try_sleep`; when
