@@ -3304,6 +3304,12 @@ mod own_eviction_hook {
 
     thread_local! {
         static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        static FIRED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    /// How many times a fallback reached the hook's point on this thread.
+    pub(crate) fn fired() -> u64 {
+        FIRED.with(std::cell::Cell::get)
     }
 
     /// Run `hook` at the next such point on this thread.
@@ -3317,6 +3323,7 @@ mod own_eviction_hook {
     }
 
     pub(super) fn fire(cache: &SlabCache) {
+        FIRED.with(|f| f.set(f.get() + 1));
         if let Some(hook) = HOOK.with(|h| h.borrow_mut().take()) {
             hook(cache);
         }
@@ -3364,7 +3371,11 @@ mod own_eviction_races {
     /// A one-slab cache holding `KEY` as `41`, full, so that the next store
     /// evicts the slab that holds it.
     fn full_cache() -> SlabCache {
-        let capacity = slab_capacity();
+        full_cache_of(slab_capacity())
+    }
+
+    /// [`full_cache`] for a known [`slab_capacity`].
+    fn full_cache_of(capacity: usize) -> SlabCache {
         let cache = cache();
         cache.set_item(KEY, b"41", TTL).unwrap();
         for i in 0..capacity - 1 {
@@ -3436,6 +3447,80 @@ mod own_eviction_races {
         assert_eq!(cache.increment(KEY, 1, Some(0), Some(TTL)), Ok(42));
         assert!(!own_eviction_hook::take_unfired());
         assert_eq!(cache.get_item(KEY).as_deref(), Some(&b"100"[..]));
+    }
+
+    /// One command against one DELETE of the same key on another thread, on
+    /// a full cache, round after round for about two seconds: an EXPIRE
+    /// leaves the key absent, an INCR absent or created again as `1`. The
+    /// DELETE is delayed by a time that varies by round, so that it lands
+    /// at every point of the command, including the fallback's window.
+    #[test]
+    fn a_delete_racing_a_command_whose_write_evicts_wins() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Barrier, Mutex};
+
+        let capacity = slab_capacity();
+        let current: Arc<Mutex<Option<Arc<SlabCache>>>> = Arc::new(Mutex::new(None));
+        let barrier = Arc::new(Barrier::new(2));
+        let stop = Arc::new(AtomicBool::new(false));
+        let deleter = {
+            let (current, barrier, stop) = (current.clone(), barrier.clone(), stop.clone());
+            std::thread::spawn(move || {
+                for r in 0u64.. {
+                    barrier.wait();
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let cache = current.lock().unwrap().clone().unwrap();
+                    for _ in 0..(r.wrapping_mul(0x9e37_79b9) >> 7) % 16384 {
+                        std::hint::spin_loop();
+                    }
+                    cache.delete_item(KEY);
+                    drop(cache);
+                    barrier.wait();
+                }
+            })
+        };
+        let start = std::time::Instant::now();
+        let fired = own_eviction_hook::fired();
+        let mut rounds = 0u64;
+        let mut wrong = Vec::new();
+        // On a loaded machine two seconds may bring no fallback: go on
+        // until one ran, for a minute at most.
+        while start.elapsed() < Duration::from_secs(2)
+            || (own_eviction_hook::fired() == fired && start.elapsed() < Duration::from_secs(60))
+        {
+            let incr = rounds % 2 == 0;
+            let cache = Arc::new(full_cache_of(capacity));
+            *current.lock().unwrap() = Some(cache.clone());
+            barrier.wait();
+            let answer = if incr {
+                format!("{:?}", cache.increment(KEY, 1, Some(0), Some(TTL)))
+            } else {
+                format!("{:?}", Cache::expire(&*cache, KEY, TTL))
+            };
+            barrier.wait();
+            let left = cache.get_item(KEY);
+            let ok = if incr {
+                left.is_none() || left.as_deref() == Some(&b"1"[..])
+            } else {
+                left.is_none()
+            };
+            if !ok && wrong.len() < 10 {
+                let command = if incr { "INCR" } else { "EXPIRE" };
+                wrong.push(format!("{command} answered {answer}, left {left:?}"));
+            }
+            rounds += 1;
+        }
+        stop.store(true, Ordering::Release);
+        barrier.wait();
+        deleter.join().unwrap();
+        let fallbacks = own_eviction_hook::fired() - fired;
+        assert!(fallbacks > 0, "no fallback ran in {rounds} rounds");
+        assert!(
+            wrong.is_empty(),
+            "{rounds} rounds, {fallbacks} fallbacks; a DELETE was undone: {wrong:?}"
+        );
     }
 
     /// Without a race the command keeps its value.
