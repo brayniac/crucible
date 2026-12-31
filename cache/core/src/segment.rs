@@ -399,6 +399,9 @@ pub(crate) mod interpose {
     /// the flush pins it. A segment evicted, freed and reused here is pinned
     /// in its next incarnation (CRUCIBLE-139).
     pub(crate) const FLUSH_BEFORE_PIN: u8 = 22;
+    /// A disk layer's eviction: after it claimed the segment, before it
+    /// unlinks the segment's items. Lookups decline them from here on.
+    pub(crate) const DISK_SEGMENT_CLAIMED: u8 = 23;
 
     /// `MultiChoiceHashtable`'s ADD: after its check that the key is
     /// absent, before it publishes its entry.

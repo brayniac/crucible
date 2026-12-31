@@ -1013,7 +1013,17 @@ impl IoUringDiskLayer {
         // only then is a `ref_count` read final, because from here the count
         // can only fall. `ref_count_seqcst` because the claim CAS is the store
         // half of the Dekker pair this load completes (#129).
+        //
+        // From the claim on, a DELETE declines the segment's entries: a
+        // command on this thread that read one must know of it.
+        crate::own_eviction::before_claim(|watched| {
+            let watched = ItemLocation::from_location(watched);
+            watched.pool_id() == self.pool.pool_id()
+                && watched.segment_id(self.pool.layout()) == segment_id
+        });
         let claimed = crate::layer::try_claim_for_clear(segment);
+        #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+        crate::segment::interpose::fire(crate::segment::interpose::DISK_SEGMENT_CLAIMED);
         if !claimed || segment.ref_count_seqcst() > 0 {
             self.drain_segment_from_hashtable(segment_id, hashtable);
             // Returned to the pool once the readers still holding it unpin,

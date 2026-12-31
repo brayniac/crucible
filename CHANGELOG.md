@@ -257,7 +257,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   method `settle_pinned` finishes a write made with `cas_location`, as CAS does: it removes
   duplicate entries of the key and returns them, each with the guard its `pin` or `pin_evicted`
   closure returned before it was unlinked, for the caller to retire. `settle` is the same without
-  guards, and is provided. An implementor of `KeyVerifier`
+  guards, and is provided. The new required method `locate` is `contains`, returning where the key's
+  item is; `contains` is now provided. An implementor of `KeyVerifier`
   whose locations do not change when their storage is reused should override the new method
   `holds_other_key`
 - With the heap backend, INCR, DECR, APPEND, PREPEND and CAS store the new value before they evict
@@ -375,12 +376,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   client saw it; a memcache one would now be answered `NOT_STORED`, or the binary protocol's
   "key exists" or "key not found" status (to a quiet request too). Not in a release
 - With the segment backend and the cache full, RESP `SET` with `XX` and memcache replace could lose
-  the key when the write of the new value evicted the segment holding it, most often under
-  `policy = "fifo"`, where the segment evicted is the oldest. The SET answered null (memcache
-  replace answered `NOT_STORED`, and the binary protocol "key not found"), and the key was gone,
-  though no other client had touched it. The write now reports when its own eviction took the
-  key's item, and the new value is stored; a DEL or flush of the key by another client in between
-  still wins. Affects v0.2.0 to v0.5.1
+  the key when the write of the new value evicted the segment holding it, under every policy but
+  `merge` in our runs, and most often under `s3fifo`. The SET answered null (memcache replace
+  answered `NOT_STORED`, and the binary protocol "key not found"), and the key was gone, though no
+  other client had touched it. The write now reports when its own eviction took the key's item, and
+  the new value is stored; a DEL or flush of the key by another client in between still wins.
+  Affects v0.2.0 to v0.5.1
+- With the segment backend and a disk tier, a DEL by another client could be undone by an INCR,
+  DECR, EXPIRE, APPEND, PREPEND or memcache cas whose own write was evicting the disk segment that
+  held the key: the DEL answered that there was no key, and the command then stored it again. The
+  DEL now wins. Not in a release
 - With the segment backend and the cache full, INCR, DECR, INCRBY and DECRBY (RESP) and incr,
   decr and cas (memcache) could lose the key when the write of the new value evicted the segment
   holding it, most often under `policy = "fifo"`, where the segment evicted is the oldest. INCR

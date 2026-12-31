@@ -3,12 +3,14 @@
 //!
 //! A read-modify-write -- INCR, EXPIRE, APPEND, PREPEND, memcache `cas` --
 //! reads an item, writes the new value, and publishes it with a
-//! compare-and-swap on the read item's location. On a full cache the write
+//! compare-and-swap on the read item's location. REPLACE and SET XX find the
+//! key, write, and update the entry the key has then. On a full cache the write
 //! makes space first, and that eviction can take the very item that was
 //! read: its entry is then gone, the swap fails, and a retry finds the key
 //! absent. EXPIRE answered `:0`, INCR started the counter again from its
 //! initial value, and APPEND reported the key missing, although nothing but
-//! the command itself had touched the key.
+//! the command itself had touched the key. REPLACE answered that there was no
+//! key, and it was gone.
 //!
 //! # The watch
 //!
@@ -91,6 +93,16 @@
 //! holds with "declined the entry" beside "saw the unlink". The window then
 //! lasts as long as the slab's eviction, milliseconds for a slab of many
 //! small items, but still opens only when the slab holds the item read.
+//!
+//! A disk layer's eviction does the same to a watched entry: it locks the
+//! segment before it unlinks the segment's items. [`before_claim`] opens the
+//! window before that. On the io_uring tier the entries of a flushed segment
+//! are not even unlinked, as their keys are only on disk: they stay, and
+//! every lookup declines them. The watch then ends with a [`Pending`] but not
+//! `taken`, and the command swaps the entry for its own, which succeeds only
+//! if it still names the item found. A command swaps such an entry, or one it
+//! read, and must check its [`Pending`] all the same: a DELETE in the window
+//! was told that the key is absent.
 //!
 //! # Cost
 //!
@@ -315,8 +327,9 @@ pub(crate) struct Ended<'a> {
     pub(crate) taken: bool,
     /// Where the watched item's entry is now, if not taken.
     pub(crate) location: Option<Location>,
-    /// Set if this thread was about to remove the entry: held until the
-    /// command has published and checked for removals, see
+    /// Set if this thread was about to remove the entry, or locked the disk
+    /// segment that holds its item (then perhaps without `taken`): held until
+    /// the command has published and checked for removals, see
     /// [`Pending::removed_meanwhile`].
     pub(crate) pending: Option<Pending<'a>>,
 }
@@ -404,6 +417,16 @@ impl Drop for Pending<'_> {
 #[inline]
 pub(crate) fn before_remove(location: u64) {
     if WATCHED.with(Cell::get) == location && location != NONE {
+        enter();
+    }
+}
+
+/// An eviction on this thread is about to lock a segment, after which lookups
+/// decline its entries; `holds` tells whether a location is in that segment.
+/// Must be called before the segment is locked.
+pub(crate) fn before_claim(holds: impl FnOnce(Location) -> bool) {
+    let watched = WATCHED.with(Cell::get);
+    if watched != NONE && holds(Location::from_raw(watched)) {
         enter();
     }
 }
@@ -607,16 +630,7 @@ mod loom_tests {
         if slot.load(Ordering::Acquire) != 1 {
             return;
         }
-        // As `enter`, from `before_remove`.
-        fallbacks.started.0.fetch_add(1, Ordering::SeqCst);
-        let kills_seen =
-            fallbacks.kills[stripe(crate::key_locks::key_hash(key))].load(Ordering::SeqCst);
-        let pending = Pending {
-            fallbacks,
-            key,
-            kills_seen,
-            flushes_seen,
-        };
+        let pending = fallbacks.enter(key, flushes_seen);
         if slot
             .compare_exchange(1, 0, Ordering::Release, Ordering::Relaxed)
             .is_err()
