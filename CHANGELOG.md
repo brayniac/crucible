@@ -301,8 +301,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   read now goes on from where the last one stopped. What a client had sent of an unfinished request
   was also kept without a limit, so one client could use up the proxy's memory. A request still
   unfinished after 1 GiB, the limit `crucible-server` has, is now answered
-  `-ERR request too large` and the connection closed. An idle client no longer keeps the memory of
-  its longest request. Affects v0.2.10 to v0.5.1
+  `-ERR request too large` and the connection closed. Once a long request has run, the proxy frees
+  its own buffer of it. Affects v0.2.10 to v0.5.1
 - Server: clients that disconnected while their GET waited for a disk read turned the disk tier
   off for that worker until the server restarted. Each disconnect during a read lost one of the
   worker's 64 disk read buffers. Once all were gone, every disk read on the worker was a miss, with

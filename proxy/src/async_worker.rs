@@ -313,7 +313,8 @@ const SEND_RETRY: Duration = Duration::from_millis(1);
 /// A kept reply buffer of at most this capacity is reused for the next
 /// replies; a larger one, left by a long reply, is freed once sent. An idle
 /// client holds at most this much for its replies (2000 of them at most
-/// 32 MB), and as much for its requests.
+/// 32 MB). [`free_if_drained`] applies the same limit to the proxy's buffer
+/// of its requests; what ringline's receive buffer keeps is not counted.
 const KEEP_CAPACITY: usize = 16 * 1024;
 
 /// The longest incomplete request a client may send, as in `crucible-server`:
@@ -450,10 +451,10 @@ fn reusable(mut data: BytesMut) -> BytesMut {
 }
 
 /// Free the memory of `buf`, a client's requests, if all of them have run and
-/// it has held more than [`KEEP_CAPACITY`] since it was allocated: an idle
-/// client does not keep the memory of its longest request. `held` is the most
-/// it has held; its capacity does not tell, as it leaves out what was split
-/// off.
+/// it has held more than [`KEEP_CAPACITY`] since it was allocated: the
+/// proxy's buffer does not keep the memory of a client's longest request while
+/// it is idle. `held` is the most it has held; its capacity does not tell, as
+/// it leaves out what was split off.
 fn free_if_drained(buf: &mut BytesMut, held: &mut usize) {
     if buf.is_empty() && *held > KEEP_CAPACITY {
         *buf = BytesMut::new();
@@ -584,7 +585,8 @@ fn head_request<'a>(
     scan: &mut Scan,
     parse: impl Fn(&'a [u8]) -> Result<(Command<'a>, usize), ParseError>,
 ) -> Head<'a> {
-    // Until the scan has read the request's header, at most 23 bytes.
+    // Nothing of the request is scanned yet: it is new, or its header, at most
+    // 23 bytes, has not all arrived.
     if scan.is_fresh() {
         match parse(buf) {
             // The parser returns a flush without reading its arguments, such
