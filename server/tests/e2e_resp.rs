@@ -2,56 +2,25 @@
 //!
 //! Basic functional tests for Redis RESP protocol operations.
 
+mod common;
+
+use common::TestServer;
 use serial_test::serial;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::TcpStream;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
-/// Get an available port for testing.
-fn get_available_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
-}
-
-/// Wait for the server to be ready by polling the port.
-fn wait_for_server(addr: SocketAddr, timeout: Duration) -> bool {
-    let start = std::time::Instant::now();
-    while start.elapsed() < timeout {
-        if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(50)) {
-            stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
-            if stream.write_all(b"*1\r\n$4\r\nPING\r\n").is_ok() {
-                let mut buf = [0u8; 32];
-                if let Ok(n) = stream.read(&mut buf)
-                    && n >= 5
-                    && &buf[..5] == b"+PONG"
-                {
-                    return true;
-                }
-            }
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
-    false
-}
-
-/// Start a test server and return the shutdown flag.
-fn start_test_server(cache_port: u16) -> (thread::JoinHandle<()>, Arc<AtomicBool>) {
-    start_segment_test_server(cache_port, false)
+/// Start a test server and wait until it answers.
+fn start_test_server() -> TestServer {
+    start_segment_test_server(false)
 }
 
 /// Start a test server on the segment backend, its listener taking FLUSHALL
-/// and FLUSHDB if `allow_flush`, and return the shutdown flag.
-fn start_segment_test_server(
-    cache_port: u16,
-    allow_flush: bool,
-) -> (thread::JoinHandle<()>, Arc<AtomicBool>) {
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let shutdown_clone = shutdown.clone();
-
-    let handle = thread::spawn(move || {
+/// and FLUSHDB if `allow_flush`, and wait until it answers.
+fn start_segment_test_server(allow_flush: bool) -> TestServer {
+    TestServer::start(common::resp_ping, move |cache_port, shutdown| {
         let config_str = format!(
             r#"
             [workers]
@@ -59,9 +28,9 @@ fn start_segment_test_server(
 
             [cache]
             backend = "segment"
-            heap_size = "64MB"
+            heap_size = "16MB"
             segment_size = "1MB"
-            hashtable_power = 18
+            hashtable_power = 16
 
             [[listener]]
             protocol = "resp"
@@ -73,20 +42,18 @@ fn start_segment_test_server(
             "#
         );
 
-        let config: server::Config = toml::from_str(&config_str).unwrap();
+        let config = common::config(&config_str)?;
         let cache = segcache::SegCache::builder()
             .heap_size(config.cache.heap_size)
             .segment_size(config.cache.segment_size)
             .hashtable_power(config.cache.hashtable_power)
             .build()
-            .unwrap();
+            .map_err(|e| format!("cache: {e:?}"))?;
 
         // Use a short drain timeout for tests
         let drain_timeout = Duration::from_millis(500);
-        let _ = server::async_native::run(&config, cache, shutdown_clone, drain_timeout);
-    });
-
-    (handle, shutdown)
+        common::run(&config, cache, shutdown, drain_timeout)
+    })
 }
 
 /// Stop the test server and wait for it to fully shut down.
@@ -94,19 +61,10 @@ fn start_segment_test_server(
 /// This MUST join the server thread to ensure global statics (CONFIG_CHANNEL,
 /// WORKERS_INITIALIZED, CONNECTIONS_ACTIVE) are in a clean state before the
 /// next `#[serial]` test starts.
-fn stop_test_server(handle: thread::JoinHandle<()>, shutdown: Arc<AtomicBool>) {
-    shutdown.store(true, Ordering::SeqCst);
-
-    // Wait for the server thread to actually finish. The drain timeout in the
-    // test config is 500ms, so the server should stop within ~1s.
-    let start = std::time::Instant::now();
-    while !handle.is_finished() && start.elapsed() < Duration::from_secs(5) {
-        thread::sleep(Duration::from_millis(50));
-    }
-
-    if handle.is_finished() {
-        let _ = handle.join();
-    }
+fn stop_test_server(server: TestServer) {
+    // The drain timeout in the test config is 500ms, so the server should
+    // stop within ~1s.
+    server.stop(Duration::from_secs(5));
 
     // Brief pause for kernel to release the listening socket (TIME_WAIT).
     thread::sleep(Duration::from_millis(100));
@@ -157,14 +115,8 @@ fn del_cmd(key: &str) -> Vec<u8> {
 #[test]
 #[serial]
 fn test_ping() {
-    let cache_port = get_available_port();
-    let (handle, shutdown) = start_test_server(cache_port);
-
-    let addr: SocketAddr = format!("127.0.0.1:{}", cache_port).parse().unwrap();
-    assert!(
-        wait_for_server(addr, Duration::from_secs(5)),
-        "Server failed to start within timeout"
-    );
+    let server = start_test_server();
+    let addr = server.addr();
 
     let mut conn = TcpStream::connect(addr).expect("Failed to connect");
     conn.set_nodelay(true).unwrap();
@@ -174,21 +126,15 @@ fn test_ping() {
 
     // Close connection before stopping server
     drop(conn);
-    stop_test_server(handle, shutdown);
+    stop_test_server(server);
 }
 
 /// Test SET and GET cycle.
 #[test]
 #[serial]
 fn test_set_get() {
-    let cache_port = get_available_port();
-    let (handle, shutdown) = start_test_server(cache_port);
-
-    let addr: SocketAddr = format!("127.0.0.1:{}", cache_port).parse().unwrap();
-    assert!(
-        wait_for_server(addr, Duration::from_secs(5)),
-        "Server failed to start within timeout"
-    );
+    let server = start_test_server();
+    let addr = server.addr();
 
     let mut conn = TcpStream::connect(addr).expect("Failed to connect");
     conn.set_nodelay(true).unwrap();
@@ -202,21 +148,15 @@ fn test_set_get() {
     assert_eq!(&resp, b"$7\r\nmyvalue\r\n", "GET should return the value");
 
     drop(conn);
-    stop_test_server(handle, shutdown);
+    stop_test_server(server);
 }
 
 /// Test GET on non-existent key.
 #[test]
 #[serial]
 fn test_get_nonexistent() {
-    let cache_port = get_available_port();
-    let (handle, shutdown) = start_test_server(cache_port);
-
-    let addr: SocketAddr = format!("127.0.0.1:{}", cache_port).parse().unwrap();
-    assert!(
-        wait_for_server(addr, Duration::from_secs(5)),
-        "Server failed to start within timeout"
-    );
+    let server = start_test_server();
+    let addr = server.addr();
 
     let mut conn = TcpStream::connect(addr).expect("Failed to connect");
     conn.set_nodelay(true).unwrap();
@@ -225,21 +165,15 @@ fn test_get_nonexistent() {
     assert_eq!(&resp, b"$-1\r\n", "GET on missing key should return nil");
 
     drop(conn);
-    stop_test_server(handle, shutdown);
+    stop_test_server(server);
 }
 
 /// Test DEL command.
 #[test]
 #[serial]
 fn test_del() {
-    let cache_port = get_available_port();
-    let (handle, shutdown) = start_test_server(cache_port);
-
-    let addr: SocketAddr = format!("127.0.0.1:{}", cache_port).parse().unwrap();
-    assert!(
-        wait_for_server(addr, Duration::from_secs(5)),
-        "Server failed to start within timeout"
-    );
+    let server = start_test_server();
+    let addr = server.addr();
 
     let mut conn = TcpStream::connect(addr).expect("Failed to connect");
     conn.set_nodelay(true).unwrap();
@@ -257,21 +191,15 @@ fn test_del() {
     assert_eq!(&resp, b"$-1\r\n", "GET after DEL should return nil");
 
     drop(conn);
-    stop_test_server(handle, shutdown);
+    stop_test_server(server);
 }
 
 /// Test multiple concurrent connections.
 #[test]
 #[serial]
 fn test_concurrent_connections() {
-    let cache_port = get_available_port();
-    let (handle, shutdown) = start_test_server(cache_port);
-
-    let addr: SocketAddr = format!("127.0.0.1:{}", cache_port).parse().unwrap();
-    assert!(
-        wait_for_server(addr, Duration::from_secs(5)),
-        "Server failed to start within timeout"
-    );
+    let server = start_test_server();
+    let addr = server.addr();
 
     // Open multiple connections
     let mut connections: Vec<TcpStream> = (0..10)
@@ -317,16 +245,13 @@ fn test_concurrent_connections() {
 
     // Close all connections before stopping
     drop(connections);
-    stop_test_server(handle, shutdown);
+    stop_test_server(server);
 }
 
 /// Start a test server on the heap backend with hashes, lists and sets
 /// enabled.
-fn start_heap_test_server(cache_port: u16) -> (thread::JoinHandle<()>, Arc<AtomicBool>) {
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let shutdown_clone = shutdown.clone();
-
-    let handle = thread::spawn(move || {
+fn start_heap_test_server() -> TestServer {
+    TestServer::start(common::resp_ping, |cache_port, shutdown| {
         let config_str = format!(
             r#"
             [workers]
@@ -347,20 +272,17 @@ fn start_heap_test_server(cache_port: u16) -> (thread::JoinHandle<()>, Arc<Atomi
             "#
         );
 
-        let config: server::Config = toml::from_str(&config_str).unwrap();
-        config.validate().unwrap();
+        let config = common::validated_config(&config_str)?;
         let cache = heap_cache::HeapCache::builder()
             .memory_limit(config.cache.heap_size)
             .hashtable_power(config.cache.hashtable_power)
             .data_structures(config.cache.data_structures)
             .build()
-            .unwrap();
+            .map_err(|e| format!("cache: {e:?}"))?;
 
         let drain_timeout = Duration::from_millis(500);
-        let _ = server::async_native::run(&config, cache, shutdown_clone, drain_timeout);
-    });
-
-    (handle, shutdown)
+        common::run(&config, cache, shutdown, drain_timeout)
+    })
 }
 
 /// A RESP request of the space-separated `args`.
@@ -396,14 +318,8 @@ fn exchange(stream: &mut TcpStream, args: &str, expected: &[u8]) -> Vec<u8> {
 #[test]
 #[serial]
 fn test_heap_data_structures() {
-    let cache_port = get_available_port();
-    let (handle, shutdown) = start_heap_test_server(cache_port);
-
-    let addr: SocketAddr = format!("127.0.0.1:{}", cache_port).parse().unwrap();
-    assert!(
-        wait_for_server(addr, Duration::from_secs(5)),
-        "Server failed to start within timeout"
-    );
+    let server = start_heap_test_server();
+    let addr = server.addr();
 
     let mut conn = TcpStream::connect(addr).expect("Failed to connect");
     conn.set_nodelay(true).unwrap();
@@ -449,7 +365,7 @@ fn test_heap_data_structures() {
     }
 
     drop(conn);
-    stop_test_server(handle, shutdown);
+    stop_test_server(server);
 }
 
 /// Hashes written past the memory limit, through a server on the heap
@@ -468,7 +384,6 @@ fn test_heap_hashes_past_the_memory_limit_are_evicted() {
         heap_cache::EvictionPolicy::Lfu,
         heap_cache::EvictionPolicy::Random,
     ] {
-        let cache_port = get_available_port();
         let cache = Arc::new(
             heap_cache::HeapCache::builder()
                 .memory_limit(LIMIT)
@@ -478,11 +393,10 @@ fn test_heap_hashes_past_the_memory_limit_are_evicted() {
                 .build()
                 .unwrap(),
         );
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let handle = {
-            let (cache, shutdown) = (cache.clone(), shutdown.clone());
-            thread::spawn(move || {
-                let config: server::Config = toml::from_str(&format!(
+        let server = {
+            let cache = cache.clone();
+            TestServer::start(common::resp_ping, move |cache_port, shutdown| {
+                let config = common::validated_config(&format!(
                     r#"
                     [workers]
                     threads = 2
@@ -501,23 +415,17 @@ fn test_heap_hashes_past_the_memory_limit_are_evicted() {
                     [metrics]
                     address = "127.0.0.1:0"
                     "#
-                ))
-                .unwrap();
-                config.validate().unwrap();
-                let _ = server::async_native::run_shared(
+                ))?;
+                server::async_native::run_shared(
                     &config,
-                    cache,
+                    cache.clone(),
                     shutdown,
                     Duration::from_millis(500),
-                );
+                )
+                .map_err(|e| e.to_string())
             })
         };
-
-        let addr: SocketAddr = format!("127.0.0.1:{cache_port}").parse().unwrap();
-        assert!(
-            wait_for_server(addr, Duration::from_secs(5)),
-            "{policy:?}: server failed to start"
-        );
+        let addr = server.addr();
         let mut conn = TcpStream::connect(addr).expect("connect");
         conn.set_nodelay(true).unwrap();
 
@@ -557,7 +465,7 @@ fn test_heap_hashes_past_the_memory_limit_are_evicted() {
         );
 
         drop(conn);
-        stop_test_server(handle, shutdown);
+        stop_test_server(server);
     }
 }
 
@@ -586,13 +494,8 @@ fn read_reply(stream: &mut TcpStream, len: usize) -> Vec<u8> {
 #[test]
 #[serial]
 fn test_flush_with_an_argument() {
-    let cache_port = get_available_port();
-    let (handle, shutdown) = start_segment_test_server(cache_port, true);
-    let addr: SocketAddr = format!("127.0.0.1:{cache_port}").parse().unwrap();
-    assert!(
-        wait_for_server(addr, Duration::from_secs(60)),
-        "Server failed to start within timeout"
-    );
+    let server = start_segment_test_server(true);
+    let addr = server.addr();
 
     let cases: &[(&str, bool)] = &[
         ("FLUSHALL ASYNC", true),
@@ -655,5 +558,5 @@ fn test_flush_with_an_argument() {
         }
     }
 
-    stop_test_server(handle, shutdown);
+    stop_test_server(server);
 }
