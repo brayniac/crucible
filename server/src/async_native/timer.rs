@@ -92,8 +92,8 @@ impl Drop for HeldTimer {
 /// wake the tasks that wait without one if none were woken for
 /// [`WAKE_EVERY`].
 pub(crate) fn tick() {
-    // Taken out before the drops: dropping a `SleepFuture` does not touch the
-    // list.
+    // Taken out first, so that the list is not borrowed while the timers are
+    // dropped.
     let orphaned = ORPHANED.with(|t| {
         let mut t = t.borrow_mut();
         (!t.is_empty()).then(|| std::mem::take(&mut *t))
@@ -139,16 +139,13 @@ mod tests {
         for f in &mut futs {
             assert!(f.as_mut().poll(&mut cx).is_pending());
         }
-        LAST_WAKE.with(|t| t.set(Some(Instant::now())));
+        // A last wake ahead of the clock is less than `WAKE_EVERY` ago however
+        // long this thread is descheduled.
+        LAST_WAKE.with(|t| t.set(Some(Instant::now() + Duration::from_secs(3600))));
         tick();
         assert_eq!(count.0.load(Ordering::Relaxed), 0, "woken too soon");
-        let start = Instant::now();
-        while count.0.load(Ordering::Relaxed) == 0 {
-            assert!(start.elapsed() < Duration::from_secs(10), "never woken");
-            std::thread::yield_now();
-            tick();
-        }
-        assert!(start.elapsed() >= WAKE_EVERY / 2);
+        LAST_WAKE.with(|t| t.set(Instant::now().checked_sub(WAKE_EVERY)));
+        tick();
         assert_eq!(count.0.load(Ordering::Relaxed), 300);
         assert!(WAITING.with(|w| w.borrow().is_empty()));
         for f in &mut futs {

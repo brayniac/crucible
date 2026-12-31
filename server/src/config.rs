@@ -118,7 +118,8 @@ pub struct CacheConfig {
     /// references, the async handler can sleep and retry instead of silently
     /// dropping the item. Set to 0 to disable retry (silent drop immediately).
     ///
-    /// Default: 1000 (1ms). The handler sleeps ~50us between attempts.
+    /// Default: 1000 (1ms). The handler waits ~50us between attempts, or ~1ms
+    /// while the worker has no free timer slot.
     #[serde(default = "default_set_retry_timeout_us")]
     pub set_retry_timeout_us: u64,
 
