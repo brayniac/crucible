@@ -21,14 +21,13 @@ use super::handler::AsyncDiskIo;
 use crate::disk_io::LargeReadBuffer;
 use cache_core::disk::AlignedBuffer;
 use parking_lot::Mutex;
-use ringline::DiskIoFuture;
 use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::io;
 use std::mem::ManuallyDrop;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Poll, Waker};
+use std::task::{Context, Poll, Waker};
 
 /// The memory a disk read writes into.
 pub(super) enum ReadBuffer {
@@ -82,7 +81,7 @@ pub(super) fn release(disk_io: &Mutex<Option<AsyncDiskIo>>, buffer: ReadBuffer) 
 /// before its read completes, as at the worker's exit, leaks its buffer
 /// rather than freeing memory the kernel may still write into.
 struct Orphan {
-    read: DiskIoFuture,
+    read: Pin<Box<dyn Future<Output = io::Result<i32>>>>,
     buffer: ManuallyDrop<ReadBuffer>,
 }
 
@@ -99,18 +98,18 @@ thread_local! {
 
 /// A read in flight and its buffer. Dropped before the read completes, it
 /// hands both to [`ORPHANED`].
-struct InFlight {
-    read: Option<DiskIoFuture>,
+struct InFlight<F: Future<Output = io::Result<i32>> + Unpin + 'static> {
+    read: Option<F>,
     buffer: Option<ReadBuffer>,
 }
 
-impl Drop for InFlight {
+impl<F: Future<Output = io::Result<i32>> + Unpin + 'static> Drop for InFlight<F> {
     fn drop(&mut self) {
         let (Some(read), Some(buffer)) = (self.read.take(), self.buffer.take()) else {
             return;
         };
         let orphan = Orphan {
-            read,
+            read: Box::pin(read),
             buffer: ManuallyDrop::new(buffer),
         };
         // `try_with`: the thread may be exiting. The orphan is then
@@ -126,9 +125,11 @@ impl Drop for InFlight {
 ///
 /// If this future is dropped before the read completes, the buffer is
 /// neither reused nor freed until it has: see the module's doc.
-pub(super) async fn read(
+///
+/// `F` is a `DiskIoFuture` but in tests.
+pub(super) async fn read<F: Future<Output = io::Result<i32>> + Unpin + 'static>(
     mut buffer: ReadBuffer,
-    submit: impl FnOnce(*mut u8) -> io::Result<DiskIoFuture>,
+    submit: impl FnOnce(*mut u8) -> io::Result<F>,
 ) -> (ReadBuffer, io::Result<i32>) {
     let read = match submit(buffer.as_mut_ptr()) {
         Ok(read) => read,
@@ -177,31 +178,110 @@ pub(super) fn tick(disk_io: &Arc<Mutex<Option<AsyncDiskIo>>>) {
 /// until none is left.
 async fn reap(disk_io: Arc<Mutex<Option<AsyncDiskIo>>>) {
     std::future::poll_fn(|cx| {
-        ADDED.with(|a| a.set(false));
         REAPER.with(|r| *r.borrow_mut() = Some(cx.waker().clone()));
-        // Taken out, so the list is not borrowed while buffers are released.
-        let mut orphans = ORPHANED.with(|o| std::mem::take(&mut *o.borrow_mut()));
-        orphans.retain_mut(|orphan| {
-            // Polled from this task, the read wakes this task when it
-            // completes.
-            match Pin::new(&mut orphan.read).poll(cx) {
-                Poll::Ready(_) => {
-                    // SAFETY: the orphan is dropped next, without its buffer.
-                    let buffer = unsafe { ManuallyDrop::take(&mut orphan.buffer) };
-                    release(&disk_io, buffer);
-                    false
-                }
-                Poll::Pending => true,
-            }
-        });
-        ORPHANED.with(|o| o.borrow_mut().append(&mut orphans));
-        if ORPHANED.with(|o| o.borrow().is_empty()) {
-            Poll::Ready(())
-        } else {
-            Poll::Pending
-        }
+        poll_orphans(cx, |buffer| release(&disk_io, buffer))
     })
     .await;
     REAPER.with(|r| *r.borrow_mut() = None);
     REAPING.with(|r| r.set(false));
+}
+
+/// Poll each orphaned read, giving the buffer of each that has completed to
+/// `release`. Ready once no orphan is left.
+fn poll_orphans(cx: &mut Context<'_>, mut release: impl FnMut(ReadBuffer)) -> Poll<()> {
+    ADDED.with(|a| a.set(false));
+    // Taken out, so the list is not borrowed while buffers are released.
+    let mut orphans = ORPHANED.with(|o| std::mem::take(&mut *o.borrow_mut()));
+    orphans.retain_mut(|orphan| {
+        // Polled from the reaper, the read wakes the reaper when it
+        // completes.
+        match orphan.read.as_mut().poll(cx) {
+            Poll::Ready(_) => {
+                // SAFETY: the orphan is dropped next, without its buffer.
+                release(unsafe { ManuallyDrop::take(&mut orphan.buffer) });
+                false
+            }
+            Poll::Pending => true,
+        }
+    });
+    ORPHANED.with(|o| o.borrow_mut().append(&mut orphans));
+    if ORPHANED.with(|o| o.borrow().is_empty()) {
+        Poll::Ready(())
+    } else {
+        Poll::Pending
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cache_core::disk::AlignedBufferPool;
+    use std::rc::Rc;
+    use std::task::Waker;
+
+    /// A read whose completion the test sets.
+    struct FakeRead(Rc<Cell<Option<i32>>>);
+
+    impl Future for FakeRead {
+        type Output = io::Result<i32>;
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<i32>> {
+            match self.0.get() {
+                Some(n) => Poll::Ready(Ok(n)),
+                None => Poll::Pending,
+            }
+        }
+    }
+
+    /// The buffer of a read whose future is dropped in flight stays out of
+    /// the pool, so no other read can be given it, until the read
+    /// completes; then it goes back.
+    #[test]
+    fn a_dropped_read_keeps_its_buffer_until_it_completes() {
+        let mut pool = AlignedBufferPool::new(1, 4096, 4096);
+        let mut cx = Context::from_waker(Waker::noop());
+        let done = Rc::new(Cell::new(None));
+        let buffer = ReadBuffer::Pooled(pool.allocate().unwrap());
+        let fake = FakeRead(Rc::clone(&done));
+        let mut reading = Box::pin(read(buffer, move |_| Ok(fake)));
+        assert!(reading.as_mut().poll(&mut cx).is_pending());
+        // The task is dropped mid-read.
+        drop(reading);
+        assert!(ADDED.with(Cell::get));
+        assert_eq!(ORPHANED.with(|o| o.borrow().len()), 1);
+
+        let mut released = Vec::new();
+        assert!(poll_orphans(&mut cx, |b| released.push(b)).is_pending());
+        assert!(released.is_empty(), "returned while its read is in flight");
+        assert!(pool.allocate().is_none(), "no buffer may be free");
+
+        done.set(Some(4096));
+        assert!(poll_orphans(&mut cx, |b| released.push(b)).is_ready());
+        assert_eq!(released.len(), 1);
+        for b in released {
+            let ReadBuffer::Pooled(b) = b else {
+                panic!("not the pooled buffer")
+            };
+            pool.release(b);
+        }
+        assert!(pool.allocate().is_some(), "the buffer came back");
+        assert!(ORPHANED.with(|o| o.borrow().is_empty()));
+    }
+
+    /// A read that completes is given back with its buffer, and nothing is
+    /// orphaned.
+    #[test]
+    fn a_completed_read_gives_its_buffer_back() {
+        let mut pool = AlignedBufferPool::new(1, 4096, 4096);
+        let mut cx = Context::from_waker(Waker::noop());
+        let buffer = ReadBuffer::Pooled(pool.allocate().unwrap());
+        let fake = FakeRead(Rc::new(Cell::new(Some(100))));
+        let mut reading = Box::pin(read(buffer, move |_| Ok(fake)));
+        let Poll::Ready((buffer, result)) = reading.as_mut().poll(&mut cx) else {
+            panic!("a completed read is ready");
+        };
+        assert_eq!(result.unwrap(), 100);
+        assert!(matches!(buffer, ReadBuffer::Pooled(_)));
+        drop(reading);
+        assert!(ORPHANED.with(|o| o.borrow().is_empty()));
+    }
 }

@@ -17,7 +17,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -177,7 +177,8 @@ fn read_bulk(s: &mut TcpStream) -> Option<Vec<u8>> {
 fn set(s: &mut TcpStream, i: usize) {
     let k = key(i);
     let v = value(i);
-    let mut cmd = format!("*3\r\n$3\r\nSET\r\n${}\r\n{k}\r\n${}\r\n", k.len(), v.len()).into_bytes();
+    let mut cmd =
+        format!("*3\r\n$3\r\nSET\r\n${}\r\n{k}\r\n${}\r\n", k.len(), v.len()).into_bytes();
     cmd.extend_from_slice(&v);
     cmd.extend_from_slice(b"\r\n");
     s.write_all(&cmd).unwrap();
@@ -283,6 +284,28 @@ fn disk_reads_hit_after_more_disconnects_mid_read_than_read_buffers() {
     // abandoned, or until disk reads start failing.
     let abandoned_before = abandoned();
     let errors_before = DISK_READ_ERRORS.value();
+    // Meanwhile a client reads keys on disk and checks every value: a read
+    // given a buffer that a dropped task's read still writes into could
+    // come back with another key's bytes.
+    let stop = Arc::new(AtomicBool::new(false));
+    let checker = {
+        let stop = Arc::clone(&stop);
+        let on_disk = on_disk.clone();
+        thread::spawn(move || {
+            let mut s = connect(addr);
+            let (mut checked, mut n) = (0usize, 0usize);
+            while !stop.load(Ordering::Relaxed) {
+                let i = on_disk[n % on_disk.len()];
+                n += 1;
+                s.write_all(&get_cmd(&key(i))).unwrap();
+                if let Some(v) = read_bulk(&mut s) {
+                    assert_eq!(v, value(i), "key {i} came back wrong");
+                    checked += 1;
+                }
+            }
+            checked
+        })
+    };
     let mut rounds = 0;
     while abandoned() - abandoned_before < ABANDONED_TARGET
         && DISK_READ_ERRORS.value() == errors_before
@@ -305,6 +328,9 @@ fn disk_reads_hit_after_more_disconnects_mid_read_than_read_buffers() {
         rounds += 1;
     }
     let abandoned_reads = abandoned() - abandoned_before;
+    stop.store(true, Ordering::Relaxed);
+    let checked = checker.join().expect("a value came back wrong");
+    eprintln!("{checked} values checked during the disconnects");
 
     let (hits, disk_hits) = probe(&mut s, &on_disk);
     let errors = DISK_READ_ERRORS.value() - errors_before;
