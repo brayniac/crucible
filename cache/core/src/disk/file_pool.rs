@@ -300,11 +300,11 @@ impl RamPool for FilePool {
     }
 
     fn reserve(&self) -> Option<u32> {
-        // See `reserve_from_queue` for why neither `Retry` nor a stale entry
-        // is counted against a budget.
-        crate::memory_pool::reserve_from_queue(&self.free_queue, |id| {
-            self.segments[id as usize].try_reserve()
-        })
+        // See `reserve_from_queue`.
+        crate::memory_pool::reserve_from_queue(
+            || self.free_queue.steal(),
+            |id| self.segments[id as usize].try_reserve(),
+        )
     }
 
     fn release(&self, id: u32) {
@@ -735,5 +735,23 @@ mod tests {
         assert_eq!(pool.free_count(), 10);
         assert_eq!(pool.get(id1).unwrap().state(), State::Free);
         assert_eq!(pool.get(id2).unwrap().state(), State::Free);
+    }
+
+    /// `reserve` drops an entry whose segment is not `Free`, and finds the
+    /// free segment behind 65 of them.
+    #[test]
+    fn test_reserve_skips_stale_entries_to_reach_a_free_segment() {
+        let dir = tempdir().expect("temp dir");
+        let pool = FilePoolBuilder::new(2)
+            .path(dir.path().join("stale.dat"))
+            .segment_size(64 * 1024)
+            .size(66 * 64 * 1024)
+            .build()
+            .expect("pool");
+        for id in 0..65 {
+            assert!(pool.get(id).unwrap().try_reserve());
+        }
+        assert_eq!(pool.reserve(), Some(65));
+        assert_eq!(pool.free_queue.len(), 0);
     }
 }
