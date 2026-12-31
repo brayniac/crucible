@@ -214,12 +214,10 @@ mod adapter {
     /// read by name -- the same pattern crucible's admin endpoint uses at
     /// `server/src/admin/mod.rs:179`.
     ///
-    /// Returns `None` when the counter is absent: cache-rs gates metrics
-    /// behind a default-on `metrics` feature, and that feature is currently
-    /// off (cache-rs pins metriken 0.9, whose `metriken-core` cannot link
-    /// beside the 0.11 crucible uses; see `cache-bench/Cargo.toml`), so today
-    /// this always returns `None`. The honest answer is then "no stats", which `envelope_verdict` treats as
-    /// un-checkable. Substituting a non-zero placeholder would defeat the
+    /// Returns `None` when the counter is absent, which it always is now:
+    /// cache-rs keeps its counters behind a `metrics` feature, and that is off
+    /// here (see `cache-bench/Cargo.toml`). The honest answer is then "no
+    /// stats", which `envelope_verdict` treats as un-checkable. Substituting a non-zero placeholder would defeat the
     /// check this exists to feed.
     ///
     /// Shared by `internal_stats` (which needs presence/absence to decide

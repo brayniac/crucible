@@ -109,14 +109,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the cache was built
 
 ### Changed
-- Dependencies: metriken 0.9 -> 0.11 and ringline 0.6.8 -> 0.6.12. ringline 0.6.10 and later need
-  metriken 0.11, whose `metriken-core` cannot link beside 0.9's. Existing metric names and the
-  admin `/metrics` output are unchanged; ringline adds one counter, `ringline_ring_shutdown_stale`
-  (a `Shutdown` completion for a connection slot already reused; expected to stay 0)
-- `crucible-cache-bench` built with `--features cache-rs`: the cache-rs backend no longer reports
-  internal stats (evictions, resident items, segment fill), so its envelope check reads as
-  unchecked. cache-rs still uses metriken 0.9, so its `metrics` feature is off until it moves to
-  0.11
+- The I/O runtime is ringline 0.6.12 (was 0.6.8), and metrics use metriken 0.11 (was 0.9). Metric
+  names and the admin output are unchanged but for a new counter, `ringline_ring_shutdown_stale`,
+  which is expected to stay 0
+- `crucible-cache-bench` built with `--features cache-rs`: the cache-rs backend reports no
+  evictions, resident items or segment fill, so its envelope check reads as unchecked. cache-rs uses
+  metriken 0.9, which cannot be linked beside 0.11, so its metrics are off until it moves
 - Building from source needs Rust 1.95 or later: the workspace now uses `parking_lot` 0.13 (was
   0.12), whose minimum that is. The README said 1.85, but dependencies had already raised it to 1.88
 - `cache-core` library: `TieredCache::begin_segment_set`, and so `SegCache`'s, answer
