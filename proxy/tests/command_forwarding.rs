@@ -2004,6 +2004,43 @@ fn a_value_longer_than_the_send_pool_is_answered() {
     assert_eq!(replies[1], "+PONG\r\n");
 }
 
+/// A SET of a value longer than the worker's whole send pool (16 MB) is
+/// forwarded and stored, and the value read back in full, with the local
+/// cache off and on; the connection stays open.
+#[test]
+fn a_set_longer_than_the_send_pool_is_forwarded() {
+    for cache in [false, true] {
+        let mut setup = Setup::new(cache, 1);
+        let value: Vec<u8> = (0..20u32 << 20).map(|i| (i % 251) as u8).collect();
+        let replies = pipeline(&mut setup.stream, &[&[b"SET", b"key", &value], &[b"PING"]]);
+        assert_eq!(replies, ["+OK\r\n", "+PONG\r\n"], "cache {cache}");
+        assert!(
+            setup.nodes[0]
+                .store
+                .lock()
+                .unwrap()
+                .strings
+                .get(&b"key"[..])
+                == Some(&value),
+            "cache {cache}"
+        );
+        // With options too, which go after the value.
+        let replies = pipeline(
+            &mut setup.stream,
+            &[&[b"SET", b"key2", &value, b"EX", b"100"], &[b"PING"]],
+        );
+        assert_eq!(replies, ["+OK\r\n", "+PONG\r\n"], "cache {cache}");
+        write_command(&mut setup.stream, &[b"GET", b"key"]);
+        let mut want = format!("${}\r\n", value.len()).into_bytes();
+        want.extend_from_slice(&value);
+        want.extend_from_slice(b"\r\n");
+        let mut got = vec![0u8; want.len()];
+        setup.stream.read_exact(&mut got).unwrap();
+        assert!(got == want, "cache {cache}");
+        assert_eq!(setup.send(&[b"PING"]), "+PONG\r\n");
+    }
+}
+
 /// A `FLUSHALL ASYNC` whose argument arrives in a second write is answered
 /// once, when it has all arrived, and flushes once.
 #[test]
@@ -2194,7 +2231,7 @@ fn the_replies_before_a_close_are_sent() {
     }
 }
 
-/// A request with an argument longer than the parser takes (1 MiB) is a
+/// A request with an argument longer than the proxy takes (512 MiB) is a
 /// protocol error and closes the connection, after the replies before it,
 /// as soon as its length is read: where it ends is not known without reading
 /// it all. (Only the start of the argument is sent: the rest would be unread
@@ -2204,7 +2241,7 @@ fn an_argument_over_the_limit_closes_the_connection() {
     let setup = Setup::new(false, 1);
     let mut stream = setup.connect();
     let mut bytes = request(&[b"PING"]);
-    bytes.extend(format!("*2\r\n$3\r\nFOO\r\n${}\r\naaaa", (1 << 20) + 1).as_bytes());
+    bytes.extend(format!("*2\r\n$3\r\nFOO\r\n${}\r\naaaa", (512 << 20) + 1).as_bytes());
     stream.write_all(&bytes).unwrap();
     assert_eq!(
         read_until_closed(&mut stream),
