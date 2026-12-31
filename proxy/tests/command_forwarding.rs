@@ -2333,9 +2333,20 @@ fn a_request_longer_than_the_limit_closes_the_connection() {
     }
     assert!(got(&setup, 0, b"MGET").is_empty());
 
-    // A SET of exactly the limit, then many SETs pipelined.
+    // A SET one byte longer than the limit, whole when it is refused.
     let head = request(&[b"SET", b"key", b""]).len();
-    let value = vec![b'v'; LIMIT - head - (LIMIT - head).to_string().len() + 1];
+    let mut value = vec![b'v'; LIMIT - head - (LIMIT - head).to_string().len() + 2];
+    let set = request(&[b"SET", b"key", &value]);
+    assert_eq!(set.len(), LIMIT + 1);
+    let mut stream = setup.connect();
+    assert_eq!(
+        write_until_closed(&mut stream, &set, set.len()),
+        "-ERR request too large\r\n"
+    );
+    assert!(got(&setup, 0, b"SET").is_empty());
+
+    // A SET of exactly the limit, then many SETs pipelined.
+    value.pop();
     let set = request(&[b"SET", b"key", &value]);
     assert_eq!(set.len(), LIMIT);
     let mut bytes = set.clone();
@@ -2346,6 +2357,45 @@ fn a_request_longer_than_the_limit_closes_the_connection() {
     let replies = pipeline_bytes(&mut setup.stream, bytes, 11);
     assert!(replies.iter().all(|r| r == "+OK\r\n"), "{replies:?}");
     assert_eq!(setup.send(&[b"PING"]), "+PONG\r\n");
+}
+
+/// A request whose framing is broken is refused when the broken line is read,
+/// although the line has not ended: the parser would wait for its end.
+#[test]
+fn a_broken_length_line_closes_the_connection_before_it_ends() {
+    let setup = Setup::new(false, 1);
+    let mut stream = setup.connect();
+    stream.write_all(b"*3\r\n$4\r\nMGET\r\n$1").unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    stream.write_all(b"x").unwrap();
+    assert_eq!(read_until_closed(&mut stream), "-ERR protocol error\r\n");
+}
+
+/// Idle clients that each read long replies do not keep the memory of them
+/// in the proxy.
+#[test]
+fn idle_clients_do_not_keep_the_memory_of_long_replies() {
+    const CLIENTS: usize = 300;
+    let mut setup = Setup::new(true, 1);
+    let value = "v".repeat(50_000);
+    assert_eq!(setup.send(&[b"SET", b"key", value.as_bytes()]), "+OK\r\n");
+    let reply = format!("$50000\r\n{value}\r\n");
+    get_until_kept(&mut setup, "key", &reply);
+    let mut clients: Vec<TcpStream> = (0..CLIENTS).map(|_| setup.connect()).collect();
+    for client in &mut clients {
+        assert_eq!(send(client, &[b"PING"]), "+PONG\r\n");
+    }
+    // One client at a time, so that the memory one gives back serves the
+    // next. Two replies are sent as one piece: 30 MB if all were kept.
+    let gets = request(&[b"GET", b"key"]).repeat(2);
+    let before = resident_bytes();
+    for client in &mut clients {
+        client.write_all(&gets).unwrap();
+        assert!(read_replies(client, 2).iter().all(|r| *r == reply));
+    }
+    let grown = resident_bytes().saturating_sub(before);
+    eprintln!("grew by {grown} bytes");
+    assert!(grown < 10 << 20, "grew by {grown} bytes");
 }
 
 // ── When the replies to a client are sent ─────────────────────────────

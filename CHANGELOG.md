@@ -296,14 +296,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   memcached closes it. Affects v0.2.0 to v0.5.1
 
 ### Fixed
-- Proxy: a request that arrived in many reads was scanned again from its start after each read, so
-  its CPU cost grew with the square of its length: one MGET of 1M keys (7 MB) read in pieces of
-  1400 bytes took over 20 s of CPU. The scan now resumes where the last read's stopped, and the
-  request is parsed once it has all arrived. The proxy's buffer of what a client sent also had no
-  limit: a client whose request never ended could take all of the proxy's memory. A request that
-  has not all arrived in 1 GiB, the limit `crucible-server` has, is now answered
-  `-ERR request too large` and the connection closed. An idle client now keeps at most 16 KB for
-  its replies, down from 128 KB in this release's earlier change to how replies are sent
+- Proxy: a request that arrived in many reads was parsed again from its start after each read, so
+  its CPU cost grew with the square of its length; an MGET of many keys was the worst case. Each
+  read now goes on from where the last one stopped. What a client had sent of an unfinished request
+  was also kept without a limit, so one client could use up the proxy's memory. A request still
+  unfinished after 1 GiB, the limit `crucible-server` has, is now answered
+  `-ERR request too large` and the connection closed. An idle client no longer keeps the memory of
+  its longest request. Affects v0.2.10 to v0.5.1
 - Server: RESP `FLUSHALL` and `FLUSHDB` with an argument, such as `FLUSHALL ASYNC`, got two replies:
   the flush's, then `-ERR Protocol error: expected Redis RESP protocol` for the argument, which a
   client could take for the reply to its next command. The commands pipelined after it in the same

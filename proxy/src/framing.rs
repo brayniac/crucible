@@ -5,7 +5,8 @@
 //! has read the command's name. It also returns FLUSHALL and FLUSHDB without
 //! reading their arguments. The proxy uses the framing to answer such a
 //! request with an error and go on with the requests pipelined after it, as
-//! Redis does, and to consume a flush's arguments. The scan follows
+//! Redis does, to consume a flush's arguments, and to tell when a request that
+//! arrives in pieces has all arrived, before it is parsed. The scan follows
 //! `framed_request_len` in `crucible-server`'s `connection.rs`.
 
 use resp_proto::{DEFAULT_MAX_BULK_STRING_LEN, ParseError};
@@ -150,7 +151,7 @@ fn read_len(data: &[u8], max: usize) -> Option<Option<(usize, usize)>> {
     Some(Some((len, digits + 2)))
 }
 
-/// The bulk strings of a well-framed request, as `framed_request` found it
+/// The bulk strings of a well-framed request, as [`Scan`] found it
 /// complete: its command name, then each argument.
 pub(crate) fn elements(request: &[u8]) -> impl Iterator<Item = &[u8]> {
     // Skip the array header.
