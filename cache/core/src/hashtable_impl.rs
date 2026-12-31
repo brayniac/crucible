@@ -2542,6 +2542,9 @@ impl MultiChoiceHashtable {
                 }
             }
 
+            #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+            crate::segment::interpose::fire(crate::segment::interpose::ADD_AFTER_CHECK);
+
             // Phases 2-5 publish the ADD's entry, or return.
             let published = 'publish: {
                 // Phase 2: Try to replace matching ghost in any bucket
@@ -2649,6 +2652,8 @@ impl MultiChoiceHashtable {
                     Eviction::Own(e) => return (Err(e), displaced),
                 }
             };
+            #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+            crate::segment::interpose::fire(crate::segment::interpose::ADD_BEFORE_SETTLE);
             match self.settle_add(key, tag, choices, published, location, verifier) {
                 Settle::Kept => return (Ok(()), displaced),
                 Settle::Withdrawn => return (Err(CacheError::KeyExists), displaced),
