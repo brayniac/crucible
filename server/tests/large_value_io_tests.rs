@@ -7,11 +7,13 @@
 //! The goal is to stress-test buffer management, coalesce buffer growth,
 //! and data integrity for values that span multiple ring buffers (16KB default).
 
+mod common;
+
+use common::{PortReservation, TestServer};
 use serial_test::serial;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -38,45 +40,15 @@ const EXTREME_SIZES: &[usize] = &[
     64 * 1024 * 1024, // 64MB
 ];
 
-/// Get an available port for testing.
-fn get_available_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
-}
-
-/// Wait for server to be ready by attempting connections.
-fn wait_for_server(addr: SocketAddr, timeout: Duration) -> bool {
-    let start = Instant::now();
-    while start.elapsed() < timeout {
-        if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(100)) {
-            // Send PING and wait for PONG to confirm a worker is processing
-            stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
-            if stream.write_all(b"*1\r\n$4\r\nPING\r\n").is_ok() {
-                let mut buf = [0u8; 32];
-                if let Ok(n) = stream.read(&mut buf)
-                    && n >= 5
-                    && &buf[..5] == b"+PONG"
-                {
-                    return true;
-                }
-            }
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    false
-}
-
 /// Start a test server with full configuration options.
 fn start_test_server_full(
-    port: u16,
     worker_threads: usize,
     heap_size_mb: usize,
     segment_size_mb: usize,
-) -> thread::JoinHandle<()> {
+) -> TestServer {
     // Max value size should be less than segment size
     let max_value_size_mb = std::cmp::max(1, segment_size_mb - 1);
     start_test_server_full_with_max_value(
-        port,
         worker_threads,
         heap_size_mb,
         segment_size_mb,
@@ -86,15 +58,13 @@ fn start_test_server_full(
 
 /// Start a test server with full configuration options including max_value_size.
 fn start_test_server_full_with_max_value(
-    port: u16,
     worker_threads: usize,
     heap_size_mb: usize,
     segment_size_mb: usize,
     max_value_size_mb: usize,
-) -> thread::JoinHandle<()> {
+) -> TestServer {
     // Metrics on an ephemeral port: unreachable, but no test below needs it.
     start_test_server_with_metrics(
-        port,
         0,
         worker_threads,
         heap_size_mb,
@@ -106,20 +76,20 @@ fn start_test_server_full_with_max_value(
 /// As above, but with the admin/metrics listener on a *known* port so a test
 /// can scrape it.
 ///
-/// `metrics_port` of 0 keeps the ephemeral behaviour. This exists for #132:
+/// `metrics_port` of 0 keeps the ephemeral behaviour; a caller that passes
+/// another port holds a [`common::PortReservation`] for it. This exists for #132:
 /// when a connection fails, the client-side report says what that connection
 /// saw, which cannot distinguish "the server never received the request" from
 /// "the server answered and the response was never sent". The server's own
 /// counters can.
 fn start_test_server_with_metrics(
-    port: u16,
     metrics_port: u16,
     worker_threads: usize,
     heap_size_mb: usize,
     segment_size_mb: usize,
     max_value_size_mb: usize,
-) -> thread::JoinHandle<()> {
-    thread::spawn(move || {
+) -> TestServer {
+    TestServer::start(common::resp_ping, move |port, shutdown| {
         let config_str = format!(
             r#"
             [workers]
@@ -130,7 +100,7 @@ fn start_test_server_with_metrics(
             heap_size = "{heap_size_mb}MB"
             segment_size = "{segment_size_mb}MB"
             max_value_size = "{max_value_size_mb}MB"
-            hashtable_power = 20
+            hashtable_power = 16
 
             [[listener]]
             protocol = "resp"
@@ -141,15 +111,14 @@ fn start_test_server_with_metrics(
             "#,
         );
 
-        let config: server::Config = toml::from_str(&config_str).unwrap();
+        let config = common::config(&config_str)?;
         let cache = segcache::SegCache::builder()
             .heap_size(config.cache.heap_size)
             .segment_size(config.cache.segment_size)
             .hashtable_power(config.cache.hashtable_power)
             .build()
-            .unwrap();
+            .map_err(|e| format!("cache: {e:?}"))?;
 
-        let shutdown = Arc::new(AtomicBool::new(false));
         let drain_timeout = Duration::from_secs(5);
 
         // The admin/metrics listener is started by the server *binary*, not by
@@ -167,7 +136,7 @@ fn start_test_server_with_metrics(
             None
         };
 
-        let _ = server::async_native::run(&config, cache, shutdown, drain_timeout);
+        common::run(&config, cache, shutdown, drain_timeout)
     })
 }
 
@@ -402,7 +371,7 @@ impl Default for LargeValueTestConfig {
     fn default() -> Self {
         Self {
             sizes: LARGE_SIZES,
-            heap_size_mb: 256,
+            heap_size_mb: 128,
             segment_size_mb: 32,
             max_value_size_mb: 31, // Must be less than segment_size
         }
@@ -411,21 +380,13 @@ impl Default for LargeValueTestConfig {
 
 /// Run a large value test with the given configuration.
 fn run_large_value_test(config: LargeValueTestConfig) {
-    let port = get_available_port();
-    let addr: SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
-
-    let _server_handle = start_test_server_full_with_max_value(
-        port,
+    let server = start_test_server_full_with_max_value(
         2, // 2 worker threads
         config.heap_size_mb,
         config.segment_size_mb,
         config.max_value_size_mb,
     );
-
-    assert!(
-        wait_for_server(addr, Duration::from_secs(10)),
-        "Server failed to start"
-    );
+    let addr = server.addr();
 
     let mut stream = TcpStream::connect(addr).expect("Failed to connect");
     stream.set_nodelay(true).unwrap();
@@ -648,26 +609,19 @@ fn failure_report(connections: usize, value_size: usize, outcomes: &[ConnOutcome
 
 /// Run a concurrent large value test with multiple connections.
 fn run_concurrent_large_value_test(connections: usize, value_size: usize) {
-    let port = get_available_port();
-    let metrics_port = get_available_port();
-    let addr: SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
-
+    let metrics = PortReservation::new();
+    let metrics_port = metrics.port();
     // Larger heap for concurrent tests
     let heap_size_mb = std::cmp::max(512, (value_size * connections * 2) / (1024 * 1024) + 128);
 
-    let _server_handle = start_test_server_with_metrics(
-        port,
+    let server = start_test_server_with_metrics(
         metrics_port,
         4, // More workers for concurrent load
         heap_size_mb,
         64,     // 64MB segments
         64 - 1, // max_value_size, as start_test_server_full derives it
     );
-
-    assert!(
-        wait_for_server(addr, Duration::from_secs(10)),
-        "Server failed to start"
-    );
+    let addr = server.addr();
 
     let outcomes = Arc::new(std::sync::Mutex::new(Vec::new()));
 
@@ -741,15 +695,10 @@ fn run_concurrent_large_value_test(connections: usize, value_size: usize) {
 /// the bug it is testing for.
 #[test]
 fn a_streaming_set_is_counted() {
-    let port = get_available_port();
-    let metrics_port = get_available_port();
-    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-
-    let _server = start_test_server_with_metrics(port, metrics_port, 2, 512, 64, 63);
-    assert!(
-        wait_for_server(addr, Duration::from_secs(10)),
-        "server failed to start"
-    );
+    let metrics = PortReservation::new();
+    let metrics_port = metrics.port();
+    let server = start_test_server_with_metrics(metrics_port, 2, 512, 64, 63);
+    let addr = server.addr();
 
     let value = generate_large_value(1024 * 1024);
     let mut stream = TcpStream::connect(addr).expect("connect");
@@ -850,12 +799,8 @@ fn test_uring_concurrent_large_values_4m() {
 #[test]
 #[serial]
 fn test_uring_rapid_large_value_cycles() {
-    let port = get_available_port();
-    let addr: SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
-
-    let _server_handle = start_test_server_full(port, 2, 256, 32);
-
-    assert!(wait_for_server(addr, Duration::from_secs(10)));
+    let server = start_test_server_full(2, 128, 32);
+    let addr = server.addr();
 
     let mut stream = TcpStream::connect(addr).expect("Failed to connect");
     stream.set_nodelay(true).unwrap();
@@ -891,15 +836,11 @@ fn test_uring_rapid_large_value_cycles() {
 #[test]
 #[serial]
 fn test_uring_increasing_value_sizes() {
-    let port = get_available_port();
-    let addr: SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
-
     // Use larger segment/max_value to support up to 2MB values
-    let _server_handle = start_test_server_full_with_max_value(
-        port, 2, 256, 8, 7, // 8MB segment, 7MB max value
+    let server = start_test_server_full_with_max_value(
+        2, 64, 8, 7, // 8MB segment, 7MB max value
     );
-
-    assert!(wait_for_server(addr, Duration::from_secs(10)));
+    let addr = server.addr();
 
     let mut stream = TcpStream::connect(addr).expect("Failed to connect");
     stream.set_nodelay(true).unwrap();
@@ -947,12 +888,8 @@ fn test_uring_increasing_value_sizes() {
 #[test]
 #[serial]
 fn test_uring_alternating_value_sizes() {
-    let port = get_available_port();
-    let addr: SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
-
-    let _server_handle = start_test_server_full(port, 2, 256, 32);
-
-    assert!(wait_for_server(addr, Duration::from_secs(10)));
+    let server = start_test_server_full(2, 128, 32);
+    let addr = server.addr();
 
     let mut stream = TcpStream::connect(addr).expect("Failed to connect");
     stream.set_nodelay(true).unwrap();
@@ -992,12 +929,8 @@ fn test_uring_alternating_value_sizes() {
 #[test]
 #[serial]
 fn test_uring_buffer_boundary_sizes() {
-    let port = get_available_port();
-    let addr: SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
-
-    let _server_handle = start_test_server_full(port, 2, 256, 32);
-
-    assert!(wait_for_server(addr, Duration::from_secs(10)));
+    let server = start_test_server_full(2, 128, 32);
+    let addr = server.addr();
 
     let mut stream = TcpStream::connect(addr).expect("Failed to connect");
     stream.set_nodelay(true).unwrap();

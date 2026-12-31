@@ -3,6 +3,9 @@
 //! Mirrors a subset of `io_engine_integration.rs` but uses
 //! `server::async_native::run()` instead of the removed callback-based server.
 
+mod common;
+
+use common::TestServer;
 use serial_test::serial;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -13,33 +16,8 @@ use std::time::{Duration, Instant};
 
 // ── Helpers (shared with io_engine_integration.rs) ──────────────────────
 
-fn get_available_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
-}
-
-fn wait_for_server(addr: SocketAddr, timeout: Duration) -> bool {
-    let start = Instant::now();
-    while start.elapsed() < timeout {
-        if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(100)) {
-            stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
-            if stream.write_all(b"*1\r\n$4\r\nPING\r\n").is_ok() {
-                let mut buf = [0u8; 32];
-                if let Ok(n) = stream.read(&mut buf)
-                    && n >= 5
-                    && &buf[..5] == b"+PONG"
-                {
-                    return true;
-                }
-            }
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    false
-}
-
-fn start_async_test_server(port: u16, worker_threads: usize) -> thread::JoinHandle<()> {
-    thread::spawn(move || {
+fn start_async_test_server(worker_threads: usize) -> TestServer {
+    TestServer::start(common::resp_ping, move |port, shutdown| {
         let config_str = format!(
             r#"
             [workers]
@@ -60,18 +38,16 @@ fn start_async_test_server(port: u16, worker_threads: usize) -> thread::JoinHand
             "#,
         );
 
-        let config: server::Config = toml::from_str(&config_str).unwrap();
+        let config = common::config(&config_str)?;
         let cache = segcache::SegCache::builder()
             .heap_size(config.cache.heap_size)
             .segment_size(config.cache.segment_size)
             .hashtable_power(config.cache.hashtable_power)
             .build()
-            .unwrap();
+            .map_err(|e| format!("cache: {e:?}"))?;
 
-        let shutdown = Arc::new(AtomicBool::new(false));
         let drain_timeout = Duration::from_secs(5);
-
-        let _ = server::async_native::run(&config, cache, shutdown, drain_timeout);
+        common::run(&config, cache, shutdown, drain_timeout)
     })
 }
 
@@ -364,17 +340,10 @@ fn run_connection_worker(
 }
 
 fn run_async_parameterized_test(config: TestConfig) {
-    let port = get_available_port();
-    let addr: SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
-
     let worker_threads = (config.connections / 64).clamp(1, 4);
 
-    let _server_handle = start_async_test_server(port, worker_threads);
-
-    assert!(
-        wait_for_server(addr, Duration::from_secs(10)),
-        "Async server failed to start"
-    );
+    let server = start_async_test_server(worker_threads);
+    let addr = server.addr();
 
     let success_count = Arc::new(AtomicUsize::new(0));
     let running = Arc::new(AtomicBool::new(true));
@@ -425,15 +394,8 @@ fn run_async_parameterized_test(config: TestConfig) {
 #[test]
 #[serial]
 fn test_async_basic() {
-    let port = get_available_port();
-    let addr: SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
-
-    let _server_handle = start_async_test_server(port, 1);
-
-    assert!(
-        wait_for_server(addr, Duration::from_secs(5)),
-        "Async server failed to start"
-    );
+    let server = start_async_test_server(1);
+    let addr = server.addr();
 
     let mut stream = TcpStream::connect(addr).expect("Failed to connect");
     stream
@@ -496,11 +458,8 @@ fn test_async_8conn_p8_large() {
 #[test]
 #[serial]
 fn test_async_large_objects() {
-    let port = get_available_port();
-    let addr: SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
-
-    let _server_handle = start_async_test_server(port, 1);
-    assert!(wait_for_server(addr, Duration::from_secs(5)));
+    let server = start_async_test_server(1);
+    let addr = server.addr();
 
     let mut stream = TcpStream::connect(addr).expect("Failed to connect");
     stream
@@ -530,11 +489,8 @@ fn test_async_large_objects() {
 #[test]
 #[serial]
 fn test_async_connection_churn() {
-    let port = get_available_port();
-    let addr: SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
-
-    let _server_handle = start_async_test_server(port, 2);
-    assert!(wait_for_server(addr, Duration::from_secs(5)));
+    let server = start_async_test_server(2);
+    let addr = server.addr();
 
     for i in 0..100 {
         let mut stream = TcpStream::connect(addr).expect("Failed to connect");
@@ -560,11 +516,8 @@ fn test_async_connection_churn() {
 #[test]
 #[serial]
 fn test_async_deep_pipeline() {
-    let port = get_available_port();
-    let addr: SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
-
-    let _server_handle = start_async_test_server(port, 1);
-    assert!(wait_for_server(addr, Duration::from_secs(5)));
+    let server = start_async_test_server(1);
+    let addr = server.addr();
 
     let mut stream = TcpStream::connect(addr).expect("Failed to connect");
     stream.set_nodelay(true).unwrap();

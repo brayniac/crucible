@@ -11,12 +11,15 @@
 //! The server runs as a child process: a panic of a worker in a release
 //! build aborts it, and the test must see that.
 
+mod common;
+
+use common::PortReservation;
 use serial_test::serial;
 use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::process::ExitStatusExt;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 const SERVER: &str = env!("CARGO_BIN_EXE_crucible-server");
@@ -29,19 +32,15 @@ const RETRY_TIMEOUT: Duration = Duration::from_secs(4);
 /// reservation, which a full slab cache refuses at once.
 const VALUE: usize = 1000;
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 struct Server {
     child: RefCell<Child>,
     addr: SocketAddr,
     metrics: SocketAddr,
     config: std::path::PathBuf,
+    /// The server's stdout and stderr.
+    output: std::path::PathBuf,
+    // Held for as long as the server runs: see `common`.
+    _ports: [PortReservation; 2],
 }
 
 impl Drop for Server {
@@ -50,29 +49,37 @@ impl Drop for Server {
         let _ = child.kill();
         let _ = child.wait();
         let _ = std::fs::remove_file(&self.config);
+        let _ = std::fs::remove_file(&self.output);
     }
 }
 
 impl Server {
     fn start() -> Server {
-        // A connection attempt before the server listens can connect to
-        // itself when the kernel picks the server's port as the source port,
-        // and the server then cannot bind. Start again on other ports.
+        // The ports are reserved (see `common`), so no other test takes
+        // them, and a connection attempt before the server listens cannot be
+        // given the server's port as its source port and connect to itself.
+        // A server that cannot bind anyway, to a port some other process
+        // picked by hand, is started again on other ports; any other failure
+        // fails the test.
+        let started = Instant::now();
         for _ in 0..5 {
-            if let Some(server) = Self::try_start() {
-                return server;
+            match Self::try_start(started) {
+                Ok(server) => return server,
+                Err(e) if common::is_bind_failure(&e) => eprintln!("{e}; trying other ports"),
+                Err(e) => panic!("{e}"),
             }
         }
-        panic!("server did not come up");
+        panic!("server could not bind a port in 5 attempts");
     }
 
-    fn try_start() -> Option<Server> {
-        let port = free_port();
-        let metrics = free_port();
+    fn try_start(started: Instant) -> Result<Server, String> {
+        let ports = [PortReservation::new(), PortReservation::new()];
+        let (port, metrics) = (ports[0].port(), ports[1].port());
         let config = std::env::temp_dir().join(format!(
             "crucible-timer-slots-{}-{port}.toml",
             std::process::id()
         ));
+        let output = config.with_extension("out");
         std::fs::write(
             &config,
             format!(
@@ -104,12 +111,15 @@ buffer_size = "4KB"
             ),
         )
         .unwrap();
+        // The server logs its error to stdout, and `eprintln!`s some to
+        // stderr.
+        let (stdout, stderr) = common::child_output(&output);
         let child = Command::new(SERVER)
             .arg(&config)
             .env_remove("CRUCIBLE_ZERO_COPY_BUDGET")
             .env_remove("CRUCIBLE_SEND_POOL_SLOTS")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(stdout)
+            .stderr(stderr)
             .spawn()
             .expect("server starts");
         let server = Server {
@@ -117,20 +127,17 @@ buffer_size = "4KB"
             addr: format!("127.0.0.1:{port}").parse().unwrap(),
             metrics: format!("127.0.0.1:{metrics}").parse().unwrap(),
             config,
+            output,
+            _ports: ports,
         };
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            if let Ok(mut s) = TcpStream::connect(server.addr)
-                && s.local_addr().ok() != Some(server.addr)
-                && ping(&mut s)
-            {
-                return Some(server);
-            }
-            if !server.child_alive() || Instant::now() > deadline {
-                return None;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        common::wait_for_child(
+            server.addr,
+            common::resp_ping,
+            started,
+            &mut server.child.borrow_mut(),
+            &server.output,
+        )?;
+        Ok(server)
     }
 
     fn connect(&self) -> TcpStream {
