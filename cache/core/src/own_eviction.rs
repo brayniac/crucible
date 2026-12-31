@@ -80,8 +80,10 @@
 //! another key whose hash shares those bits, look like a DELETE of the key:
 //! the command then answers as after a DELETE of the key, and an INCR
 //! starts again from its initial value. That needs two DELETEs of keys of
-//! one stripe of [`KILL_STRIPES`] in a window of a few microseconds that
-//! itself opens only when a command's own write evicts the item it read.
+//! one stripe of [`KILL_STRIPES`] in a window of a few microseconds, and
+//! counts only if the command's own write evicted the segment of the item it
+//! read: on the io_uring tier the window also opens for the eviction of
+//! another segment, and the command then does not check it.
 //!
 //! A backend that unlinks the read item's entry itself, as the slab
 //! backend's eviction does, needs no watch: it calls [`Fallbacks::enter`],

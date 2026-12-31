@@ -406,6 +406,9 @@ pub(crate) mod interpose {
     /// bucket, before it claims it. Lookups decline the entries of a flushed
     /// segment from here on.
     pub(crate) const DISK_SEGMENT_DETACHED: u8 = 24;
+    /// `TieredCache::delete`: after its first lookup and removal, before it
+    /// asks whether it must look again (see `own_eviction`).
+    pub(crate) const DELETE_BEFORE_SECOND_LOOK: u8 = 25;
 
     /// `MultiChoiceHashtable`'s ADD: after its check that the key is
     /// absent, before it publishes its entry.
