@@ -278,6 +278,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cut to 128 bytes, and an unknown command is answered `-ERR unknown command 'NAME'`, as the proxy
   answers it. The proxy, which already replaced line breaks, now replaces every control character
   too. Affects v0.2.0 to v0.5.1
+- Server: memcache ASCII took a line to end only at CRLF, where memcached ends one at LF, and
+  allowed any control character in a key. A key holding a line break could be stored, and the
+  `VALUE` line of a later `get` repeated it, so one reply could read as several; and a line that
+  memcached reads as several commands ran as one, with what followed it read as commands. A
+  command line that holds a control character, a key with one included, is now answered
+  `CLIENT_ERROR bad command line format` (or `ERROR`, for a line that does not parse) and the
+  connection is closed, with nothing in the line or after it run; so is a line that holds one
+  before its CRLF has arrived, as a TLS client at the memcache port sends. This includes keys with
+  a tab or another control character that memcached itself accepts, although its protocol forbids
+  them: a key stored with one, by any client, can no longer be read or deleted over memcache
+  ASCII, and no reply there repeats it. Affects v0.2.0 to v0.5.1
+- Server: an upper-case HTTP `GET` or `DELETE` request line sent to a memcache port parsed as a
+  memcache `get` or `delete` and ran, so a `DELETE` deleted a key named like its path, and the
+  connection stayed open for what followed. A line whose verb starts with an upper-case letter and
+  whose last token starts with `HTTP/` is now refused before it runs and closes the connection, as
+  memcached closes it. Affects v0.2.0 to v0.5.1
 
 ### Fixed
 - Proxy: a request that arrived in many reads was scanned again from its start after each read, so
@@ -288,6 +304,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   has not all arrived in 1 GiB, the limit `crucible-server` has, is now answered
   `-ERR request too large` and the connection closed. An idle client now keeps at most 16 KB for
   its replies, down from 128 KB in this release's earlier change to how replies are sent
+- Server: RESP `FLUSHALL` and `FLUSHDB` with an argument, such as `FLUSHALL ASYNC`, got two replies:
+  the flush's, then `-ERR Protocol error: expected Redis RESP protocol` for the argument, which a
+  client could take for the reply to its next command. The commands pipelined after it in the same
+  read were discarded, and a flush ran before its argument had arrived. A flush is now answered
+  once, when all of it has arrived, and the commands after it run. `ASYNC` and `SYNC`, in any case,
+  flush at once, as no argument does; any other argument, or more than one, is answered
+  `-ERR syntax error` and flushes nothing. Affects v0.2.0 to v0.5.1
 - Server: a worker could run out of timer slots (256 per worker), and the next wait for one then
   panicked, which in a release build ends the whole server and every client's connection. A SET
   that found the cache full and waited to retry, a wait for a disk read buffer, and the worker's
@@ -317,8 +340,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   key, was answered `ERROR ...` and every command after it in the same read was dropped unanswered.
   Now only its line is consumed and the commands after it run, as memcached runs them. A storage
   command whose line does not parse is still answered and closes the connection, since where the
-  request ends is unknown. A line over the parser's length limit, one that holds a bare LF, and an
-  HTTP request now close it too, and nothing after them is run. Affects v0.2.0 to v0.5.1
+  request ends is unknown. A line over the parser's length limit, one that holds a control
+  character, and an HTTP request line or `Host` header now close it too, and nothing after them is
+  run. Affects v0.2.0 to v0.5.1
 - Server: `TTL`, `PTTL`, `EXPIRE` and `PEXPIRE` whose array count had 9 or more digits, with leading
   zeros, got no reply and the connection read nothing more from them. They are now answered as GET
   is: the parser accepts a count of up to 19 digits. Not in a release
