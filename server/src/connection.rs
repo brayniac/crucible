@@ -635,8 +635,38 @@ fn is_control_byte(b: u8) -> bool {
 /// would repeat it.
 #[inline]
 fn clean_command_line_len(data: &[u8]) -> Option<usize> {
-    let end = data.iter().position(|&b| is_control_byte(b))?;
+    let end = first_control_byte(data)?;
     (data.get(end..end + 2) == Some(&b"\r\n"[..])).then_some(end)
+}
+
+/// The position of the first control byte in `data` (see
+/// [`is_control_byte`]). Eight bytes are tested at a time: this runs on every
+/// memcache ASCII command line.
+#[inline]
+fn first_control_byte(data: &[u8]) -> Option<usize> {
+    const ONES: u64 = u64::from_ne_bytes([0x01; 8]);
+    const HIGH: u64 = u64::from_ne_bytes([0x80; 8]);
+    let mut chunks = data.chunks_exact(8);
+    let mut at = 0;
+    for chunk in &mut chunks {
+        let w = u64::from_le_bytes(chunk.try_into().unwrap());
+        // The high bit of each byte below 0x20, and of each byte equal to
+        // 0x7f. A borrow can also set it in a byte after one that matched,
+        // never before, so the lowest bit set is the first match.
+        let below = w.wrapping_sub(ONES * 0x20) & !w & HIGH;
+        let del = w ^ (ONES * 0x7f);
+        let del = del.wrapping_sub(ONES) & !del & HIGH;
+        let found = below | del;
+        if found != 0 {
+            return Some(at + (found.trailing_zeros() / 8) as usize);
+        }
+        at += 8;
+    }
+    chunks
+        .remainder()
+        .iter()
+        .position(|&b| is_control_byte(b))
+        .map(|p| at + p)
 }
 
 /// Whether `data`, which holds no CRLF, starts a command line with a control
@@ -6754,6 +6784,39 @@ mod tests {
         assert!(conn.pending_write_data().starts_with(b"ERROR "));
         assert!(conn.should_close());
         assert!(buf.is_empty());
+    }
+
+    /// `first_control_byte` finds the first control byte, as a byte-by-byte
+    /// search does, wherever it is and whatever is around it.
+    #[test]
+    fn first_control_byte_matches_a_bytewise_search() {
+        let naive = |d: &[u8]| d.iter().position(|&b| is_control_byte(b));
+        let fillers = [b'a', b' ', 0x20, 0x21, 0x7e, 0x80, 0x9f, 0xff];
+        for len in 0..40 {
+            for &filler in &fillers {
+                let clean = vec![filler; len];
+                assert_eq!(first_control_byte(&clean), naive(&clean));
+                for at in 0..len {
+                    for control in [0x00, 0x01, b'\t', b'\n', b'\r', 0x1f, 0x7f] {
+                        let mut d = clean.clone();
+                        d[at] = control;
+                        assert_eq!(first_control_byte(&d), Some(at), "{d:?}");
+                        // A second one after it does not move the first.
+                        if at + 1 < len {
+                            d[len - 1] = 0x00;
+                            assert_eq!(first_control_byte(&d), Some(at), "{d:?}");
+                        }
+                    }
+                }
+            }
+        }
+        // Every byte value, alone and after a control byte's borrow.
+        for b in 0..=255u8 {
+            let d = [b'x', b, b'x', b'x', b'x', b'x', b'x', b'x', b'x'];
+            assert_eq!(first_control_byte(&d), naive(&d), "{b:#x}");
+            let d = [0x1f, b, 0x20, b, b, b, b, b];
+            assert_eq!(first_control_byte(&d), Some(0), "{b:#x}");
+        }
     }
 
     /// What follows a refused line is not run when it may not be commands:
