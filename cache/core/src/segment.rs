@@ -389,6 +389,15 @@ pub(crate) mod interpose {
     /// published the new item as an ADD; before it checks for a DELETE or
     /// a flush since.
     pub(crate) const CAS_AFTER_FALLBACK: u8 = 17;
+    /// `DiskSegmentMeta::append_item`: after the write buffer was pinned,
+    /// before the append enters the gate. The writer has seen the segment
+    /// `Live`; a seal and its flush snapshot here come before the append's
+    /// reservation (CRUCIBLE-139).
+    pub(crate) const APPEND_BEFORE_ENTER: u8 = 21;
+    /// `IoUringDiskLayer::queue_flush`: after the segment was sealed, before
+    /// the flush pins it. A segment evicted, freed and reused here is pinned
+    /// in its next incarnation (CRUCIBLE-139).
+    pub(crate) const FLUSH_BEFORE_PIN: u8 = 22;
 
     /// `MultiChoiceHashtable`'s ADD: after its check that the key is
     /// absent, before it publishes its entry.

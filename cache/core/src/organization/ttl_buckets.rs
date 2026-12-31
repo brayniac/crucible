@@ -526,8 +526,11 @@ pub struct TtlBucket {
 pub enum Appended {
     /// The segment was linked as the new tail.
     Linked {
-        /// The old tail, if the link moved it from `Live` to `Sealed`.
-        sealed_tail: Option<u32>,
+        /// The old tail and its generation, read under the chain mutex, if
+        /// the link moved it from `Live` to `Sealed`. A caller acting on
+        /// the seal after the mutex is released checks the generation: the
+        /// tail can have been evicted and reused since.
+        sealed_tail: Option<(u32, u16)>,
     },
     /// Nothing was linked: another writer appended this writable tail since
     /// `seen_tail` was read. The caller still owns its segment.
@@ -700,12 +703,13 @@ impl TtlBucket {
 
     /// [`Self::append_segment`]'s body, with the chain mutex held.
     ///
-    /// Returns the old tail if the link moved it from `Live` to `Sealed`.
+    /// Returns the old tail and its generation if the link moved it from
+    /// `Live` to `Sealed`.
     fn append_locked<P: RamPool>(
         &self,
         segment_id: u32,
         pool: &P,
-    ) -> Result<Option<u32>, TtlBucketError>
+    ) -> Result<Option<(u32, u16)>, TtlBucketError>
     where
         P::Segment: Segment,
     {
@@ -785,7 +789,9 @@ impl TtlBucket {
             segment.cas_metadata(State::Linking, State::Live, None, None);
             self.segment_count.fetch_add(1, Ordering::Relaxed);
 
-            Ok(sealed_live_tail.then_some(current_tail))
+            // Read under the mutex: the old tail is in this chain, so not
+            // free, and its generation is the incarnation just sealed.
+            Ok(sealed_live_tail.then(|| (current_tail, tail_segment.generation())))
         }
     }
 
@@ -1448,7 +1454,7 @@ mod tests {
         assert_eq!(
             append(second),
             Ok(Appended::Linked {
-                sealed_tail: Some(first)
+                sealed_tail: Some((first, pool.get(first).unwrap().generation()))
             })
         );
         assert_eq!(pool.get(first).unwrap().state(), State::Sealed);
