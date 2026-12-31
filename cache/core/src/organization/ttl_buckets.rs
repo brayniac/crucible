@@ -171,6 +171,13 @@ impl TtlBuckets {
         self.refused.store(1, Ordering::Relaxed);
     }
 
+    /// Record that a sole segment was evicted, which answers any refusal
+    /// recorded before it. For an eviction of a sole segment that did not
+    /// go through [`Self::evict_oldest_sole_segment`].
+    pub fn note_sole_evicted(&self) {
+        self.refused.store(0, Ordering::Relaxed);
+    }
+
     /// Whether a write was refused since a sole segment was last evicted
     /// (or the buckets were reset).
     pub fn refused(&self) -> bool {

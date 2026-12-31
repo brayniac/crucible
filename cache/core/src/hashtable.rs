@@ -517,6 +517,16 @@ pub trait Hashtable: Send + Sync {
     /// More precise than `get_frequency` - verifies the location matches.
     fn get_item_frequency(&self, key: &[u8], location: Location) -> Option<u8>;
 
+    /// Set to 0 the frequency of `key`'s entry, if it still names
+    /// `location`. Best effort: a concurrent read or relink can win, and
+    /// then the entry keeps what it had.
+    ///
+    /// For the second chance a TTL layer gives a segment that is its
+    /// bucket's only one and whose items were read: the next review then
+    /// counts only the reads since this one. The default does nothing,
+    /// which makes every read item look read at every review.
+    fn clear_item_frequency(&self, _key: &[u8], _location: Location) {}
+
     /// Get the frequency of a ghost entry.
     ///
     /// Used to check if we should give "second chance" admission to a key
