@@ -198,6 +198,7 @@ pub use reservation::{SegmentReservation, SetReservation};
 mod cas;
 mod own_eviction;
 pub use cas::CasToken;
+pub use own_eviction::{Fallbacks as OwnEvictionFallbacks, Pending as OwnEvictionPending};
 
 // Numeric utilities for efficient storage of numeric values
 pub mod numeric;
