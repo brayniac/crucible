@@ -311,7 +311,7 @@ mod tests {
     fn a_resumed_scan_finds_broken_framing() {
         let data = b"*2\r\n$3\r\nGET\r\n:1\r\n";
         let mut scan = Scan::default();
-        assert_eq!(scan.resume(&data[..14], MAX_BULK_LEN), Framing::Incomplete);
+        assert_eq!(scan.resume(&data[..13], MAX_BULK_LEN), Framing::Incomplete);
         assert_eq!(scan.resume(data, MAX_BULK_LEN), Framing::Malformed);
         assert!(scan.is_fresh());
     }

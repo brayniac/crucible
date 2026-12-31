@@ -2405,12 +2405,32 @@ fn the_replies_before_a_wait_for_a_backend_are_sent_first() {
     assert_eq!(read_reply(&mut setup.stream), "+OK\r\n");
 }
 
+/// Keep `stream`'s receive buffer small (64 KB, which the kernel doubles),
+/// rather than let the kernel grow it.
+fn small_receive_buffer(stream: &TcpStream) {
+    use std::os::fd::AsRawFd;
+    let size: libc::c_int = 64 * 1024;
+    // SAFETY: `size` outlives the call, and its length is the one passed.
+    let rc = unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            (&size as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+}
+
 /// A proxy whose send pool has room for one piece of replies (64 KB), and
 /// a client that has filled it with replies it does not read. The value of
 /// `key`, 16 KB, is in the local cache.
 fn fill_the_send_pool() -> (Setup, TcpStream) {
     let tuning = Tuning {
-        send_pool: Some((4, 16 * 1024)),
+        // One slot: ringline sends each slot of a piece on its own, so with
+        // four 16 KB slots a stalled piece can hold fewer than all four.
+        send_pool: Some((1, 64 * 1024)),
         ..Tuning::default()
     };
     let mut setup = Setup::tuned(true, 1, 30_000, tuning);
@@ -2418,12 +2438,41 @@ fn fill_the_send_pool() -> (Setup, TcpStream) {
     assert_eq!(setup.send(&[b"SET", b"key", &value]), "+OK\r\n");
     let reply = format!("$16000\r\n{}\r\n", "v".repeat(16_000));
     get_until_kept(&mut setup, "key", &reply);
-    // 32 MB of replies, more than the sockets hold.
+    // 32 MB of replies, more than the sockets hold: loopback can buffer
+    // tens of MB for a connection whose receive buffer the kernel sizes, so
+    // this client's is set small.
     let mut stalled = setup.connect();
+    small_receive_buffer(&stalled);
     stalled
         .write_all(&request(&[b"GET", b"key"]).repeat(2000))
         .unwrap();
-    std::thread::sleep(Duration::from_secs(1));
+    // The pool is full once a PING is not answered at once. On a loaded
+    // machine the proxy can take a while to get there.
+    let start = Instant::now();
+    loop {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "the send pool did not fill"
+        );
+        let mut probe = setup.connect();
+        probe
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        write_command(&mut probe, &[b"PING"]);
+        let mut buf = [0u8; 16];
+        match probe.read(&mut buf) {
+            Ok(n) if n > 0 => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                break;
+            }
+            other => panic!("probe: {other:?}"),
+        }
+    }
     (setup, stalled)
 }
 
