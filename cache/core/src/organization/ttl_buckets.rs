@@ -171,6 +171,13 @@ impl TtlBuckets {
         self.refused.store(1, Ordering::Relaxed);
     }
 
+    /// Record that a sole segment was evicted, which answers any refusal
+    /// recorded before it. For an eviction of a sole segment that did not
+    /// go through [`Self::evict_oldest_sole_segment`].
+    pub fn note_sole_evicted(&self) {
+        self.refused.store(0, Ordering::Relaxed);
+    }
+
     /// Whether a write was refused since a sole segment was last evicted
     /// (or the buckets were reset).
     pub fn refused(&self) -> bool {
@@ -517,6 +524,10 @@ pub struct TtlBucket {
     /// [`TtlBuckets::select_merge_candidates`], and the only cost of getting
     /// it wrong is starting a merge in the wrong place.
     next_to_merge: AtomicU64,
+    /// What a TTL layer's review of this bucket's only segment last saw of
+    /// it, so the next review can tell whether it took writes since: see
+    /// [`Self::review_mark`]. 0 when none.
+    review_mark: AtomicU64,
     /// Mutex for serializing chain modifications.
     chain_mutex: Mutex<()>,
 }
@@ -547,6 +558,7 @@ impl TtlBucket {
             tail: AtomicU32::new(INVALID_SEGMENT_ID),
             segment_count: AtomicU32::new(0),
             next_to_merge: AtomicU64::new(NO_MERGE_CURSOR),
+            review_mark: AtomicU64::new(0),
             chain_mutex: Mutex::new(()),
         }
     }
@@ -630,7 +642,27 @@ impl TtlBucket {
         self.head.store(INVALID_SEGMENT_ID, Ordering::Release);
         self.tail.store(INVALID_SEGMENT_ID, Ordering::Release);
         self.next_to_merge.store(NO_MERGE_CURSOR, Ordering::Release);
+        self.review_mark.store(0, Ordering::Relaxed);
         self.segment_count.store(0, Ordering::Relaxed);
+    }
+
+    /// The mark the last review of this bucket's only segment left
+    /// ([`Self::set_review_mark`]), or 0.
+    ///
+    /// A TTL layer records which segment it reviewed and how far it was
+    /// written, and evicts a sole segment only when a later review finds
+    /// the same mark: a range still written to would take a new segment as
+    /// soon as its only one went, so evicting it frees nothing and loses
+    /// its items. Read and written without the chain mutex: the mark
+    /// holds the segment's age, so one left by another review matches
+    /// nothing.
+    pub fn review_mark(&self) -> u64 {
+        self.review_mark.load(Ordering::Relaxed)
+    }
+
+    /// Record the mark for [`Self::review_mark`].
+    pub fn set_review_mark(&self, mark: u64) {
+        self.review_mark.store(mark, Ordering::Relaxed);
     }
 
     /// Append a segment to the tail of this bucket's chain.
@@ -799,8 +831,8 @@ impl TtlBucket {
     ///
     /// The head must be `Sealed` and must not be the bucket's only segment:
     /// a sole segment is the newest in the bucket, and only expiry
-    /// ([`Self::evict_expired_head`]) or, when no bucket holds two segments,
-    /// [`Self::evict_sole_segment`] takes it.
+    /// ([`Self::evict_expired_head`]) or [`Self::evict_sole_segment`] takes
+    /// it.
     ///
     /// Returns the segment ID in Draining state (ready for clearing).
     /// The caller is responsible for waiting for readers, clearing items,
@@ -882,8 +914,8 @@ impl TtlBucket {
     /// Evict `segment_id` if it is this bucket's only segment, sealing it
     /// first if it is the Live write target.
     ///
-    /// For eviction when no bucket holds two segments. A writer that finds
-    /// the segment sealed allocates a new one for the bucket.
+    /// A writer that finds the segment sealed allocates a new one for the
+    /// bucket.
     ///
     /// A writer holds an append pin from its append until its hashtable
     /// entry is published; a sweep in between would leave that entry naming

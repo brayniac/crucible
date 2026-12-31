@@ -299,6 +299,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   memcached closes it. Affects v0.2.0 to v0.5.1
 
 ### Fixed
+- With the segment backend, the cache could keep almost nothing once its items used more TTL
+  ranges than it had segments, or after a few SETs whose TTLs no other item shared. Each TTL range
+  in use holds a segment of its own, and eviction took a range's only segment only when no range
+  had two, so such segments stayed until they expired, hours later, however little they held, and
+  the ranges that take most writes turned over in the few segments left. With 64 MiB and the
+  default `policy = "merge"`, 200 such SETs before a workload of one TTL raised its miss ratio from
+  0.006 to 0.65; `fifo`, `random` and `cte` did the same, and with `s3fifo` the main cache could
+  stop holding its hot items. In RAM, a range's only segment is now evicted once segments written
+  after it are, if few of its items were read and nothing was written to it lately. When a write
+  needs a segment and every range has only one, the one taken is the least read of the oldest that
+  their ranges no longer write to, rather than the oldest. So items of a rare TTL that are read
+  less often than the cache turns over can now be evicted before they expire. Items keep their
+  TTL. Affects v0.2.0 to v0.5.1
 - Proxy: a request that arrived in many reads was parsed again from its start after each read, so
   its CPU cost grew with the square of its length; an MGET of many keys was the worst case. Each
   read now goes on from where the last one stopped. What a client had sent of an unfinished request

@@ -240,3 +240,66 @@ fn concurrent_sets_are_readable_or_counted_as_evicted() {
     );
     assert!(evictions(&cache) > 0, "the heap was meant to evict");
 }
+
+/// Hit rate of the second half of a look-aside run over `keys` keys of
+/// 1,000 bytes, all with one TTL, after `rare` SETs that each have a TTL
+/// range of their own.
+fn hit_rate_after_rare_ttls(policy: EvictionPolicy, rare: u64, keys: u64) -> f64 {
+    let cache = cache(16, policy);
+    for i in 0..rare {
+        // From 9.7 hours up, one 2,048-second range each.
+        let ttl = Duration::from_secs(34_816 + 2_048 * i);
+        Cache::set(
+            &cache,
+            format!("rare{i}").as_bytes(),
+            &[2u8; 200],
+            Some(ttl),
+        )
+        .expect("set");
+    }
+    let value = [1u8; 1000];
+    let day = Some(Duration::from_secs(86_400));
+    let mut x = 0x2545_F491_4F6C_DD1Du64;
+    const REQUESTS: u64 = 120_000;
+    let (mut hits, mut gets) = (0u64, 0u64);
+    for r in 0..REQUESTS {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        let key = format!("k{}", x % keys);
+        let hit = cache.get(key.as_bytes()).is_some();
+        if !hit {
+            let _ = Cache::set(&cache, key.as_bytes(), &value, day);
+        }
+        if r >= REQUESTS / 2 {
+            gets += 1;
+            hits += hit as u64;
+        }
+    }
+    hits as f64 / gets as f64
+}
+
+/// A few SETs with TTL ranges of their own do not leave the rest of the
+/// cache to turn over in the few segments left. Each range in use holds a
+/// segment, and eviction took a range's only segment only when no range
+/// had two, so 40 one-item segments stayed until they expired, hours later:
+/// a working set of half the cache was kept in two or three segments, and
+/// its hit rate fell to about 0.2 under merge (CRUCIBLE-165). Without the
+/// rare SETs it is 1.0; the margin allows for the segments the rare items
+/// hold until each has been reviewed once.
+#[test]
+#[cfg_attr(miri, ignore = "120,000 requests per policy")]
+fn a_few_sets_with_rare_ttls_do_not_shrink_the_cache() {
+    // 16 segments of 1 MiB hold about 15,000 items of 1,000 bytes; merge
+    // keeps 4 as spares.
+    const KEYS: u64 = 6_000;
+    for (name, policy) in policies() {
+        let without = hit_rate_after_rare_ttls(policy.clone(), 0, KEYS);
+        let with = hit_rate_after_rare_ttls(policy, 40, KEYS);
+        eprintln!("{name}: hit rate {without:.4} without the rare SETs, {with:.4} with");
+        assert!(
+            with >= without - 0.02,
+            "{name}: hit rate {with:.4} after 40 rare-TTL SETs, {without:.4} without"
+        );
+    }
+}

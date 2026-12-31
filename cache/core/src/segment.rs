@@ -760,6 +760,13 @@ pub trait Segment: SegmentKeyVerify + Send + Sync {
         0
     }
 
+    /// Give the segment a new [`Self::create_seq`] ticket, as if it had
+    /// just entered service. For the second chance a TTL layer gives a
+    /// segment that is its bucket's only one and whose items were read
+    /// (`TtlLayer`'s sole-segment review): it then waits a whole turnover
+    /// of the layer before it is reviewed again. The default does nothing.
+    fn renew_create_seq(&self) {}
+
     // ========== State Machine ==========
 
     /// Get the current state.
