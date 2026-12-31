@@ -68,7 +68,9 @@ const SOLE_REVIEW_MAX: usize = 4;
 /// bytes were.
 const SOLE_COLD_DIVISOR: u64 = 8;
 
-/// A segment that is its TTL bucket's only one, as a review found it.
+/// A segment that is its TTL bucket's only one, as a review found it. Once
+/// its age is another, a second thread has reviewed or reused it, and the
+/// review that holds this leaves it alone.
 #[derive(Clone, Copy, Default)]
 struct SoleSegment {
     seq: u32,
@@ -1295,6 +1297,9 @@ impl TtlLayer {
     /// again: make it the layer's youngest, and mark it for
     /// [`Self::sole_is_idle`]. With `clear_reads`, set its items'
     /// frequencies to 0, so that the next review sees only later reads.
+    ///
+    /// The age changes first: a thread that finds the frequencies at 0 while
+    /// it reviews the same segment then also finds that its age has changed.
     fn sole_second_chance<H: Hashtable>(
         &self,
         sole: SoleSegment,
@@ -1302,19 +1307,25 @@ impl TtlLayer {
         hashtable: &H,
         clear_reads: bool,
     ) {
+        if segment.create_seq() != sole.seq {
+            return;
+        }
+        segment.renew_create_seq();
+        self.buckets
+            .get_bucket_by_index(sole.bucket as usize)
+            .set_review_mark(Self::sole_mark(segment));
         if clear_reads {
             self.for_each_live_item(sole.id, |key, location, _| {
                 hashtable.clear_item_frequency(key, location);
                 true
             });
         }
-        segment.renew_create_seq();
-        self.buckets
-            .get_bucket_by_index(sole.bucket as usize)
-            .set_review_mark(Self::sole_mark(segment));
     }
 
     fn detach_sole(&self, sole: SoleSegment) -> Option<u32> {
+        if self.pool.get(sole.id)?.create_seq() != sole.seq {
+            return None;
+        }
         let id = self
             .buckets
             .get_bucket_by_index(sole.bucket as usize)
@@ -1345,8 +1356,7 @@ impl TtlLayer {
     ///   eviction looks at the items of one segment at most.
     ///
     /// One that is kept is not due again until the layer has turned over
-    /// around it. Under `merge` that can be soon: its destinations go to the
-    /// front of the chain, so the segments that tell the age are young.
+    /// around it.
     ///
     /// When no bucket holds two, nothing is due. With `forced`, for a write
     /// that needs a segment, one is then detached all the same
@@ -1361,6 +1371,11 @@ impl TtlLayer {
                 None
             };
         };
+        let first = oldest.first()?;
+        if !crate::slice_segment::is_older(first.seq, chain) {
+            return None;
+        }
+        let chain = self.oldest_in_chains(chain, first.seq)?;
         for &sole in oldest {
             if !crate::slice_segment::is_older(sole.seq, chain) {
                 return None;
@@ -1368,6 +1383,9 @@ impl TtlLayer {
             let Some(segment) = self.pool.get(sole.id) else {
                 continue;
             };
+            if segment.create_seq() != sole.seq {
+                continue;
+            }
             if !self.sole_is_idle(sole, segment) {
                 self.sole_second_chance(sole, segment, hashtable, false);
                 continue;
@@ -1387,7 +1405,8 @@ impl TtlLayer {
 
     /// The oldest [`SOLE_REVIEW_MAX`] sole segments with no append pin,
     /// oldest first, how many there are, and the age of the oldest segment
-    /// the strategy could take next: `None` when no bucket holds two.
+    /// the strategy could take next, by the heads of the chains only
+    /// ([`Self::oldest_in_chains`]): `None` when no bucket holds two.
     fn oldest_sole_segments(&self) -> ([SoleSegment; SOLE_REVIEW_MAX], usize, Option<u32>) {
         use crate::slice_segment::is_older;
         let cte = matches!(self.config.eviction_strategy, EvictionStrategy::Cte);
@@ -1408,13 +1427,6 @@ impl TtlLayer {
             };
             let seq = segment.create_seq();
             if count >= 2 {
-                // A merge pass puts its destination, which is new, at the
-                // head. The segment after it is then the older one.
-                let next = segment.next().and_then(|id| self.pool.get(id));
-                let seq = match next.map(|next| next.create_seq()) {
-                    Some(next) if is_older(next, seq) => next,
-                    _ => seq,
-                };
                 // `cte` takes the segment that expires first, and may never
                 // get to the oldest.
                 let expiry = match segment.expire_at() {
@@ -1447,6 +1459,43 @@ impl TtlLayer {
             }
         }
         (oldest, found, chain.map(|(_, seq)| seq))
+    }
+
+    /// The age of the oldest segment in any bucket of two or more, given the
+    /// oldest head's; `None` once one is found that is older than `sole`.
+    ///
+    /// Only a merge pass leaves a head younger than the segments after it: it
+    /// puts its destination, which is new, at the head, and several threads
+    /// put several there. So the other strategies need no walk, and `merge`
+    /// only when a sole segment is older than every head.
+    fn oldest_in_chains(&self, head: u32, sole: u32) -> Option<u32> {
+        use crate::slice_segment::is_older;
+        let mut oldest = head;
+        if self.config.eviction_strategy.merge_params().is_none() {
+            return Some(oldest);
+        }
+        for bucket in self.buckets.iter() {
+            let count = bucket.segment_count();
+            if count < 2 {
+                continue;
+            }
+            // Bounded, as another thread can relink a segment meanwhile.
+            let mut at = bucket.head();
+            for _ in 0..count {
+                let Some(segment) = at.and_then(|id| self.pool.get(id)) else {
+                    break;
+                };
+                let seq = segment.create_seq();
+                if is_older(seq, sole) {
+                    return None;
+                }
+                if is_older(seq, oldest) {
+                    oldest = seq;
+                }
+                at = segment.next();
+            }
+        }
+        Some(oldest)
     }
 
     /// Detach the least read of `soles` that are idle, or of all if none is,
@@ -7522,6 +7571,124 @@ mod sole_segment_review {
                 location(&layer, &hashtable, "rare00000");
             });
             assert_eq!(gone, None, "{strategy:?}");
+        }
+    }
+
+    /// An eviction clears, and so has looked at, one read segment at most.
+    #[test]
+    fn an_eviction_looks_at_the_items_of_one_sole_segment() {
+        let _clock = crate::clock::TestClock::start();
+        let layer = layer_with(EvictionStrategy::Fifo);
+        let hashtable = MultiChoiceHashtable::new(8);
+        let ttls = [40_000u64, 50_000, 60_000];
+        let mut items = Vec::new();
+        for ttl in ttls {
+            let key = keys(&format!("k{ttl}_"), 1);
+            write(&layer, &hashtable, &key, ttl);
+            let bucket = layer.buckets.get_bucket(Duration::from_secs(ttl));
+            let segment = layer.pool.get(bucket.head().unwrap()).unwrap();
+            segment.cas_metadata(State::Live, State::Sealed, None, None);
+            let at = location(&layer, &hashtable, &key[0]).expect("item");
+            items.push((key[0].clone(), at));
+        }
+        write(&layer, &hashtable, &keys("chain", 8 * 3), CHAIN_TTL);
+        assert!(layer.evict(&hashtable));
+        let cleared = items
+            .iter()
+            .filter(|(key, at)| hashtable.get_item_frequency(key.as_bytes(), *at) == Some(0))
+            .count();
+        assert_eq!(cleared, 1);
+    }
+
+    /// Several merge passes can each put a new segment at the front of a
+    /// chain. While an older one is behind them, the layer has not turned
+    /// over around a sole segment younger than that.
+    #[test]
+    fn under_merge_new_segments_at_the_front_make_no_sole_segment_due() {
+        let _clock = crate::clock::TestClock::start();
+        let layer = layer_with(EvictionStrategy::Merge(MergeConfig::default()));
+        let hashtable = MultiChoiceHashtable::new(8);
+        write(&layer, &hashtable, &keys("chain", 8 * 4), CHAIN_TTL);
+        write(&layer, &hashtable, &keys("rare", 1), RARE_TTL);
+        let rare = layer.buckets.get_bucket(Duration::from_secs(RARE_TTL));
+        let rare = rare.head().expect("rare segment");
+        let segment = layer.pool.get(rare).expect("segment");
+        segment.cas_metadata(State::Live, State::Sealed, None, None);
+        let chain = layer.buckets.get_bucket(Duration::from_secs(CHAIN_TTL));
+        assert_eq!(chain.segment_count(), 4);
+        let mut at = chain.head();
+        for left in (0..4).rev() {
+            let segment = layer.pool.get(at.expect("in the chain")).unwrap();
+            segment.renew_create_seq();
+            at = segment.next();
+            let due = layer.review_sole_segments(&hashtable, false);
+            assert_eq!(due, (left == 0).then_some(rare), "{left} older segments");
+        }
+    }
+
+    /// Items read between any two rounds of writes stay, however many
+    /// threads write and evict: a review does not act on what another
+    /// thread's review has changed.
+    #[test]
+    #[cfg_attr(miri, ignore = "too slow")]
+    fn sole_segments_read_all_the_time_are_kept_with_several_threads() {
+        const THREADS: usize = 4;
+        const HEAP: usize = 64;
+        const RANGES: usize = 8;
+        for strategy in strategies() {
+            let layer = TtlLayerBuilder::new()
+                .layer_id(1)
+                .pool_id(1)
+                .segment_size(SEGMENT_SIZE)
+                .heap_size(HEAP * SEGMENT_SIZE)
+                .config(
+                    LayerConfig::new()
+                        .with_ghosts(false)
+                        .with_eviction_strategy(strategy),
+                )
+                .spare_capacity(0)
+                .build()
+                .expect("failed to build layer");
+            let hashtable = MultiChoiceHashtable::new(12);
+            let hot: Vec<String> = (0..RANGES)
+                .flat_map(|range| {
+                    let of_range = keys(&format!("hot{range}_"), 6);
+                    write(
+                        &layer,
+                        &hashtable,
+                        &of_range,
+                        RARE_TTL + 5_000 * range as u64,
+                    );
+                    of_range
+                })
+                .collect();
+            for round in 0..60 {
+                std::thread::scope(|s| {
+                    for thread in 0..THREADS {
+                        let (layer, hashtable) = (&layer, &hashtable);
+                        s.spawn(move || {
+                            let verifier = SinglePoolVerifier { pool: &layer.pool };
+                            // A quarter of the heap a round, over all threads.
+                            for key in keys(&format!("c{round}_{thread}_"), HEAP * 8 / 4 / THREADS)
+                            {
+                                let ttl = Duration::from_secs(CHAIN_TTL);
+                                let at = loop {
+                                    match layer.write_item(key.as_bytes(), &[b'v'; 100], b"", ttl) {
+                                        Ok(at) => break at.to_location(),
+                                        Err(_) => layer.evict(hashtable),
+                                    };
+                                };
+                                let _ = hashtable.insert(key.as_bytes(), at, &verifier);
+                            }
+                        });
+                    }
+                });
+                let kept = hot
+                    .iter()
+                    .filter(|key| location(&layer, &hashtable, key).is_some())
+                    .count();
+                assert_eq!(kept, hot.len(), "{strategy:?}, round {round}");
+            }
         }
     }
 

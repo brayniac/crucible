@@ -653,8 +653,9 @@ impl TtlBucket {
     /// written, and evicts a sole segment only when a later review finds
     /// the same mark: a range still written to would take a new segment as
     /// soon as its only one went, so evicting it frees nothing and loses
-    /// its items. A hint only: it is read and written without the chain
-    /// mutex, and a stale mark costs a review.
+    /// its items. Read and written without the chain mutex: the mark
+    /// holds the segment's age, so one left by another review matches
+    /// nothing.
     pub fn review_mark(&self) -> u64 {
         self.review_mark.load(Ordering::Relaxed)
     }
@@ -913,7 +914,8 @@ impl TtlBucket {
     /// Evict `segment_id` if it is this bucket's only segment, sealing it
     /// first if it is the Live write target.
     ///
-    /// A writer that finds the segment sealed allocates a new one for the bucket.
+    /// A writer that finds the segment sealed allocates a new one for the
+    /// bucket.
     ///
     /// A writer holds an append pin from its append until its hashtable
     /// entry is published; a sweep in between would leave that entry naming

@@ -2840,7 +2840,8 @@ impl<H: Hashtable> TieredCache<H> {
         }
     }
 
-    /// Evict layer 0's sole bucket segments until it has more than `eviction_threshold` free segments, for at most
+    /// Evict layer 0's sole bucket segments until it has more than
+    /// `eviction_threshold` free segments, for at most
     /// `max_eviction_attempts` segments. Returns whether it got there.
     ///
     /// For `ensure_space` once ordinary eviction has freed too little. Every
