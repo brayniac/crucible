@@ -646,10 +646,10 @@ fn clean_command_line_len(data: &[u8]) -> Option<usize> {
 fn first_control_byte(data: &[u8]) -> Option<usize> {
     const ONES: u64 = u64::from_ne_bytes([0x01; 8]);
     const HIGH: u64 = u64::from_ne_bytes([0x80; 8]);
-    let mut chunks = data.chunks_exact(8);
+    let (chunks, rest) = data.as_chunks::<8>();
     let mut at = 0;
-    for chunk in &mut chunks {
-        let w = u64::from_le_bytes(chunk.try_into().unwrap());
+    for chunk in chunks {
+        let w = u64::from_le_bytes(*chunk);
         // The high bit of each byte below 0x20, and of each byte equal to
         // 0x7f. A borrow can also set it in a byte after one that matched,
         // never before, so the lowest bit set is the first match.
@@ -662,9 +662,7 @@ fn first_control_byte(data: &[u8]) -> Option<usize> {
         }
         at += 8;
     }
-    chunks
-        .remainder()
-        .iter()
+    rest.iter()
         .position(|&b| is_control_byte(b))
         .map(|p| at + p)
 }
