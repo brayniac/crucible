@@ -283,7 +283,18 @@ impl DiskLayer {
         // clearing loop below then runs under it. `Locked` refuses every fresh
         // reader, so a zero read after the claim is final. See
         // `layer::try_claim_for_clear`.
+        //
+        // From the claim on, a DELETE declines the segment's entries: a
+        // command on this thread that read one must know of it.
+        crate::own_eviction::before_claim(|watched| {
+            let watched = ItemLocation::from_location(watched);
+            watched.pool_id() == self.pool.pool_id()
+                && watched.segment_id(self.pool.layout()) == segment_id
+                && watched.incarnation(self.pool.layout()) == segment.incarnation()
+        });
         let claimed = crate::layer::try_claim_for_clear(segment);
+        #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+        crate::segment::interpose::fire(crate::segment::interpose::DISK_SEGMENT_CLAIMED);
         if !claimed || segment.ref_count_seqcst() > 0 {
             // Drain hashtable entries and defer to the last reference out.
             // The sweep here removes entries outright and consults no

@@ -259,7 +259,13 @@ pub trait Hashtable: Send + Sync {
     ///
     /// Useful for conditional operations where you don't want to affect
     /// the item's hotness.
-    fn contains(&self, key: &[u8], verifier: &impl KeyVerifier) -> bool;
+    fn contains(&self, key: &[u8], verifier: &impl KeyVerifier) -> bool {
+        self.locate(key, verifier).is_some()
+    }
+
+    /// Where a key's item is, without updating frequency: as
+    /// [`Hashtable::contains`], with the location it found.
+    fn locate(&self, key: &[u8], verifier: &impl KeyVerifier) -> Option<Location>;
 
     /// Insert or update a key's location.
     ///

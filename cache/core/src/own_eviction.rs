@@ -3,12 +3,14 @@
 //!
 //! A read-modify-write -- INCR, EXPIRE, APPEND, PREPEND, memcache `cas` --
 //! reads an item, writes the new value, and publishes it with a
-//! compare-and-swap on the read item's location. On a full cache the write
+//! compare-and-swap on the read item's location. REPLACE and SET XX find the
+//! key, write, and update the entry the key has then. On a full cache the write
 //! makes space first, and that eviction can take the very item that was
 //! read: its entry is then gone, the swap fails, and a retry finds the key
 //! absent. EXPIRE answered `:0`, INCR started the counter again from its
 //! initial value, and APPEND reported the key missing, although nothing but
-//! the command itself had touched the key.
+//! the command itself had touched the key. REPLACE answered that there was no
+//! key, and it was gone.
 //!
 //! # The watch
 //!
@@ -78,8 +80,10 @@
 //! another key whose hash shares those bits, look like a DELETE of the key:
 //! the command then answers as after a DELETE of the key, and an INCR
 //! starts again from its initial value. That needs two DELETEs of keys of
-//! one stripe of [`KILL_STRIPES`] in a window of a few microseconds that
-//! itself opens only when a command's own write evicts the item it read.
+//! one stripe of [`KILL_STRIPES`] in a window of a few microseconds, and
+//! counts only if the command's own write evicted the segment of the item it
+//! read: on the io_uring tier the window also opens for the eviction of
+//! another segment, and the command then does not check it.
 //!
 //! A backend that unlinks the read item's entry itself, as the slab
 //! backend's eviction does, needs no watch: it calls [`Fallbacks::enter`],
@@ -91,6 +95,24 @@
 //! holds with "declined the entry" beside "saw the unlink". The window then
 //! lasts as long as the slab's eviction, milliseconds for a slab of many
 //! small items, but still opens only when the slab holds the item read.
+//!
+//! A disk layer's eviction does the same to a watched entry: it locks the
+//! segment before it unlinks the segment's items. [`before_claim`] opens the
+//! window before that. On the io_uring tier the entries of a flushed segment
+//! are declined earlier, once the segment is detached from its bucket, so
+//! [`before_detach`] opens the window before an eviction picks a segment of
+//! the tier that holds the item read. Nor are those entries unlinked, as
+//! their keys are only on disk: they stay, and every lookup declines them.
+//! The watch then ends with [`Ended::held`] but not `taken`, and the command
+//! swaps the entry for its own, which succeeds only if it still names the
+//! item found. A command that swapped such an entry, or one it read, must
+//! check its [`Pending`] all the same: a DELETE in the window was told that
+//! the key is absent.
+//!
+//! All this is about a command's own eviction. A DELETE that declines an
+//! entry because *another* thread's eviction holds the disk segment opens no
+//! window, and a compare-and-swap by a command that read the item before can
+//! still store the key again. REPLACE does not swap such an entry.
 //!
 //! # Cost
 //!
@@ -257,6 +279,8 @@ struct Context {
     taken: bool,
     /// Set once `started` was raised, with `kills_seen`.
     entered: bool,
+    /// This thread's eviction took the disk segment holding the item.
+    held: bool,
     kills_seen: u64,
     key: *const u8,
     key_len: usize,
@@ -292,6 +316,7 @@ pub(crate) fn watch<'a>(
     let context = Context {
         taken: false,
         entered: false,
+        held: false,
         kills_seen: 0,
         key: key.as_ptr(),
         key_len: key.len(),
@@ -313,10 +338,13 @@ pub(crate) fn watch<'a>(
 pub(crate) struct Ended<'a> {
     /// This thread removed the watched item's entry.
     pub(crate) taken: bool,
+    /// This thread's eviction took the disk segment holding the item.
+    pub(crate) held: bool,
     /// Where the watched item's entry is now, if not taken.
     pub(crate) location: Option<Location>,
-    /// Set if this thread was about to remove the entry: held until the
-    /// command has published and checked for removals, see
+    /// Set if this thread was about to remove the entry, or to take a disk
+    /// segment that may hold its item (then perhaps without `taken`): held until
+    /// the command has published and checked for removals, see
     /// [`Pending::removed_meanwhile`].
     pub(crate) pending: Option<Pending<'a>>,
 }
@@ -332,6 +360,7 @@ impl<'a> Watch<'a> {
         let (key, fallbacks): (&'a [u8], &'a Fallbacks) = unsafe { (&*key, &*context.fallbacks) };
         Ended {
             taken: context.taken,
+            held: context.held,
             location: (!context.taken && watched != NONE).then(|| Location::from_raw(watched)),
             // Built only if entered: a `Pending` counts in `finished` when
             // dropped.
@@ -363,8 +392,8 @@ impl Drop for Watch<'_> {
     }
 }
 
-/// A fallback in its window, from just before its unlink of the watched
-/// entry; counted in `finished` when dropped. Exported as
+/// A fallback in its window, from just before a DELETE could miss the
+/// watched entry; counted in `finished` when dropped. Exported as
 /// `OwnEvictionPending`.
 #[must_use = "the window ends when this is dropped"]
 pub struct Pending<'a> {
@@ -405,6 +434,27 @@ impl Drop for Pending<'_> {
 pub(crate) fn before_remove(location: u64) {
     if WATCHED.with(Cell::get) == location && location != NONE {
         enter();
+    }
+}
+
+/// An eviction on this thread is about to detach a segment of a pool, which
+/// `in_pool` tells of a location, and lookups decline a detached segment's
+/// entries. Must be called before the segment is detached.
+pub(crate) fn before_detach(in_pool: impl FnOnce(Location) -> bool) {
+    let watched = WATCHED.with(Cell::get);
+    if watched != NONE && in_pool(Location::from_raw(watched)) {
+        enter();
+    }
+}
+
+/// An eviction on this thread is about to lock a segment, after which lookups
+/// decline its entries; `holds` tells whether a location is in that segment.
+/// Must be called before the segment is locked.
+pub(crate) fn before_claim(holds: impl FnOnce(Location) -> bool) {
+    let watched = WATCHED.with(Cell::get);
+    if watched != NONE && holds(Location::from_raw(watched)) {
+        enter();
+        CONTEXT.with(|c| c.set(c.get().map(|x| Context { held: true, ..x })));
     }
 }
 
@@ -568,5 +618,90 @@ mod tests {
 
         let pending = pending_on(&fallbacks, b"k");
         assert!(!pending.removed_meanwhile(), "both flushes ended before");
+    }
+}
+
+/// The exchange between a fallback and a DELETE or a flush, with the
+/// hashtable reduced to one slot whose orderings are `hashtable_impl`'s: 1
+/// is the item the command read, 2 the fallback's ADD, 0 absent. Every
+/// interleaving ends with the slot empty, whichever side's check sees the
+/// other.
+///
+/// Without these, a `delete_must_look_again` that never asked for the
+/// second look failed no test: the fallback's own check sees a DELETE of
+/// its key in most interleavings, and a test drives only those.
+#[cfg(all(test, feature = "loom"))]
+mod loom_tests {
+    use super::*;
+    use loom::sync::Arc;
+    use loom::thread;
+
+    /// A DELETE's removal: unlink whatever the slot holds.
+    fn unlink(slot: &AtomicU64) {
+        loop {
+            let v = slot.load(Ordering::Relaxed);
+            if v == 0
+                || slot
+                    .compare_exchange(v, 0, Ordering::Release, Ordering::Relaxed)
+                    .is_ok()
+            {
+                return;
+            }
+        }
+    }
+
+    /// A read-modify-write whose own eviction unlinks the item it read, then
+    /// publishes as an ADD and takes the entry back if a removal ran since.
+    fn fallback(fallbacks: &Fallbacks, slot: &AtomicU64, key: &[u8]) {
+        let flushes_seen = fallbacks.flushes_finished();
+        if slot.load(Ordering::Acquire) != 1 {
+            return;
+        }
+        let pending = fallbacks.enter(key, flushes_seen);
+        if slot
+            .compare_exchange(1, 0, Ordering::Release, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        if slot
+            .compare_exchange(0, 2, Ordering::Release, Ordering::Relaxed)
+            .is_ok()
+            && pending.removed_meanwhile()
+        {
+            let _ = slot.compare_exchange(2, 0, Ordering::Release, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn loom_a_delete_wins_over_a_fallback() {
+        loom::model(|| {
+            let shared = Arc::new((Fallbacks::new(), AtomicU64::new(1)));
+            let theirs = shared.clone();
+            let t = thread::spawn(move || fallback(&theirs.0, &theirs.1, b"k"));
+            let (fallbacks, slot) = &*shared;
+            let begun = fallbacks.delete_begin();
+            unlink(slot);
+            if fallbacks.delete_must_look_again(begun, b"k") {
+                unlink(slot);
+            }
+            t.join().unwrap();
+            assert_eq!(slot.load(Ordering::SeqCst), 0, "the deleted key came back");
+        });
+    }
+
+    #[test]
+    fn loom_a_flush_wins_over_a_fallback() {
+        loom::model(|| {
+            let shared = Arc::new((Fallbacks::new(), AtomicU64::new(1)));
+            let theirs = shared.clone();
+            let t = thread::spawn(move || fallback(&theirs.0, &theirs.1, b"k"));
+            let (fallbacks, slot) = &*shared;
+            fallbacks.flush_begin();
+            slot.store(0, Ordering::Release);
+            fallbacks.flush_end();
+            t.join().unwrap();
+            assert_eq!(slot.load(Ordering::SeqCst), 0, "the flushed key came back");
+        });
     }
 }

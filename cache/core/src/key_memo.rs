@@ -183,7 +183,9 @@ pub(crate) fn refusal() -> Option<crate::CacheError> {
 /// returned `Ok`. A check can answer `Unknown` only after such a write has
 /// published its entry, in its duplicate scan; the write happened, so later
 /// operations in the command must not refuse. The caller records what is
-/// left to do with [`need_resolve`].
+/// left to do with [`need_resolve`]. A DELETE that looked twice (see
+/// `own_eviction`), removed its key and met an unread entry calls it too: the
+/// key is gone, and run again the DELETE would answer that it was absent.
 pub(crate) fn clear_unresolved_after_publish() {
     active(|memo| memo.unresolved.set(None));
 }

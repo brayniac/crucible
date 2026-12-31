@@ -1008,7 +1008,7 @@ impl MultiChoiceHashtable {
         tag: u16,
         key: &[u8],
         verifier: &impl KeyVerifier,
-    ) -> Result<bool, Location> {
+    ) -> Result<Option<Location>, Location> {
         let bucket = self.bucket(bucket_index);
 
         const TAG_MASK: u64 = 0xFFF0_0000_0000_0000;
@@ -1034,15 +1034,14 @@ impl MultiChoiceHashtable {
                 continue;
             }
 
-            if self
-                .verify_slot(bucket, slot_index, key, verifier, false, packed)?
-                .is_some()
+            if let Some((_, location)) =
+                self.verify_slot(bucket, slot_index, key, verifier, false, packed)?
             {
-                return Ok(true);
+                return Ok(Some(location));
             }
         }
 
-        Ok(false)
+        Ok(None)
     }
 
     /// Search a bucket for S3-FIFO tracking (returns packed item_info, no frequency update).
@@ -2754,7 +2753,7 @@ impl Hashtable for MultiChoiceHashtable {
         None
     }
 
-    fn contains(&self, key: &[u8], verifier: &impl KeyVerifier) -> bool {
+    fn locate(&self, key: &[u8], verifier: &impl KeyVerifier) -> Option<Location> {
         let hash = self.hash_key(key);
         let tag = Self::tag_from_hash(hash);
         let buckets = self.bucket_indices(hash);
@@ -2767,14 +2766,14 @@ impl Hashtable for MultiChoiceHashtable {
 
         for &bucket_index in &buckets[..num_choices] {
             match self.search_bucket_exists(bucket_index, tag, key, verifier) {
-                Ok(true) => return true,
-                Ok(false) => {}
+                Ok(Some(location)) => return Some(location),
+                Ok(None) => {}
                 // Reported through `KeyVerifier::unresolved`.
-                Err(_) => return false,
+                Err(_) => return None,
             }
         }
 
-        false
+        None
     }
 
     fn insert_pinned<G>(

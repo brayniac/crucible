@@ -1646,7 +1646,10 @@ impl<H: Hashtable> TieredCache<H> {
 
     /// Update an existing item (REPLACE semantics).
     ///
-    /// Returns error if key doesn't exist.
+    /// Returns error if key doesn't exist. On a full cache the write makes
+    /// space first, and can evict the item the lookup found: the key is
+    /// then stored if it is still absent, as an ADD, and a DELETE or a
+    /// flush meanwhile still wins (see the `own_eviction` module).
     pub fn replace(
         &self,
         key: &[u8],
@@ -1657,26 +1660,37 @@ impl<H: Hashtable> TieredCache<H> {
         if let Some(e) = crate::key_memo::refusal() {
             return Err(e);
         }
-        // Before the lookup, for `store_again`; see `own_eviction`.
+        // Before the lookup, for the fallback and `store_again`; see
+        // `own_eviction`.
         let flushes_seen = self.fallbacks.flushes_finished();
         let verifier = self.create_key_verifier();
 
         // Check if key exists. An expired entry is still indexed, and storing
         // over it would bring the key back.
-        let present = self.hashtable.contains(key, &verifier);
+        let present = self.hashtable.locate(key, &verifier);
         if let Some(e) = self.unresolved(&verifier) {
             return Err(e);
         }
-        if !present || self.remove_if_expired(key) {
+        let Some(read_location) = present else {
+            return Err(CacheError::KeyNotFound);
+        };
+        if self.remove_if_expired(key) {
             return Err(CacheError::KeyNotFound);
         }
         if let Some(e) = crate::key_memo::refusal() {
             return Err(e);
         }
+        #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+        crate::segment::interpose::fire(crate::segment::interpose::CAS_BEFORE_WRITE);
 
-        // Ensure we have space in Layer 0
-        // Write to Layer 0
-        let (layer, location, pin) = self.write_layer0_pinned(key, value, optional, ttl)?;
+        // Write to Layer 0. On a full cache the write evicts, and the watch
+        // tells whether that eviction took the item found; see
+        // `own_eviction`. A move of it needs nothing: the update below
+        // replaces whatever entry the key has.
+        let watch = crate::own_eviction::watch(read_location, key, &self.fallbacks, flushes_seen);
+        let written = self.write_layer0_pinned(key, value, optional, ttl);
+        let ended = watch.end();
+        let (layer, location, pin) = written?;
         #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
         crate::segment::interpose::fire(crate::segment::interpose::SET_BEFORE_PUBLISH);
 
@@ -1685,20 +1699,87 @@ impl<H: Hashtable> TieredCache<H> {
         let updated = self
             .hashtable
             .update_if_present(key, location.to_location(), &verifier);
+        // Eviction leaves the entries of a flushed io_uring segment, whose
+        // keys it cannot read, and the update above declines them. If this
+        // write's own eviction left the entry of the item found, swap it, as
+        // `cas` does: that succeeds only if the entry still names the item.
+        // Not after another thread's eviction: nothing would then tell of a
+        // DELETE that declined the entry too.
+        let found_at = ended.location.unwrap_or(read_location);
+        let updated = match updated {
+            Err(CacheError::KeyNotFound)
+                if !ended.taken
+                    && ended.held
+                    && self
+                        .hashtable
+                        .cas_location(key, found_at, location.to_location(), true) =>
+            {
+                let mut displaced = self
+                    .hashtable
+                    .settle(key, location.to_location(), &verifier);
+                displaced.push(found_at, ());
+                Ok(displaced)
+            }
+            updated => updated,
+        };
         match updated {
             Ok(displaced) => {
+                // If this replaced the item found, a DELETE may have declined
+                // its entry while this write's eviction held the segment, and
+                // wins. Otherwise another write created the key again since,
+                // and this replaced that: the window is closed.
+                // Nor can a DELETE have declined it if the eviction took
+                // another segment of the item's tier.
+                let window = ended
+                    .pending
+                    .filter(|_| ended.held && displaced.locations().any(|at| at == found_at));
                 // The key was replaced; if the segment was taken before the
                 // publish, it is stored again; see `store_again`.
                 let (condemned, pending) =
                     self.unpublish_if_condemned_watched(layer, key, location, flushes_seen);
                 drop(pin);
                 self.retire_displaced(key, &displaced);
+                if window.as_ref().is_some_and(|w| w.removed_meanwhile()) {
+                    if !condemned {
+                        self.take_back(key, value, location.to_location(), &verifier);
+                    }
+                    return Err(CacheError::KeyNotFound);
+                }
                 if condemned {
                     return match self.store_again(key, value, optional, ttl, pending, &verifier) {
                         Ok(true) => Ok(()),
                         Ok(false) => Err(CacheError::KeyNotFound),
                         Err(e) => Err(e),
                     };
+                }
+                Ok(())
+            }
+            Err(CacheError::KeyNotFound) if ended.taken => {
+                // Making room for the new item evicted the item found, and
+                // nothing created the key since: no other client removed
+                // it. Without this the REPLACE answered that the key was
+                // absent and the key was gone. Store as an ADD, as `cas`
+                // does: a write that created the key since keeps its value,
+                // and the REPLACE, ordered before it, answers that it
+                // stored.
+                let pending = ended
+                    .pending
+                    .expect("the hashtable announces an unlink before it");
+                let published = match self
+                    .publish_if_absent(layer, key, value, optional, ttl, location, pin, &verifier)
+                {
+                    Ok(location) => location,
+                    Err(CacheError::KeyExists) => return Ok(()),
+                    Err(e) => return Err(e),
+                };
+                #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+                crate::segment::interpose::fire(crate::segment::interpose::CAS_AFTER_FALLBACK);
+                // A DELETE or a flush that found the key absent between the
+                // eviction and the ADD wins: the entry is taken out again,
+                // and the REPLACE answers as one that ran after it.
+                if pending.removed_meanwhile() {
+                    self.take_back(key, value, published, &verifier);
+                    return Err(CacheError::KeyNotFound);
                 }
                 Ok(())
             }
@@ -2059,6 +2140,22 @@ impl<H: Hashtable> TieredCache<H> {
             drop(pin);
             self.supersede_at(read_location);
             self.retire_displaced(key, &displaced);
+            // This write's own eviction may have locked the disk segment
+            // holding the item without unlinking its entry. A DELETE that
+            // declined the entry meanwhile answered that there was no key,
+            // and wins. If the eviction took another segment of the tier,
+            // no DELETE declined the entry.
+            if ended.held
+                && ended
+                    .pending
+                    .as_ref()
+                    .is_some_and(|w| w.removed_meanwhile())
+            {
+                if !condemned {
+                    self.take_back(key, value, new_location.to_location(), &verifier);
+                }
+                return Ok(false);
+            }
             if condemned {
                 // The CAS won; its segment was taken before the publish, so
                 // the value is stored again.
@@ -2128,8 +2225,11 @@ impl<H: Hashtable> TieredCache<H> {
     ///
     /// An entry that holds another value is a later write's, and stays. One
     /// that holds the same value cannot be told from this thread's own, and
-    /// one whose item is only on disk cannot be read here: both are removed,
-    /// which an eviction could have done too.
+    /// is removed, which an eviction could have done too. One whose item is
+    /// only on a flushed io_uring segment cannot be read here: it is removed
+    /// only if the key memo holds its key, read for this command; otherwise
+    /// the lookup finds nothing (it records the entry as unresolved) and the
+    /// entry stays.
     fn take_back(
         &self,
         key: &[u8],
@@ -2169,11 +2269,12 @@ impl<H: Hashtable> TieredCache<H> {
         // removal, take that out. See `own_eviction`.
         let begun = self.fallbacks.delete_begin();
         let mut removed = self.remove_entry(key, &verifier);
+        #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+        crate::segment::interpose::fire(crate::segment::interpose::DELETE_BEFORE_SECOND_LOOK);
         if self.fallbacks.delete_must_look_again(begun, key) {
-            if self.remove_entry(key, &verifier) {
-                removed = true;
-            } else if removed {
-                // The key is removed. An entry the second lookup could not
+            removed |= self.remove_entry(key, &verifier);
+            if removed {
+                // The key is removed. An entry that either lookup could not
                 // tell without a disk read must not have the caller run the
                 // DELETE again: it would then answer that there was no key.
                 crate::key_memo::clear_unresolved_after_publish();
@@ -7147,7 +7248,7 @@ mod tests {
 
         /// The commands, each with what it must do once a DELETE or flush
         /// removed `KEY` before its publish: run as on an absent key.
-        fn after_a_removal() -> [(&'static str, Step, Step); 3] {
+        fn after_a_removal() -> [(&'static str, Step, Step); 4] {
             [
                 (
                     "INCR",
@@ -7162,6 +7263,16 @@ mod tests {
                 (
                     "APPEND",
                     |cache| assert_eq!(cache.append(KEY, b"x"), Err(CacheError::KeyNotFound)),
+                    |cache| assert_eq!(cache.get(KEY), None),
+                ),
+                (
+                    "REPLACE",
+                    |cache| {
+                        assert_eq!(
+                            cache.replace(KEY, b"43", b"", TTL),
+                            Err(CacheError::KeyNotFound)
+                        )
+                    },
                     |cache| assert_eq!(cache.get(KEY), None),
                 ),
             ]
@@ -7438,6 +7549,496 @@ mod tests {
                     assert_eq!(answers.borrow_mut().pop().unwrap(), Ok(answer));
                     assert_eq!(cache.get(KEY).as_deref(), Some(value));
                 },
+            );
+            assert!(fallbacks > 0);
+        }
+
+        /// A DELETE that removed its key while a fallback may be running
+        /// looks the key up again. On the io_uring tier that second lookup
+        /// can meet another key's entry with the same tag whose key is on a
+        /// flushed segment and not yet read: the lookup records it in the key
+        /// memo, and the command would be run again after the read, its
+        /// DELETE then answering that there was no key. The key was removed,
+        /// so the DELETE clears that record and answers true.
+        #[test]
+        fn a_delete_whose_second_lookup_meets_an_unread_entry_answers_once() {
+            use crate::disk::IoUringDiskLayerBuilder;
+
+            let ram = TtlLayerBuilder::new()
+                .layer_id(0)
+                .pool_id(0)
+                .segment_size(SEGMENT)
+                .heap_size(8 * SEGMENT)
+                .config(LayerConfig::new().with_eviction_strategy(EvictionStrategy::Fifo))
+                .build()
+                .expect("ttl layer");
+            let disk = IoUringDiskLayerBuilder::new()
+                .layer_id(1)
+                .pool_id(2)
+                .segment_size(SEGMENT)
+                .segment_count(4)
+                .build();
+            let cache = TieredCacheBuilder::new(Arc::new(MultiChoiceHashtable::with_choices(8, 1)))
+                .with_ttl_layer(ram)
+                .with_io_uring_disk_layer(disk)
+                .build();
+
+            // `KEY` first, so that a lookup of it meets its own entry before
+            // the other key's.
+            cache.set(KEY, b"v", b"", TTL).expect("set");
+            let Some(CacheLayer::IoUringDisk(disk)) = cache.layer(1) else {
+                panic!("no io_uring tier");
+            };
+            let unread = disk
+                .write_item_with_buffers(b"other", b"o", b"", TTL)
+                .expect("write");
+            // Under `KEY`'s tag, as a key that shares it would be.
+            cache.hashtable.publish_unsettled(KEY, unread.to_location());
+            let segment_id = unread.segment_id(disk.pool().layout());
+            disk.seal_and_queue_flush(segment_id);
+            assert_eq!(disk.take_flush_queue().len(), 1);
+            disk.complete_flush(segment_id);
+
+            // A fallback in its window, so that the DELETE looks twice.
+            let watch = crate::own_eviction::watch(
+                Location::new(3),
+                KEY,
+                &cache.fallbacks,
+                cache.fallbacks.flushes_finished(),
+            );
+            crate::own_eviction::before_remove(Location::new(3).as_raw());
+            let pending = watch.end().pending.expect("entered");
+
+            let memo = crate::KeyMemo::new();
+            let deleted = crate::with_key_memo(&memo, || cache.delete(KEY));
+            drop(pending);
+            assert!(deleted, "the DELETE removed the key");
+            assert_eq!(memo.unresolved(), None, "the DELETE would be run again");
+
+            // Not vacuous: a lookup of the key now meets the unread entry.
+            let memo = crate::KeyMemo::new();
+            assert_eq!(crate::with_key_memo(&memo, || cache.get(KEY)), None);
+            assert_eq!(memo.unresolved(), Some(unread.to_location()));
+        }
+
+        /// A `fifo` RAM layer that demotes everything to a small disk tier.
+        fn disk_cache(mmap: bool, dir: &std::path::Path) -> TieredCache<MultiChoiceHashtable> {
+            use crate::disk::{DiskLayerBuilder, IoUringDiskLayerBuilder};
+            let config = LayerConfig::new()
+                .with_eviction_strategy(EvictionStrategy::Fifo)
+                .with_next_layer(1)
+                .with_demotion_threshold(0);
+            let ram = TtlLayerBuilder::new()
+                .layer_id(0)
+                .pool_id(0)
+                .segment_size(SEGMENT)
+                .heap_size(4 * SEGMENT)
+                .config(config)
+                .build()
+                .expect("ttl layer");
+            // Fixed seeds, and a `TestClock` in each test: which items a small
+            // table drops, and which TTL bucket of the tier an item goes to
+            // once a second has passed, decide which write evicts what.
+            let table = MultiChoiceHashtable::with_seeds(8, 2, [1, 2, 3, 4]);
+            let cache = TieredCacheBuilder::new(Arc::new(table)).with_ttl_layer(ram);
+            if mmap {
+                let disk = DiskLayerBuilder::new()
+                    .layer_id(1)
+                    .pool_id(2)
+                    .segment_size(SEGMENT)
+                    .path(dir.join("tier"))
+                    .size(6 * SEGMENT)
+                    .build()
+                    .expect("disk layer");
+                cache.with_disk_layer(disk).build()
+            } else {
+                let disk = IoUringDiskLayerBuilder::new()
+                    .layer_id(1)
+                    .pool_id(2)
+                    .segment_size(SEGMENT)
+                    .segment_count(6)
+                    .write_buffer_count(6)
+                    .build();
+                cache.with_io_uring_disk_layer(disk).build()
+            }
+        }
+
+        fn fill(cache: &TieredCache<MultiChoiceHashtable>, items: usize) {
+            for i in 0..items {
+                let _ = cache.set(format!("f{i:05}").as_bytes(), &[b'x'; FILLER], b"", TTL);
+            }
+        }
+
+        /// The commands, and the value they leave if a DELETE came before.
+        fn commands() -> [(&'static str, Step, Option<&'static [u8]>); 4] {
+            [
+                (
+                    "INCR",
+                    |cache| assert!(cache.increment(KEY, 1, Some(0), TTL).is_ok()),
+                    Some(b"1"),
+                ),
+                ("EXPIRE", |cache| _ = cache.expire_key(KEY, TTL), None),
+                ("APPEND", |cache| _ = cache.append(KEY, b"3"), None),
+                (
+                    "REPLACE",
+                    |cache| _ = cache.replace(KEY, b"43", b"", TTL),
+                    None,
+                ),
+            ]
+        }
+
+        /// The command's own write evicts the disk segment holding the item
+        /// read. A disk layer locks the segment before it unlinks the items:
+        /// a DELETE in between is told that there is no key, and the command
+        /// must not bring it back.
+        #[test]
+        #[cfg_attr(miri, ignore = "file-backed mmap is unsupported under Miri")]
+        fn a_delete_while_the_own_eviction_holds_a_disk_segment_wins() {
+            let _clock = crate::clock::TestClock::start();
+            for mmap in [true, false] {
+                for (name, command, left) in commands() {
+                    let mut declined = 0;
+                    for items in 0..140 {
+                        let dir = tempfile::tempdir().unwrap();
+                        let cache = disk_cache(mmap, dir.path());
+                        cache.set(KEY, b"41", b"", TTL).unwrap();
+                        fill(&cache, items);
+                        if cache.get(KEY).is_none() {
+                            break;
+                        }
+                        let deleted = std::rc::Rc::new(std::cell::Cell::new(None));
+                        let answer = deleted.clone();
+                        let cache_ptr: *const TieredCache<MultiChoiceHashtable> = &cache;
+                        let hook = interpose::install(Box::new(move |fired| {
+                            if fired == interpose::DISK_SEGMENT_CLAIMED && answer.get().is_none() {
+                                // SAFETY: `cache` outlives `hook`.
+                                answer.set(Some(unsafe { &*cache_ptr }.delete(KEY)));
+                            }
+                        }));
+                        command(&cache);
+                        drop(hook);
+                        if let Some(found) = deleted.get() {
+                            declined += usize::from(!found);
+                            assert_eq!(
+                                cache.get(KEY).as_deref(),
+                                left,
+                                "{name}, mmap {mmap}, {items} items, DELETE answered {found}"
+                            );
+                        }
+                    }
+                    assert!(declined > 0, "{name}, mmap {mmap}: no DELETE was declined");
+                }
+            }
+        }
+
+        /// A cache on whose io_uring tier KEY's item is in a flushed segment.
+        struct Flushed {
+            cache: TieredCache<MultiChoiceHashtable>,
+            /// Holds KEY's key, as after the server read it.
+            memo: crate::KeyMemo,
+            segment: u32,
+            token: CasToken,
+        }
+
+        /// KEY's item, `older` items before it and `newer` after it, each
+        /// segment flushed as soon as it is sealed. `None` if the item is
+        /// not in a flushed segment then.
+        fn flushed(older: usize, newer: usize) -> Option<Flushed> {
+            let cache = disk_cache(false, std::path::Path::new(""));
+            let set = |key: &[u8], value: &[u8]| {
+                let _ = cache.set(key, value, b"", TTL);
+                for flush in cache.take_flush_queue() {
+                    cache.complete_flush(flush.segment_id);
+                }
+            };
+            (0..older).for_each(|i| set(format!("p{i:05}").as_bytes(), &[b'x'; FILLER]));
+            set(KEY, b"41");
+            (0..newer).for_each(|i| set(format!("f{i:05}").as_bytes(), &[b'x'; FILLER]));
+            // As the server does: read the key of an unread entry.
+            let memo = crate::KeyMemo::new();
+            crate::with_key_memo(&memo, || cache.contains(KEY));
+            let at = memo.unresolved()?;
+            memo.record(at, Some(KEY.to_vec()));
+            if !crate::with_key_memo(&memo, || cache.contains(KEY)) {
+                return None;
+            }
+            let segment = ItemLocation::from_location(at).segment_id(cache.layers[1].layout());
+            let generation = cache.layers[1].segment_generation(segment).unwrap();
+            Some(Flushed {
+                token: CasToken::new(at, generation),
+                cache,
+                memo,
+                segment,
+            })
+        }
+
+        impl Flushed {
+            /// memcache `cas` or `replace` of KEY to 43.
+            fn write(&self, cas: bool) -> CacheResult<bool> {
+                crate::with_key_memo(&self.memo, || match cas {
+                    true => self.cache.cas(KEY, b"43", b"", TTL, self.token),
+                    false => self.cache.replace(KEY, b"43", b"", TTL).map(|()| true),
+                })
+            }
+
+            /// Run `write` with `at` called at each hook, and return its
+            /// answer and whether it claimed the segment of KEY's item.
+            fn write_with(
+                &self,
+                cas: bool,
+                mut at: impl FnMut(&Self, u8) + 'static,
+            ) -> (CacheResult<bool>, bool) {
+                let claimed = std::rc::Rc::new(std::cell::Cell::new(false));
+                let claim = claimed.clone();
+                let this: *const Self = self;
+                let hook = interpose::install(Box::new(move |fired| {
+                    // SAFETY: `self` outlives `hook`.
+                    let this = unsafe { &*this };
+                    if fired == interpose::DISK_SEGMENT_CLAIMED && this.locked() {
+                        claim.set(true);
+                    }
+                    at(this, fired);
+                }));
+                let answer = self.write(cas);
+                drop(hook);
+                (answer, claimed.get())
+            }
+
+            /// Whether an eviction holds the segment of KEY's item.
+            fn locked(&self) -> bool {
+                let (state, _) = self.cache.layers[1]
+                    .segment_state_and_incarnation(self.segment)
+                    .unwrap();
+                state == crate::state::State::Locked
+            }
+        }
+
+        /// The io_uring tier leaves the entries of a flushed segment it
+        /// evicts. The command's update declines the entry, and must store
+        /// all the same; a DELETE that was told there is no key wins.
+        #[test]
+        #[cfg_attr(miri, ignore = "slow under Miri: hundreds of filled caches")]
+        fn a_command_whose_write_evicts_its_item_on_a_flushed_segment_stores() {
+            let _clock = crate::clock::TestClock::start();
+            // Where the DELETE runs: a lookup declines the entries of a
+            // flushed segment as soon as it left its bucket, before the
+            // claim.
+            let deletes = [
+                None,
+                Some(interpose::DISK_SEGMENT_DETACHED),
+                Some(interpose::DISK_SEGMENT_CLAIMED),
+            ];
+            let cases = deletes.map(|delete| [(false, delete), (true, delete)]);
+            for (cas, delete) in cases.into_iter().flatten() {
+                let (mut evicted, mut declined) = (0, 0);
+                for (items, state) in (0..140).filter_map(|n| Some((n, flushed(0, n)?))) {
+                    let deleted = std::rc::Rc::new(std::cell::Cell::new(None));
+                    let answer = deleted.clone();
+                    let (stored, claimed) = state.write_with(cas, move |state, fired| {
+                        if delete == Some(fired) && answer.get().is_none() {
+                            // Another client's, with its own memo.
+                            let theirs = crate::KeyMemo::new();
+                            let found = crate::with_key_memo(&theirs, || state.cache.delete(KEY));
+                            if theirs.unresolved().is_none() {
+                                answer.set(Some(found));
+                            }
+                        }
+                    });
+                    evicted += usize::from(claimed);
+                    declined += usize::from(deleted.get() == Some(false));
+                    let context = format!(
+                        "cas {cas}, {items} items, DELETE at {delete:?}: {:?}",
+                        deleted.get()
+                    );
+                    if deleted.get().is_some() {
+                        assert_ne!(stored, Ok(true), "{context}");
+                        assert_eq!(state.cache.get(KEY), None, "{context}");
+                    } else {
+                        assert_eq!(stored, Ok(true), "{context}");
+                        let value = state.cache.get(KEY);
+                        assert_eq!(value.as_deref(), Some(&b"43"[..]), "{context}");
+                    }
+                }
+                assert!(
+                    evicted > 0,
+                    "cas {cas}: no write evicted the item's segment"
+                );
+                assert!(
+                    delete.is_none() || declined > 0,
+                    "cas {cas}, {delete:?}: no DELETE was declined"
+                );
+            }
+        }
+
+        /// The command's write evicts another segment of the tier than the
+        /// item's. DELETEs of another key on KEY's stripe look like one of
+        /// KEY then, and must not make the command take KEY out.
+        #[test]
+        #[cfg_attr(miri, ignore = "slow under Miri: hundreds of filled caches")]
+        fn a_command_whose_write_evicts_another_segment_keeps_its_key() {
+            let _clock = crate::clock::TestClock::start();
+            let other = crate::own_eviction::same_stripe(KEY);
+            for cas in [false, true] {
+                let mut raced = 0;
+                for (items, state) in (0..140).filter_map(|n| Some((n, flushed(30, n)?))) {
+                    let ran = std::rc::Rc::new(std::cell::Cell::new(false));
+                    let (runs, other) = (ran.clone(), other.clone());
+                    let (stored, claimed) = state.write_with(cas, move |state, fired| {
+                        if fired == interpose::DISK_SEGMENT_CLAIMED && !runs.replace(true) {
+                            for _ in 0..2 {
+                                let theirs = crate::KeyMemo::new();
+                                crate::with_key_memo(&theirs, || state.cache.delete(&other));
+                            }
+                        }
+                    });
+                    if ran.get() && !claimed {
+                        raced += 1;
+                        assert_eq!(stored, Ok(true), "cas {cas}, {items} items");
+                        let value = state.cache.get(KEY);
+                        assert_eq!(value.as_deref(), Some(&b"43"[..]), "cas {cas}, {items}");
+                    }
+                }
+                assert!(raced > 0, "cas {cas}: no write evicted another segment");
+            }
+        }
+
+        /// A DELETE's first lookup cannot tell a flushed entry without a disk
+        /// read; another client's command then evicts that segment and stores
+        /// the key, and the DELETE's second lookup removes it. The DELETE
+        /// must say so, and not have the server run it again, to answer that
+        /// there was no key.
+        #[test]
+        #[cfg_attr(miri, ignore = "slow under Miri: hundreds of filled caches")]
+        fn a_delete_that_removes_the_key_at_its_second_look_says_so() {
+            let _clock = crate::clock::TestClock::start();
+            for cas in [false, true] {
+                let mut raced = 0;
+                for (items, state) in (0..140).filter_map(|n| Some((n, flushed(0, n)?))) {
+                    // Whether the command evicts the item's segment.
+                    if !flushed(0, items).unwrap().write_with(cas, |_, _| {}).1 {
+                        continue;
+                    }
+                    let stored = std::rc::Rc::new(std::cell::Cell::new(None));
+                    let answer = stored.clone();
+                    let this: *const Flushed = &state;
+                    let hook = interpose::install(Box::new(move |fired| {
+                        if fired == interpose::DELETE_BEFORE_SECOND_LOOK && answer.get().is_none() {
+                            // SAFETY: `state` outlives `hook`.
+                            answer.set(Some(unsafe { &*this }.write(cas) == Ok(true)));
+                        }
+                    }));
+                    let theirs = crate::KeyMemo::new();
+                    let deleted = crate::with_key_memo(&theirs, || state.cache.delete(KEY));
+                    drop(hook);
+                    raced += usize::from(stored.get() == Some(true));
+                    let context = format!("cas {cas}, {items} items, stored {:?}", stored.get());
+                    assert!(deleted, "{context}");
+                    assert!(theirs.unresolved().is_none(), "{context}");
+                    assert_eq!(state.cache.get(KEY), None, "{context}");
+                }
+                assert!(raced > 0, "cas {cas}: no command stored");
+            }
+        }
+
+        /// A SET that creates the key after a REPLACE's fallback found it
+        /// absent keeps its value: the REPLACE is ordered before it, and
+        /// answers that it stored.
+        #[test]
+        fn a_set_during_a_replaces_fallback_is_kept() {
+            let (_, fallbacks) = on_full_caches_at(
+                interpose::ADD_AFTER_CHECK,
+                2,
+                |cache| cache.set(KEY, b"100", b"", TTL).unwrap(),
+                |cache| assert_eq!(cache.replace(KEY, b"43", b"", TTL), Ok(())),
+                |cache, fell_back| {
+                    let kept: &[u8] = if fell_back { b"100" } else { b"43" };
+                    assert_eq!(cache.get(KEY).as_deref(), Some(kept));
+                },
+            );
+            assert!(fallbacks > 0);
+        }
+
+        /// memcache `replace` and RESP `SET XX` (CRUCIBLE-155): the update
+        /// found the entry its own write evicted gone, and the key was lost.
+        #[test]
+        fn a_replace_whose_write_evicts_the_item_stores() {
+            on_full_caches(
+                2,
+                true,
+                |_| {},
+                |cache| assert_eq!(cache.replace(KEY, b"43", b"", TTL), Ok(())),
+                |cache| assert_eq!(cache.get(KEY).as_deref(), Some(&b"43"[..])),
+            );
+        }
+
+        /// A DELETE or a flush of the key after the REPLACE found it, before
+        /// its write: the write evicts nothing of the key, and the REPLACE
+        /// finds it absent.
+        #[test]
+        fn a_removal_before_a_replaces_write_wins() {
+            for (removal, remove) in removals() {
+                let (_, fallbacks) = on_full_caches_at(
+                    interpose::CAS_BEFORE_WRITE,
+                    2,
+                    remove,
+                    |cache| {
+                        assert_eq!(
+                            cache.replace(KEY, b"43", b"", TTL),
+                            Err(CacheError::KeyNotFound),
+                            "after {removal}"
+                        )
+                    },
+                    |cache, _| assert_eq!(cache.get(KEY), None, "after {removal}"),
+                );
+                assert_eq!(fallbacks, 0, "{removal}: the write took the key");
+            }
+        }
+
+        /// A DELETE or a flush after a REPLACE's fallback published, before
+        /// it checks: the key is absent after, and the REPLACE answers as one
+        /// that ran after the removal. Without a fallback it ran after the
+        /// REPLACE, which stored.
+        #[test]
+        fn a_removal_after_a_replaces_fallback_published_wins() {
+            let answers = std::cell::RefCell::new(Vec::new());
+            for (removal, remove) in [
+                ("DEL", (|cache| assert!(cache.delete(KEY))) as Step),
+                ("flush", |cache| cache.flush()),
+            ] {
+                let (_, fallbacks) = on_full_caches_at(
+                    interpose::CAS_AFTER_FALLBACK,
+                    2,
+                    remove,
+                    |cache| {
+                        answers
+                            .borrow_mut()
+                            .push(cache.replace(KEY, b"43", b"", TTL))
+                    },
+                    |cache, fell_back| {
+                        let answer = answers.borrow_mut().pop().unwrap();
+                        if fell_back {
+                            assert_eq!(answer, Err(CacheError::KeyNotFound), "{removal}");
+                            assert_eq!(cache.get(KEY), None, "{removal}");
+                        } else {
+                            assert_eq!(answer, Ok(()), "{removal}");
+                            assert_eq!(cache.get(KEY).as_deref(), Some(&b"43"[..]));
+                        }
+                    },
+                );
+                assert!(fallbacks > 0, "{removal}: no fallback ran");
+            }
+        }
+
+        /// A SET that creates the key again between a REPLACE's own eviction
+        /// and its publish is replaced: the REPLACE finds it present.
+        #[test]
+        fn a_set_between_a_replaces_own_eviction_and_its_publish_is_replaced() {
+            let (_, fallbacks) = on_full_caches_at(
+                interpose::SET_BEFORE_PUBLISH,
+                2,
+                |cache| cache.set(KEY, b"100", b"", TTL).unwrap(),
+                |cache| assert_eq!(cache.replace(KEY, b"43", b"", TTL), Ok(())),
+                |cache, _| assert_eq!(cache.get(KEY).as_deref(), Some(&b"43"[..])),
             );
             assert!(fallbacks > 0);
         }

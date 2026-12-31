@@ -671,7 +671,7 @@ impl IoUringDiskLayer {
     /// Seal a segment and queue it for flushing to disk, as a writer that
     /// found it full does.
     #[cfg(all(test, not(feature = "loom")))]
-    fn seal_and_queue_flush(&self, segment_id: u32) {
+    pub(crate) fn seal_and_queue_flush(&self, segment_id: u32) {
         let Some(segment) = self.pool.get(segment_id) else {
             return;
         };
@@ -988,6 +988,8 @@ impl IoUringDiskLayer {
     /// -- takes the deferral arm, which clears nothing and hands the segment
     /// to whoever drops the last reference.
     pub(crate) fn process_evicted_segment<H: Hashtable>(&self, segment_id: u32, hashtable: &H) {
+        #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+        crate::segment::interpose::fire(crate::segment::interpose::DISK_SEGMENT_DETACHED);
         let segment = match self.pool.get(segment_id) {
             Some(s) => s,
             None => return,
@@ -1013,7 +1015,18 @@ impl IoUringDiskLayer {
         // only then is a `ref_count` read final, because from here the count
         // can only fall. `ref_count_seqcst` because the claim CAS is the store
         // half of the Dekker pair this load completes (#129).
+        //
+        // From the claim on, a DELETE declines the segment's entries: a
+        // command on this thread that read one must know of it.
+        crate::own_eviction::before_claim(|watched| {
+            let watched = ItemLocation::from_location(watched);
+            watched.pool_id() == self.pool.pool_id()
+                && watched.segment_id(self.pool.layout()) == segment_id
+                && watched.incarnation(self.pool.layout()) == segment.incarnation()
+        });
         let claimed = crate::layer::try_claim_for_clear(segment);
+        #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+        crate::segment::interpose::fire(crate::segment::interpose::DISK_SEGMENT_CLAIMED);
         if !claimed || segment.ref_count_seqcst() > 0 {
             self.drain_segment_from_hashtable(segment_id, hashtable);
             // Returned to the pool once the readers still holding it unpin,
@@ -1151,6 +1164,13 @@ impl IoUringDiskLayer {
     /// room, needs no eviction, and a pass that found nothing in RAM would
     /// empty it.
     fn evict_randomfifo<H: Hashtable>(&self, hashtable: &H) -> bool {
+        // Detaching a segment makes it `Draining`, and from then on a DELETE
+        // declines the entries of a flushed one: a command on this thread
+        // that read an item of this tier must know of it. Which segment is
+        // evicted is not known yet.
+        crate::own_eviction::before_detach(|watched| {
+            ItemLocation::from_location(watched).pool_id() == self.pool.pool_id()
+        });
         let segment_id = match self.buckets.select_bucket_for_eviction() {
             Some((_, bucket)) => bucket.evict_head_segment(&self.pool).ok(),
             None => self

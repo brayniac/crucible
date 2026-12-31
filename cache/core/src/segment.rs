@@ -383,11 +383,12 @@ pub(crate) mod interpose {
     /// segment may be evicted and reused before the pin (CRUCIBLE-129).
     pub(crate) const GET_BEFORE_PIN: u8 = 15;
     /// `TieredCache::cas`: after the token matched, before the new value is
-    /// written (and the write makes space).
+    /// written (and the write makes space). `TieredCache::replace`: after
+    /// the key was found, likewise.
     pub(crate) const CAS_BEFORE_WRITE: u8 = 16;
-    /// `TieredCache::cas`: its own write evicted the item read, and it has
-    /// published the new item as an ADD; before it checks for a DELETE or
-    /// a flush since.
+    /// `TieredCache::cas` and `TieredCache::replace`: its own write evicted
+    /// the item read, and it has published the new item as an ADD; before
+    /// it checks for a DELETE or a flush since.
     pub(crate) const CAS_AFTER_FALLBACK: u8 = 17;
     /// `DiskSegmentMeta::append_item`: after the write buffer was pinned,
     /// before the append enters the gate. The writer has seen the segment
@@ -398,6 +399,16 @@ pub(crate) mod interpose {
     /// the flush pins it. A segment evicted, freed and reused here is pinned
     /// in its next incarnation (CRUCIBLE-139).
     pub(crate) const FLUSH_BEFORE_PIN: u8 = 22;
+    /// A disk layer's eviction: after it claimed the segment, before it
+    /// unlinks the segment's items. Lookups decline them from here on.
+    pub(crate) const DISK_SEGMENT_CLAIMED: u8 = 23;
+    /// `IoUringDiskLayer`'s eviction: after it took the segment out of its
+    /// bucket, before it claims it. Lookups decline the entries of a flushed
+    /// segment from here on.
+    pub(crate) const DISK_SEGMENT_DETACHED: u8 = 24;
+    /// `TieredCache::delete`: after its first lookup and removal, before it
+    /// asks whether it must look again (see `own_eviction`).
+    pub(crate) const DELETE_BEFORE_SECOND_LOOK: u8 = 25;
 
     /// `MultiChoiceHashtable`'s ADD: after its check that the key is
     /// absent, before it publishes its entry.
