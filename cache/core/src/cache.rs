@@ -300,9 +300,8 @@ impl CacheLayer {
         }
     }
 
-    /// Evict the oldest segment that is its TTL bucket's only one, when no
-    /// bucket holds two. Only a TTL layer has buckets; every other layer
-    /// returns `false`. See [`TtlLayer::evict_sole_segment`].
+    /// Evict a segment that is its TTL bucket's only one. Only a TTL layer
+    /// has buckets; every other layer returns `false`. See [`TtlLayer::evict_sole_segment`].
     pub fn evict_sole_segment<H: Hashtable>(&self, hashtable: &H) -> bool {
         match self {
             CacheLayer::Ttl(layer) => layer.evict_sole_segment(hashtable),
@@ -2841,8 +2840,8 @@ impl<H: Hashtable> TieredCache<H> {
         }
     }
 
-    /// Evict layer 0's sole bucket segments, oldest first, until it has more
-    /// than `eviction_threshold` free segments, for at most
+    /// Evict layer 0's sole bucket segments until it has more than
+    /// `eviction_threshold` free segments, for at most
     /// `max_eviction_attempts` segments. Returns whether it got there.
     ///
     /// For `ensure_space` once ordinary eviction has freed too little. Every
@@ -2927,13 +2926,13 @@ impl<H: Hashtable> TieredCache<H> {
             //
             //    When layer 1's strategy finds nothing, because each of its
             //    segments is the only one of its TTL bucket, and a demotion
-            //    into it was refused, its oldest such segment is evicted (and
+            //    into it was refused, one such segment is evicted (and
             //    demoted, if there is a disk tier) instead. Otherwise layer 1
             //    never frees a segment again: every promotion is discarded,
             //    nothing reaches a disk tier, and the hit rate falls to what
             //    layer 0 holds (CRUCIBLE-138). Not for being full alone: each
-            //    range's one segment can still have room, and evicting the
-            //    oldest every pass loses hot items of a cache that is not
+            //    range's one segment can still have room, and evicting
+            //    one every pass loses hot items of a cache that is not
             //    stuck.
             if self.layers.len() > 1
                 && let Some(layer1) = self.layers.get(1)
@@ -2962,9 +2961,8 @@ impl<H: Hashtable> TieredCache<H> {
         self.evict_from_layer_by(layer_idx, false)
     }
 
-    /// As [`Self::evict_from_layer`]; with `sole`, the segment evicted is
-    /// the oldest that is its TTL bucket's only one, and only when no bucket
-    /// holds two ([`CacheLayer::evict_sole_segment`]).
+    /// As [`Self::evict_from_layer`]; with `sole`, the segment evicted is one
+    /// that is its TTL bucket's only one ([`CacheLayer::evict_sole_segment`]).
     fn evict_from_layer_by(&self, layer_idx: usize, sole: bool) -> bool {
         let layer = match self.layers.get(layer_idx) {
             Some(l) => l,
@@ -3877,6 +3875,7 @@ mod tests {
 
     /// With each segment of layer 0 the only one of its TTL bucket, the
     /// sole segment `ensure_space` evicts demotes its read items to layer 1.
+    /// Every item is read, as an unread segment would be taken first.
     #[test]
     fn a_sole_segment_evicted_for_a_set_demotes_to_the_next_layer() {
         let cache = two_ttl_layer_cache();
@@ -3886,18 +3885,56 @@ mod tests {
                 .set(key.as_bytes(), b"value", b"", bucket_ttl(i))
                 .expect("set");
         }
-        for _ in 0..3 {
-            assert!(cache.get(b"k0").is_some());
+        for i in 0..3 {
+            for _ in 0..3 {
+                assert!(cache.get(format!("k{i}").as_bytes()).is_some());
+            }
         }
         // A fourth bucket needs a segment, and no bucket holds two.
         cache.set(b"k3", b"value", b"", bucket_ttl(3)).expect("set");
 
         assert_eq!(cache.stats().demotions.load(Ordering::Relaxed), 1);
-        assert_eq!(cache.get(b"k0").as_deref(), Some(&b"value"[..]));
         let verifier = cache.create_key_verifier();
-        let (location, _) = cache.hashtable.lookup(b"k0", &verifier).expect("k0");
-        assert_eq!(ItemLocation::from_location(location).pool_id(), 1);
-        for key in ["k1", "k2", "k3"] {
+        let demoted = ["k0", "k1", "k2"]
+            .iter()
+            .filter(|key| {
+                let (location, _) = cache
+                    .hashtable
+                    .lookup(key.as_bytes(), &verifier)
+                    .expect("key kept");
+                ItemLocation::from_location(location).pool_id() == 1
+            })
+            .count();
+        assert_eq!(demoted, 1);
+        for key in ["k0", "k1", "k2", "k3"] {
+            assert_eq!(
+                cache.get(key.as_bytes()).as_deref(),
+                Some(&b"value"[..]),
+                "{key}"
+            );
+        }
+    }
+
+    /// Stuck as above, an unread sole segment goes before one whose item
+    /// was read, though it is younger.
+    #[test]
+    fn a_set_that_needs_a_sole_segment_takes_an_unread_one() {
+        let cache = two_ttl_layer_cache();
+        for i in 0..3 {
+            let key = format!("k{i}");
+            cache
+                .set(key.as_bytes(), b"value", b"", bucket_ttl(i))
+                .expect("set");
+        }
+        for key in ["k0", "k2"] {
+            for _ in 0..3 {
+                assert!(cache.get(key.as_bytes()).is_some());
+            }
+        }
+        cache.set(b"k3", b"value", b"", bucket_ttl(3)).expect("set");
+
+        assert!(!cache.contains(b"k1"), "the unread k1 was kept");
+        for key in ["k0", "k2", "k3"] {
             assert!(cache.contains(key.as_bytes()), "{key}");
         }
     }
