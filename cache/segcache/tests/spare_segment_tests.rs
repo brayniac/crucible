@@ -51,8 +51,8 @@ fn main_pool(cache: &SegCache) -> &MemoryPool {
 }
 
 /// Once full, a single-layer cache whose policy never merges holds items in
-/// every segment but the two eviction keeps free; on main it held them in
-/// two of eight, the other four being spares nothing ever took.
+/// every segment but the two eviction keeps free. With four spares it would
+/// hold them in two of eight.
 #[test]
 fn a_policy_that_never_merges_keeps_no_spare_segments() {
     for (name, policy) in [
@@ -91,7 +91,7 @@ fn the_s3fifo_main_cache_keeps_spares_only_when_it_merges() {
     }
 }
 
-/// Merge is unchanged: it keeps the pool default of 4 spares.
+/// Merge keeps the pool default of 4 spares.
 #[test]
 fn merge_keeps_its_spare_segments() {
     let cache = SegCacheBuilder::new()

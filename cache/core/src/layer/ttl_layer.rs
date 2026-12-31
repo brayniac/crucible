@@ -609,10 +609,10 @@ impl TtlLayer {
         self.evict_segment(segment_id, hashtable, None::<super::NoDemoter>)
     }
 
-    /// Try to compact a segment with its predecessor using a spare segment.
+    /// Try to compact a segment with its predecessor using a free segment.
     ///
     /// If the segment (src_b) and its predecessor (src_a) can fit their combined
-    /// live items in one segment, reserves a spare segment, copies all live items
+    /// live items in one segment, takes a free segment, copies all live items
     /// from both sources to the spare, updates the hashtable, and replaces the
     /// two sources in the chain with the spare.
     ///
@@ -684,7 +684,7 @@ impl TtlLayer {
             return false;
         }
 
-        // Try to reserve a spare segment (gracefully degrade if none available)
+        // Try to take a free segment (gracefully degrade if none available)
         let spare_id = match self.pool.reserve() {
             Some(id) => id,
             None => return false,

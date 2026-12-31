@@ -115,8 +115,13 @@ fn items_that_fit_their_bucket_segment_are_kept() {
             // Its admission queue is not organised by TTL.
             continue;
         }
-        for (segments, buckets) in [(8usize, 3u64), (32, 27)] {
+        for segments in [8usize, 32] {
             let cache = cache(segments, policy.clone());
+            let Some(CacheLayer::Ttl(layer)) = cache.layer(0) else {
+                panic!("{name}: no TTL layer")
+            };
+            // All but the spares and the one segment kept free.
+            let buckets = segments as u64 - u64::from(layer.pool().spare_capacity()) - 1;
             for i in 0..1000u64 {
                 let key = format!("k{i}");
                 Cache::set(&cache, key.as_bytes(), &[1u8; 500], ttl(i % buckets)).expect("set");
