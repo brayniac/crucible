@@ -6492,7 +6492,7 @@ mod tests {
                 let cache = SegCache::builder()
                     .heap_size(8 * SEGMENT)
                     .segment_size(SEGMENT)
-                    .hashtable_power(8)
+                    .hashtable_power(12)
                     .eviction_policy(EvictionPolicy::Fifo)
                     .build()
                     .unwrap();
