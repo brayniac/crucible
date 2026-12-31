@@ -7636,8 +7636,11 @@ mod tests {
                 .config(config)
                 .build()
                 .expect("ttl layer");
-            let cache =
-                TieredCacheBuilder::new(Arc::new(MultiChoiceHashtable::new(8))).with_ttl_layer(ram);
+            // Fixed seeds, and a `TestClock` in each test: which items a small
+            // table drops, and which TTL bucket of the tier an item goes to
+            // once a second has passed, decide which write evicts what.
+            let table = MultiChoiceHashtable::with_seeds(8, 2, [1, 2, 3, 4]);
+            let cache = TieredCacheBuilder::new(Arc::new(table)).with_ttl_layer(ram);
             if mmap {
                 let disk = DiskLayerBuilder::new()
                     .layer_id(1)
@@ -7691,6 +7694,7 @@ mod tests {
         #[test]
         #[cfg_attr(miri, ignore = "file-backed mmap is unsupported under Miri")]
         fn a_delete_while_the_own_eviction_holds_a_disk_segment_wins() {
+            let _clock = crate::clock::TestClock::start();
             for mmap in [true, false] {
                 for (name, command, left) in commands() {
                     let mut declined = 0;
@@ -7815,6 +7819,7 @@ mod tests {
         #[test]
         #[cfg_attr(miri, ignore = "slow under Miri: hundreds of filled caches")]
         fn a_command_whose_write_evicts_its_item_on_a_flushed_segment_stores() {
+            let _clock = crate::clock::TestClock::start();
             // Where the DELETE runs: a lookup declines the entries of a
             // flushed segment as soon as it left its bucket, before the
             // claim.
@@ -7871,6 +7876,7 @@ mod tests {
         #[test]
         #[cfg_attr(miri, ignore = "slow under Miri: hundreds of filled caches")]
         fn a_command_whose_write_evicts_another_segment_keeps_its_key() {
+            let _clock = crate::clock::TestClock::start();
             let other = crate::own_eviction::same_stripe(KEY);
             for cas in [false, true] {
                 let mut raced = 0;
@@ -7904,6 +7910,7 @@ mod tests {
         #[test]
         #[cfg_attr(miri, ignore = "slow under Miri: hundreds of filled caches")]
         fn a_delete_that_removes_the_key_at_its_second_look_says_so() {
+            let _clock = crate::clock::TestClock::start();
             for cas in [false, true] {
                 let mut raced = 0;
                 for (items, state) in (0..140).filter_map(|n| Some((n, flushed(0, n)?))) {
