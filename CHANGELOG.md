@@ -299,6 +299,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   memcached closes it. Affects v0.2.0 to v0.5.1
 
 ### Fixed
+- With the segment backend and `policy = "fifo"`, `"random"`, `"randomfifo"` or `"cte"`, up to 4
+  segments of the heap never held an item: the main cache kept the pool's default of 4 spare
+  segments (fewer when the heap has under 7 segments, so that 3 stay free), and only a merge pass
+  takes a spare. That was 4 of 64 segments, and 4 of 8 on a small heap, which then held items in 2.
+  A layer now keeps spares only when its eviction strategy merges (`merge`, and the `s3fifo` main
+  cache, which merges by default). Affected: every release since spare segments were added,
+  0.2.13 to 0.5.1 (`randomfifo` from 0.5.0, when it became a policy). From 0.2.13 to 0.4.0 no strategy took a spare, so `merge` and the `s3fifo` main
+  cache lost them too; from 0.4.1 they use them. `TtlLayerBuilder` keeps no spare segments for a
+  strategy that does not merge unless `spare_capacity` is called
 - With the segment backend, the cache could keep almost nothing once its items used more TTL
   ranges than it had segments, or after a few SETs whose TTLs no other item shared. Each TTL range
   in use holds a segment of its own, and eviction took a range's only segment only when no range
