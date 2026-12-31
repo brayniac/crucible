@@ -332,7 +332,7 @@ fn ascii_key_with_a_control_byte_is_refused_and_closes() {
     let mut cases: Vec<Vec<u8>> = Vec::new();
     for control in [b'\n', b'\r', b'\t', 0x00, 0x01, 0x1b, 0x7f] {
         for value in [&small, &large] {
-            let mut input = format!("set a").into_bytes();
+            let mut input = b"set a".to_vec();
             input.push(control);
             input.extend_from_slice(format!("b 0 0 {}\r\n", value.len()).as_bytes());
             input.extend_from_slice(value);
