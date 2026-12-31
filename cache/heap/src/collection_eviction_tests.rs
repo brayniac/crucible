@@ -576,3 +576,107 @@ fn bytes_are_counted_before_the_write() {
         assert_eq!(cache.bytes_used(), 0, "{policy:?}");
     }
 }
+
+/// A write whose element fits under the limit, but not with the base bytes
+/// of its collection, is refused before anything is evicted for it. The
+/// longest value that fits with them is stored.
+#[test]
+fn a_write_that_cannot_fit_with_its_base_bytes_evicts_nothing() {
+    let key = b"key";
+    let base = key.len() + 16;
+    for policy in POLICIES {
+        for (name, write) in WRITES {
+            let label = format!("{policy:?} {name}");
+            // What a write of `n` bytes counts besides them, base included.
+            let empty = cache(policy, 16, SMALL_LIMIT);
+            write(&empty, key, b"v").expect(name);
+            let overhead = empty.bytes_used() - 1;
+            assert!(overhead >= base, "{label}: base bytes not counted");
+            let fits = SMALL_LIMIT - overhead;
+
+            let cache = cache(policy, 16, SMALL_LIMIT);
+            for i in 0..50 {
+                Cache::set(&cache, format!("s{i}").as_bytes(), &[1u8; 10_000], None).expect("SET");
+            }
+            // The first write calibrates it, with the `jemalloc` feature.
+            cache.set_fragmentation_ratio(100);
+            for over in [1, base / 2, base] {
+                assert_eq!(
+                    write(&cache, key, &vec![2u8; fits + over]),
+                    Err(CacheError::ValueTooLong),
+                    "{label}: {over} bytes over"
+                );
+                assert_eq!(cache.string_count(), 50, "{label}: evicted for nothing");
+            }
+            write(&cache, key, &vec![2u8; fits])
+                .unwrap_or_else(|e| panic!("{label}: the longest value refused: {e}"));
+        }
+    }
+}
+
+/// Writes to fields already there settle to what they changed, not to what
+/// they reserved: `bytes_used` stays as it was.
+#[test]
+fn rewriting_a_field_does_not_grow_the_count() {
+    for policy in POLICIES {
+        let cache = cache(policy, 16, LIMIT);
+        let fields: [(&[u8], &[u8]); 2] = [(b"a", &[1u8; 500]), (b"b", &[2u8; 700])];
+        cache.hmset(b"h", &fields, None).expect("HMSET");
+        cache.hincrby(b"h", b"n", 1).expect("HINCRBY");
+        let before = cache.bytes_used();
+        for _ in 0..3 {
+            cache.hmset(b"h", &fields, None).expect("HMSET");
+            assert_eq!(cache.bytes_used(), before, "{policy:?}: HMSET");
+            cache.hset(b"h", b"a", &[3u8; 500], None).expect("HSET");
+            assert_eq!(cache.bytes_used(), before, "{policy:?}: HSET");
+            cache.hsetnx(b"h", b"a", &[4u8; 900], None).expect("HSETNX");
+            assert_eq!(cache.bytes_used(), before, "{policy:?}: HSETNX");
+            cache.hincrby(b"h", b"n", 1).expect("HINCRBY");
+            assert_eq!(cache.bytes_used(), before, "{policy:?}: HINCRBY");
+        }
+        assert!(Cache::delete(&cache, b"h"));
+        assert_eq!(cache.bytes_used(), 0, "{policy:?}: bytes counted wrong");
+    }
+}
+
+/// A create that finds no slot evicts `FULL_TABLE_EVICTIONS` times and no
+/// more: an eviction after its last try would lose an item for nothing.
+#[test]
+fn a_refused_create_does_not_evict_after_its_last_try() {
+    let cache = cache(EvictionPolicy::Lfu, 8, 64 * 1024 * 1024);
+    let slots = (1 << 8) * 8 / 4;
+    for i in 0..slots {
+        cache
+            .hset(format!("c{i}").as_bytes(), b"f", b"v", None)
+            .unwrap();
+    }
+    assert_eq!(cache.hash_count(), slots, "the table is not full");
+    // Every slot freed is taken at once, as by other writers' creates.
+    fn take(cache: &HeapCache) {
+        cache.hash_storage.allocate().expect("the slot freed");
+        PAUSE.set(Some((Pause::SlotFreed, take)));
+    }
+    PAUSE.set(Some((Pause::SlotFreed, take)));
+    let refused = cache.hset(b"new", b"f", b"v", None);
+    PAUSE.set(None);
+    assert_eq!(refused.map(|_| ()), Err(CacheError::OutOfMemory));
+    let left = (0..slots)
+        .filter(|i| cache.collection_type(format!("c{i}").as_bytes()).is_some())
+        .count();
+    assert_eq!(left, slots - FULL_TABLE_EVICTIONS);
+}
+
+/// Collection writes count towards the next calibration of the
+/// fragmentation ratio, as string writes do.
+#[test]
+fn collection_writes_count_towards_calibration() {
+    let cache = cache(EvictionPolicy::S3Fifo, 8, LIMIT);
+    for (name, write) in WRITES {
+        let before = cache.ops_counter.load(Ordering::Relaxed);
+        write(&cache, name.as_bytes(), b"v").expect(name);
+        assert!(
+            cache.ops_counter.load(Ordering::Relaxed) > before,
+            "{name}: not counted"
+        );
+    }
+}

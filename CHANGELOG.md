@@ -292,7 +292,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `CacheError::ValueTooLong` when that is more than the limit, without evicting; `S3Fifo` queues a
   collection from its create and evicts it as a string; a create that finds its type's slots all
   taken evicts one of that type, the least read of 5 sampled (the first sampled under `Random`),
-  evicting up to 9 times before it returns `OutOfMemory`; and LSET counts its change, smaller or
+  evicting up to 8 times before it returns `OutOfMemory`; and LSET counts its change, smaller or
   larger. `Lfu` and `Random` never evict the collection being written, so a write that would need to
   returns `OutOfMemory`; `S3Fifo` can: a write that creates its collection then creates it again
   with only what it writes, and LPUSHX, RPUSHX and LSET find no key. Affects v0.3.0 to v0.5.1

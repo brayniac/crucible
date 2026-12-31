@@ -116,6 +116,9 @@ enum Pause {
     /// After a collection write has changed its collection, before it
     /// settles the bytes it reserved (`HeapCache::settle`).
     Settle,
+    /// After a create of a hash, list or set evicted one of its type for its
+    /// slot, before it takes the slot (`HeapCache::allocate_typed`).
+    SlotFreed,
 }
 
 #[cfg(all(test, not(feature = "loom")))]
@@ -1780,6 +1783,9 @@ impl HeapCache {
         // Every collection write passes here, so a cache of collections
         // alone calibrates its fragmentation ratio as one of strings does.
         self.maybe_calibrate();
+        // With the base bytes of its collection: refused before anything is
+        // evicted if the two cannot fit together.
+        self.check_fits_limit(bytes.saturating_add(key.len() + 16))?;
         self.make_room(bytes, Some(key))?;
         self.bytes_used.fetch_add(bytes, Ordering::Relaxed);
         Ok(Reservation {
@@ -1843,7 +1849,7 @@ impl HeapCache {
     ///
     /// [`Slot::stamp`]: slot::Slot::stamp
     fn allocate_typed(&self, key: &[u8], value_type: ValueType) -> CacheResult<(u32, u16, u32)> {
-        for _ in 0..=FULL_TABLE_EVICTIONS {
+        for attempt in 0..=FULL_TABLE_EVICTIONS {
             // The slot is this create's until it publishes, so the stamp
             // read now is the generation it allocated.
             let allocated = match value_type {
@@ -1873,9 +1879,12 @@ impl HeapCache {
             if let Some((idx, generation, stamp)) = allocated {
                 return Ok((idx, generation, stamp.unwrap_or(u32::from(generation))));
             }
-            if !self.evict_collection(value_type, key) {
-                return Err(CacheError::OutOfMemory);
+            // No eviction after the last try: its slot would go unused.
+            if attempt == FULL_TABLE_EVICTIONS || !self.evict_collection(value_type, key) {
+                break;
             }
+            #[cfg(all(test, not(feature = "loom")))]
+            self.pause_at(Pause::SlotFreed);
         }
         Err(CacheError::OutOfMemory)
     }
