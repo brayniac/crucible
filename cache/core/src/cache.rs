@@ -7020,6 +7020,9 @@ mod tests {
                 .segment_size(SEGMENT)
                 .heap_size(8 * SEGMENT)
                 .config(LayerConfig::new().with_eviction_strategy(EvictionStrategy::Fifo))
+                // The layout `fill_behind` is counted for: four of the eight
+                // segments held back, which Fifo no longer does by default.
+                .spare_capacity(4)
                 .build()
                 .expect("ttl layer");
             // A small table: Miri takes seconds to make a large one.
@@ -7534,6 +7537,9 @@ mod tests {
                 .segment_size(SEGMENT)
                 .heap_size(8 * SEGMENT)
                 .config(LayerConfig::new().with_eviction_strategy(EvictionStrategy::Fifo))
+                // The layout `fill_behind` is counted for: four of the eight
+                // segments held back, which Fifo no longer does by default.
+                .spare_capacity(4)
                 .build()
                 .expect("ttl layer");
             TieredCacheBuilder::new(Arc::new(MultiChoiceHashtable::new(8)))

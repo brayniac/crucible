@@ -44,11 +44,11 @@ fn make_value(i: usize) -> Vec<u8> {
 fn test_demotion_happens() {
     let cache = create_small_disk_cache();
 
-    // Write enough items to fill 2MB of RAM and trigger eviction.
-    // 1MB segments, ~2 segments in RAM. Each item is ~512B + overhead ~= 560B.
-    // So ~1800 items per segment, ~3600 total in RAM.
-    // Write 8000 items to guarantee eviction.
-    let num_items = 8000;
+    // Write enough items to fill RAM and trigger eviction. 1MB segments,
+    // of which eviction keeps two free, so ~6 take items. Each item is
+    // ~512B + overhead ~= 560B, so ~1800 items per segment, ~11000 total in
+    // RAM. Write 16000 items to guarantee eviction.
+    let num_items = 16000;
     for i in 0..num_items {
         let key = format!("k:{}", i);
         let value = make_value(i);
@@ -93,7 +93,7 @@ fn demotion_threshold_one_demotes_only_items_that_were_read() {
             .expect("Failed to create cache with io_uring disk tier")
     };
     let fill = |cache: &SegCache, read: usize| {
-        for i in 0..8000 {
+        for i in 0..16000 {
             let key = format!("k:{}", i);
             cache
                 .set(key.as_bytes(), &make_value(i), Duration::from_secs(3600))
@@ -127,7 +127,7 @@ fn test_demoted_items_readable_from_write_buffer() {
     let cache = create_small_disk_cache();
 
     // Phase 1: Fill the cache to trigger demotion.
-    let num_items = 8000;
+    let num_items = 16000;
     for i in 0..num_items {
         let key = format!("k:{}", i);
         let value = make_value(i);
@@ -190,7 +190,7 @@ fn test_demoted_items_have_correct_values() {
     let cache = create_small_disk_cache();
 
     // Write items
-    let num_items = 8000;
+    let num_items = 16000;
     for i in 0..num_items {
         let key = format!("k:{}", i);
         let value = make_value(i);
@@ -240,7 +240,7 @@ fn test_lookup_returns_disk_read_after_buffer_detach() {
     let cache = create_small_disk_cache();
 
     // Fill the cache to trigger demotion.
-    let num_items = 8000;
+    let num_items = 16000;
     for i in 0..num_items {
         let key = format!("k:{}", i);
         let value = make_value(i);
@@ -344,7 +344,7 @@ fn test_disk_read_params_point_to_correct_data() {
     let cache = create_small_disk_cache();
 
     // Fill cache to trigger demotion
-    let num_items = 8000;
+    let num_items = 16000;
     for i in 0..num_items {
         let key = format!("k:{}", i);
         let value = make_value(i);
@@ -480,7 +480,7 @@ fn a_counter_on_committed_disk() -> (std::sync::Arc<SegCache>, String) {
     // "10", zero-padded so items are large enough to force demotion. The
     // padding parses: `increment` trims and reads the value as a u64.
     let value = format!("{:0>512}", 10);
-    for i in 0..8000 {
+    for i in 0..16000 {
         let _ = cache.set(
             format!("k:{i}").as_bytes(),
             value.as_bytes(),
@@ -498,7 +498,7 @@ fn a_counter_on_committed_disk() -> (std::sync::Arc<SegCache>, String) {
         disk.complete_flush(req.segment_id);
     }
 
-    let key = (0..8000)
+    let key = (0..16000)
         .map(|i| format!("k:{i}"))
         .find(|k| is_disk_read(&cache, k.as_bytes()))
         .expect("precondition: some item is on a committed disk segment");
