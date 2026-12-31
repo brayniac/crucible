@@ -5,38 +5,14 @@
 //! 2. Write enough data to trigger eviction/demotion to disk.
 //! 3. Read back keys that were demoted to verify disk reads work.
 
+mod common;
+
+use common::TestServer;
 use serial_test::serial;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::thread;
 use std::time::{Duration, Instant};
-
-fn get_available_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
-}
-
-fn wait_for_server(addr: SocketAddr, timeout: Duration) -> bool {
-    let start = Instant::now();
-    while start.elapsed() < timeout {
-        if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(100)) {
-            stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
-            if stream.write_all(b"*1\r\n$4\r\nPING\r\n").is_ok() {
-                let mut buf = [0u8; 32];
-                if let Ok(n) = stream.read(&mut buf)
-                    && n >= 5
-                    && &buf[..5] == b"+PONG"
-                {
-                    return true;
-                }
-            }
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    false
-}
 
 fn send_set(stream: &mut TcpStream, key: &str, value: &str) -> bool {
     let cmd = format!(
@@ -108,12 +84,9 @@ fn send_get(stream: &mut TcpStream, key: &str) -> Option<String> {
 }
 
 /// Start a callback server with a small RAM heap + Direct I/O disk tier.
-fn start_disk_test_server_callback(
-    port: u16,
-    disk_path: &std::path::Path,
-) -> thread::JoinHandle<()> {
+fn start_disk_test_server_callback(disk_path: &std::path::Path) -> TestServer {
     let disk_path = disk_path.to_path_buf();
-    thread::spawn(move || {
+    TestServer::start(common::resp_ping, move |port, shutdown| {
         let config_str = format!(
             r#"
             [workers]
@@ -143,9 +116,10 @@ fn start_disk_test_server_callback(
             disk_path.display(),
         );
 
-        let config: server::Config = toml::from_str(&config_str).unwrap();
+        let config = common::config(&config_str)?;
 
-        let segment_count = config.cache.disk.as_ref().unwrap().size / config.cache.segment_size;
+        let segment_count =
+            config.cache.disk.as_ref().ok_or("no [cache.disk]")?.size / config.cache.segment_size;
         let cache = segcache::SegCache::builder()
             .heap_size(config.cache.heap_size)
             .segment_size(config.cache.segment_size)
@@ -157,30 +131,31 @@ fn start_disk_test_server_callback(
                 ..Default::default()
             })
             .build()
-            .unwrap();
+            .map_err(|e| format!("cache: {e:?}"))?;
 
-        let shutdown = Arc::new(AtomicBool::new(false));
         let drain_timeout = Duration::from_secs(5);
-
-        let _ = server::async_native::run(&config, cache, shutdown, drain_timeout);
+        common::run(&config, cache, shutdown, drain_timeout)
     })
 }
 
 /// Start an async server with a small RAM heap + Direct I/O disk tier.
-fn start_disk_test_server_async(port: u16, disk_path: &std::path::Path) -> thread::JoinHandle<()> {
-    start_disk_test_server_with(port, disk_path, "resp", "64KB")
+fn start_disk_test_server_async(disk_path: &std::path::Path) -> TestServer {
+    start_disk_test_server_with(disk_path, "resp", "64KB")
 }
 
 /// As `start_disk_test_server_async`, speaking `protocol` and accepting
 /// values up to `max_value_size`.
 fn start_disk_test_server_with(
-    port: u16,
     disk_path: &std::path::Path,
     protocol: &'static str,
     max_value_size: &'static str,
-) -> thread::JoinHandle<()> {
+) -> TestServer {
     let disk_path = disk_path.to_path_buf();
-    thread::spawn(move || {
+    let probe = match protocol {
+        "memcache" => common::memcache_version,
+        _ => common::resp_ping,
+    };
+    TestServer::start(probe, move |port, shutdown| {
         let config_str = format!(
             r#"
             [workers]
@@ -210,9 +185,10 @@ fn start_disk_test_server_with(
             disk_path.display(),
         );
 
-        let config: server::Config = toml::from_str(&config_str).unwrap();
+        let config = common::config(&config_str)?;
 
-        let segment_count = config.cache.disk.as_ref().unwrap().size / config.cache.segment_size;
+        let segment_count =
+            config.cache.disk.as_ref().ok_or("no [cache.disk]")?.size / config.cache.segment_size;
         let cache = segcache::SegCache::builder()
             .heap_size(config.cache.heap_size)
             .segment_size(config.cache.segment_size)
@@ -224,12 +200,10 @@ fn start_disk_test_server_with(
                 ..Default::default()
             })
             .build()
-            .unwrap();
+            .map_err(|e| format!("cache: {e:?}"))?;
 
-        let shutdown = Arc::new(AtomicBool::new(false));
         let drain_timeout = Duration::from_secs(5);
-
-        let _ = server::async_native::run(&config, cache, shutdown, drain_timeout);
+        common::run(&config, cache, shutdown, drain_timeout)
     })
 }
 
@@ -334,54 +308,31 @@ impl Drop for TempDiskFile {
 #[test]
 #[serial]
 fn test_disk_tier_callback_basic() {
-    let port = get_available_port();
-    let addr: SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
-
     let disk_file = TempDiskFile::new("callback");
 
-    let _server_handle = start_disk_test_server_callback(port, &disk_file.path);
+    let server = start_disk_test_server_callback(&disk_file.path);
 
-    assert!(
-        wait_for_server(addr, Duration::from_secs(10)),
-        "Callback server with disk tier failed to start"
-    );
-
-    run_disk_tier_test(port, addr);
+    run_disk_tier_test(server.port(), server.addr());
 }
 
 #[test]
 #[serial]
 fn test_disk_tier_async_basic() {
-    let port = get_available_port();
-    let addr: SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
-
     let disk_file = TempDiskFile::new("async");
 
-    let _server_handle = start_disk_test_server_async(port, &disk_file.path);
+    let server = start_disk_test_server_async(&disk_file.path);
 
-    assert!(
-        wait_for_server(addr, Duration::from_secs(10)),
-        "Async server with disk tier failed to start"
-    );
-
-    run_disk_tier_test(port, addr);
+    run_disk_tier_test(server.port(), server.addr());
 }
 
 /// SET `num_keys` values of `value_size` bytes, 6MB in all, through a 4MB
 /// RAM tier so the earliest are demoted to the 8MB disk tier, then read every
 /// one back. Every value comes back intact and some are served from disk.
 fn serves_values_from_disk(name: &str, value_size: usize, num_keys: usize) {
-    let port = get_available_port();
-    let addr: SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
-
     let disk_file = TempDiskFile::new(name);
-    let _server_handle = start_disk_test_server_async(port, &disk_file.path);
-    assert!(
-        wait_for_server(addr, Duration::from_secs(10)),
-        "Async server with disk tier failed to start"
-    );
+    let server = start_disk_test_server_async(&disk_file.path);
 
-    let mut stream = TcpStream::connect(addr).expect("Failed to connect");
+    let mut stream = TcpStream::connect(server.addr()).expect("Failed to connect");
     stream.set_nodelay(true).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
@@ -441,12 +392,8 @@ fn send_del(stream: &mut TcpStream, key: &str) -> Option<i64> {
 }
 
 /// A connected client for one of the disk-tier servers.
-fn connect(addr: SocketAddr) -> TcpStream {
-    assert!(
-        wait_for_server(addr, Duration::from_secs(10)),
-        "Async server with disk tier failed to start"
-    );
-    let stream = TcpStream::connect(addr).expect("Failed to connect");
+fn connect(server: &TestServer) -> TcpStream {
+    let stream = TcpStream::connect(server.addr()).expect("Failed to connect");
     stream.set_nodelay(true).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
@@ -496,11 +443,9 @@ fn fill_to_disk(stream: &mut TcpStream, name: &str, value_size: usize, num_keys:
 fn test_disk_tier_overwrites_and_deletes_keys_only_on_disk() {
     let name = "rewrite";
     let (value_size, num_keys) = (2 * 1024, 3000);
-    let port = get_available_port();
-    let addr: SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
     let disk_file = TempDiskFile::new(name);
-    let _server_handle = start_disk_test_server_async(port, &disk_file.path);
-    let mut stream = connect(addr);
+    let server = start_disk_test_server_async(&disk_file.path);
+    let mut stream = connect(&server);
 
     let key = |i: usize| format!("{name}:{i}");
     fill_to_disk(&mut stream, name, value_size, num_keys);
@@ -554,11 +499,9 @@ fn test_disk_tier_overwrites_and_deletes_keys_only_on_disk() {
 fn test_disk_tier_memcache_overwrites_keys_only_on_disk() {
     let name = "mcrewrite";
     let (value_size, num_keys) = (2 * 1024, 3000);
-    let port = get_available_port();
-    let addr: SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
     let disk_file = TempDiskFile::new(name);
-    let _server_handle = start_disk_test_server_with(port, &disk_file.path, "memcache", "64KB");
-    let mut stream = connect(addr);
+    let server = start_disk_test_server_with(&disk_file.path, "memcache", "64KB");
+    let mut stream = connect(&server);
 
     let key = |i: usize| format!("{name}:{i}");
     let set = |stream: &mut TcpStream, key: &str, value: &str| {
@@ -618,11 +561,9 @@ fn test_disk_tier_streamed_overwrites_of_keys_only_on_disk() {
     let name = "streamed";
     let (value_size, num_keys) = (2 * 1024, 3000);
     let large = 70 * 1024;
-    let port = get_available_port();
-    let addr: SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
     let disk_file = TempDiskFile::new(name);
-    let _server_handle = start_disk_test_server_with(port, &disk_file.path, "resp", "256KB");
-    let mut stream = connect(addr);
+    let server = start_disk_test_server_with(&disk_file.path, "resp", "256KB");
+    let mut stream = connect(&server);
 
     let key = |i: usize| format!("{name}:{i}");
     fill_to_disk(&mut stream, name, value_size, num_keys);
@@ -666,11 +607,9 @@ fn test_disk_tier_streamed_overwrites_of_keys_only_on_disk() {
 fn test_disk_tier_pipelined_overwrites_stay_in_order() {
     let name = "pipeline";
     let (value_size, num_keys) = (2 * 1024, 3000);
-    let port = get_available_port();
-    let addr: SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
     let disk_file = TempDiskFile::new(name);
-    let _server_handle = start_disk_test_server_async(port, &disk_file.path);
-    let mut stream = connect(addr);
+    let server = start_disk_test_server_async(&disk_file.path);
+    let mut stream = connect(&server);
     fill_to_disk(&mut stream, name, value_size, num_keys);
 
     let key_reads_before = server::metrics::DISK_KEY_READS.value();
@@ -731,11 +670,9 @@ fn send_line(stream: &mut TcpStream, args: &[&str]) -> String {
 fn test_disk_tier_expire_never_answers_zero_for_a_live_key() {
     let name = "expire";
     let (value_size, num_keys) = (2 * 1024, 3000);
-    let port = get_available_port();
-    let addr: SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
     let disk_file = TempDiskFile::new(name);
-    let _server_handle = start_disk_test_server_async(port, &disk_file.path);
-    let mut stream = connect(addr);
+    let server = start_disk_test_server_async(&disk_file.path);
+    let mut stream = connect(&server);
     fill_to_disk(&mut stream, name, value_size, num_keys);
 
     let key = |i: usize| format!("{name}:{i}");

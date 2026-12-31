@@ -229,34 +229,22 @@ impl TestServer {
         limit: Duration,
     ) -> Result<(), String> {
         let addr = self.addr;
-        loop {
-            if self.is_finished() {
-                let outcome = self.handle.take().expect("handle").join();
-                return Err(match outcome {
-                    Ok(Ok(())) => {
-                        format!("server thread for {addr} ended before it answered, with no error")
-                    }
-                    Ok(Err(e)) => {
-                        format!("server thread for {addr} ended before it answered: {e}")
-                    }
-                    Err(panic) => format!(
-                        "server thread for {addr} panicked before it answered: {}",
-                        panic_message(&*panic)
-                    ),
-                });
+        wait_until_answers(addr, probe, started, limit, || {
+            if !self.is_finished() {
+                return None;
             }
-            if started.elapsed() >= limit {
-                return Err(format!(
-                    "server at {addr} did not answer within {limit:?}; its thread is still running"
-                ));
-            }
-            if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(100))
-                && probe(&mut stream)
-            {
-                return Ok(());
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
+            let outcome = self.handle.take().expect("handle").join();
+            Some(match outcome {
+                Ok(Ok(())) => {
+                    format!("server thread for {addr} ended before it answered, with no error")
+                }
+                Ok(Err(e)) => format!("server thread for {addr} ended before it answered: {e}"),
+                Err(panic) => format!(
+                    "server thread for {addr} panicked before it answered: {}",
+                    panic_message(&*panic)
+                ),
+            })
+        })
     }
 
     pub fn addr(&self) -> SocketAddr {
@@ -335,7 +323,66 @@ impl Drop for TestServer {
     }
 }
 
-fn is_bind_failure(error: &str) -> bool {
+/// Poll until the server at `addr` answers `probe`, `ended` says the server
+/// has ended, or `limit` has passed since `started`.
+///
+/// `ended` returns `None` while the server runs, and once it has ended, the
+/// message to fail with (which should say how it ended). For a server that
+/// [`TestServer`] does not run, such as a child process.
+pub fn wait_until_answers(
+    addr: SocketAddr,
+    probe: Probe,
+    started: Instant,
+    limit: Duration,
+    mut ended: impl FnMut() -> Option<String>,
+) -> Result<(), String> {
+    loop {
+        if let Some(error) = ended() {
+            return Err(error);
+        }
+        if started.elapsed() >= limit {
+            return Err(format!(
+                "server at {addr} did not answer within {limit:?}; it is still running"
+            ));
+        }
+        if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(100))
+            && probe(&mut stream)
+        {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// [`wait_until_answers`] for a server run as a child process, which writes
+/// its stdout and stderr to `output`: when the child exits first, the error
+/// gives its exit status and the end of its output.
+pub fn wait_for_child(
+    addr: SocketAddr,
+    probe: Probe,
+    started: Instant,
+    child: &mut std::process::Child,
+    output: &std::path::Path,
+) -> Result<(), String> {
+    wait_until_answers(addr, probe, started, START_LIMIT, || {
+        let status = child.try_wait().unwrap()?;
+        let output = std::fs::read_to_string(output).unwrap_or_default();
+        let output = output.trim();
+        let tail = &output[output.floor_char_boundary(output.len().saturating_sub(2000))..];
+        Some(format!(
+            "server process for {addr} exited before it answered, {status}: {tail}"
+        ))
+    })
+}
+
+/// Stdout and stderr for a child server, both to the file at `path`.
+pub fn child_output(path: &std::path::Path) -> (std::process::Stdio, std::process::Stdio) {
+    let file = std::fs::File::create(path).unwrap();
+    (file.try_clone().unwrap().into(), file.into())
+}
+
+/// Whether a server's error says it could not bind its port.
+pub fn is_bind_failure(error: &str) -> bool {
     error.contains("Address already in use") || error.contains("os error 98")
 }
 

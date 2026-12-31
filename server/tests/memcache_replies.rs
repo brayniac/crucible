@@ -2,84 +2,42 @@
 //! a memcache binary SET whose last bytes go straight into the cache, and
 //! the replies queued for a connection the server closes.
 
+mod common;
+
 use cache_core::Cache;
+use common::TestServer;
 use serial_test::serial;
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-fn get_available_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
-}
+/// Start a memcache server on the cache that `cache` makes, and wait until
+/// it answers. `cache` is called again if the server is started again on
+/// another port.
+fn start<C: Cache + Send + 'static>(cache: fn() -> C) -> TestServer {
+    TestServer::start(common::memcache_version, move |port, shutdown| {
+        let config = common::config(&format!(
+            r#"
+            [workers]
+            threads = 1
 
-struct TestServer {
-    port: u16,
-    shutdown: Arc<AtomicBool>,
-    handle: Option<thread::JoinHandle<()>>,
-}
+            [cache]
+            backend = "segment"
+            heap_size = "16MB"
+            segment_size = "1MB"
+            hashtable_power = 12
 
-impl TestServer {
-    fn start<C: Cache + Send + 'static>(cache: C) -> Self {
-        let port = get_available_port();
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let flag = shutdown.clone();
-        let handle = thread::spawn(move || {
-            let config: server::Config = toml::from_str(&format!(
-                r#"
-                [workers]
-                threads = 1
+            [[listener]]
+            protocol = "memcache"
+            address = "127.0.0.1:{port}"
 
-                [cache]
-                backend = "segment"
-                heap_size = "16MB"
-                segment_size = "1MB"
-                hashtable_power = 12
-
-                [[listener]]
-                protocol = "memcache"
-                address = "127.0.0.1:{port}"
-
-                [metrics]
-                address = "127.0.0.1:0"
-                "#
-            ))
-            .unwrap();
-            let _ = server::async_native::run(&config, cache, flag, Duration::from_secs(1));
-        });
-        // Wait for the listener.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while TcpStream::connect(("127.0.0.1", port)).is_err() {
-            assert!(Instant::now() < deadline, "server did not start");
-            thread::sleep(Duration::from_millis(20));
-        }
-        Self {
-            port,
-            shutdown,
-            handle: Some(handle),
-        }
-    }
-
-    fn connect(&self) -> TcpStream {
-        let stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
-        stream.set_nodelay(true).unwrap();
-        stream
-    }
-}
-
-impl Drop for TestServer {
-    fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::SeqCst);
-        if let Some(handle) = self.handle.take() {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !handle.is_finished() && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(20));
-            }
-        }
-    }
+            [metrics]
+            address = "127.0.0.1:0"
+            "#
+        ))?;
+        common::run(&config, cache(), shutdown, Duration::from_secs(1))
+    })
 }
 
 fn segment_cache() -> segcache::SegCache {
@@ -158,19 +116,19 @@ fn run_set_cases(server: &TestServer) {
 #[test]
 #[serial]
 fn large_binary_set_is_answered_with_the_segment_backend() {
-    run_set_cases(&TestServer::start(segment_cache()));
+    run_set_cases(&start(segment_cache));
 }
 
 #[test]
 #[serial]
 fn large_binary_set_is_answered_with_the_slab_backend() {
-    run_set_cases(&TestServer::start(slab_cache()));
+    run_set_cases(&start(slab_cache));
 }
 
 #[test]
 #[serial]
 fn large_binary_set_is_answered_with_the_heap_backend() {
-    run_set_cases(&TestServer::start(heap_cache()));
+    run_set_cases(&start(heap_cache));
 }
 
 const BIG_VALUE_LEN: usize = 900_000;
@@ -219,7 +177,7 @@ fn read_to_close(stream: &mut TcpStream) -> std::io::Result<usize> {
 #[test]
 #[serial]
 fn replies_queued_before_quit_are_delivered() {
-    let server = TestServer::start(segment_cache());
+    let server = start(segment_cache);
     for gets in [1, 4] {
         let mut stream = send_gets_then(&server, gets, b"quit\r\n");
         // The client takes nothing while the server works through the commands.
@@ -233,7 +191,7 @@ fn replies_queued_before_quit_are_delivered() {
 #[test]
 #[serial]
 fn quit_closes_the_connection_without_a_delay() {
-    let server = TestServer::start(segment_cache());
+    let server = start(segment_cache);
     for request in [&b"quit\r\n"[..], b"version\r\nquit\r\n"] {
         let mut stream = server.connect();
         stream
@@ -324,7 +282,7 @@ fn assert_one_error_line(out: &[u8], what: &str) {
 #[test]
 #[serial]
 fn ascii_key_with_a_control_byte_is_refused_and_closes() {
-    let server = TestServer::start(segment_cache());
+    let server = start(segment_cache);
     store_kept(&server);
     // A value that holds commands; a large one, over the 64 KiB streaming
     // threshold, is received by streaming.
@@ -396,7 +354,7 @@ fn ascii_key_with_a_control_byte_is_refused_and_closes() {
 #[test]
 #[serial]
 fn http_request_line_that_parses_runs_nothing_and_closes() {
-    let server = TestServer::start(segment_cache());
+    let server = start(segment_cache);
     store_kept(&server);
     let (out, _) = exchange(&server, b"set /kept 0 0 1\r\n1\r\nquit\r\n");
     assert_eq!(out, b"STORED\r\n");
