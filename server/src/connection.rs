@@ -369,8 +369,8 @@ fn framed_request_len(data: &[u8], max_len: usize) -> OptionsScan {
     }
 }
 
-/// The number of elements in the RESP array that starts `data`, a request
-/// `parse_streaming` has read as far as a SET's value.
+/// The number of elements in the RESP array that starts `data`, whose header
+/// is well formed.
 fn resp_array_len(data: &[u8]) -> usize {
     data[1..]
         .iter()
@@ -378,8 +378,7 @@ fn resp_array_len(data: &[u8]) -> usize {
         .fold(0, |n, &b| n * 10 + usize::from(b - b'0'))
 }
 
-/// A request at the start of a read, run outside `resp_proto::Command`; see
-/// [`Connection::run_ttl_command`] and [`Connection::run_expire_command`].
+/// What [`scan_resp_args`] found of the request at the start of a read.
 #[derive(Debug, PartialEq, Eq)]
 enum ArgScan<'a, const N: usize> {
     /// More bytes are needed.
@@ -1463,7 +1462,7 @@ impl Connection {
                                 // Where the request ends is unknown, as for
                                 // any request whose framing is not RESP.
                                 self.write_resp_parse_error(&resp_proto::ParseError::Protocol(
-                                    "Protocol error: invalid bulk string".to_string(),
+                                    "invalid bulk string".to_string(),
                                 ));
                                 self.should_close = true;
                                 let len = buf.len();
@@ -6639,8 +6638,10 @@ mod tests {
         let mut conn = Connection::with_options(8 * 1024 * 1024, true);
         let mut buf = TestRecvBuf::new(b"*2\r\n$8\r\nFLUSHALL\r\n:5\r\n*1\r\n$4\r\nPING\r\n");
         conn.process_from(&mut buf, &cache);
-        assert!(conn.pending_write_data().starts_with(b"-ERR "));
-        assert!(!conn.pending_write_data().ends_with(b"+PONG\r\n"));
+        assert_eq!(
+            conn.pending_write_data(),
+            b"-ERR protocol error: invalid bulk string\r\n"
+        );
         assert!(conn.should_close());
         assert!(buf.is_empty());
         assert!(cache.contains(b"k"));

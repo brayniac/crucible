@@ -296,18 +296,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   memcached closes it. Affects v0.2.0 to v0.5.1
 
 ### Fixed
-- Server: RESP `FLUSHALL` and `FLUSHDB` with an argument, such as `FLUSHALL ASYNC` from
-  `redis-cli` or a client library, flushed and answered `+OK` (or, without `allow_flush`, answered
-  that flushes are disabled), then answered the argument's bytes
-  `-ERR Protocol error: expected Redis RESP protocol` as if they were a request of their own, and
-  discarded the commands pipelined after it in the same read: the client got a reply it did not
-  ask for, and could read it as the reply to its next command. A flush whose argument had not
-  arrived yet ran as soon as its name had. `resp-proto` returns a flush without reading its
-  arguments. The whole request is now read before the flush runs, and it is answered once: no
-  argument, or `ASYNC` or `SYNC` in any case, flushes (both flush at once), and any other argument,
-  or more than one, is answered `-ERR syntax error` and flushes nothing. The commands after it run,
-  and the connection stays open. Since the unreleased change that closes the connection on broken
-  RESP framing, the argument also closed it. Affects v0.2.0 to v0.5.1
+- Server: RESP `FLUSHALL` and `FLUSHDB` with an argument, such as `FLUSHALL ASYNC`, got two replies:
+  the flush's, then `-ERR Protocol error: expected Redis RESP protocol` for the argument, which a
+  client could take for the reply to its next command. The commands pipelined after it in the same
+  read were discarded, and a flush ran before its argument had arrived. A flush is now answered
+  once, when all of it has arrived, and the commands after it run. `ASYNC` and `SYNC`, in any case,
+  flush at once, as no argument does; any other argument, or more than one, is answered
+  `-ERR syntax error` and flushes nothing. Affects v0.2.0 to v0.5.1
 - Server: a worker could run out of timer slots (256 per worker), and the next wait for one then
   panicked, which in a release build ends the whole server and every client's connection. A SET
   that found the cache full and waited to retry, a wait for a disk read buffer, and the worker's
