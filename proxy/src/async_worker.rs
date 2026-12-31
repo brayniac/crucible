@@ -2417,10 +2417,8 @@ mod tests {
         out
     }
 
-    /// A dropped [`LateReplySlot`] is given back: with all
-    /// [`LATE_REPLY_LIMIT`] taken, none is left, and once they are dropped one
-    /// can be taken again. (Each test runs on a thread of its own, so the
-    /// count starts at 0.)
+    /// A reply buffer of up to [`KEEP_CAPACITY`] is kept for the next
+    /// replies; the memory of a larger one is freed.
     #[test]
     fn a_small_reply_buffer_is_kept_and_a_large_one_freed() {
         for (capacity, kept) in [
@@ -2442,6 +2440,10 @@ mod tests {
         }
     }
 
+    /// A dropped [`LateReplySlot`] is given back: with all
+    /// [`LATE_REPLY_LIMIT`] taken, none is left, and once they are dropped one
+    /// can be taken again. (Each test runs on a thread of its own, so the
+    /// count starts at 0.)
     #[test]
     fn a_late_reply_slot_is_given_back_when_dropped() {
         let slots: Vec<LateReplySlot> = (0..LATE_REPLY_LIMIT)
