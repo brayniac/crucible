@@ -495,13 +495,7 @@ async fn handle_client(
                 return;
             }
             match next_request(
-                &buf,
-                &mut scan,
-                &client,
-                &mut conns,
-                &backends,
-                &ring,
-                &cache,
+                &buf, &mut scan, &client, &mut conns, &backends, &ring, &cache,
             )
             .await
             {
@@ -565,7 +559,7 @@ async fn next_request(
         match Command::parse(buf) {
             // The parser returns a flush without reading its arguments, such
             // as `FLUSHALL ASYNC`: the request ends where its framing does.
-            Ok((cmd, _)) if matches!(cmd, Command::FlushAll | Command::FlushDb) => {}
+            Ok((Command::FlushAll | Command::FlushDb, _)) => {}
             Ok((cmd, consumed)) => {
                 return run_request(&cmd, consumed, client, conns, backends, ring, cache).await;
             }
@@ -2440,7 +2434,11 @@ mod tests {
             data.extend_from_slice(b"reply");
             let left = reusable(data);
             assert!(left.is_empty());
-            assert_eq!(left.capacity(), if kept { capacity } else { 0 }, "{capacity}");
+            assert_eq!(
+                left.capacity(),
+                if kept { capacity } else { 0 },
+                "{capacity}"
+            );
         }
     }
 

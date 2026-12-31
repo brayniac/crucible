@@ -519,12 +519,7 @@ impl Setup {
     }
 
     /// A proxy whose workers have the limits in `tuning`.
-    fn tuned(
-        cache_enabled: bool,
-        num_nodes: usize,
-        read_timeout_ms: u64,
-        tuning: Tuning,
-    ) -> Self {
+    fn tuned(cache_enabled: bool, num_nodes: usize, read_timeout_ms: u64, tuning: Tuning) -> Self {
         let lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
 
         let (node_addrs, nodes): (Vec<_>, Vec<_>) = (0..num_nodes).map(|_| start_node()).unzip();
