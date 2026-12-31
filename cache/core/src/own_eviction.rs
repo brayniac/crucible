@@ -81,6 +81,11 @@
 //! one stripe of [`KILL_STRIPES`] in a window of a few microseconds that
 //! itself opens only when a command's own write evicts the item it read.
 //!
+//! A backend that unlinks the read item's entry itself, as the slab
+//! backend's eviction callback does, needs no watch: it calls
+//! [`Fallbacks::enter`] just before that unlink, which does what the
+//! watch's first report does, and keeps the [`Pending`] it returns.
+//!
 //! # Cost
 //!
 //! Outside a watch the hooks cost two thread-local loads and compares per
@@ -111,8 +116,8 @@ const KILL_COUNT_MASK: u64 = (1 << KILL_COUNT_BITS) - 1;
 struct Padded(AtomicU64);
 
 /// What the fallbacks and the removals of one cache share; see the module
-/// docs.
-pub(crate) struct Fallbacks {
+/// docs. Exported as `OwnEvictionFallbacks`.
+pub struct Fallbacks {
     started: Padded,
     finished: Padded,
     flushes_started: Padded,
@@ -121,7 +126,8 @@ pub(crate) struct Fallbacks {
 }
 
 impl Fallbacks {
-    pub(crate) fn new() -> Self {
+    /// Counters at zero: no fallback, DELETE or flush has run.
+    pub fn new() -> Self {
         Self {
             started: Padded(AtomicU64::new(0)),
             finished: Padded(AtomicU64::new(0)),
@@ -134,7 +140,7 @@ impl Fallbacks {
     /// Called by a DELETE before its first lookup; pass the result to
     /// [`Self::delete_must_look_again`].
     #[inline]
-    pub(crate) fn delete_begin(&self) -> u64 {
+    pub fn delete_begin(&self) -> u64 {
         self.finished.0.load(Ordering::SeqCst)
     }
 
@@ -143,7 +149,7 @@ impl Fallbacks {
     /// key up and remove it again. If so, it has told such fallbacks of the
     /// key to remove what they publish.
     #[inline]
-    pub(crate) fn delete_must_look_again(&self, begun: u64, key: &[u8]) -> bool {
+    pub fn delete_must_look_again(&self, begun: u64, key: &[u8]) -> bool {
         fence(Ordering::SeqCst);
         if self.started.0.load(Ordering::SeqCst) == begun {
             return false;
@@ -163,21 +169,44 @@ impl Fallbacks {
     }
 
     /// Called by a flush before it clears the hashtable.
-    pub(crate) fn flush_begin(&self) {
+    pub fn flush_begin(&self) {
         self.flushes_started.0.fetch_add(1, Ordering::SeqCst);
         fence(Ordering::SeqCst);
     }
 
     /// Called by a flush once it cleared the hashtable.
-    pub(crate) fn flush_end(&self) {
+    pub fn flush_end(&self) {
         self.flushes_finished.0.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Called by a read-modify-write before its first lookup; pass the
     /// result to [`watch`].
     #[inline]
-    pub(crate) fn flushes_finished(&self) -> u64 {
+    pub fn flushes_finished(&self) -> u64 {
         self.flushes_finished.0.load(Ordering::SeqCst)
+    }
+
+    /// Open a fallback's window by hand, for a backend whose write removes
+    /// the read item's entry itself rather than through the hashtable's
+    /// reports to a [`watch`]: call it just before that removal, and drop
+    /// the result if the removal finds the entry gone. `flushes_seen` is
+    /// [`Self::flushes_finished`], loaded before the command's first lookup.
+    /// After the ADD publishes, [`Pending::removed_meanwhile`] tells
+    /// whether to take the entry out again.
+    pub fn enter<'a>(&'a self, key: &'a [u8], flushes_seen: u64) -> Pending<'a> {
+        self.started.0.fetch_add(1, Ordering::SeqCst);
+        Pending {
+            fallbacks: self,
+            key,
+            kills_seen: self.kills[stripe(crate::key_locks::key_hash(key))].load(Ordering::SeqCst),
+            flushes_seen,
+        }
+    }
+}
+
+impl Default for Fallbacks {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -316,8 +345,9 @@ impl Drop for Watch<'_> {
 }
 
 /// A fallback in its window, from just before its unlink of the watched
-/// entry; counted in `finished` when dropped.
-pub(crate) struct Pending<'a> {
+/// entry; counted in `finished` when dropped. Exported as
+/// `OwnEvictionPending`.
+pub struct Pending<'a> {
     fallbacks: &'a Fallbacks,
     key: &'a [u8],
     kills_seen: u64,
@@ -327,7 +357,7 @@ pub(crate) struct Pending<'a> {
 impl Pending<'_> {
     /// After the fallback published: whether a DELETE of the key or a flush
     /// ran since its read, so that it must remove what it published.
-    pub(crate) fn removed_meanwhile(&self) -> bool {
+    pub fn removed_meanwhile(&self) -> bool {
         fence(Ordering::SeqCst);
         if self.fallbacks.flushes_started.0.load(Ordering::SeqCst) != self.flushes_seen {
             return true;
