@@ -466,8 +466,8 @@ pub fn run_replay<C: Cache>(
     // 7/64 matches the histograms in `metrics`: ~1% relative error, and a
     // range that reaches seconds, which an inline multi-segment merge pass
     // can plausibly need on a slow core.
-    let read_hist = metriken::AtomicHistogram::new(7, 64);
-    let write_hist = metriken::AtomicHistogram::new(7, 64);
+    let read_hist = metriken::AtomicCounterHistogram::new(7, 64);
+    let write_hist = metriken::AtomicCounterHistogram::new(7, 64);
 
     while let Some(result) = reader.next_record() {
         // A read error ends the replay rather than truncating it silently: a

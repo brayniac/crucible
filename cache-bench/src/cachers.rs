@@ -215,8 +215,10 @@ mod adapter {
     /// `server/src/admin/mod.rs:179`.
     ///
     /// Returns `None` when the counter is absent: cache-rs gates metrics
-    /// behind a default-on `metrics` feature, and if that is ever off, the
-    /// honest answer is "no stats", which `envelope_verdict` treats as
+    /// behind a default-on `metrics` feature, and that feature is currently
+    /// off (cache-rs pins metriken 0.9, whose `metriken-core` cannot link
+    /// beside the 0.11 crucible uses; see `cache-bench/Cargo.toml`), so today
+    /// this always returns `None`. The honest answer is then "no stats", which `envelope_verdict` treats as
     /// un-checkable. Substituting a non-zero placeholder would defeat the
     /// check this exists to feed.
     ///
@@ -472,6 +474,7 @@ mod tests {
 
     #[cfg(feature = "cache-rs")]
     #[test]
+    #[ignore = "cache-rs metrics are off: it pins metriken 0.9, which cannot link beside crucible's 0.11 (see cache-bench/Cargo.toml)"]
     fn internal_stats_reports_ram_segment_fill_from_the_segment_gauges() {
         let _guard = cachers_lock();
         use cache_core::Cache;
@@ -528,6 +531,7 @@ mod tests {
 
     #[cfg(feature = "cache-rs")]
     #[test]
+    #[ignore = "cache-rs metrics are off: it pins metriken 0.9, which cannot link beside crucible's 0.11 (see cache-bench/Cargo.toml)"]
     fn resident_items_is_read_from_the_item_current_gauge() {
         let _guard = cachers_lock();
         use cache_core::Cache;
@@ -598,6 +602,7 @@ mod tests {
 
     #[cfg(feature = "cache-rs")]
     #[test]
+    #[ignore = "cache-rs metrics are off: it pins metriken 0.9, which cannot link beside crucible's 0.11 (see cache-bench/Cargo.toml)"]
     fn evictions_are_reported_so_the_envelope_check_can_see_them() {
         let _guard = cachers_lock();
         use cache_core::Cache;

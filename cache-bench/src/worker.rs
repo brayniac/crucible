@@ -371,7 +371,7 @@ mod tests {
 
     use super::*;
     use cache_core::{CacheError, OwnedGuard, ValueRef};
-    use metriken::AtomicHistogram;
+    use metriken::AtomicCounterHistogram;
     use std::sync::atomic::AtomicU64;
     use std::time::Duration;
 
@@ -472,15 +472,15 @@ mod tests {
     }
 
     struct Pair {
-        service: AtomicHistogram,
-        response: AtomicHistogram,
+        service: AtomicCounterHistogram,
+        response: AtomicCounterHistogram,
     }
 
     impl Default for Pair {
         fn default() -> Self {
             Self {
-                service: AtomicHistogram::new(7, 64),
-                response: AtomicHistogram::new(7, 64),
+                service: AtomicCounterHistogram::new(7, 64),
+                response: AtomicCounterHistogram::new(7, 64),
             }
         }
     }
@@ -516,7 +516,7 @@ mod tests {
     }
 
     /// Samples at or above `ns`.
-    fn at_least(hist: &AtomicHistogram, ns: u64) -> u64 {
+    fn at_least(hist: &AtomicCounterHistogram, ns: u64) -> u64 {
         hist.load()
             .map(|h| {
                 h.iter()
@@ -527,7 +527,7 @@ mod tests {
             .unwrap_or(0)
     }
 
-    fn total(hist: &AtomicHistogram) -> u64 {
+    fn total(hist: &AtomicCounterHistogram) -> u64 {
         at_least(hist, 0)
     }
 
@@ -639,7 +639,7 @@ delete = 10
         assert_eq!(h.max_lag_ns.load(Ordering::Relaxed), 49 * MS);
 
         // The per-operation histograms split the same samples.
-        let per_op = |pick: fn(&Pair) -> &AtomicHistogram| {
+        let per_op = |pick: fn(&Pair) -> &AtomicCounterHistogram| {
             at_least(pick(&h.get), MS / 2)
                 + at_least(pick(&h.set), MS / 2)
                 + at_least(pick(&h.delete), MS / 2)

@@ -48,7 +48,18 @@ zstd = "0.13"
 # anyone pushes mid-sweep, and a result that cannot name the code it measured
 # is not reproducible. Bump this deliberately, and re-run rather than mixing
 # arms across revs.
-cache_rs = { package = "segcache", git = "https://github.com/pelikan-io/cache-rs", rev = "53d2e9a0fae421a67c3522088dc8dfd1ad05d1ba", optional = true }
+#
+# `default-features = false` turns off cache-rs's `metrics` feature. At this
+# rev cache-rs uses metriken 0.9 (`metriken-core` 0.2), and crucible uses
+# metriken 0.11 (`metriken-core` 0.3, required by ringline 0.6.10+).
+# `metriken-core` is a `links` crate, so the two cannot be in one dependency
+# graph -- not even as an optional dependency of a feature that is off by
+# default. With metrics off, the cache-rs backend reports no internal stats
+# (`internal_stats` returns `None`), so its envelope check reads as unchecked,
+# and the three tests that read its counters are ignored. Re-enable the
+# feature (drop `default-features = false`) once cache-rs moves to metriken
+# 0.11, and bump `rev` to that commit.
+cache_rs = { package = "segcache", git = "https://github.com/pelikan-io/cache-rs", rev = "53d2e9a0fae421a67c3522088dc8dfd1ad05d1ba", default-features = false, optional = true }
 
 # Jemalloc
 tikv-jemallocator = { workspace = true }
