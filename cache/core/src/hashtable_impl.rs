@@ -2934,6 +2934,37 @@ impl Hashtable for MultiChoiceHashtable {
         None
     }
 
+    fn clear_item_frequency(&self, key: &[u8], location: Location) {
+        let hash = self.hash_key(key);
+        let tag = Self::tag_from_hash(hash);
+        let buckets = self.bucket_indices(hash);
+
+        for &bucket_index in &buckets[..self.num_choices as usize] {
+            let bucket = self.bucket(bucket_index);
+            for slot in &bucket.items {
+                let packed = slot.load(Ordering::Acquire);
+                if packed == 0
+                    || Hashbucket::is_ghost(packed)
+                    || Hashbucket::tag(packed) != tag
+                    || Hashbucket::location(packed) != location
+                {
+                    continue;
+                }
+                if Hashbucket::freq(packed) != 0 {
+                    // One attempt: losing to a read leaves the item counted
+                    // as read, which is what it is.
+                    let _ = slot.compare_exchange(
+                        packed,
+                        Hashbucket::with_freq(packed, 0),
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    );
+                }
+                return;
+            }
+        }
+    }
+
     fn get_ghost_frequency(&self, key: &[u8]) -> Option<u8> {
         let hash = self.hash_key(key);
         let tag = Self::tag_from_hash(hash);

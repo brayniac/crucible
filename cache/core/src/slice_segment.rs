@@ -1138,6 +1138,10 @@ impl Segment for SliceSegment<'_> {
         SliceSegment::create_seq(self)
     }
 
+    fn renew_create_seq(&self) {
+        self.create_seq.store(next_create_seq(), Ordering::Relaxed);
+    }
+
     fn state(&self) -> State {
         let packed = self.metadata.load(Ordering::Acquire);
         Metadata::unpack(packed).state

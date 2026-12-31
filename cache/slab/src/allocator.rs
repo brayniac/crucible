@@ -451,10 +451,29 @@ impl SlabAllocator {
         &self,
         class_id: u8,
         hashtable: &H,
+        demote: D,
+    ) -> Option<(u32, u32)>
+    where
+        H: Hashtable,
+        D: FnMut(&crate::class::EvictedItem<'_>) -> bool,
+    {
+        self.allocate_with_eviction_observed(class_id, hashtable, |_, _| {}, demote)
+    }
+
+    /// [`Self::allocate_with_eviction_and_demoter`], calling `before_drain`
+    /// with the class and id of each slab it is about to drain, while the
+    /// slab is still `Live` for other threads. The drain may then not happen,
+    /// or be abandoned.
+    pub(crate) fn allocate_with_eviction_observed<H, B, D>(
+        &self,
+        class_id: u8,
+        hashtable: &H,
+        mut before_drain: B,
         mut demote: D,
     ) -> Option<(u32, u32)>
     where
         H: Hashtable,
+        B: FnMut(u8, u32),
         D: FnMut(&crate::class::EvictedItem<'_>) -> bool,
     {
         // First try normal allocation
@@ -478,7 +497,7 @@ impl SlabAllocator {
                 // a slab, so up to one slab per writer is evicted before it
                 // is needed; serializing evictions would cap SET
                 // throughput at one thread's eviction rate.
-                let _ = self.try_slab_eviction_with_demoter(hashtable, &mut demote);
+                let _ = self.try_slab_eviction(hashtable, &mut before_drain, &mut demote);
 
                 // Always try allocation - another thread's eviction may have succeeded
                 if let Some(slot) = self.allocate(class_id) {
@@ -493,7 +512,7 @@ impl SlabAllocator {
         None
     }
 
-    /// The number of slabs `try_slab_eviction_with_demoter` tries, in order,
+    /// The number of slabs `try_slab_eviction` tries, in order,
     /// under LRC and LRA. A slab whose references are not released within
     /// `SlabClass`'s drain wait is skipped for the next.
     const EVICTION_CANDIDATES: usize = 4;
@@ -718,68 +737,39 @@ impl SlabAllocator {
     ///
     /// Tries strategies in order: SLAB_LRC (8), SLAB_LRA (4), RANDOM (2).
     /// Returns `true` if a slab was evicted.
-    /// As [`Self::try_slab_eviction`], but offering each evicted item to
-    /// `demote` before it is discarded. See
-    /// [`Self::evict_slab_with_demoter`] for the contract.
-    pub fn try_slab_eviction_with_demoter<H, D>(&self, hashtable: &H, mut demote: D) -> bool
+    ///
+    /// Offers each evicted item to `demote` before it is discarded; see
+    /// [`Self::evict_slab_with_demoter`] for the contract. Calls
+    /// `before_drain` with each slab before it tries to drain it.
+    fn try_slab_eviction<H, B, D>(&self, hashtable: &H, mut before_drain: B, mut demote: D) -> bool
     where
         H: Hashtable,
+        B: FnMut(u8, u32),
         D: FnMut(&crate::class::EvictedItem<'_>) -> bool,
     {
         let strategy = self.eviction_strategy;
+        let mut evict = |(class_id, slab_id, sequence): EvictionCandidate| {
+            before_drain(class_id, slab_id);
+            self.evict_slab_with_demoter(class_id, slab_id, Some(sequence), hashtable, &mut demote)
+        };
 
         // Try strategies in order from highest to lowest bit
         // SLAB_LRC (8)
         if strategy.contains(EvictionStrategy::SLAB_LRC)
-            && self
-                .lrc_candidates()
-                .into_iter()
-                .any(|(class_id, slab_id, sequence)| {
-                    self.evict_slab_with_demoter(
-                        class_id,
-                        slab_id,
-                        Some(sequence),
-                        hashtable,
-                        &mut demote,
-                    )
-                })
+            && self.lrc_candidates().into_iter().any(&mut evict)
         {
             return true;
         }
 
         // SLAB_LRA (4)
         if strategy.contains(EvictionStrategy::SLAB_LRA)
-            && self
-                .lra_candidates()
-                .into_iter()
-                .any(|(class_id, slab_id, sequence)| {
-                    self.evict_slab_with_demoter(
-                        class_id,
-                        slab_id,
-                        Some(sequence),
-                        hashtable,
-                        &mut demote,
-                    )
-                })
+            && self.lra_candidates().into_iter().any(&mut evict)
         {
             return true;
         }
 
         // RANDOM (2)
-        if strategy.contains(EvictionStrategy::RANDOM)
-            && let Some((class_id, slab_id, sequence)) = self.find_random_slab()
-            && self.evict_slab_with_demoter(
-                class_id,
-                slab_id,
-                Some(sequence),
-                hashtable,
-                &mut demote,
-            )
-        {
-            return true;
-        }
-
-        false
+        strategy.contains(EvictionStrategy::RANDOM) && self.find_random_slab().is_some_and(evict)
     }
 
     /// Get the eviction strategy.

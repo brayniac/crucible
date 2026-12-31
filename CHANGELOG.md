@@ -22,6 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `slab-cache` library: `SlabCacheConfig::max_value_len`, the longest value a cache of that
   configuration stores with a key of a given length, and the constants `MAX_KEY_LEN` and
   `MAX_VALUE_LEN`
+- `cache-core` library: `OwnEvictionFallbacks` and `OwnEvictionPending`, the exchange by which a
+  read-modify-write whose own write evicted the item it read loses to a DELETE or flush; the slab
+  backend uses it as the segment backend does
 - `cache-core` library: `KeyLocks`, striped mutexes keyed by a key's hash. The segment, slab and
   heap backends take one around each ADD's hashtable insert
 - RESP `PTTL key` and `TTL key` on `crucible-server`, answered as Redis does: -2 when the key is
@@ -296,6 +299,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   memcached closes it. Affects v0.2.0 to v0.5.1
 
 ### Fixed
+- With the segment backend, the cache could keep almost nothing once its items used more TTL
+  ranges than it had segments, or after a few SETs whose TTLs no other item shared. Each TTL range
+  in use holds a segment of its own, and eviction took a range's only segment only when no range
+  had two, so such segments stayed until they expired, hours later, however little they held, and
+  the ranges that take most writes turned over in the few segments left. With 64 MiB and the
+  default `policy = "merge"`, 200 such SETs before a workload of one TTL raised its miss ratio from
+  0.006 to 0.65; `fifo`, `random` and `cte` did the same, and with `s3fifo` the main cache could
+  stop holding its hot items. In RAM, a range's only segment is now evicted once segments written
+  after it are, if few of its items were read and nothing was written to it lately. When a write
+  needs a segment and every range has only one, the one taken is the least read of the oldest that
+  their ranges no longer write to, rather than the oldest. So items of a rare TTL that are read
+  less often than the cache turns over can now be evicted before they expire. Items keep their
+  TTL. Affects v0.2.0 to v0.5.1
+- Proxy: a request that arrived in many reads was parsed again from its start after each read, so
+  its CPU cost grew with the square of its length; an MGET of many keys was the worst case. Each
+  read now goes on from where the last one stopped. What a client had sent of an unfinished request
+  was also kept without a limit, so one client could use up the proxy's memory. A request still
+  unfinished after 1 GiB, the limit `crucible-server` has, is now answered
+  `-ERR request too large` and the connection closed. Once a long request has run, the proxy frees
+  its own buffer of it. Affects v0.2.10 to v0.5.1
 - Server: clients that disconnected while their GET waited for a disk read turned the disk tier
   off for that worker until the server restarted. Each disconnect during a read lost one of the
   worker's 64 disk read buffers. Once all were gone, every disk read on the worker was a miss, with
@@ -362,6 +385,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   answered `:0`) was in no release. Affects v0.5.0 and v0.5.1 for INCR, DECR, INCRBY, DECRBY, incr
   and decr; memcache cas answered `NOT_FOUND` in this case from v0.2.0 to v0.4.1, and `EXISTS` in
   v0.5.0 and v0.5.1
+- With the slab backend, a DEL or flush by another client could be undone by an INCR, DECR, INCRBY,
+  DECRBY or APPEND of the key (memcache incr, decr, append and prepend) that was running: the
+  command stored the value it had computed from the deleted one. The command now runs again as on
+  an absent key: a RESP INCR creates the counter, a memcache incr answers `NOT_FOUND`. The same
+  fault in EXPIRE was in no release. Affects v0.2.0 to v0.5.1
 - Proxy: an unknown command, or a known one with a number of arguments the proxy does not accept
   (such as `PING message` or `DEL k1 k2`), was answered `-ERR protocol error` and the client was
   disconnected, with the commands pipelined after it lost. It is now answered with an error,
