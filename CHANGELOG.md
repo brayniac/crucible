@@ -870,15 +870,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Known issues
 - A client that half-closes its connection (`shutdown(SHUT_WR)`) after its requests and then reads
   until the end of the stream, as `printf 'PING\r\n' | nc -N host port` does, gets few or none of
-  its replies from `crucible-proxy` and `crucible-server`. Both close the connection soon after the
-  client's FIN. Measured on the current tree: no reply at all from the proxy to one PING, a
-  pipeline, or GETs forwarded or from its local cache. The server answered 0 of 10 single PINGs and
-  1 or 2 of 10 pipelines of GETs or SETs. A client that reads slowly loses the rest of its replies
-  once it half-closes. The cause is the runtime, ringline 0.6: at the FIN it closes the connection
-  and ends the connection's task. A client that keeps its connection open until it has read its
-  replies is not affected. The fix waits on ringline (RINGLINE-215) and on moving crucible to
-  `metriken` 0.11 (CRUCIBLE-186). `proxy/tests/half_close.rs` has the tests, ignored until then.
-  Affects v0.4.0 to v0.5.1 and the current tree
+  its replies from `crucible-proxy` and `crucible-server`: the runtime, ringline 0.6, closes the
+  connection when the client's FIN arrives. No reply came from the proxy to a PING, a pipeline or a
+  GET, forwarded or from its local cache; the server answered 0 of 10 single PINGs and 1 or 2 of 10
+  pipelines. A client that keeps its connection open until it has read its replies is not affected.
+  The fix has to come from ringline. Affects v0.4.0 to v0.5.1
 
 ## [0.5.1] - 2026-12-22
 
