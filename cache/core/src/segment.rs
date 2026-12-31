@@ -402,6 +402,10 @@ pub(crate) mod interpose {
     /// A disk layer's eviction: after it claimed the segment, before it
     /// unlinks the segment's items. Lookups decline them from here on.
     pub(crate) const DISK_SEGMENT_CLAIMED: u8 = 23;
+    /// `IoUringDiskLayer`'s eviction: after it took the segment out of its
+    /// bucket, before it claims it. Lookups decline the entries of a flushed
+    /// segment from here on.
+    pub(crate) const DISK_SEGMENT_DETACHED: u8 = 24;
 
     /// `MultiChoiceHashtable`'s ADD: after its check that the key is
     /// absent, before it publishes its entry.

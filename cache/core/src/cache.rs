@@ -1709,7 +1709,7 @@ impl<H: Hashtable> TieredCache<H> {
         let updated = match updated {
             Err(CacheError::KeyNotFound)
                 if !ended.taken
-                    && ended.pending.is_some()
+                    && ended.held
                     && self
                         .hashtable
                         .cas_location(key, found_at, location.to_location(), true) =>
@@ -7725,7 +7725,16 @@ mod tests {
         #[test]
         #[cfg_attr(miri, ignore = "slow under Miri: hundreds of filled caches")]
         fn a_command_whose_write_evicts_its_item_on_a_flushed_segment_stores() {
-            for (cas, delete) in [(false, false), (false, true), (true, false), (true, true)] {
+            // Where the DELETE runs: a lookup declines the entries of a
+            // flushed segment as soon as it left its bucket, before the
+            // claim.
+            let deletes = [
+                None,
+                Some(interpose::DISK_SEGMENT_DETACHED),
+                Some(interpose::DISK_SEGMENT_CLAIMED),
+            ];
+            let cases = deletes.map(|delete| [(false, delete), (true, delete)]);
+            for (cas, delete) in cases.into_iter().flatten() {
                 let (mut evicted, mut declined) = (0, 0);
                 for items in 0..140 {
                     let cache = disk_cache(false, std::path::Path::new(""));
@@ -7754,13 +7763,19 @@ mod tests {
                     let token =
                         CasToken::new(at, cache.layers[1].segment_generation(segment).unwrap());
 
-                    let started = cache.fallbacks.started_count();
                     let deleted = std::rc::Rc::new(std::cell::Cell::new(None));
                     let answer = deleted.clone();
+                    let taken = std::rc::Rc::new(std::cell::Cell::new(false));
+                    let took = taken.clone();
                     let cache_ptr: *const TieredCache<MultiChoiceHashtable> = &cache;
+                    let disk_ptr: *const crate::disk::IoUringDiskLayer = disk;
                     let hook = interpose::install(Box::new(move |fired| {
-                        let claimed = fired == interpose::DISK_SEGMENT_CLAIMED;
-                        if delete && claimed && answer.get().is_none() {
+                        if fired == interpose::DISK_SEGMENT_CLAIMED {
+                            // SAFETY: `cache`, which owns it, outlives `hook`.
+                            let held = unsafe { &*disk_ptr }.pool().get(segment).unwrap();
+                            took.set(took.get() || held.state() == crate::state::State::Locked);
+                        }
+                        if delete == Some(fired) && answer.get().is_none() {
                             // Another client's, with its own memo.
                             let theirs = crate::KeyMemo::new();
                             // SAFETY: `cache` outlives `hook`.
@@ -7776,9 +7791,12 @@ mod tests {
                         false => cache.replace(KEY, b"43", b"", TTL).map(|()| true),
                     });
                     drop(hook);
-                    evicted += usize::from(cache.fallbacks.started_count() > started);
+                    evicted += usize::from(taken.get());
                     declined += usize::from(deleted.get() == Some(false));
-                    let context = format!("cas {cas}, {items} items, DELETE: {:?}", deleted.get());
+                    let context = format!(
+                        "cas {cas}, {items} items, DELETE at {delete:?}: {:?}",
+                        deleted.get()
+                    );
                     if deleted.get().is_some() {
                         assert_ne!(stored, Ok(true), "{context}");
                         assert_eq!(cache.get(KEY), None, "{context}");
@@ -7791,7 +7809,10 @@ mod tests {
                     evicted > 0,
                     "cas {cas}: no write evicted the item's segment"
                 );
-                assert!(!delete || declined > 0, "cas {cas}: no DELETE was declined");
+                assert!(
+                    delete.is_none() || declined > 0,
+                    "cas {cas}, {delete:?}: no DELETE was declined"
+                );
             }
         }
 

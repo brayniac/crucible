@@ -97,12 +97,20 @@
 //! A disk layer's eviction does the same to a watched entry: it locks the
 //! segment before it unlinks the segment's items. [`before_claim`] opens the
 //! window before that. On the io_uring tier the entries of a flushed segment
-//! are not even unlinked, as their keys are only on disk: they stay, and
-//! every lookup declines them. The watch then ends with a [`Pending`] but not
-//! `taken`, and the command swaps the entry for its own, which succeeds only
-//! if it still names the item found. A command swaps such an entry, or one it
-//! read, and must check its [`Pending`] all the same: a DELETE in the window
-//! was told that the key is absent.
+//! are declined earlier, once the segment is detached from its bucket, so
+//! [`before_detach`] opens the window before an eviction picks a segment of
+//! the tier that holds the item read. Nor are those entries unlinked, as
+//! their keys are only on disk: they stay, and every lookup declines them.
+//! The watch then ends with [`Ended::held`] but not `taken`, and the command
+//! swaps the entry for its own, which succeeds only if it still names the
+//! item found. A command that swapped such an entry, or one it read, must
+//! check its [`Pending`] all the same: a DELETE in the window was told that
+//! the key is absent.
+//!
+//! All this is about a command's own eviction. A DELETE that declines an
+//! entry because *another* thread's eviction holds the disk segment opens no
+//! window, and a compare-and-swap by a command that read the item before can
+//! still store the key again. REPLACE does not swap such an entry.
 //!
 //! # Cost
 //!
@@ -269,6 +277,8 @@ struct Context {
     taken: bool,
     /// Set once `started` was raised, with `kills_seen`.
     entered: bool,
+    /// This thread's eviction took the disk segment holding the item.
+    held: bool,
     kills_seen: u64,
     key: *const u8,
     key_len: usize,
@@ -304,6 +314,7 @@ pub(crate) fn watch<'a>(
     let context = Context {
         taken: false,
         entered: false,
+        held: false,
         kills_seen: 0,
         key: key.as_ptr(),
         key_len: key.len(),
@@ -325,10 +336,12 @@ pub(crate) fn watch<'a>(
 pub(crate) struct Ended<'a> {
     /// This thread removed the watched item's entry.
     pub(crate) taken: bool,
+    /// This thread's eviction took the disk segment holding the item.
+    pub(crate) held: bool,
     /// Where the watched item's entry is now, if not taken.
     pub(crate) location: Option<Location>,
-    /// Set if this thread was about to remove the entry, or locked the disk
-    /// segment that holds its item (then perhaps without `taken`): held until
+    /// Set if this thread was about to remove the entry, or to take a disk
+    /// segment that may hold its item (then perhaps without `taken`): held until
     /// the command has published and checked for removals, see
     /// [`Pending::removed_meanwhile`].
     pub(crate) pending: Option<Pending<'a>>,
@@ -345,6 +358,7 @@ impl<'a> Watch<'a> {
         let (key, fallbacks): (&'a [u8], &'a Fallbacks) = unsafe { (&*key, &*context.fallbacks) };
         Ended {
             taken: context.taken,
+            held: context.held,
             location: (!context.taken && watched != NONE).then(|| Location::from_raw(watched)),
             // Built only if entered: a `Pending` counts in `finished` when
             // dropped.
@@ -376,8 +390,8 @@ impl Drop for Watch<'_> {
     }
 }
 
-/// A fallback in its window, from just before its unlink of the watched
-/// entry; counted in `finished` when dropped. Exported as
+/// A fallback in its window, from just before a DELETE could miss the
+/// watched entry; counted in `finished` when dropped. Exported as
 /// `OwnEvictionPending`.
 #[must_use = "the window ends when this is dropped"]
 pub struct Pending<'a> {
@@ -421,6 +435,16 @@ pub(crate) fn before_remove(location: u64) {
     }
 }
 
+/// An eviction on this thread is about to detach a segment of a pool, which
+/// `in_pool` tells of a location, and lookups decline a detached segment's
+/// entries. Must be called before the segment is detached.
+pub(crate) fn before_detach(in_pool: impl FnOnce(Location) -> bool) {
+    let watched = WATCHED.with(Cell::get);
+    if watched != NONE && in_pool(Location::from_raw(watched)) {
+        enter();
+    }
+}
+
 /// An eviction on this thread is about to lock a segment, after which lookups
 /// decline its entries; `holds` tells whether a location is in that segment.
 /// Must be called before the segment is locked.
@@ -428,6 +452,7 @@ pub(crate) fn before_claim(holds: impl FnOnce(Location) -> bool) {
     let watched = WATCHED.with(Cell::get);
     if watched != NONE && holds(Location::from_raw(watched)) {
         enter();
+        CONTEXT.with(|c| c.set(c.get().map(|x| Context { held: true, ..x })));
     }
 }
 

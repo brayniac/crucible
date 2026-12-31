@@ -290,6 +290,7 @@ impl DiskLayer {
             let watched = ItemLocation::from_location(watched);
             watched.pool_id() == self.pool.pool_id()
                 && watched.segment_id(self.pool.layout()) == segment_id
+                && watched.incarnation(self.pool.layout()) == segment.incarnation()
         });
         let claimed = crate::layer::try_claim_for_clear(segment);
         #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
