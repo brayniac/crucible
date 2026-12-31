@@ -7154,7 +7154,7 @@ mod tests {
 
         /// The commands, each with what it must do once a DELETE or flush
         /// removed `KEY` before its publish: run as on an absent key.
-        fn after_a_removal() -> [(&'static str, Step, Step); 3] {
+        fn after_a_removal() -> [(&'static str, Step, Step); 4] {
             [
                 (
                     "INCR",
@@ -7169,6 +7169,16 @@ mod tests {
                 (
                     "APPEND",
                     |cache| assert_eq!(cache.append(KEY, b"x"), Err(CacheError::KeyNotFound)),
+                    |cache| assert_eq!(cache.get(KEY), None),
+                ),
+                (
+                    "REPLACE",
+                    |cache| {
+                        assert_eq!(
+                            cache.replace(KEY, b"43", b"", TTL),
+                            Err(CacheError::KeyNotFound)
+                        )
+                    },
                     |cache| assert_eq!(cache.get(KEY), None),
                 ),
             ]
@@ -7445,6 +7455,91 @@ mod tests {
                     assert_eq!(answers.borrow_mut().pop().unwrap(), Ok(answer));
                     assert_eq!(cache.get(KEY).as_deref(), Some(value));
                 },
+            );
+            assert!(fallbacks > 0);
+        }
+
+        /// memcache `replace` and RESP `SET XX` (CRUCIBLE-155): the update
+        /// found the entry its own write evicted gone, and the key was lost.
+        #[test]
+        fn a_replace_whose_write_evicts_the_item_stores() {
+            on_full_caches(
+                2,
+                true,
+                |_| {},
+                |cache| assert_eq!(cache.replace(KEY, b"43", b"", TTL), Ok(())),
+                |cache| assert_eq!(cache.get(KEY).as_deref(), Some(&b"43"[..])),
+            );
+        }
+
+        /// A DELETE or a flush of the key after the REPLACE found it, before
+        /// its write: the write evicts nothing of the key, and the REPLACE
+        /// finds it absent.
+        #[test]
+        fn a_removal_before_a_replaces_write_wins() {
+            for (removal, remove) in removals() {
+                let (_, fallbacks) = on_full_caches_at(
+                    interpose::CAS_BEFORE_WRITE,
+                    2,
+                    remove,
+                    |cache| {
+                        assert_eq!(
+                            cache.replace(KEY, b"43", b"", TTL),
+                            Err(CacheError::KeyNotFound),
+                            "after {removal}"
+                        )
+                    },
+                    |cache, _| assert_eq!(cache.get(KEY), None, "after {removal}"),
+                );
+                assert_eq!(fallbacks, 0, "{removal}: the write took the key");
+            }
+        }
+
+        /// A DELETE or a flush after a REPLACE's fallback published, before
+        /// it checks: the key is absent after, and the REPLACE answers as one
+        /// that ran after the removal. Without a fallback it ran after the
+        /// REPLACE, which stored.
+        #[test]
+        fn a_removal_after_a_replaces_fallback_published_wins() {
+            let answers = std::cell::RefCell::new(Vec::new());
+            for (removal, remove) in [
+                ("DEL", (|cache| assert!(cache.delete(KEY))) as Step),
+                ("flush", |cache| cache.flush()),
+            ] {
+                let (_, fallbacks) = on_full_caches_at(
+                    interpose::CAS_AFTER_FALLBACK,
+                    2,
+                    remove,
+                    |cache| {
+                        answers
+                            .borrow_mut()
+                            .push(cache.replace(KEY, b"43", b"", TTL))
+                    },
+                    |cache, fell_back| {
+                        let answer = answers.borrow_mut().pop().unwrap();
+                        if fell_back {
+                            assert_eq!(answer, Err(CacheError::KeyNotFound), "{removal}");
+                            assert_eq!(cache.get(KEY), None, "{removal}");
+                        } else {
+                            assert_eq!(answer, Ok(()), "{removal}");
+                            assert_eq!(cache.get(KEY).as_deref(), Some(&b"43"[..]));
+                        }
+                    },
+                );
+                assert!(fallbacks > 0, "{removal}: no fallback ran");
+            }
+        }
+
+        /// A SET that creates the key again between a REPLACE's own eviction
+        /// and its publish is replaced: the REPLACE finds it present.
+        #[test]
+        fn a_set_between_a_replaces_own_eviction_and_its_publish_is_replaced() {
+            let (_, fallbacks) = on_full_caches_at(
+                interpose::SET_BEFORE_PUBLISH,
+                2,
+                |cache| cache.set(KEY, b"100", b"", TTL).unwrap(),
+                |cache| assert_eq!(cache.replace(KEY, b"43", b"", TTL), Ok(())),
+                |cache, _| assert_eq!(cache.get(KEY).as_deref(), Some(&b"43"[..])),
             );
             assert!(fallbacks > 0);
         }
