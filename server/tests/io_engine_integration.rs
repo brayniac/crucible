@@ -8,6 +8,9 @@
 //! - Pipeline depths: 1, 8, 64
 //! - Object sizes: small (64B), medium (1KB), large (16KB)
 
+mod common;
+
+use common::TestServer;
 use serial_test::serial;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -34,36 +37,9 @@ impl TestConfig {
     }
 }
 
-/// Get an available port for testing.
-fn get_available_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
-}
-
-/// Wait for server to be ready by attempting connections.
-fn wait_for_server(addr: SocketAddr, timeout: Duration) -> bool {
-    let start = Instant::now();
-    while start.elapsed() < timeout {
-        if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(100)) {
-            stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
-            if stream.write_all(b"*1\r\n$4\r\nPING\r\n").is_ok() {
-                let mut buf = [0u8; 32];
-                if let Ok(n) = stream.read(&mut buf)
-                    && n >= 5
-                    && &buf[..5] == b"+PONG"
-                {
-                    return true;
-                }
-            }
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    false
-}
-
 /// Start a test server.
-fn start_test_server(port: u16, worker_threads: usize) -> thread::JoinHandle<()> {
-    thread::spawn(move || {
+fn start_test_server(worker_threads: usize) -> TestServer {
+    TestServer::start(common::resp_ping, move |port, shutdown| {
         let config_str = format!(
             r#"
             [workers]
@@ -84,19 +60,16 @@ fn start_test_server(port: u16, worker_threads: usize) -> thread::JoinHandle<()>
             "#,
         );
 
-        let config: server::Config = toml::from_str(&config_str).unwrap();
+        let config = common::config(&config_str)?;
         let cache = segcache::SegCache::builder()
             .heap_size(config.cache.heap_size)
             .segment_size(config.cache.segment_size)
             .hashtable_power(config.cache.hashtable_power)
             .build()
-            .unwrap();
+            .map_err(|e| format!("cache: {e:?}"))?;
 
-        // Shutdown flag (won't be set in tests, server runs until thread is dropped)
-        let shutdown = Arc::new(AtomicBool::new(false));
         let drain_timeout = Duration::from_secs(5);
-
-        let _ = server::async_native::run(&config, cache, shutdown, drain_timeout);
+        common::run(&config, cache, shutdown, drain_timeout)
     })
 }
 
@@ -325,20 +298,12 @@ fn run_connection_worker(
 
 /// Run a parameterized test with the given configuration.
 fn run_parameterized_test(config: TestConfig) {
-    let port = get_available_port();
-    let addr: SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
-
     // Use more worker threads for higher connection counts
     let worker_threads = (config.connections / 64).clamp(1, 4);
 
     // Start server
-    let _server_handle = start_test_server(port, worker_threads);
-
-    // Wait for server to be ready
-    assert!(
-        wait_for_server(addr, Duration::from_secs(10)),
-        "Server failed to start"
-    );
+    let server = start_test_server(worker_threads);
+    let addr = server.addr();
 
     let success_count = Arc::new(AtomicUsize::new(0));
     let running = Arc::new(AtomicBool::new(true));
@@ -471,17 +436,9 @@ fn send_get(stream: &mut TcpStream, key: &str, expected_value: &str) -> bool {
 
 /// Run the basic integration test.
 fn run_basic_test() {
-    let port = get_available_port();
-    let addr: SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
-
     // Start server
-    let _server_handle = start_test_server(port, 1);
-
-    // Wait for server to be ready
-    assert!(
-        wait_for_server(addr, Duration::from_secs(5)),
-        "Server failed to start"
-    );
+    let server = start_test_server(1);
+    let addr = server.addr();
 
     // Connect and run tests
     let mut stream = TcpStream::connect(addr).expect("Failed to connect");
@@ -640,11 +597,8 @@ fn test_uring_256conn_p64_small() {
 #[test]
 #[serial]
 fn test_uring_large_objects() {
-    let port = get_available_port();
-    let addr: SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
-
-    let _server_handle = start_test_server(port, 1);
-    assert!(wait_for_server(addr, Duration::from_secs(5)));
+    let server = start_test_server(1);
+    let addr = server.addr();
 
     let mut stream = TcpStream::connect(addr).expect("Failed to connect");
     stream
@@ -679,11 +633,8 @@ fn test_uring_large_objects() {
 #[test]
 #[serial]
 fn test_uring_connection_churn() {
-    let port = get_available_port();
-    let addr: SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
-
-    let _server_handle = start_test_server(port, 2);
-    assert!(wait_for_server(addr, Duration::from_secs(5)));
+    let server = start_test_server(2);
+    let addr = server.addr();
 
     // Rapidly open and close connections while doing work
     for i in 0..100 {
@@ -715,11 +666,8 @@ fn test_uring_connection_churn() {
 #[test]
 #[serial]
 fn test_uring_deep_pipeline() {
-    let port = get_available_port();
-    let addr: SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
-
-    let _server_handle = start_test_server(port, 1);
-    assert!(wait_for_server(addr, Duration::from_secs(5)));
+    let server = start_test_server(1);
+    let addr = server.addr();
 
     let mut stream = TcpStream::connect(addr).expect("Failed to connect");
     stream.set_nodelay(true).unwrap();
@@ -758,11 +706,8 @@ fn test_uring_deep_pipeline() {
 #[test]
 #[serial]
 fn test_uring_pipelined_large_sets_diagnostic() {
-    let port = get_available_port();
-    let addr: SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
-
-    let _server_handle = start_test_server(port, 1);
-    assert!(wait_for_server(addr, Duration::from_secs(5)));
+    let server = start_test_server(1);
+    let addr = server.addr();
 
     let pipeline_depth = 8;
 

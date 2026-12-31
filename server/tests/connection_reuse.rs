@@ -3,24 +3,20 @@
 //! These tests verify that connections are correctly tracked even after
 //! connections are opened and closed, ensuring no ConnId/state mismatch.
 
+mod common;
+
+use common::TestServer;
 use serial_test::serial;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::net::TcpStream;
 use std::thread;
 use std::time::Duration;
 
-/// Get an available port for testing.
-fn get_available_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
-}
-
-/// Start a test server on the given port and return a handle to stop it.
-fn start_test_server(port: u16) -> thread::JoinHandle<()> {
-    thread::spawn(move || {
-        let config_str = format!(
+/// Start a test server and wait until it answers. It stops when the
+/// returned server is dropped.
+fn start_test_server() -> TestServer {
+    TestServer::start(common::resp_ping, |port, shutdown| {
+        let config = common::config(&format!(
             r#"
             [workers]
             threads = 1
@@ -33,50 +29,22 @@ fn start_test_server(port: u16) -> thread::JoinHandle<()> {
 
             [[listener]]
             protocol = "resp"
-            address = "127.0.0.1:{}"
+            address = "127.0.0.1:{port}"
 
             [metrics]
             address = "127.0.0.1:0"
-            "#,
-            port
-        );
-
-        let config: server::Config = toml::from_str(&config_str).unwrap();
+            "#
+        ))?;
         let cache = segcache::SegCache::builder()
             .heap_size(config.cache.heap_size)
             .segment_size(config.cache.segment_size)
             .hashtable_power(config.cache.hashtable_power)
             .build()
-            .unwrap();
+            .map_err(|e| format!("cache: {e:?}"))?;
 
-        // Shutdown flag (won't be set in tests, server runs until thread is dropped)
-        let shutdown = Arc::new(AtomicBool::new(false));
         let drain_timeout = Duration::from_secs(5);
-
-        // Run server (this blocks, but we'll kill the thread)
-        let _ = server::async_native::run(&config, cache, shutdown, drain_timeout);
+        common::run(&config, cache, shutdown, drain_timeout)
     })
-}
-
-/// Wait until the server answers a PING, for up to `timeout`.
-fn wait_for_server(addr: SocketAddr, timeout: Duration) -> bool {
-    let start = std::time::Instant::now();
-    while start.elapsed() < timeout {
-        if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(100)) {
-            stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
-            if stream.write_all(b"*1\r\n$4\r\nPING\r\n").is_ok() {
-                let mut buf = [0u8; 32];
-                if let Ok(n) = stream.read(&mut buf)
-                    && n >= 5
-                    && &buf[..5] == b"+PONG"
-                {
-                    return true;
-                }
-            }
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    false
 }
 
 /// Send a RESP command and read the response.
@@ -104,14 +72,8 @@ fn send_resp_command(stream: &mut TcpStream, cmd: &[u8]) -> Vec<u8> {
 #[test]
 #[serial]
 fn test_connection_id_tracking() {
-    let port = get_available_port();
-    let _server = start_test_server(port);
-
-    let addr: SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
-    assert!(
-        wait_for_server(addr, Duration::from_secs(10)),
-        "server failed to start"
-    );
+    let server = start_test_server();
+    let addr = server.addr();
 
     // Phase 1: Open initial connections
     let mut conn1 = TcpStream::connect(addr).unwrap();
@@ -219,14 +181,8 @@ fn test_connection_id_tracking() {
 #[test]
 #[serial]
 fn test_rapid_connection_cycles() {
-    let port = get_available_port();
-    let _server = start_test_server(port);
-
-    let addr: SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
-    assert!(
-        wait_for_server(addr, Duration::from_secs(10)),
-        "server failed to start"
-    );
+    let server = start_test_server();
+    let addr = server.addr();
     let ping_cmd = b"*1\r\n$4\r\nPING\r\n";
 
     // Rapidly open, use, and close connections
