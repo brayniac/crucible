@@ -284,7 +284,9 @@ unsafe impl Sync for SlotStorage {}
 /// Holds a string item for the S3-FIFO policy. A queue entry's stamp is the
 /// full generation of the item's slot, and the item is held as a read of the
 /// slot, so it cannot be freed and the slot reused while the policy decides.
-/// The queues track strings only; a location of another type is not held.
+/// Strings only: a location of another type is not held here. The cache's
+/// holder (`TypedHolder` in `lib.rs`) holds a hash, list or set in its own
+/// storage.
 impl ItemHolder for SlotStorage {
     fn with_held<R>(&self, location: u64, stamp: u32, f: impl FnOnce() -> R) -> Option<R> {
         /// Releases the read on drop, so a panic in `f` does not leave the

@@ -442,3 +442,112 @@ fn test_heap_data_structures() {
     drop(conn);
     stop_test_server(handle, shutdown);
 }
+
+/// Hashes written past the memory limit, through a server on the heap
+/// backend, under each eviction policy (CRUCIBLE-109): every HSET is
+/// stored, hashes are evicted so the cache stays at its limit, and a SET
+/// answered `+OK` afterwards is readable. Before the fix, no HSET evicted,
+/// so 2000 of 10 KB took 20 MB of a 4 MB limit, and under `s3fifo` a SET
+/// then answered `+OK` and its GET missed.
+#[test]
+#[serial]
+fn test_heap_hashes_past_the_memory_limit_are_evicted() {
+    const LIMIT: usize = 4 * 1024 * 1024;
+    const VALUE: usize = 10 * 1024;
+    for policy in [
+        heap_cache::EvictionPolicy::S3Fifo,
+        heap_cache::EvictionPolicy::Lfu,
+        heap_cache::EvictionPolicy::Random,
+    ] {
+        let cache_port = get_available_port();
+        let cache = Arc::new(
+            heap_cache::HeapCache::builder()
+                .memory_limit(LIMIT)
+                .hashtable_power(16)
+                .eviction_policy(policy)
+                .data_structures(true)
+                .build()
+                .unwrap(),
+        );
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let handle = {
+            let (cache, shutdown) = (cache.clone(), shutdown.clone());
+            thread::spawn(move || {
+                let config: server::Config = toml::from_str(&format!(
+                    r#"
+                    [workers]
+                    threads = 2
+
+                    [cache]
+                    backend = "heap"
+                    heap_size = "4MB"
+                    segment_size = "2MB"
+                    hashtable_power = 16
+                    data_structures = true
+
+                    [[listener]]
+                    protocol = "resp"
+                    address = "127.0.0.1:{cache_port}"
+
+                    [metrics]
+                    address = "127.0.0.1:0"
+                    "#
+                ))
+                .unwrap();
+                config.validate().unwrap();
+                let _ = server::async_native::run_shared(
+                    &config,
+                    cache,
+                    shutdown,
+                    Duration::from_millis(500),
+                );
+            })
+        };
+
+        let addr: SocketAddr = format!("127.0.0.1:{cache_port}").parse().unwrap();
+        assert!(
+            wait_for_server(addr, Duration::from_secs(5)),
+            "{policy:?}: server failed to start"
+        );
+        let mut conn = TcpStream::connect(addr).expect("connect");
+        conn.set_nodelay(true).unwrap();
+
+        let value = "x".repeat(VALUE);
+        let mut peak = 0;
+        for i in 0..2000 {
+            let args = format!("HSET h{i:05} f {value}");
+            let reply = exchange(&mut conn, &args, b":1\r\n");
+            assert_eq!(
+                String::from_utf8_lossy(&reply),
+                ":1\r\n",
+                "{policy:?}: HSET {i}"
+            );
+            peak = peak.max(cache.estimated_memory_used());
+        }
+        // Each HSET makes room for its field before it writes it, so on one
+        // connection the estimate never passes the limit; one field of slack
+        // covers a create's key, made room for apart from its field.
+        assert!(
+            peak <= LIMIT + 2 * VALUE,
+            "{policy:?}: peak {peak} bytes estimated, limit {LIMIT}"
+        );
+        let hashes = cache.hash_count();
+        assert!(
+            hashes > 0 && hashes < 2000,
+            "{policy:?}: {hashes} hashes kept"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&exchange(&mut conn, "SET s v", b"+OK\r\n")),
+            "+OK\r\n",
+            "{policy:?}"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&exchange(&mut conn, "GET s", b"$1\r\nv\r\n")),
+            "$1\r\nv\r\n",
+            "{policy:?}: SET answered +OK and is not readable"
+        );
+
+        drop(conn);
+        stop_test_server(handle, shutdown);
+    }
+}

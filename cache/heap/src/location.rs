@@ -98,8 +98,9 @@ impl ValueType {
 /// - a string read compares the entry's key (`Slot::get_for`);
 /// - an S3-FIFO queue entry keeps the slot's full 32-bit generation, its
 ///   stamp, read before the item was published, and the policy acts on the
-///   entry only while holding a read of the slot whose full generation is
-///   still that stamp (`ItemHolder`);
+///   entry only while holding the slot whose full generation is still that
+///   stamp (`ItemHolder`): a read of a string's slot, the lock of a hash's,
+///   list's or set's;
 /// - a read-modify-write compares the CAS token of the item it read
 ///   (`HeapCache::replace_at`);
 /// - a command that finds an item expired checks it and unlinks its entry
