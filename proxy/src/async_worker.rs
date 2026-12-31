@@ -299,7 +299,17 @@ impl AsyncEventHandler for AsyncProxyHandler {
 /// send pool's default 16 KB slots. A connection has one piece in flight at a
 /// time (see [`Downstream`]), so a client that does not read holds this much
 /// of its worker's pool, and no more. A reply longer than the whole pool
-/// (16 MB by default) could never be sent in one piece.
+/// (16 MB by default) could never be sent in one piece. Commands to a
+/// backend longer than this are sent in such pieces too (see [`forward`]).
+///
+/// So about 256 clients of a worker that do not read (more when a stuck
+/// piece holds fewer than its 4 slots) fill the pool, and every other
+/// client of the worker is then disconnected once its reply has waited
+/// [`SEND_WAIT`], whatever the reply's length. The proxy cannot take the
+/// slots back: ringline 0.6.8 defers the close of a connection, and a
+/// `shutdown_write`, until its sends have drained, which a peer that does not
+/// read never lets them do. Pieces of one slot (16 KB) would take 1024 such
+/// clients, but made a 20 MB reply about 1.5 to 2 times slower.
 const SEND_PIECE: usize = 64 * 1024;
 
 /// How long a piece may wait for the worker's send pool to have room for it,

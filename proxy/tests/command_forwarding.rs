@@ -2601,3 +2601,115 @@ fn a_reply_that_waits_too_long_for_the_send_pool_disconnects() {
         "disconnected after {waited:?}"
     );
 }
+
+// ── Many clients that do not read ───────────────────────────────────
+
+/// Open `n` clients that each send `gets` GETs of `key`, whose 16 KB value is
+/// in the local cache, and do not read the replies. Each has a small receive
+/// buffer, so that it stops taking replies after a few MB.
+fn stall_clients(setup: &Setup, n: usize, gets: usize) -> Vec<TcpStream> {
+    let bytes = request(&[b"GET", b"key"]).repeat(gets);
+    (0..n)
+        .map(|_| {
+            let mut stalled = setup.connect();
+            small_receive_buffer(&stalled);
+            stalled.write_all(&bytes).unwrap();
+            stalled
+        })
+        .collect()
+}
+
+/// What a client sees for `args` while other clients do not read: the
+/// reply, or how long until the proxy closed or the read timed out.
+fn probe(setup: &Setup, args: &[&[u8]], want: usize) -> Result<(usize, Duration), String> {
+    let mut stream = setup.connect();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let start = Instant::now();
+    write_command(&mut stream, args);
+    let mut got = 0;
+    let mut buf = vec![0u8; 1 << 16];
+    while got < want {
+        match stream.read(&mut buf) {
+            Ok(0) => return Err(format!("closed after {got} bytes, {:?}", start.elapsed())),
+            Ok(n) => got += n,
+            Err(e) => return Err(format!("{e} after {got} bytes, {:?}", start.elapsed())),
+        }
+    }
+    Ok((got, start.elapsed()))
+}
+
+/// A measurement, not a check: what other clients of a worker see when
+/// `STALLED` clients (default 260) do not read, with the default send pool.
+/// Run with `--ignored --nocapture`.
+#[test]
+#[ignore]
+fn measure_many_clients_that_do_not_read() {
+    let n: usize = std::env::var("STALLED").map_or(260, |v| v.parse().unwrap());
+    let gets: usize = std::env::var("GETS").map_or(400, |v| v.parse().unwrap());
+    let mut setup = Setup::new(true, 1);
+    let value = vec![b'v'; 16_000];
+    assert_eq!(setup.send(&[b"SET", b"key", &value]), "+OK\r\n");
+    let reply = format!("$16000\r\n{}\r\n", "v".repeat(16_000));
+    get_until_kept(&mut setup, "key", &reply);
+    let big = vec![b'b'; 1 << 20];
+    assert_eq!(setup.send(&[b"SET", b"big", &big]), "+OK\r\n");
+    let start = Instant::now();
+    let stalled = stall_clients(&setup, n, gets);
+    eprintln!("{n} stalled clients connected in {:?}", start.elapsed());
+    for round in 0..4 {
+        std::thread::sleep(Duration::from_secs(2));
+        eprintln!("round {round}: PING: {:?}", probe(&setup, &[b"PING"], 7));
+        eprintln!(
+            "round {round}: GET of 16 KB (cached): {:?}",
+            probe(&setup, &[b"GET", b"key"], reply.len())
+        );
+        eprintln!(
+            "round {round}: GET of 1 MB (backend): {:?}",
+            probe(&setup, &[b"GET", b"big"], big.len() + 12)
+        );
+    }
+    // How many of the stalled clients are still open, and what they got.
+    let mut open = 0;
+    let mut bytes = 0;
+    let mut buf = vec![0u8; 1 << 16];
+    for mut stream in stalled {
+        stream
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => bytes += n,
+                Err(_) => {
+                    open += 1;
+                    break;
+                }
+            }
+        }
+    }
+    eprintln!("{open} of {n} stalled clients still open; {bytes} bytes read from them in all");
+}
+
+/// A measurement, not a check: how long a GET of a 20 MB value takes.
+/// Run with `--ignored --nocapture`.
+#[test]
+#[ignore]
+fn measure_a_long_reply() {
+    let mut setup = Setup::new(false, 1);
+    let value = vec![b'v'; 20 << 20];
+    setup.nodes[0]
+        .store
+        .lock()
+        .unwrap()
+        .strings
+        .insert(b"key".to_vec(), value.clone());
+    let mut buf = vec![0u8; value.len() + 12];
+    for _ in 0..8 {
+        let start = Instant::now();
+        write_command(&mut setup.stream, &[b"GET", b"key"]);
+        setup.stream.read_exact(&mut buf).unwrap();
+        eprintln!("GET of 20 MB: {:?}", start.elapsed());
+    }
+}
