@@ -82,9 +82,15 @@
 //! itself opens only when a command's own write evicts the item it read.
 //!
 //! A backend that unlinks the read item's entry itself, as the slab
-//! backend's eviction callback does, needs no watch: it calls
-//! [`Fallbacks::enter`] just before that unlink, which does what the
-//! watch's first report does, and keeps the [`Pending`] it returns.
+//! backend's eviction does, needs no watch: it calls [`Fallbacks::enter`],
+//! which does what the watch's first report does, and keeps the [`Pending`]
+//! it returns. It calls it before its lookups can decline the entry, not
+//! only before the unlink: the slab eviction locks a slab before it unlinks
+//! the slab's items one by one, and a DELETE that finds the entry of an item
+//! in a locked slab answers that the key is absent. The proof above then
+//! holds with "declined the entry" beside "saw the unlink". The window then
+//! lasts as long as the slab's eviction, milliseconds for a slab of many
+//! small items, but still opens only when the slab holds the item read.
 //!
 //! # Cost
 //!
@@ -115,8 +121,20 @@ const KILL_COUNT_MASK: u64 = (1 << KILL_COUNT_BITS) - 1;
 #[repr(align(64))]
 struct Padded(AtomicU64);
 
-/// What the fallbacks and the removals of one cache share; see the module
-/// docs. Exported as `OwnEvictionFallbacks`.
+/// What the read-modify-writes, DELETEs and flushes of one cache share, so
+/// that a DELETE or a flush wins against a read-modify-write whose own write
+/// evicted the item it read, and which then publishes its new value as an
+/// ADD. Exported as `OwnEvictionFallbacks`. The calls, in order:
+///
+/// * A read-modify-write: [`Self::flushes_finished`], its lookup,
+///   [`Self::enter`] before its eviction can make a DELETE's lookup miss the
+///   key, the unlink of the item read, the ADD, then
+///   [`Pending::removed_meanwhile`]. If that is true, it removes the entry
+///   it added and starts again; the [`Pending`] is dropped after that.
+/// * A DELETE: [`Self::delete_begin`], its lookup and removal, then
+///   [`Self::delete_must_look_again`]. If that is true, a second lookup and
+///   removal.
+/// * A flush: [`Self::flush_begin`], the clear, [`Self::flush_end`].
 pub struct Fallbacks {
     started: Padded,
     finished: Padded,
@@ -188,7 +206,8 @@ impl Fallbacks {
 
     /// Open a fallback's window by hand, for a backend whose write removes
     /// the read item's entry itself rather than through the hashtable's
-    /// reports to a `watch`: call it just before that removal, and drop
+    /// reports to a `watch`: call it before that removal, and before any
+    /// lookup can decline the entry because the item is being evicted. Drop
     /// the result if the removal finds the entry gone. `flushes_seen` is
     /// [`Self::flushes_finished`], loaded before the command's first lookup.
     /// After the ADD publishes, [`Pending::removed_meanwhile`] tells
@@ -347,6 +366,7 @@ impl Drop for Watch<'_> {
 /// A fallback in its window, from just before its unlink of the watched
 /// entry; counted in `finished` when dropped. Exported as
 /// `OwnEvictionPending`.
+#[must_use = "the window ends when this is dropped"]
 pub struct Pending<'a> {
     fallbacks: &'a Fallbacks,
     key: &'a [u8],

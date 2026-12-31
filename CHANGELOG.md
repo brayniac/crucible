@@ -366,10 +366,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and decr; memcache cas answered `NOT_FOUND` in this case from v0.2.0 to v0.4.1, and `EXISTS` in
   v0.5.0 and v0.5.1
 - With the slab backend, a DEL or flush by another client could be undone by an INCR, DECR, INCRBY,
-  DECRBY, APPEND, PREPEND or EXPIRE of the key (memcache incr, decr, append and prepend too) that
-  was running: the command stored the value it had computed from the deleted one. The command now
-  runs again as on an absent key: INCR creates the counter from its initial value, EXPIRE answers
-  `:0`. Affects v0.2.0 to v0.5.1
+  DECRBY or APPEND of the key (memcache incr, decr, append and prepend) that was running: the
+  command stored the value it had computed from the deleted one. The command now runs again as on
+  an absent key: a RESP INCR creates the counter, a memcache incr answers `NOT_FOUND`. The same
+  fault in EXPIRE was in no release. Affects v0.2.0 to v0.5.1
 - Proxy: an unknown command, or a known one with a number of arguments the proxy does not accept
   (such as `PING message` or `DEL k1 k2`), was answered `-ERR protocol error` and the client was
   disconnected, with the commands pipelined after it lost. It is now answered with an error,

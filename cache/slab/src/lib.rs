@@ -588,16 +588,18 @@ impl SlabCache {
     /// it. The caller holds the slab's write ref, and indexes the item or
     /// retires it.
     fn write_new_item(&self, key: &[u8], value: &[u8], ttl: Duration) -> CacheResult<SlabLocation> {
-        self.write_new_item_with_demoter(key, value, ttl, self.disk_demoter())
+        self.write_new_item_observed(key, value, ttl, |_, _| {}, self.disk_demoter())
     }
 
-    /// `write_new_item`, offering each item an eviction takes to `demote`
-    /// (see [`SlabAllocator::evict_slab_with_demoter`]).
-    fn write_new_item_with_demoter(
+    /// `write_new_item`, calling `before_drain` with the class and id of
+    /// each slab an eviction is about to drain, and offering each item it
+    /// takes to `demote` (see [`SlabAllocator::evict_slab_with_demoter`]).
+    fn write_new_item_observed(
         &self,
         key: &[u8],
         value: &[u8],
         ttl: Duration,
+        before_drain: impl FnMut(u8, u32),
         demote: impl FnMut(&crate::class::EvictedItem<'_>) -> bool,
     ) -> CacheResult<SlabLocation> {
         // Validate key length
@@ -620,7 +622,7 @@ impl SlabCache {
         // Allocate slot (may evict). This acquires a write ref on the slab.
         let (slab_id, slot_index) = self
             .allocator
-            .allocate_with_eviction_and_demoter(class_id, &*self.hashtable, demote)
+            .allocate_with_eviction_observed(class_id, &*self.hashtable, before_drain, demote)
             .ok_or(CacheError::OutOfMemory)?;
 
         // Write item
@@ -768,39 +770,58 @@ impl SlabCache {
         ttl: Duration,
         flushes_seen: u64,
     ) -> CacheResult<bool> {
-        // Set when the allocation's own eviction takes the item read: the
-        // fallback's window, from just before that unlink to the ADD.
-        let evicted_read = std::cell::Cell::new(None);
+        let in_ram = matches!(read, ReadItem::Ram(_));
+        let (old_class, old_slab, old_slot) = SlabLocation::from_location(expected).unpack();
+        // The fallback's window (see `cache_core::OwnEvictionFallbacks`),
+        // opened before the allocation's own eviction drains the slab of the
+        // item read. A DELETE that finds the key's entry while the slab is
+        // locked answers that the key is absent, long before the eviction
+        // gets to the item if the slab has many.
+        let mut window = None;
+        let before_drain = |class_id, slab_id| {
+            if in_ram && window.is_none() && (class_id, slab_id) == (old_class, old_slab) {
+                window = Some(self.fallbacks.enter(key, flushes_seen));
+            }
+        };
+        // Whether that eviction took the item read.
+        let mut evicted_read = false;
         let mut disk_demoter = self.disk_demoter();
         let demote = |item: &crate::class::EvictedItem<'_>| {
+            #[cfg(test)]
+            own_eviction_hook::fire(own_eviction_hook::Point::Evicting, self);
             if disk_demoter(item) {
                 return true;
             }
             if let ReadItem::Ram(old_value) = &read
                 && item.key == key
-                && SlabLocation::from_location(expected).unpack()
-                    == (item.class_id, item.slab_id, item.slot_index)
+                && (old_class, old_slab, old_slot) == (item.class_id, item.slab_id, item.slot_index)
                 && item.value == old_value.as_slice()
             {
                 // Removed here, so that a `true` tells this eviction apart
-                // from a DELETE by another client. The window opens before
-                // the unlink, so that a DELETE that sees the key absent
-                // counts it; see `cache_core::OwnEvictionFallbacks`.
-                let pending = self.fallbacks.enter(key, flushes_seen);
-                if self.hashtable.remove(key, expected) {
-                    evicted_read.set(Some(pending));
-                }
+                // from a DELETE by another client.
+                evicted_read |= self.hashtable.remove(key, expected);
                 return true;
             }
             false
         };
-        let slab_loc = self.write_new_item_with_demoter(key, value, ttl, demote)?;
+        let slab_loc = self.write_new_item_observed(key, value, ttl, before_drain, demote)?;
         let (class_id, slab_id, _) = slab_loc.unpack();
         let location = slab_loc.to_location();
 
-        if let Some(pending) = evicted_read.take() {
+        if let Some(pending) = window.filter(|_| evicted_read) {
             #[cfg(test)]
-            own_eviction_hook::fire(self);
+            own_eviction_hook::fire(own_eviction_hook::Point::Evicted, self);
+            // Keeps the new item's slot from being reused, and its slab from
+            // being evicted, until the entry is known to stay: `location`
+            // then names this item and no other, so taking its entry out
+            // below cannot remove a later write of the key. The write ref
+            // makes any drain of the slab end without evicting it.
+            let Some(pin) = self.allocator.pin_slot_after_drain(slab_loc) else {
+                debug_assert!(false, "a slab was evicted under a write ref");
+                self.allocator.retire_held_item(slab_loc);
+                self.allocator.release_write_ref(class_id, slab_id);
+                return Ok(false);
+            };
             // Making room for the new item evicted the item read, and the
             // eviction freed it. Without this, the update would fail as if
             // the key had been deleted. Store the new item as an ADD: if
@@ -811,15 +832,18 @@ impl SlabCache {
                 Err(CacheError::KeyExists) => return Ok(true),
                 Err(e) => return Err(e),
             }
-            // While the key was absent, between the unlink and the ADD, a
-            // DELETE or a flush found nothing to remove, or removed a SET
-            // made meanwhile. It wins: take the entry out again, and answer
-            // as a swap that lost to it, so that the caller's retry finds
-            // the key absent. Published as it was, the old value came back
-            // after the DELETE had returned. `pending` counts the window's
-            // end when dropped, after this check.
+            #[cfg(test)]
+            own_eviction_hook::fire(own_eviction_hook::Point::Published, self);
+            // From the start of the eviction to the ADD, a DELETE or a flush
+            // could find nothing to remove, or remove a SET made meanwhile.
+            // It wins: take the entry out again, unless another write has,
+            // and answer as a swap that lost to it, so that the caller's
+            // retry finds the key absent. `pending` counts the window's end
+            // when dropped, after this.
             if pending.removed_meanwhile() {
-                self.take_back(key, value, location);
+                if self.hashtable.remove(key, location) {
+                    self.retire_superseded(Superseded::Ram(slab_loc, pin));
+                }
                 return Ok(false);
             }
             return Ok(true);
@@ -862,33 +886,6 @@ impl SlabCache {
             self.retire_superseded(superseded);
         }
         Ok(true)
-    }
-
-    /// Remove the entry a fallback in [`Self::replace_at`] published at
-    /// `published`, with `value`, after a DELETE or a flush it must lose to.
-    /// If the entry has moved since (an eviction demoted the item to the
-    /// disk tier), it is removed at its new place if the item there has
-    /// `value`; an entry of another write, made after the publish, stays.
-    fn take_back(&self, key: &[u8], value: &[u8], published: cache_core::Location) {
-        let verifier = self.write_verifier();
-        let mut at = published;
-        loop {
-            let superseded = self.pin_superseded(key, at);
-            if self.hashtable.remove(key, at) {
-                self.retire_superseded(superseded);
-                return;
-            }
-            drop(superseded);
-            let Some((now_at, _freq)) = self.hashtable.lookup(key, &verifier) else {
-                return;
-            };
-            let ours = SlabLocation::pool_id_from_location(now_at) == self.disk_pool_id
-                && self.get_from_disk(key, now_at).as_deref() == Some(value);
-            if now_at == at || !ours {
-                return;
-            }
-            at = now_at;
-        }
     }
 
     /// Apply `update` to `key`'s value and store the result, retrying when
@@ -1041,6 +1038,8 @@ impl SlabCache {
         // removal, take that out. See `cache_core::OwnEvictionFallbacks`.
         let begun = self.fallbacks.delete_begin();
         let removed = self.remove_entry(key);
+        #[cfg(test)]
+        own_eviction_hook::fire(own_eviction_hook::Point::Deleted, self);
         if self.fallbacks.delete_must_look_again(begun, key) {
             return self.remove_entry(key) || removed;
         }
@@ -3293,28 +3292,41 @@ mod tests {
     }
 }
 
-/// A hook a test sets to run a command of its own where a read-modify-write's
-/// own write has evicted the item it read and its ADD has not yet published.
+/// Hooks a test sets to run commands of its own at a point of a
+/// read-modify-write whose own write evicts the item it read, or of a DELETE.
 #[cfg(test)]
 mod own_eviction_hook {
     use super::SlabCache;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Point {
+        /// The slab evicted is locked, and its next item not yet unlinked.
+        Evicting,
+        /// The item read is evicted, and the new one not yet published.
+        Evicted,
+        /// The new item is published, and the removals not yet checked.
+        Published,
+        /// A DELETE made its first removal and has not looked for a
+        /// fallback yet.
+        Deleted,
+    }
 
     type Hook = Box<dyn FnOnce(&SlabCache)>;
 
     thread_local! {
-        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
-        static FIRED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        static HOOK: RefCell<Option<(Point, Hook)>> = const { RefCell::new(None) };
+        static EVICTED: Cell<u64> = const { Cell::new(0) };
     }
 
-    /// How many times a fallback reached the hook's point on this thread.
-    pub(crate) fn fired() -> u64 {
-        FIRED.with(std::cell::Cell::get)
+    /// How many times [`Point::Evicted`] was reached on this thread.
+    pub(crate) fn evicted() -> u64 {
+        EVICTED.with(Cell::get)
     }
 
-    /// Run `hook` at the next such point on this thread.
-    pub(crate) fn set(hook: Hook) {
-        HOOK.with(|h| *h.borrow_mut() = Some(hook));
+    /// Run `hook` when this thread next reaches `point`.
+    pub(crate) fn set(point: Point, hook: impl FnOnce(&SlabCache) + 'static) {
+        HOOK.with(|h| *h.borrow_mut() = Some((point, Box::new(hook))));
     }
 
     /// Whether the hook set has not yet run; clears it.
@@ -3322,20 +3334,30 @@ mod own_eviction_hook {
         HOOK.with(|h| h.borrow_mut().take().is_some())
     }
 
-    pub(super) fn fire(cache: &SlabCache) {
-        FIRED.with(|f| f.set(f.get() + 1));
-        if let Some(hook) = HOOK.with(|h| h.borrow_mut().take()) {
+    pub(super) fn fire(point: Point, cache: &SlabCache) {
+        if point == Point::Evicted {
+            EVICTED.with(|e| e.set(e.get() + 1));
+        }
+        let hook = HOOK.with(|h| {
+            let mut hook = h.borrow_mut();
+            match &*hook {
+                Some((at, _)) if *at == point => hook.take(),
+                _ => None,
+            }
+        });
+        if let Some((_, hook)) = hook {
             hook(cache);
         }
     }
 }
 
-/// A DELETE or a flush between a read-modify-write's own eviction of the
-/// item it read and its publish wins (CRUCIBLE-156): the key is absent
-/// then, so the DELETE finds nothing, or removes a SET made meanwhile, and
-/// the flush clears nothing of it.
+/// A DELETE or a flush while a read-modify-write's own write evicts the item
+/// it read, and before it publishes the new one, wins (CRUCIBLE-156): the
+/// DELETE finds nothing it can remove, or removes a SET made meanwhile, and
+/// the flush clears nothing of the key.
 #[cfg(test)]
 mod own_eviction_races {
+    use super::own_eviction_hook::Point;
     use super::*;
 
     const TTL: Duration = Duration::from_secs(3600);
@@ -3374,12 +3396,21 @@ mod own_eviction_races {
         full_cache_of(slab_capacity())
     }
 
-    /// [`full_cache`] for a known [`slab_capacity`].
+    /// [`full_cache`] for a known [`slab_capacity`], with `KEY` in the
+    /// slab's first slot.
     fn full_cache_of(capacity: usize) -> SlabCache {
-        let cache = cache();
-        cache.set_item(KEY, b"41", TTL).unwrap();
-        for i in 0..capacity - 1 {
-            cache.set_item(&filler(i), b"00", TTL).unwrap();
+        fill(cache(), capacity, 0)
+    }
+
+    /// Fill `cache`'s one slab, with `KEY` in slot `slot`. An eviction takes
+    /// the slots in order.
+    fn fill(cache: SlabCache, capacity: usize, slot: usize) -> SlabCache {
+        for i in 0..capacity {
+            if i == slot {
+                cache.set_item(KEY, b"41", TTL).unwrap();
+            } else {
+                cache.set_item(&filler(i), b"00", TTL).unwrap();
+            }
         }
         assert!(cache.contains_key(KEY), "the fill evicted the key");
         cache
@@ -3427,7 +3458,7 @@ mod own_eviction_races {
         for (removal, remove) in removals() {
             for (name, command, check) in after_a_removal() {
                 let cache = full_cache();
-                own_eviction_hook::set(Box::new(remove));
+                own_eviction_hook::set(Point::Evicted, remove);
                 command(&cache);
                 assert!(
                     !own_eviction_hook::take_unfired(),
@@ -3443,7 +3474,9 @@ mod own_eviction_races {
     #[test]
     fn a_set_between_the_own_eviction_and_the_publish_is_kept() {
         let cache = full_cache();
-        own_eviction_hook::set(Box::new(|cache| cache.set_item(KEY, b"100", TTL).unwrap()));
+        own_eviction_hook::set(Point::Evicted, |cache| {
+            cache.set_item(KEY, b"100", TTL).unwrap()
+        });
         assert_eq!(cache.increment(KEY, 1, Some(0), Some(TTL)), Ok(42));
         assert!(!own_eviction_hook::take_unfired());
         assert_eq!(cache.get_item(KEY).as_deref(), Some(&b"100"[..]));
@@ -3482,16 +3515,19 @@ mod own_eviction_races {
             })
         };
         let start = std::time::Instant::now();
-        let fired = own_eviction_hook::fired();
+        let fired = own_eviction_hook::evicted();
         let mut rounds = 0u64;
         let mut wrong = Vec::new();
         // On a loaded machine two seconds may bring no fallback: go on
         // until one ran, for a minute at most.
         while start.elapsed() < Duration::from_secs(2)
-            || (own_eviction_hook::fired() == fired && start.elapsed() < Duration::from_secs(60))
+            || (own_eviction_hook::evicted() == fired && start.elapsed() < Duration::from_secs(60))
         {
             let incr = rounds % 2 == 0;
-            let cache = Arc::new(full_cache_of(capacity));
+            // In the slab's last slot, the eviction gets to the key long after
+            // it locked the slab.
+            let slot = if rounds % 4 < 2 { 0 } else { capacity - 1 };
+            let cache = Arc::new(fill(self::cache(), capacity, slot));
             *current.lock().unwrap() = Some(cache.clone());
             barrier.wait();
             let answer = if incr {
@@ -3515,7 +3551,7 @@ mod own_eviction_races {
         stop.store(true, Ordering::Release);
         barrier.wait();
         deleter.join().unwrap();
-        let fallbacks = own_eviction_hook::fired() - fired;
+        let fallbacks = own_eviction_hook::evicted() - fired;
         assert!(fallbacks > 0, "no fallback ran in {rounds} rounds");
         assert!(
             wrong.is_empty(),
@@ -3523,11 +3559,88 @@ mod own_eviction_races {
         );
     }
 
-    /// Without a race the command keeps its value.
+    /// A removal while the slab is locked, and the eviction has not got to
+    /// the key: a DELETE finds the key's entry and cannot take its item.
+    #[test]
+    fn a_removal_before_the_own_eviction_gets_to_the_key_wins() {
+        let capacity = slab_capacity();
+        let removals: [Step; 2] = [
+            |cache| {
+                cache.delete_item(KEY);
+            },
+            |cache| Cache::flush(cache),
+        ];
+        for remove in removals {
+            for (name, command, check) in after_a_removal() {
+                let cache = fill(cache(), capacity, capacity - 1);
+                own_eviction_hook::set(Point::Evicting, remove);
+                command(&cache);
+                assert!(!own_eviction_hook::take_unfired(), "{name}: no eviction");
+                check(&cache);
+            }
+        }
+    }
+
+    /// A DEL and a SET after the publish: the command takes out its own
+    /// entry only, though the SET's item would have reused the slot.
+    #[test]
+    fn a_set_after_the_publish_is_not_taken_out() {
+        // Two slabs of one item each.
+        let cache = SlabCacheBuilder::new()
+            .heap_size(2 * SLAB)
+            .slab_size(SLAB)
+            .hashtable_power(16)
+            .eviction_strategy(EvictionStrategy::SLAB_LRC)
+            .build()
+            .unwrap();
+        cache.set_item(KEY, &[b'a'; 40_000], TTL).unwrap();
+        cache.set_item(b"other", &[b'a'; 40_000], TTL).unwrap();
+        own_eviction_hook::set(Point::Published, |cache| {
+            assert!(cache.delete_item(KEY));
+            cache.set_item(KEY, &[b'b'; 40_000], TTL).unwrap();
+        });
+        let _ = Cache::expire(&cache, KEY, TTL);
+        assert!(!own_eviction_hook::take_unfired());
+        assert_eq!(cache.get_item(KEY).map(|v| v[0]), Some(b'b'));
+    }
+
+    /// The command publishes and checks for removals between a DELETE's
+    /// first removal and its look for a fallback: the DELETE's second
+    /// removal takes the entry out.
+    #[test]
+    fn a_delete_that_spans_the_publish_and_the_check_wins() {
+        use std::sync::mpsc::channel;
+        let cache = full_cache();
+        let (evicted, key_is_absent) = channel();
+        let (looked, first_look) = channel();
+        let (done, command_done) = channel();
+        std::thread::scope(|s| {
+            let cache = &cache;
+            s.spawn(move || {
+                key_is_absent.recv().unwrap();
+                own_eviction_hook::set(Point::Deleted, move |_| {
+                    looked.send(()).unwrap();
+                    command_done.recv().unwrap();
+                });
+                cache.delete_item(KEY);
+            });
+            own_eviction_hook::set(Point::Evicted, move |_| {
+                evicted.send(()).unwrap();
+                first_look.recv().unwrap();
+            });
+            assert_eq!(cache.increment(KEY, 1, Some(0), Some(TTL)), Ok(42));
+            done.send(()).unwrap();
+        });
+        assert_eq!(cache.get_item(KEY), None);
+    }
+
+    /// Without a race the command keeps its value, after a flush too.
     #[test]
     fn a_command_whose_write_evicts_the_key_keeps_it() {
-        let cache = full_cache();
-        own_eviction_hook::set(Box::new(|_| {}));
+        let cache = cache();
+        Cache::flush(&cache);
+        let cache = fill(cache, slab_capacity(), 0);
+        own_eviction_hook::set(Point::Evicted, |_| {});
         assert_eq!(cache.increment(KEY, 1, Some(0), Some(TTL)), Ok(42));
         assert!(!own_eviction_hook::take_unfired());
         assert_eq!(cache.get_item(KEY).as_deref(), Some(&b"42"[..]));
