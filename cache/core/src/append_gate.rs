@@ -10,9 +10,10 @@
 //! The gate is a count of appends between "about to reserve" and "header and
 //! key written". An append [`enter`]s before its reservation and [`leave`]s
 //! once its header, optional bytes and key are in place. A scan calls
-//! [`settled_write_offset`], which loads `write_offset` and then waits until
-//! the count reads zero: every item below the offset it returns is then
-//! written, and the scan's loads of it happen after the writes.
+//! [`settled_write_offset`], which waits until the count reads zero, loads
+//! `write_offset`, and starts again unless the count is still zero: every item
+//! below the offset it returns is then written, and the scan's loads of it
+//! happen after the writes.
 //!
 //! # Why a count, and not a committed offset
 //!

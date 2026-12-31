@@ -2624,6 +2624,81 @@ mod tests {
         assert_eq!(check_at(&layer, other, b"other"), crate::Verdict::Match);
     }
 
+    /// As above, with the reused tail sealed by its new bucket's writer before
+    /// the flush pins it: the state is `Sealed` again, and only the generation
+    /// tells that this seal's flush is already queued.
+    #[test]
+    #[cfg(not(feature = "shuttle"))]
+    fn a_seal_by_a_link_does_not_flush_again_a_segment_reused_and_sealed() {
+        use crate::segment::interpose;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let layer = test_layer();
+        let hashtable = MultiChoiceHashtable::new(10);
+        let segments = layer.free_segment_count();
+        let ttl = Duration::from_secs(60);
+        let tail = layer
+            .write_item(b"a", b"v", b"", ttl)
+            .expect("write")
+            .segment_id(layer.pool.layout());
+        // Buckets of one segment each fill all but one segment.
+        for i in 0..segments as u64 - 2 {
+            layer
+                .write_item(b"long", b"v", b"", Duration::from_secs(500 + 8 * i))
+                .expect("write");
+        }
+        assert_eq!(layer.free_segment_count(), 1);
+        let bucket_index = layer.buckets.get_bucket_index(ttl);
+        let bucket_ttl = layer.buckets.get_bucket_by_index(bucket_index).ttl();
+
+        let other = Rc::new(Cell::new(None));
+        {
+            let other = Rc::clone(&other);
+            let ran = Cell::new(false);
+            let layer_ptr: *const IoUringDiskLayer = &layer;
+            let ht: *const MultiChoiceHashtable = &hashtable;
+            let _hook = interpose::install(Box::new(move |phase| {
+                if phase == interpose::FLUSH_BEFORE_PIN && !ran.replace(true) {
+                    // SAFETY: both outlive the hook guard.
+                    let (layer, ht) = unsafe { (&*layer_ptr, &*ht) };
+                    // The tail's bucket is the only one with two segments,
+                    // so its head, the tail just sealed, is evicted.
+                    assert!(layer.evict(ht), "nothing evicted");
+                    other.set(Some(
+                        layer
+                            .write_item(b"other", &[0u8; 40 * 1024], b"", Duration::from_secs(3600))
+                            .expect("write"),
+                    ));
+                    // Does not fit: seals the reused segment and queues its
+                    // flush. No segment is free, so the write itself fails.
+                    let _ =
+                        layer.write_item(b"big", &[0u8; 30 * 1024], b"", Duration::from_secs(3600));
+                }
+            }));
+            // As a writer whose look at the tail found it unwritable.
+            layer
+                .allocate_segment_for_bucket(bucket_index, bucket_ttl, Some(tail))
+                .expect("allocate");
+        }
+
+        let other = other.get().expect("the hook ran");
+        assert_eq!(
+            other.segment_id(layer.pool.layout()),
+            tail,
+            "the other bucket did not reuse the evicted tail; the test is vacuous"
+        );
+        let queued = layer.take_flush_queue();
+        assert_eq!(
+            sealed_flush_counts(&layer, &queued),
+            vec![(tail, 1)],
+            "the reused segment was sealed once and must be flushed once"
+        );
+        for request in &queued {
+            layer.complete_flush(request.segment_id);
+        }
+    }
+
     /// Four writers of mixed sizes on one bucket: no item answered Ok is at
     /// or past the length its segment's flush writes. Writes of one size
     /// never met the window (CRUCIBLE-139): an item that did not fit seals
@@ -3711,7 +3786,7 @@ mod tests {
         /// (CRUCIBLE-80). The seal itself does not count append pins, so a
         /// writer can be mid-copy when it lands.
         ///
-        /// Red proof: snapshot `write_offset()` in `seal_and_queue_flush`:
+        /// Red proof: snapshot `write_offset()` in `queue_flush`:
         /// the request is queued inside the timeout, covering the
         /// reservation's unwritten bytes.
         #[test]

@@ -775,8 +775,8 @@ impl Segment for DiskSegmentMeta {
         // Retried while the state is still `expected_state`: a concurrent
         // change to another field (a chain pointer rewritten under the
         // bucket's chain mutex) is not a refusal. A caller that took it for
-        // one would lose its transition -- `IoUringDiskLayer::seal_and_queue_flush`
-        // would return without queueing the flush, and the segment, sealed
+        // one would lose its transition --
+        // `IoUringDiskLayer::seal_pinned_and_queue_flush` would return without queueing the flush, and the segment, sealed
         // later by the next append, would never reach the disk. The same loop
         // as `SliceSegment::cas_metadata`.
         let mut packed = self.metadata.load(Ordering::Acquire);
