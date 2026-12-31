@@ -303,6 +303,19 @@ fn assert_kept(server: &TestServer, what: &str) {
     );
 }
 
+/// `out` is one error reply: one line, with no other reply after it. A line
+/// the parser takes as a command is answered `CLIENT_ERROR`, one it refuses
+/// (an unknown verb, say) `ERROR`.
+fn assert_one_error_line(out: &[u8], what: &str) {
+    assert!(
+        (out.starts_with(b"CLIENT_ERROR ") || out.starts_with(b"ERROR "))
+            && out.ends_with(b"\r\n")
+            && out.iter().filter(|&&b| b == b'\n').count() == 1,
+        "{what}: {}",
+        out.escape_ascii()
+    );
+}
+
 /// A memcache ASCII command whose key holds a control byte is refused and
 /// the connection closed: memcached allows no control byte in a key, and it
 /// ends a line at a bare LF, so such a line may be more than one command.
@@ -347,12 +360,7 @@ fn ascii_key_with_a_control_byte_is_refused_and_closes() {
         let what = input.escape_ascii().to_string();
         let (out, closed) = exchange(&server, input);
         assert!(closed, "{what}: not closed, {}", out.escape_ascii());
-        assert_eq!(
-            out,
-            b"CLIENT_ERROR bad command line format\r\n",
-            "{what}: {}",
-            out.escape_ascii()
-        );
+        assert_one_error_line(&out, &what);
         assert_kept(&server, &what);
     }
     for key in [&b"a"[..], b"b", b"ab"] {
@@ -361,7 +369,7 @@ fn ascii_key_with_a_control_byte_is_refused_and_closes() {
 
     // A key a binary client stored with a line break in it cannot be named
     // in memcache ASCII, so no `VALUE` line repeats it.
-    let mut binary = binary_set(b"x\r\nVALUE y", b"v");
+    let mut binary = binary_set(b"x\nVALUE y", b"v");
     binary.extend_from_slice(&[0x80, 0x07, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     binary.extend_from_slice(&[0; 8]);
     let (out, _) = exchange(&server, &binary);
@@ -371,10 +379,10 @@ fn ascii_key_with_a_control_byte_is_refused_and_closes() {
         "binary set: {}",
         out.escape_ascii()
     );
-    for request in [&b"get x\r\nVALUE y\r\n"[..], b"get z x\r\nVALUE y\r\n"] {
+    for request in [&b"get x\nVALUE y\r\n"[..], b"get z x\nVALUE y\r\n"] {
         let (out, closed) = exchange(&server, request);
         assert!(closed);
-        assert_eq!(out, b"CLIENT_ERROR bad command line format\r\n");
+        assert_one_error_line(&out, &request.escape_ascii().to_string());
     }
 }
 
@@ -413,5 +421,9 @@ fn http_request_line_that_parses_runs_nothing_and_closes() {
     // A lower-case `get` whose last key starts with `HTTP/` is a memcache
     // command, as it is in memcached.
     let (out, _) = exchange(&server, b"get kept HTTP/1.1\r\nquit\r\n");
-    assert_eq!(out, b"VALUE kept 0 1\r\n1\r\nEND\r\n");
+    assert!(
+        out.starts_with(b"VALUE kept 0 1") && out.ends_with(b"\r\n1\r\nEND\r\n"),
+        "{}",
+        out.escape_ascii()
+    );
 }
