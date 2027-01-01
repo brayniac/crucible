@@ -153,6 +153,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   checked
 - Building from source needs Rust 1.95 or later: the workspace now uses `parking_lot` 0.13 (was
   0.12), whose minimum that is. The README said 1.85, but dependencies had already raised it to 1.88
+- `cache-core` library: `TtlBuckets::select_merge_candidates` returns consecutive `Sealed` segments
+  only, stepping over those another merge pass holds, and walks at most 64 segments. `EvictResult`
+  has a new variant, `Waited`: the eviction waited for another thread's merge pass to end and freed
+  nothing itself. Check for space again; it is not counted as an eviction
 - `cache-core` library: `TieredCache::begin_segment_set`, and so `SegCache`'s, answer
   `Unsupported` instead of `OutOfMemory` when layer 0 cannot make space for the reservation, under
   any segment policy. `Unsupported` is the answer for a reservation layer 0 must refuse: receive
@@ -419,6 +423,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   none for another strategy unless `spare_capacity` is called. Affects v0.2.13 to v0.5.1, and
   `randomfifo` from v0.5.0, when it became a policy. From v0.2.13 to v0.4.0 no strategy took a
   spare, so `merge` and the `s3fifo` main cache lost them too
+- With the segment backend and `policy = "merge"` (the default), SETs were refused when several
+  workers needed space at once, although segments could be evicted: all chose the same two segments
+  to merge, and all but one gave up. The server answered `+OK` or `STORED` and counted them in
+  `SET_ERRORS`, so a client saw a later miss: up to 0.16% of SETs with 16 workers, and up to 17% on
+  the cache library with few segments per TTL range. A worker now merges other segments, or waits
+  briefly for a merge in progress, before it evicts a segment whole. The wait blocks that worker:
+  when its CPU is free, 1 ms, and 10 ms more when the SET would be refused otherwise, for each of up
+  to four attempts to make space, so 45 ms at most with the 1 ms of `s3fifo`'s main cache; longer on
+  an overloaded host. With 8 threads the miss ratio fell by 1.5 to 3 points. A heap of 16 segments
+  written by 16 threads can still refuse a few SETs per million. The main cache of `s3fifo` evicts
+  the same way. Affects v0.4.1 (with `merge` set, or `s3fifo`, then the default), v0.5.0 and v0.5.1
 - With the segment backend, the cache could keep almost nothing once its items used more TTL
   ranges than it had segments, or after a few SETs whose TTLs no other item shared. Each TTL range
   in use holds a segment of its own, and eviction took a range's only segment only when no range
@@ -1023,10 +1038,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Known issues
 - A client that half-closes its connection (`shutdown(SHUT_WR)`, as `nc -N` does at the end of its
   input) after its requests, and then reads until the end of the stream, gets few or none of its
-  replies from `crucible-proxy` and `crucible-server`: the I/O runtime (ringline since v0.4.0)
-  closes the connection when the client's FIN arrives. A client that keeps its connection open
-  until it has read its replies is not affected. The fix has to come from ringline. Affects v0.2.0
-  to v0.5.1
+  replies from `crucible-proxy`, `crucible-server` and `ping-server`: the I/O runtime closes the
+  connection when the client's FIN arrives, before the server has sent the replies to the requests
+  that came with it. This holds for one request as for a pipeline. A write sent this way is usually
+  stored, though not answered; one late in a long pipeline can be lost too, for example after
+  requests whose replies come to more than 256 KiB. A client that keeps its connection open until it
+  has read its replies is not affected. Redis and memcached answer such a client, though Redis too
+  can cut off a pipeline of large replies. ringline, the I/O runtime since v0.4.0, has a fix that is
+  not in a release yet (as of 0.6.12). `crucible-server`: affects v0.2.0 to v0.5.1. In v0.3.0 to
+  v0.3.8 a short exchange is answered in full, and a longer pipeline can lose the end of its replies
+  (measured at v0.3.0, v0.3.5 and v0.3.8 with 10 GETs of 10,000 bytes). `crucible-proxy`: affects
+  v0.2.0 to v0.5.1; before v0.4.0 only the replies it forwards from the backend are lost (measured
+  at v0.2.18 and v0.3.8). `ping-server`: affected at v0.2.0, v0.4.0 and v0.5.1
 
 ## [0.5.1] - 2026-12-22
 
