@@ -23,8 +23,11 @@ use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::time::Duration;
 
+use crate::alloc_size::{boxed_bytes, vec_bytes};
 use crate::location::Unlink;
 use crate::sync::{AtomicU32, AtomicU64, Ordering, spin_loop};
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 
 /// Sentinel value indicating an empty free list.
 const EMPTY_FREE_LIST: u32 = u32::MAX;
@@ -43,6 +46,11 @@ pub struct ListStorage {
     /// last `reset_all`. Every occupied slot is below it, so eviction samples
     /// only this prefix of the array.
     high_water: AtomicU32,
+    /// The cache's `bytes_used`. A push that grows a list's buffer adds the
+    /// growth to it, under the slot's lock: a free of the list, which
+    /// subtracts the buffer with the rest of its size, then cannot subtract
+    /// the growth before it is added.
+    bytes_used: Arc<AtomicUsize>,
 }
 
 /// A single list slot with Mutex protection.
@@ -71,10 +79,35 @@ struct ListSlotData {
 
 impl ListSlotData {
     /// The bytes `bytes_used` counts for this list.
+    ///
+    /// The key's box, the buffer of the elements at its present capacity,
+    /// and each element's box; the slot itself is allocated with the
+    /// storage. [`ListStorage::base_bytes`] is this for a new list.
     fn size(&self) -> usize {
-        let items: usize = self.items.iter().map(|item| item.len() + 8).sum(); // item + Box overhead
-        self.key.len() + 16 + items // key + expire_at + cas_token
+        let items: usize = self
+            .items
+            .iter()
+            .map(|item| element_bytes(item.len()))
+            .sum();
+        boxed_bytes(self.key.len()) + self.buffer_bytes() + items
     }
+
+    /// Bytes the buffer of the elements uses at its capacity, apart from
+    /// the elements it points to. A `VecDeque` keeps its capacity as its
+    /// elements are removed, so this falls only when the list is freed.
+    #[inline]
+    fn buffer_bytes(&self) -> usize {
+        vec_bytes::<Box<[u8]>>(self.items.capacity())
+    }
+}
+
+/// Bytes `bytes_used` counts for an element of `len` bytes apart from the
+/// list's buffer: its box, as the allocator sizes it (see `alloc_size.rs`).
+/// Every push, removal and free of an element uses this one figure, so
+/// freeing a list subtracts exactly what its pushes added.
+#[inline]
+pub(crate) fn element_bytes(len: usize) -> usize {
+    boxed_bytes(len)
 }
 
 impl ListSlot {
@@ -117,8 +150,34 @@ impl ListSlot {
 }
 
 impl ListStorage {
-    /// Create a new list storage with the given capacity.
+    /// Create a new list storage with the given capacity, counting its
+    /// lists' bytes in a counter of its own.
+    #[cfg(all(test, not(feature = "loom")))]
     pub fn new(capacity: usize) -> Self {
+        Self::with_counter(capacity, Arc::default())
+    }
+
+    /// Bytes `bytes_used` counts for a new, empty list under a key of
+    /// `key_len` bytes: its key. An empty `VecDeque` has no buffer.
+    #[inline]
+    pub fn base_bytes(key_len: usize) -> usize {
+        boxed_bytes(key_len)
+    }
+
+    /// Add the growth of a list's buffer from a capacity of `before`
+    /// elements to `after` to `bytes_used`. Called under the slot's lock.
+    #[inline]
+    fn count_buffer(&self, before: usize, after: usize) {
+        debug_assert!(after >= before, "a push never shrinks the buffer");
+        if after > before {
+            let grown = vec_bytes::<Box<[u8]>>(after) - vec_bytes::<Box<[u8]>>(before);
+            self.bytes_used.fetch_add(grown, Ordering::Relaxed);
+        }
+    }
+
+    /// Create a new list storage with the given capacity, whose pushes
+    /// count their buffers' growth in `bytes_used`.
+    pub fn with_counter(capacity: usize, bytes_used: Arc<AtomicUsize>) -> Self {
         assert!(capacity > 0, "capacity must be positive");
         assert!(
             capacity <= u32::MAX as usize,
@@ -143,6 +202,7 @@ impl ListStorage {
             free_head: AtomicU64::new(pack_head(0, 0)),
             occupied_count: AtomicU32::new(0),
             high_water: AtomicU32::new(0),
+            bytes_used,
         }
     }
 
@@ -430,12 +490,14 @@ impl ListStorage {
         }
 
         let mut bytes_added = 0;
+        let before = data.items.capacity();
         // Each value is pushed onto the head in turn, as Redis does: the
         // last one ends up first.
         for value in values {
-            bytes_added += value.len() + 8; // value + Box overhead
+            bytes_added += element_bytes(value.len());
             data.items.push_front((*value).into());
         }
+        self.count_buffer(before, data.items.capacity());
 
         Some((data.items.len(), bytes_added))
     }
@@ -474,10 +536,12 @@ impl ListStorage {
         }
 
         let mut bytes_added = 0;
+        let before = data.items.capacity();
         for value in values {
-            bytes_added += value.len() + 8; // value + Box overhead
+            bytes_added += element_bytes(value.len());
             data.items.push_back((*value).into());
         }
+        self.count_buffer(before, data.items.capacity());
 
         Some((data.items.len(), bytes_added))
     }
@@ -506,7 +570,7 @@ impl ListStorage {
         }
 
         data.items.pop_front().map(|v| {
-            let bytes_freed = v.len() + 8;
+            let bytes_freed = element_bytes(v.len());
             (v.to_vec(), bytes_freed)
         })
     }
@@ -535,7 +599,7 @@ impl ListStorage {
         }
 
         data.items.pop_back().map(|v| {
-            let bytes_freed = v.len() + 8;
+            let bytes_freed = element_bytes(v.len());
             (v.to_vec(), bytes_freed)
         })
     }
@@ -574,7 +638,7 @@ impl ListStorage {
         for _ in 0..count {
             match data.items.pop_front() {
                 Some(v) => {
-                    bytes_freed += v.len() + 8;
+                    bytes_freed += element_bytes(v.len());
                     result.push(v.to_vec());
                 }
                 None => break,
@@ -617,7 +681,7 @@ impl ListStorage {
         for _ in 0..count {
             match data.items.pop_back() {
                 Some(v) => {
-                    bytes_freed += v.len() + 8;
+                    bytes_freed += element_bytes(v.len());
                     result.push(v.to_vec());
                 }
                 None => break,
@@ -780,8 +844,9 @@ impl ListStorage {
         }
 
         let old = std::mem::replace(&mut data.items[normalized], value.into());
-        // Each element is counted as its length and 8 bytes; the 8 cancel.
-        Some(Some(value.len() as isize - old.len() as isize))
+        Some(Some(
+            element_bytes(value.len()) as isize - element_bytes(old.len()) as isize,
+        ))
     }
 
     /// Trim a list to the specified range.
@@ -819,7 +884,7 @@ impl ListStorage {
         let stop_idx = normalize_index(stop, len);
 
         if start_idx > stop_idx || start_idx >= len as usize {
-            let freed = data.items.iter().map(|v| v.len() + 8).sum();
+            let freed = data.items.iter().map(|v| element_bytes(v.len())).sum();
             data.items.clear();
             return Some(freed);
         }
@@ -827,7 +892,7 @@ impl ListStorage {
         let stop_idx = stop_idx.min(len as usize - 1);
 
         // Remove from the end first, then from the front.
-        let size = |v: Box<[u8]>| v.len() + 8;
+        let size = |v: Box<[u8]>| element_bytes(v.len());
         let mut freed: usize = data.items.drain(stop_idx + 1..).map(size).sum();
         freed += data.items.drain(..start_idx).map(size).sum::<usize>();
 

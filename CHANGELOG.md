@@ -87,9 +87,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   new hash, list or set evicts one of its kind, the least read of 5 sampled (under `random`, the
   first sampled). Under `s3fifo` a collection that is not read or written again is evicted, as a
   string is, once newer inserts have filled the small queue's `small_queue_percent` of the
-  hashtable's slots, even with memory free. `memory_limit` counts much less than small collections
-  use: 524,288 collections of one element are counted as 24 to 29 MiB, while the process's
-  resident memory grows by about 192 MiB for hashes, 176 MiB for sets and 72 MiB for lists.
+  hashtable's slots, even with memory free. `memory_limit` counts what a collection allocates, as
+  the allocator rounds it: under glibc a hash of one small field is counted as about 384 bytes, a
+  set of one member 352 and a list of one element 144 (see Changed).
   The string commands see a hash, list or set under their key, as Redis's do: `GET`, `APPEND`,
   `INCR`, `DECR`, `INCRBY` and `DECRBY` answer WRONGTYPE, `SET` (with or without `XX`) replaces it
   and frees its memory, `SET NX` does not store, `MGET` answers nil for it, and `TTL` and `PTTL`
@@ -109,6 +109,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the cache was built
 
 ### Changed
+- **`heap-cache` library: the same `memory_limit` holds fewer small hashes, lists and sets**, and
+  resident memory now stays near the limit. With 12-byte keys and 8-byte elements under glibc, it
+  holds about 6 times fewer hashes and 8 times fewer sets of one element, and about 3.3 times
+  fewer lists, or hashes and sets of 10 to 100 elements; under jemalloc 6, 8 and 2 times fewer.
+  `bytes_used` counted an element's length and 8 or 16 bytes, so a cache of one-field hashes used
+  6.4 times what was counted. It now counts each allocation as the allocator rounds it (glibc's, or
+  jemalloc's with the `jemalloc` feature): the key, the container at its capacity, and each
+  element. The `collection_memory` example measures counted bytes within 3% of the growth of
+  resident memory under glibc and 12% under jemalloc. A container keeps its capacity, and its
+  count, as elements are removed, until the collection is freed. Its growth is evicted for after
+  the write: a push that doubles a very large list's buffer can evict many items. If the list alone
+  no longer fits, `s3fifo` evicts it too; `lfu` and `random` leave it over the limit, and writes to
+  it fail with `OutOfMemory` until another key's write evicts it
 - `crucible-proxy`: the local cache's default `hashtable_power` is 17 (was 16), 1M slots in an
   8 MiB table (was 4 MiB), one per process, which indexes the default 64MB heap down to ~128-byte
   items at ~50% load. At 16 the table had 524K slots, 100% load at that item size, so it could
