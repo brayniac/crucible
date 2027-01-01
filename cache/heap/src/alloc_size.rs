@@ -73,12 +73,23 @@ pub(crate) fn boxed_bytes(len: usize) -> usize {
     alloc_bytes(len)
 }
 
+/// Control bytes the table of a `std` `HashMap` scans at once, which it
+/// keeps past its last bucket: 16 with SSE2, otherwise (as on ARM64) 8.
+const GROUP_WIDTH: usize = if cfg!(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2"
+)) {
+    16
+} else {
+    8
+};
+
 /// Bytes the table of a `std` `HashMap` or `HashSet` of entries of
-/// `entry_size` bytes, aligned to at most 16, uses at `capacity` (as
-/// `capacity()` reports it): one bucket of `entry_size` bytes and one
-/// control byte per bucket, and 16 control bytes more. The buckets are a
-/// power of two, of which 7 in 8 are usable from 8 buckets up and all but one
-/// below.
+/// `entry_size` bytes, aligned to 8, uses at the capacity it was allocated
+/// with (see [`Table`]): a bucket of `entry_size` bytes and a control byte
+/// per bucket, and [`GROUP_WIDTH`] control bytes more, the buckets padded to
+/// the group's width. The buckets are a power of two, of which 7 in 8 are
+/// usable from 8 buckets up and all but one below.
 #[inline]
 pub(crate) fn hash_table_bytes(capacity: usize, entry_size: usize) -> usize {
     if capacity == 0 {
@@ -89,8 +100,9 @@ pub(crate) fn hash_table_bytes(capacity: usize, entry_size: usize) -> usize {
     } else {
         capacity / 7 * 8
     };
-    let data = (buckets * entry_size + 15) & !15;
-    alloc_bytes(data + buckets + 16)
+    let align = GROUP_WIDTH.max(8);
+    let data = (buckets * entry_size + align - 1) & !(align - 1);
+    alloc_bytes(data + buckets + GROUP_WIDTH)
 }
 
 /// A `std` `HashMap` or `HashSet` with the capacity of its table, which
