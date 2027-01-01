@@ -20,6 +20,7 @@ parking_lot = { workspace = true }
 loom = { workspace = true, optional = true }
 
 [dev-dependencies]
+cache-core = { workspace = true, features = ["test-hooks"] }
 tempfile = "3"
 criterion = { workspace = true }
 
