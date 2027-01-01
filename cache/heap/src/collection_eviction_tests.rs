@@ -469,9 +469,9 @@ fn a_full_table_evicts_the_least_read_of_its_sample() {
     );
 }
 
-/// Many writers creating hashes in a full table: each slot freed can be
-/// taken by another writer's create, so a create tries more than once, and
-/// none is refused.
+/// Many writers creating hashes in a full table: an eviction can lose its
+/// victim to another writer's, so a create tries more than once, and none is
+/// refused.
 #[test]
 fn concurrent_creates_in_a_full_table_are_not_refused() {
     const THREADS: u32 = 16;
@@ -647,10 +647,10 @@ fn rewriting_a_field_does_not_grow_the_count() {
 /// before they are all taken.
 const FILLING_POLICIES: [EvictionPolicy; 2] = [EvictionPolicy::Lfu, EvictionPolicy::Random];
 
-/// A table of `2^8` hashtable buckets, its hash slots all taken by `c{i}`.
-fn full_table(policy: EvictionPolicy) -> (HeapCache, usize) {
-    let cache = cache(policy, 8, 64 * 1024 * 1024);
-    let slots = (1 << 8) * 8 / 4;
+/// A table of `2^power` hashtable buckets, its hash slots all taken by `c{i}`.
+fn full_table(policy: EvictionPolicy, power: u8) -> (HeapCache, usize) {
+    let cache = cache(policy, power, 64 * 1024 * 1024);
+    let slots = (1 << power) * 8 / 4;
     for i in 0..slots {
         cache
             .hset(format!("c{i}").as_bytes(), b"f", b"v", None)
@@ -678,7 +678,7 @@ fn bounded<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
 #[test]
 fn a_create_takes_the_slot_its_eviction_freed() {
     for policy in FILLING_POLICIES {
-        let (cache, slots) = full_table(policy);
+        let (cache, slots) = full_table(policy, 4);
         // Another writer's create, between the eviction and the take.
         fn take(cache: &HeapCache) {
             assert!(
@@ -755,14 +755,14 @@ fn create_with(
 /// A create whose every eviction finds its victim unlinked by another
 /// write that has not yet freed its slot (here, every entry unlinked
 /// between the sample and the unlink, the slots left as they are) is
-/// refused after `FULL_TABLE_EVICTIONS + 1` of them, and does not spin.
+/// refused after `FULL_TABLE_WAITS + 1` of them, and does not spin.
 #[test]
 fn a_create_whose_evictions_are_all_lost_is_refused() {
     for policy in FILLING_POLICIES {
-        let (cache, _) = full_table(policy);
+        let (cache, _) = full_table(policy, 4);
         let (evictions, refused) = create_with(&Arc::new(cache), |cache| cache.hashtable.clear());
         assert_eq!(refused, Err(CacheError::OutOfMemory), "{policy:?}");
-        assert_eq!(evictions, FULL_TABLE_EVICTIONS + 1, "{policy:?}");
+        assert_eq!(evictions, FULL_TABLE_WAITS + 1, "{policy:?}");
     }
 }
 
@@ -773,7 +773,7 @@ fn a_create_whose_evictions_are_all_lost_is_refused() {
 #[test]
 fn a_create_whose_victims_are_all_freed_by_others_is_refused() {
     for policy in FILLING_POLICIES {
-        let (cache, slots) = full_table(policy);
+        let (cache, slots) = full_table(policy, 4);
         let (evictions, refused) = create_with(&Arc::new(cache), |cache| {
             cache.hashtable.clear();
             for idx in 0..cache.hash_storage.capacity() as u32 {
@@ -790,7 +790,7 @@ fn a_create_whose_victims_are_all_freed_by_others_is_refused() {
 
 /// A table whose slots are all taken by creates that have not written
 /// their collections has nothing to evict: a create waits on them for
-/// `FULL_TABLE_EVICTIONS` rounds, then is refused, and does not spin.
+/// `FULL_TABLE_WAITS` rounds, then is refused, and does not spin.
 #[test]
 fn a_table_with_nothing_to_evict_refuses_a_create() {
     for policy in POLICIES {
@@ -811,7 +811,61 @@ fn a_table_with_nothing_to_evict_refuses_a_create() {
             }
         });
         assert_eq!(refused, Err(CacheError::OutOfMemory), "{policy:?}");
-        assert_eq!(rounds, FULL_TABLE_EVICTIONS + 1, "{policy:?}");
+        assert_eq!(rounds, FULL_TABLE_WAITS + 1, "{policy:?}");
+    }
+}
+
+/// The sample passes over a create that has written its collection but not
+/// yet published it: with every slot but one held by such creates, a create
+/// evicts the one collection published, in its first round.
+#[test]
+fn a_full_table_eviction_passes_over_unpublished_creates() {
+    for policy in FILLING_POLICIES {
+        let cache = cache(policy, 8, 64 * 1024 * 1024);
+        cache.hset(b"published", b"f", b"v", None).unwrap();
+        while let Some((idx, _)) = cache.hash_storage.allocate() {
+            let key = format!("u{idx}");
+            cache.hash_storage.init_slot(idx, key.as_bytes(), None, 0);
+        }
+        assert!(
+            matches!(
+                cache.evict_collection(ValueType::Hash, b"new"),
+                Evicted::Slot(_)
+            ),
+            "{policy:?}: sampled a create not yet published"
+        );
+        assert_eq!(cache.collection_type(b"published"), None, "{policy:?}");
+    }
+}
+
+/// `reclaim` keeps the slot off the free list for lists and sets too.
+#[test]
+fn a_create_of_any_type_keeps_the_slot_its_eviction_freed() {
+    for (name, write) in WRITES {
+        let cache = cache(EvictionPolicy::Lfu, 8, 64 * 1024 * 1024);
+        let slots = (1 << 8) * 8 / 4;
+        for i in 0..slots {
+            write(&cache, format!("c{i}").as_bytes(), b"v").unwrap();
+        }
+        fn take(cache: &HeapCache) {
+            let free = [
+                cache.hash_storage.occupied() as usize == cache.hash_storage.capacity()
+                    && cache.hash_storage.allocate().is_some(),
+                cache.list_storage.occupied() as usize == cache.list_storage.capacity()
+                    && cache.list_storage.allocate().is_some(),
+                cache.set_storage.occupied() as usize == cache.set_storage.capacity()
+                    && cache.set_storage.allocate().is_some(),
+            ];
+            assert_eq!(free, [false; 3], "the slot freed is free for any create");
+            EVICTIONS.set(1);
+        }
+        EVICTIONS.set(0);
+        PAUSE.set(Some((Pause::SlotFreed, take)));
+        write(&cache, b"new", b"v").unwrap();
+        PAUSE.set(None);
+        assert_eq!(EVICTIONS.get(), 1, "{name}: no eviction kept its slot");
+        let n = cache.hash_count() + cache.list_count() + cache.set_count();
+        assert_eq!(n, slots, "{name}");
     }
 }
 

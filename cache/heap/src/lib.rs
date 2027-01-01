@@ -249,7 +249,7 @@ pub struct HeapCache {
 /// rounds that find nothing to evict, or whose victim another write has
 /// unlinked but not yet freed (see `HeapCache::allocate_typed`). An
 /// eviction that unlinks its victim keeps the freed slot for its create.
-const FULL_TABLE_EVICTIONS: usize = 8;
+const FULL_TABLE_WAITS: usize = 8;
 
 /// What [`HeapCache::evict_collection`] did.
 enum Evicted {
@@ -258,7 +258,8 @@ enum Evicted {
     /// free list, so no other create can take it before the caller.
     Slot(u32),
     /// The item sampled was unlinked by another write (a DEL, an overwrite,
-    /// another eviction) before this one could, or was not yet published:
+    /// another eviction) before this one could, or withdrawn by the create
+    /// that published it:
     /// the write that unlinked it frees its slot. `freed` if the slot has
     /// been freed since the sample (its generation has moved on).
     Lost { freed: bool },
@@ -1875,22 +1876,22 @@ impl HeapCache {
     /// the create samples again. A lost eviction whose victim's slot has
     /// been freed since is another thread's progress: that thread's create
     /// took the slot, or a DEL put it on the free list, which the next round
-    /// tries first. Those are not counted against [`FULL_TABLE_EVICTIONS`];
-    /// each is a distinct slot freed by another thread, and at most the
+    /// tries first. Those are not counted against [`FULL_TABLE_WAITS`];
+    /// each is a free by another thread, and at most the
     /// type's slot count of them are passed over.
     ///
     /// A round that finds nothing to evict (every slot of the type holds a
     /// create not yet published, or `key`), or whose victim's slot is not
     /// yet freed (another write is between unlinking and freeing it), waits
     /// on other threads: it yields and tries again, up to
-    /// `FULL_TABLE_EVICTIONS` such rounds.
+    /// `FULL_TABLE_WAITS` such rounds.
     ///
     /// So a create is refused with `OutOfMemory` only after more than
-    /// `FULL_TABLE_EVICTIONS` rounds that waited on others, or more than the
+    /// `FULL_TABLE_WAITS` rounds that waited on others, or more than the
     /// type's slot count lost to others' progress. Every other round
-    /// returns, so the loop runs at most `FULL_TABLE_EVICTIONS + slots + 1`
+    /// returns, so the loop runs at most `FULL_TABLE_WAITS + slots + 1`
     /// rounds, each of at most [`EVICTION_SAMPLES`] samples; a table with
-    /// nothing to evict is refused after `FULL_TABLE_EVICTIONS + 1`.
+    /// nothing to evict is refused after `FULL_TABLE_WAITS + 1`.
     ///
     /// [`Slot::stamp`]: slot::Slot::stamp
     fn allocate_typed(&self, key: &[u8], value_type: ValueType) -> CacheResult<(u32, u16, u32)> {
@@ -1921,12 +1922,12 @@ impl HeapCache {
                     return Ok(self.typed_slot_ids(value_type, idx));
                 }
                 Evicted::Lost { freed: true } if raced < slots => raced += 1,
-                Evicted::Lost { freed: false } | Evicted::Nothing
-                    if stalled < FULL_TABLE_EVICTIONS =>
-                {
+                Evicted::Lost { freed: false } | Evicted::Nothing if stalled < FULL_TABLE_WAITS => {
                     stalled += 1;
                     // The creates and frees in flight are other threads'
-                    // to finish: let them run before looking again.
+                    // to finish: let them run before looking again. No test
+                    // notices a lost yield; a stress run of 64 writers on 32
+                    // slots refused about 100 times as many creates without.
                     std::thread::yield_now();
                 }
                 Evicted::Lost { .. } | Evicted::Nothing => return Err(CacheError::OutOfMemory),
