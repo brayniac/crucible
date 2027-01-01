@@ -93,6 +93,40 @@ fn read_timeout(backends: &Backends) -> Option<Duration> {
 /// because [`TIMER_SLOTS`] follows from it.
 const MAX_CONNECTIONS: u32 = 16_000;
 
+/// How long a client task reads and drops what the client sends, after the
+/// proxy has shut its sending side down, before the connection is closed:
+/// see [`linger`].
+pub const LINGER: Duration = Duration::from_secs(5);
+
+/// Read and drop what the client sends until it closes its side, or for
+/// [`LINGER`] at most, after the replies and the FIN have been queued.
+///
+/// Linux answers data that reaches a closed socket with a reset, and a reset
+/// discards what the socket has not yet sent or has not had acknowledged. So
+/// a client that sent more after a request that closes the connection (QUIT,
+/// broken framing, a request too large), and whose input reaches the proxy
+/// after the close, could lose the end of its replies, the error that says
+/// why it was disconnected among them (CRUCIBLE-209). Kept open and read, the
+/// socket sends them all; a client that reads to the end of the stream and
+/// then closes ends the wait at once.
+///
+/// With no timer slot free there is no wait ([`TIMER_SLOTS`] says why there
+/// is one), so a client that never closes holds its connection for
+/// [`LINGER`] at most.
+async fn linger(client: ConnCtx) {
+    let Ok(sleep) = ringline::try_sleep(LINGER) else {
+        return;
+    };
+    until(sleep, async {
+        while client
+            .with_data(|data| ringline::ParseResult::Consumed(data.len()))
+            .await
+            > 0
+        {}
+    })
+    .await;
+}
+
 /// Timer slots per worker: one per connection slot.
 ///
 /// A timer from this pool is held only while waiting, and each holder holds a
@@ -101,12 +135,13 @@ const MAX_CONNECTIONS: u32 = 16_000;
 /// client connection, a task waiting on a late reply in
 /// [`await_late_reply`] and a PTTL probe in [`probe_pttl`] hold their backend
 /// connection, a client task waiting in [`Downstream::flush`] for room in the
-/// send pool holds its client connection, and none of them holds two timers
+/// send pool holds its client connection, a client task in [`linger`] holds
+/// its client connection, and none of them holds two timers
 /// at once. (A connect timeout
 /// uses a timespec of the connection's own, not this pool.) So the timers in
 /// use never outnumber the connections, as long as each timer is given back
 /// when its wait ends. A client that disconnects while its command waits
-/// would not give it back (ringline 0.6.12), so [`bounded`] hands such a timer
+/// would not give it back (ringline 0.6.12), so [`until`] hands such a timer
 /// to the worker's `on_tick`, which gives it back within a tick: see
 /// [`HeldTimer`]. Commands beyond the pool would wait without a limit.
 ///
@@ -174,6 +209,12 @@ async fn bounded<F: Future>(limit: Option<Duration>, fut: F) -> Option<F::Output
     let Ok(sleep) = ringline::try_sleep(limit) else {
         return Some(fut.await);
     };
+    until(sleep, fut).await
+}
+
+/// Await `fut` until `sleep` ends: `None` when it ended first, with `fut`
+/// dropped.
+async fn until<F: Future>(sleep: ringline::SleepFuture, fut: F) -> Option<F::Output> {
     let mut fut = std::pin::pin!(fut);
     let mut timer = HeldTimer(Some(sleep));
     let out = std::future::poll_fn(|cx| {
@@ -193,7 +234,7 @@ async fn bounded<F: Future>(limit: Option<Duration>, fut: F) -> Option<F::Output
     out
 }
 
-/// The timer of a [`bounded`] wait.
+/// The timer of an [`until`] wait.
 ///
 /// When ringline drops a client's task, because the client disconnected while
 /// a command was in flight, its driver state is not installed, and
@@ -248,6 +289,7 @@ impl AsyncEventHandler for AsyncProxyHandler {
             // flight, and a second could reach the next connection that gets
             // the slot.
             client.shutdown_write();
+            linger(client).await;
         })
     }
 

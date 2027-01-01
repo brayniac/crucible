@@ -11,7 +11,7 @@
 //!   giving its slot back (ringline 0.6.12). Each such disconnect would lose
 //!   a slot for the life of the process.
 //!
-//! [`pause`] handles both. It takes a slot with `ringline::try_sleep`; when
+//! [`pause`] handles both, and [`within`] the second. It takes a slot with `ringline::try_sleep`; when
 //! none is free, it waits in [`WAITING`], which `on_tick` wakes at most once
 //! every [`WAKE_EVERY`], and returns once the wait's time has passed. No
 //! task spins, and none panics. A wait whose task is dropped hands its timer
@@ -59,6 +59,32 @@ pub(crate) async fn pause(duration: Duration) {
             return;
         }
     }
+}
+
+/// Await `fut` for `duration` at most: `None` when the time passed first,
+/// with `fut` dropped. With no timer slot free, `fut` does not run and the
+/// result is `None` at once, so a caller never waits longer than `duration`.
+pub(crate) async fn within<F: Future>(duration: Duration, fut: F) -> Option<F::Output> {
+    let Ok(sleep) = ringline::try_sleep(duration) else {
+        return None;
+    };
+    let mut fut = std::pin::pin!(fut);
+    let mut timer = HeldTimer(Some(sleep));
+    let out = std::future::poll_fn(|cx| {
+        if let Poll::Ready(out) = fut.as_mut().poll(cx) {
+            return Poll::Ready(Some(out));
+        }
+        let sleep = timer.0.as_mut().expect("held until the wait ends");
+        if Pin::new(sleep).poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        Poll::Pending
+    })
+    .await;
+    // The wait ended inside a poll, where the driver state is installed, so
+    // the timer's slot is given back here.
+    drop(timer.0.take());
+    out
 }
 
 /// Wait in [`WAITING`] until the next wake.

@@ -456,3 +456,114 @@ fn http_request_line_that_parses_runs_nothing_and_closes() {
         out.escape_ascii()
     );
 }
+
+/// Send `gets` GETs of the big value and `quit`, then read slowly, and send
+/// more once `after` bytes have been read, when the server may have closed
+/// with much of the replies still in its socket. Returns the bytes read and
+/// whether the end was a reset.
+fn write_late_after_quit(server: &TestServer, gets: usize, after: usize) -> (usize, bool) {
+    let mut stream = send_gets_then(server, gets, b"quit\r\n");
+    thread::sleep(Duration::from_millis(20));
+    let mut got = 0;
+    let mut written = false;
+    let mut buf = vec![0u8; 16 << 10];
+    loop {
+        if !written && got >= after {
+            // Not a whole command: this tests the close, not what the server
+            // runs after `quit`.
+            let _ = stream.write_all(b"x");
+            written = true;
+        }
+        match stream.read(&mut buf) {
+            Ok(0) => return (got, false),
+            Ok(n) => got += n,
+            Err(e) if e.kind() == ErrorKind::ConnectionReset => return (got, true),
+            Err(e) => panic!("read failed after {got} bytes: {e}"),
+        }
+        if got < 2 << 20 {
+            thread::sleep(Duration::from_micros(200));
+        }
+    }
+}
+
+/// Replies still in the server's socket when it closes after `quit` reach a
+/// client that sends more once the server has closed: the server reads what
+/// the client sends until it closes its side (CRUCIBLE-209). Before, the
+/// kernel answered the late input with a reset, which discarded the rest of
+/// the replies, in every run.
+#[test]
+#[serial]
+fn replies_reach_a_client_that_writes_after_the_close() {
+    let server = start(segment_cache);
+    let gets = 4;
+    let expected = gets * big_get_reply_len();
+    for run in 0..3 {
+        let (got, reset) = write_late_after_quit(&server, gets, 3 << 20);
+        assert_eq!((got, reset), (expected, false), "run {run}");
+    }
+}
+
+/// A client that reads its replies to the end of the stream and never closes
+/// holds the connection for [`server::async_native::LINGER`], and no longer.
+#[test]
+#[serial]
+fn a_client_that_never_closes_is_disconnected_after_the_linger() {
+    let linger = server::async_native::LINGER;
+    let server = start(segment_cache);
+    let mut stream = server.connect();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream.write_all(b"version\r\nquit\r\n").unwrap();
+    let mut out = Vec::new();
+    stream.read_to_end(&mut out).unwrap();
+    assert_eq!(out, b"VERSION crucible-server\r\n");
+    let start = Instant::now();
+    // What the client sends is read while the connection lingers, and once it
+    // is closed the kernel answers it with a reset, which fails a later write.
+    let closed_after = loop {
+        if stream.write_all(b"x").is_err() {
+            break start.elapsed();
+        }
+        assert!(
+            start.elapsed() < linger + Duration::from_secs(10),
+            "the connection is still open after {:?}",
+            start.elapsed()
+        );
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert!(
+        closed_after >= linger - Duration::from_millis(500),
+        "closed after {closed_after:?}, before the linger of {linger:?}"
+    );
+}
+
+/// CRUCIBLE-209 probe: how often the replies are lost, and the stream ends in
+/// a reset, when the client writes after reading `after` bytes. `PROBE_RUNS`
+/// runs per case.
+#[test]
+#[serial]
+#[ignore]
+fn probe_close_with_long_replies_unsent() {
+    let runs: usize = std::env::var("PROBE_RUNS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(50);
+    let server = start(segment_cache);
+    let gets = 4;
+    let expected = gets * big_get_reply_len();
+    for after in [0usize, 64 << 10, 1 << 20, 3 << 20] {
+        let (mut resets, mut lost) = (0, 0);
+        for _ in 0..runs {
+            let (got, reset) = write_late_after_quit(&server, gets, after);
+            resets += reset as usize;
+            if got != expected {
+                lost += 1;
+                eprintln!("got {got} of {expected}, reset {reset}");
+            }
+        }
+        eprintln!(
+            "PROBE server long replies after={after} runs={runs} resets={resets} lost={lost}"
+        );
+    }
+}
