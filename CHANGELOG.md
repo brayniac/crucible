@@ -354,10 +354,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   commands pass over it: they meet the key as it was before the ADD. So a GET no longer returns a
   value that the ADD then withdraws. Writes (SET, REPLACE, CAS) still replace such an entry. On a
   heap cache, with the ADD paused between its publish and its check and 40 other keys in the
-  table, 87 of 400 DELs answered so before the fix; how often it happens without the pause is not known. Affects v0.2.0
-  to v0.5.1. The same race lost two changes that no release has: an `EXPIRE` of the key, and, on
-  the heap backend, a write (HSET, LPUSH, SADD and the like) into a hash, list or set that another
-  command was creating. Those commands now take effect, or are refused with `WRONGTYPE` when the
+  table, 87 of 400 DELs answered so before the fix; how often it happens without the pause is not
+  known. Affects v0.2.0 to v0.5.1. The same race lost two other changes: an `EXPIRE` of the key,
+  which no release has, and, on the heap backend, a write (HSET, LPUSH, SADD and the like) into a
+  hash, list or set that another command was creating. The latter affects the `heap-cache` library
+  in v0.5.0 and v0.5.1, with `data_structures(true)`; `crucible-server` created no hash, list or
+  set in those releases. Those commands now take effect, or are refused with `WRONGTYPE` when the
   key holds the SET's string
 - Heap backend: with `policy = "s3fifo"`, the default, a SET that raced an ADD of the same absent
   key (memcache `add`, RESP `SET NX`) could leave its item in no eviction queue, so it was never
