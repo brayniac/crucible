@@ -6031,13 +6031,14 @@ mod loom_tests {
     /// succeeds, but multiple may succeed. The higher-level cache layer handles
     /// this by using the hashtable's CAS operations for updates.
     ///
-    /// Uses bounded preemption to keep state space tractable.
+    /// Uses bounded preemption, and a table of one choice, to keep state
+    /// space tractable.
     #[test]
     fn test_three_way_insert_same_key() {
         let mut builder = loom::model::Builder::new();
         builder.preemption_bound = Some(2);
         builder.check(|| {
-            let ht = Arc::new(MultiChoiceHashtable::new(4));
+            let ht = Arc::new(MultiChoiceHashtable::with_choices(4, 1));
             let verifier = Arc::new(AlwaysVerifier);
 
             let ht1 = ht.clone();
@@ -7204,10 +7205,15 @@ mod loom_tests {
     // ---------------------------------------------------------------------
 
     fn bound() -> usize {
+        bound_or(3)
+    }
+
+    /// `CRUCIBLE_LOOM_BOUND`, or `default` when it is not set.
+    fn bound_or(default: usize) -> usize {
         std::env::var("CRUCIBLE_LOOM_BOUND")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(3)
+            .unwrap_or(default)
     }
 
     /// What one write returned: whether it succeeded, and the locations
@@ -7320,9 +7326,15 @@ mod loom_tests {
     /// unlinks B, the ADD withdraws C on seeing B) needs more preemptions
     /// than the default bound. `tests::writer_steps::two_sets_and_an_add_leave_the_key_an_entry`
     /// drives it directly.
+    ///
+    /// Two preemptions by default. An ADD writes its slot twice, to publish
+    /// and to settle, and with three the ghost case takes over an hour in a
+    /// debug build. A change to the protocol should be run with three: start
+    /// the `Loom Concurrency Testing` workflow by hand, or set
+    /// `CRUCIBLE_LOOM_BOUND=3`.
     fn two_sets_and_an_add(ghost: bool) {
         let mut builder = loom::model::Builder::new();
-        builder.preemption_bound = Some(bound());
+        builder.preemption_bound = Some(bound_or(2));
         builder.check(move || {
             let ht = one_bucket(ghost);
             let oracle = Arc::new(KeyOracle::new());
