@@ -353,9 +353,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cache library with 8 threads up to 3%, and up to 17% with a heap of few segments per TTL range. A
   worker that finds the segments it could merge held by others now stores a SET that fits the
   segment being written; one that needs a new segment merges other segments, or waits for a merge
-  in progress (at most 1 ms in all for one SET's eviction, and 1 ms more when an `s3fifo` SET falls
-  back to the main cache), and only then evicts a segment whole. The main cache of `s3fifo` evicts
-  the same way. Affects v0.4.1, v0.5.0 and v0.5.1; in v0.4.1 `merge` had to be set, but `s3fifo`,
+  in progress, and only then evicts a segment whole. One SET waits at most 1 ms for that, 1 ms more
+  when an `s3fifo` SET falls back to the main cache, and 10 ms more when it would be refused
+  otherwise. Fewer items are evicted than before: with 4 to 16 threads the miss ratio fell by up to
+  2.7 points, and CPU per SET fell too. The main cache of `s3fifo` evicts the same way. Affects v0.4.1, v0.5.0 and v0.5.1; in v0.4.1 `merge` had to be set, but `s3fifo`,
   then the default, merged in its main cache
 - With the segment backend, the cache could keep almost nothing once its items used more TTL
   ranges than it had segments, or after a few SETs whose TTLs no other item shared. Each TTL range
