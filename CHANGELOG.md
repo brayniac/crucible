@@ -386,9 +386,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every collection write evicts to make room for what it adds, as a string's does, and returns
   `CacheError::ValueTooLong` when that is more than the limit, without evicting; `S3Fifo` queues a
   collection from its create and evicts it as a string; a create that finds its type's slots all
-  taken evicts one of that type, the least read of 5 sampled (the first sampled under `Random`),
-  evicting up to 8 times before it returns `OutOfMemory`; and LSET counts its change, smaller or
-  larger. `Lfu` and `Random` never evict the collection being written, so a write that would need to
+  taken evicts one of that type, the least read of 5 sampled (the first sampled under `Random`) of
+  those already created, and takes the slot it freed, which no other writer's create can take
+  first; it returns `OutOfMemory` only after 9 tries that find none of that type to evict (each
+  being created, or freed), yielding to the other threads between them; and LSET counts its
+  change, smaller or larger. `Lfu` and `Random` never evict the collection being written, so a write that would need to
   returns `OutOfMemory`; `S3Fifo` can: a write that creates its collection then creates it again
   with only what it writes, and LPUSHX, RPUSHX and LSET find no key. Affects v0.3.0 to v0.5.1
 - Server: a memcache ASCII command that does not parse, such as an unknown command or `get` with no
