@@ -2500,15 +2500,10 @@ fn closed_within(stream: &mut TcpStream, bytes: &[u8], wait: Duration) -> Option
 /// shuts the connection's write side down before it closes.
 #[test]
 fn the_close_after_a_request_longer_than_the_receive_ring_is_seen() {
-    const LIMIT: usize = 256 * 1024;
-    let tuning = Tuning {
-        max_request: LIMIT,
-        ..Tuning::default()
-    };
-    let setup = Setup::tuned(false, 1, 30_000, tuning);
+    let setup = Setup::tuned(false, 1, 30_000, Tuning::default());
     let arg = b"$1\r\nk\r\n";
 
-    // Under the limit, longer than the ring, broken at the end.
+    // Longer than the ring, broken at the end.
     let mut malformed = b"*40005\r\n$4\r\nMGET\r\n".to_vec();
     for _ in 0..40_000 {
         malformed.extend(arg);
@@ -2522,7 +2517,7 @@ fn the_close_after_a_request_longer_than_the_receive_ring_is_seen() {
     quit.extend(request(&[b"QUIT"]));
 
     for (what, bytes, tail) in [
-        ("malformed", &malformed, "\r\n"),
+        ("malformed", &malformed, "-ERR protocol error\r\n"),
         ("QUIT", &quit, "+OK\r\n"),
     ] {
         for i in 0..8 {
