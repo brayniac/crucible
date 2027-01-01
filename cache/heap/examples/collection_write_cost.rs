@@ -7,8 +7,8 @@
 //! Time is the thread's time on a CPU, from `/proc/thread-self/schedstat`,
 //! so other load on the host waiting for a CPU does not count (what it does
 //! to the caches still does). Each case runs `runs` times (default 9) and
-//! prints the median and the spread (max - min) over the median, in ns per
-//! write. Compare two builds by running each more than once, alternately:
+//! prints the least and the median, in ns per write, and the spread (most
+//! less least) over the median. On a loaded host the least is the steadier. Compare two builds by running each more than once, alternately:
 //! the difference of one build's runs with each other is the floor below
 //! which a difference between the builds is not measured.
 //!
@@ -86,7 +86,10 @@ fn main() {
         ("sadd_dup", SADD, true),
     ];
 
-    println!("{:<10} {:>10} {:>8}", "case", "ns/write", "spread");
+    println!(
+        "{:<10} {:>8} {:>8} {:>8}",
+        "case", "min", "median", "spread"
+    );
     for (name, write, prefill) in cases {
         let mut samples: Vec<f64> = (0..runs)
             .map(|_| {
@@ -110,6 +113,10 @@ fn main() {
         samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let median = samples[samples.len() / 2];
         let spread = (samples[samples.len() - 1] - samples[0]) / median;
-        println!("{name:<10} {median:>10.1} {:>7.1}%", spread * 100.0);
+        println!(
+            "{name:<10} {:>8.1} {median:>8.1} {:>7.1}%",
+            samples[0],
+            spread * 100.0
+        );
     }
 }
