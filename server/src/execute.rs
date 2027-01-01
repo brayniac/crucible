@@ -1849,7 +1849,17 @@ pub fn execute_memcache_binary<C: Cache>(
             let ttl = memcache_ttl(*expiration);
 
             if *cas != 0 {
-                let len = binary_cas(cache, key, value, ttl, *cas, Opcode::Set, *opaque, false, buf);
+                let len = binary_cas(
+                    cache,
+                    key,
+                    value,
+                    ttl,
+                    *cas,
+                    Opcode::Set,
+                    *opaque,
+                    false,
+                    buf,
+                );
                 unsafe { write_buf.set_len(write_buf.len() + len) };
                 return (false, None);
             }
@@ -1902,7 +1912,17 @@ pub fn execute_memcache_binary<C: Cache>(
             let ttl = memcache_ttl(*expiration);
 
             if *cas != 0 {
-                let len = binary_cas(cache, key, value, ttl, *cas, Opcode::SetQ, *opaque, true, buf);
+                let len = binary_cas(
+                    cache,
+                    key,
+                    value,
+                    ttl,
+                    *cas,
+                    Opcode::SetQ,
+                    *opaque,
+                    true,
+                    buf,
+                );
                 unsafe { write_buf.set_len(write_buf.len() + len) };
                 return (false, None);
             }

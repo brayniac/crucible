@@ -7162,4 +7162,150 @@ mod tests {
         );
         assert!(!cache.contains(b"absent"));
     }
+
+    // ── gets and cas on each backend ───────────────────────────────────
+
+    /// A memcache binary request as [`binary_request`] makes it, with `cas`
+    /// in its CAS field.
+    fn binary_request_cas(
+        opcode: u8,
+        extras: &[u8],
+        key: &[u8],
+        value: &[u8],
+        cas: u64,
+    ) -> Vec<u8> {
+        let mut req = binary_request(opcode, extras, key, value);
+        req[16..24].copy_from_slice(&cas.to_be_bytes());
+        req
+    }
+
+    /// The CAS token ASCII `gets` answers for `key`, checking that it
+    /// answers `value` with it.
+    fn ascii_gets<C: Cache>(cache: &C, key: &str, value: &[u8], what: &str) -> u64 {
+        let input = format!("gets {key}\r\n").into_bytes();
+        let out = replies_in_chunks(cache, &input, input.len());
+        let head = format!("VALUE {key} 0 {} ", value.len()).into_bytes();
+        assert!(
+            out.starts_with(&head),
+            "{what}: gets {key} answered {:?}",
+            String::from_utf8_lossy(&out[..out.len().min(80)])
+        );
+        let rest = &out[head.len()..];
+        let eol = rest.windows(2).position(|w| w == b"\r\n").unwrap();
+        let cas: u64 = std::str::from_utf8(&rest[..eol]).unwrap().parse().unwrap();
+        let mut tail = value.to_vec();
+        tail.extend_from_slice(b"\r\nEND\r\n");
+        assert_eq!(&rest[eol + 2..], &tail[..], "{what}: gets {key} value");
+        assert_ne!(cas, 0, "{what}: 0 is memcache's no-CAS value");
+        cas
+    }
+
+    /// The reply to one ASCII `cas` of `key` to `value` with `cas`.
+    fn ascii_cas<C: Cache>(cache: &C, key: &str, value: &[u8], cas: u64) -> String {
+        let mut input = format!("cas {key} 0 0 {} {cas}\r\n", value.len()).into_bytes();
+        input.extend_from_slice(value);
+        input.extend_from_slice(b"\r\n");
+        let out = replies_in_chunks(cache, &input, input.len());
+        String::from_utf8(out).unwrap()
+    }
+
+    /// `gets` and `cas` over memcache ASCII, and a SET with a CAS value over
+    /// memcache binary, each answer alike on every backend: `gets` answers
+    /// a present key with its value and a nonzero token, `cas` stores only
+    /// with the token of the value the key holds, and a binary GET answers
+    /// the value with CAS 0. Before this, on slab `gets` answered a miss and
+    /// `cas` CLIENT_ERROR, and on every backend a binary SET ignored its CAS
+    /// value and stored. The 70,000-byte values are streamed.
+    fn check_gets_and_cas<C: Cache>(cache: &C, what: &str) {
+        let stale_of = |cas: u64| if cas == u64::MAX { cas - 1 } else { cas + 1 };
+        for len in [2, 70_000] {
+            let what = format!("{what}, {len}-byte values");
+            let v = |c: u8| vec![c; len];
+            let key = format!("k{len}");
+            let kb = key.as_bytes();
+            cache.set(kb, &v(b'a'), None).unwrap();
+
+            // ASCII: get and gets agree; cas with another token is refused,
+            // with the token stores, and the old token no longer matches.
+            let input = format!("get {key}\r\n").into_bytes();
+            let mut expected = format!("VALUE {key} 0 {len}\r\n").into_bytes();
+            expected.extend(v(b'a'));
+            expected.extend_from_slice(b"\r\nEND\r\n");
+            assert_eq!(
+                replies_in_chunks(cache, &input, input.len()),
+                expected,
+                "{what}"
+            );
+            let a = ascii_gets(cache, &key, &v(b'a'), &what);
+            assert_eq!(
+                ascii_gets(cache, &key, &v(b'a'), &what),
+                a,
+                "{what}: token is stable"
+            );
+            assert_eq!(
+                ascii_cas(cache, &key, &v(b'b'), stale_of(a)),
+                "EXISTS\r\n",
+                "{what}"
+            );
+            assert_eq!(cache.get(kb).unwrap().value(), &v(b'a')[..], "{what}");
+            assert_eq!(ascii_cas(cache, &key, &v(b'b'), a), "STORED\r\n", "{what}");
+            let b = ascii_gets(cache, &key, &v(b'b'), &what);
+            assert_ne!(a, b, "{what}: a new value has a new token");
+            assert_eq!(ascii_cas(cache, &key, &v(b'c'), a), "EXISTS\r\n", "{what}");
+            assert_eq!(
+                ascii_cas(cache, "absent", b"x", a),
+                "NOT_FOUND\r\n",
+                "{what}"
+            );
+
+            // Binary GET answers the value, with CAS 0.
+            let get = binary_request(0x00, &[], kb, b"");
+            let out = replies_in_chunks(cache, &get, get.len());
+            assert_eq!(binary_statuses(&out), [0], "{what}: binary GET");
+            assert_eq!(out[16..24], [0; 8], "{what}: binary GET answers CAS 0");
+            assert_eq!(&out[24 + 4..], &v(b'b')[..], "{what}: binary GET value");
+
+            // Binary SET and SETQ with a CAS value store only with the
+            // key's token; with 0 they store whatever the key holds.
+            for (opcode, quiet) in [(OP_SET, false), (OP_SETQ, true)] {
+                let what = format!("{what}, opcode {opcode:#x}");
+                let cur = ascii_gets(cache, &key, &v(b'b'), &what);
+                let req = binary_request_cas(opcode, &STORE_EXTRAS, kb, &v(b'x'), stale_of(cur));
+                let out = replies_in_chunks(cache, &req, 1000);
+                assert_eq!(binary_statuses(&out), [0x0002], "{what}: stale CAS");
+                assert_eq!(cache.get(kb).unwrap().value(), &v(b'b')[..], "{what}");
+
+                let req = binary_request_cas(opcode, &STORE_EXTRAS, kb, &v(b'd'), cur);
+                let out = replies_in_chunks(cache, &req, 1000);
+                let stored: &[u16] = if quiet { &[] } else { &[0] };
+                assert_eq!(binary_statuses(&out), stored, "{what}: current CAS");
+                assert_eq!(cache.get(kb).unwrap().value(), &v(b'd')[..], "{what}");
+
+                let req = binary_request_cas(opcode, &STORE_EXTRAS, b"absent", b"x", cur);
+                let out = replies_in_chunks(cache, &req, 1000);
+                assert_eq!(binary_statuses(&out), [0x0001], "{what}: absent key");
+                assert!(!cache.contains(b"absent"), "{what}");
+
+                let req = binary_request(opcode, &STORE_EXTRAS, kb, &v(b'b'));
+                let out = replies_in_chunks(cache, &req, 1000);
+                assert_eq!(binary_statuses(&out), stored, "{what}: CAS 0");
+                assert_eq!(cache.get(kb).unwrap().value(), &v(b'b')[..], "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn gets_and_cas_on_slab() {
+        check_gets_and_cas(&slab_cache_1mb(), "slab");
+    }
+
+    #[test]
+    fn gets_and_cas_on_segment() {
+        check_gets_and_cas(&segment_cache(), "segment");
+    }
+
+    #[test]
+    fn gets_and_cas_on_heap() {
+        check_gets_and_cas(&heap_cache(), "heap");
+    }
 }
