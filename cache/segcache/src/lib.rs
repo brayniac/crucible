@@ -714,8 +714,9 @@ impl SegCacheBuilder {
     /// Enable disk tier with the given configuration.
     ///
     /// When enabled, items evicted from RAM are demoted to disk storage
-    /// instead of being discarded. A disk hit is served from disk; the item
-    /// is not promoted back to RAM.
+    /// instead of being discarded. With `s3fifo`, only items whose key has
+    /// been read; see `docs/design.md`. A disk hit is served from disk; the
+    /// item is not promoted back to RAM.
     ///
     /// # Example
     ///
@@ -1536,8 +1537,8 @@ mod tests {
         );
     }
 
-    /// S3-FIFO's small queue passes on to the main cache only items read
-    /// while in it; the rest become ghosts. Only the main cache demotes to
+    /// S3-FIFO's small queue passes on to the main cache only items whose
+    /// key has been read; the rest become ghosts. Only the main cache demotes to
     /// disk, so items never read are never demoted: they are gone from the
     /// cache once the small queue evicts them, disk tier or not.
     #[test]
@@ -1590,6 +1591,33 @@ mod tests {
             "only {found} of the first {} items readable",
             n / 2
         );
+    }
+
+    /// The small queue's read count belongs to the key: a ghost keeps it, and a
+    /// GET that misses adds to it. Keys written back after such a miss reach
+    /// the disk tier, though no GET ever found them in the small queue.
+    #[test]
+    fn s3fifo_with_a_disk_tier_demotes_keys_written_back_after_a_miss() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = policy_disk_cache(dir.path(), server_s3fifo());
+        let ttl = Duration::from_secs(3600);
+        let value = [b'v'; 512];
+        for round in 0..2 {
+            for i in 0..8000 {
+                let key = format!("k:{i}");
+                let hit = cache.get(key.as_bytes()).is_some();
+                assert!(!hit || round == 1, "{key} was never written");
+                if !hit {
+                    cache.set(key.as_bytes(), &value, ttl).unwrap();
+                }
+            }
+            let demotions = cache.internal_stats().unwrap().demotions;
+            if round == 0 {
+                assert!(demotions < 100, "{demotions} demotions with no ghost read");
+            } else {
+                assert!(demotions > 1000, "only {demotions} demotions");
+            }
+        }
     }
 
     #[test]

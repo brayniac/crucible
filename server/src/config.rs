@@ -153,6 +153,8 @@ pub struct CacheConfig {
 
     /// Disk tier configuration.
     /// When enabled, items evicted from RAM are demoted to disk storage.
+    /// With `s3fifo`, only items whose key has been read; see
+    /// `docs/design.md`.
     #[serde(default)]
     pub disk: Option<DiskConfig>,
 
@@ -229,6 +231,8 @@ pub enum DiskIoBackendConfig {
 ///
 /// When enabled, the cache extends its capacity using disk storage.
 /// Items evicted from RAM are demoted to disk instead of being discarded.
+/// With `s3fifo`, only items whose key has been read; see
+/// `docs/design.md`.
 /// Segment backend only; `Config::validate` refuses an enabled disk tier with
 /// any other.
 #[derive(Debug, Clone, Deserialize)]

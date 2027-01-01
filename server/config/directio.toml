@@ -2,8 +2,8 @@
 #
 # Uses io_uring O_DIRECT for disk tier I/O, bypassing the page cache.
 # For local testing: items evicted from 64MB RAM tier are demoted to 32MB disk.
-# With policy = "s3fifo", only items read while in the small queue are; an item
-# never read is dropped (see server/config/disk-tier.toml).
+# With policy = "s3fifo", only items whose key has been read are; an item never
+# asked for is dropped (see server/config/disk-tier.toml).
 
 [logging]
 level = "info"
