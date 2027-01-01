@@ -289,3 +289,64 @@ fn removals_do_not_change_what_a_table_is_counted_as() {
         assert_eq!(cache.bytes_used(), 0, "round {round}");
     }
 }
+
+/// Threads writing to and removing from the same hashes, lists and sets,
+/// and deleting them, leave nothing counted once every key is deleted:
+/// whatever the order in which their writes, removals and frees land.
+#[test]
+fn concurrent_writes_and_deletes_leave_nothing_counted() {
+    const THREADS: usize = 4;
+    const KEYS: usize = 8;
+    let cache = std::sync::Arc::new(cache());
+    let handles: Vec<_> = (0..THREADS)
+        .map(|t| {
+            let cache = cache.clone();
+            std::thread::spawn(move || {
+                for round in 0..400 {
+                    let key = format!("k{}", (round + t) % KEYS);
+                    let k = key.as_bytes();
+                    let e = element(round % 37 + t, 1 + round % 20);
+                    // Each kind under keys of its own, so no write meets
+                    // the wrong type.
+                    let (h, l, s) = (
+                        [b"h", k].concat(),
+                        [b"l", k].concat(),
+                        [b"s", k].concat(),
+                    );
+                    match round % 7 {
+                        0..=2 => {
+                            cache.hset(&h, &e, &e, None).unwrap();
+                            cache.rpush(&l, &[&e, &e], None).unwrap();
+                            cache.sadd(&s, &[&e], None).unwrap();
+                        }
+                        3 => {
+                            cache.hdel(&h, &[&e]).unwrap();
+                            cache.lpop(&l).unwrap();
+                            cache.srem(&s, &[&e]).unwrap();
+                        }
+                        4 => {
+                            cache.ltrim(&l, 1, -1).unwrap();
+                            cache.spop(&s).unwrap();
+                            let _ = cache.hincrby(&h, b"n", 1);
+                        }
+                        _ => {
+                            cache.delete(&h);
+                            cache.delete(&l);
+                            cache.delete(&s);
+                        }
+                    }
+                }
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    for i in 0..KEYS {
+        let key = format!("k{i}");
+        for prefix in [&b"h"[..], b"l", b"s"] {
+            cache.delete(&[prefix, key.as_bytes()].concat());
+        }
+    }
+    assert_eq!(cache.bytes_used(), 0);
+}

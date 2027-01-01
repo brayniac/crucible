@@ -87,9 +87,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   new hash, list or set evicts one of its kind, the least read of 5 sampled (under `random`, the
   first sampled). Under `s3fifo` a collection that is not read or written again is evicted, as a
   string is, once newer inserts have filled the small queue's `small_queue_percent` of the
-  hashtable's slots, even with memory free. `memory_limit` counts much less than small collections
-  use: 524,288 collections of one element are counted as 24 to 29 MiB, while the process's
-  resident memory grows by about 192 MiB for hashes, 176 MiB for sets and 72 MiB for lists.
+  hashtable's slots, even with memory free. `memory_limit` counts what a collection allocates, as the
+  allocator rounds it: a hash of one small field is counted as about 384 bytes, a set of one
+  member 352 and a list of one element 144 (see Changed).
   The string commands see a hash, list or set under their key, as Redis's do: `GET`, `APPEND`,
   `INCR`, `DECR`, `INCRBY` and `DECRBY` answer WRONGTYPE, `SET` (with or without `XX`) replaces it
   and frees its memory, `SET NX` does not store, `MGET` answers nil for it, and `TTL` and `PTTL`
@@ -109,6 +109,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the cache was built
 
 ### Changed
+- **`heap-cache` library: a cache of small hashes, lists or sets holds fewer of them under the same
+  `memory_limit`**, and its resident memory stays near the limit. `bytes_used` now counts what a
+  collection allocates: its key, its container at the capacity it has grown to (the boxed inline
+  room an empty hash keeps for 8 fields and a set for 16 members, a map's table, a list's buffer),
+  and each field, value, element or member, each rounded up as the allocator rounds it: glibc's
+  malloc, or jemalloc with the crate's `jemalloc` feature (which the server's enables). It counted
+  the bytes of each key and element and a fixed 8 or 16 per element, about a sixth of what a hash
+  of one field uses and an eighth for a set: 524,288 collections of one 8-byte element with 12-byte
+  keys were counted as 22 to 30 MiB while resident memory grew by 192 MiB for hashes, 176 MiB for
+  sets and 72 MiB for lists, and are now counted as those 192, 176 and 72 MiB. With 10 or 100
+  elements each the count was a third of the growth and is now within 3% of it (measured with
+  glibc by the new `collection_memory` example). What a write adds a removal or free takes back,
+  so the count is 0 once every key is deleted. A table or buffer keeps its capacity as elements
+  are removed, and its bytes stay counted until the collection is freed. The growth of a container
+  is counted as it happens, under the collection's lock, without first making room for it: a write
+  that doubles a large list's buffer can take the cache past `memory_limit` by that buffer until
+  the next write evicts
 - The I/O runtime is ringline 0.6.12 (was 0.6.8), and metrics use metriken 0.11 (was 0.9). Metric
   names and the admin output are unchanged but for a new counter, `ringline_ring_shutdown_stale`,
   which is expected to stay 0

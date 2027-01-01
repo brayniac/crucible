@@ -40,6 +40,13 @@
 //! value. The hashtable, slot arrays and eviction queues are allocated when
 //! the cache is built and are not counted against the limit.
 //!
+//! A hash, list or set is counted as what it allocates: its key, its
+//! container at its capacity, and each field, value, element or member, each
+//! rounded up to what the allocator uses for it (glibc's malloc, or jemalloc
+//! with the `jemalloc` feature; see `alloc_size.rs`). A container keeps its
+//! capacity as elements are removed, and stays counted at it until the
+//! collection is freed.
+//!
 //! # Eviction Policies
 //!
 //! - **S3-FIFO** (default): Uses a small admission filter queue and a main cache.
