@@ -13,8 +13,9 @@ max_value_size = "64KB"
 # keeps its hashtable entry, so this indexes RAM and disk together: 8MB + 8MB
 # of the eviction benchmark's ~96-byte items (16-byte keys, 64-byte values)
 # is ~175K items, ~33% load, under the 60% in docs/operations.md ("Hashtable
-# Sizing"). With this workload the s3fifo small queue, not the table, limits
-# what the cache holds (about 1.6K items at 2^14).
+# Sizing"). With this workload the s3fifo small queue, which drops an item
+# not read while in it, keeps the cache well below that (~21K items held
+# after a 45-second run).
 hashtable_power = 16
 
 [cache.disk]

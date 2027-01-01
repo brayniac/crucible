@@ -11,11 +11,13 @@ segment_size = "1MB"
 max_value_size = "64KB"
 # 2^17 buckets = 1M slots, 64 bytes each (an 8 MiB table). The eviction
 # benchmark (benchmark-eviction-test.toml) stores 16-byte keys and 64-byte
-# values, ~96 bytes per item here, so this 32MB heap holds ~350K items: ~33%
-# load, under the 60% in docs/operations.md ("Hashtable Sizing"). At 2^14
-# (131K slots) the table was not what limited this config: the small queue
-# is 10% of the heap, and an item not read while in it leaves the cache, so
-# with this workload the cache holds a few thousand items either way.
+# values, ~96 bytes per item here, so this 32MB heap holds at most ~350K
+# items: ~33% load, under the 60% in docs/operations.md ("Hashtable
+# Sizing"). At 2^14 (131K slots) a 45-second run held ~24K items, and
+# ~56K at 2^17. What keeps it well below the heap is the small queue (10%
+# of the heap), which drops an item not read while in it; the larger table
+# keeps more ghost entries, so more keys that return are admitted to the
+# main queue.
 hashtable_power = 17
 
 [[listener]]
