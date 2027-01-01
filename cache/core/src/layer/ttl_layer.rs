@@ -1911,6 +1911,18 @@ impl TtlLayer {
             .load(std::sync::atomic::Ordering::Acquire) as usize
     }
 
+    /// [`Self::merges_in_flight`] when each pass frees a segment as it
+    /// ends, else 0: a pass frees one only when it merges two or more
+    /// segments into its spare. `MergeConfig::CLOCK` takes one, and its
+    /// pass may free none, so a write does not wait on it, or give up for
+    /// it, as for one that will free space.
+    pub(crate) fn freeing_merges_in_flight(&self) -> usize {
+        match self.config.eviction_strategy.merge_params() {
+            Some(merge) if merge.min_segments >= 2 => self.merges_in_flight(),
+            _ => 0,
+        }
+    }
+
     /// Wait for a merge pass in flight to end, within the write's budget of
     /// [`MERGE_WAIT`] ([`MergeWaitBudget`]). Returns whether one ended;
     /// `false` at once when none is in flight or the budget is spent.
@@ -2110,7 +2122,7 @@ impl TtlLayer {
             // Deferring, the write gives up for passes in flight, which free
             // space when they end. With none in flight, nothing else will:
             // no spare was left, and a segment is evicted whole at once.
-            if self.merges_in_flight() > 0 && defer_contended() {
+            if self.freeing_merges_in_flight() > 0 && defer_contended() {
                 return EvictResult::NoCandidate;
             }
             // Other passes hold the runs this one could merge, or the spares

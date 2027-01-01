@@ -413,11 +413,12 @@ impl CacheLayer {
         dispatch!(self, free_segment_count())
     }
 
-    /// Merge passes of this layer in flight on other threads: each frees a
-    /// segment when it ends. Zero for a layer that does not merge.
+    /// Merge passes of this layer in flight on other threads that each free
+    /// a segment when they end. Zero for a layer that does not merge, or
+    /// whose passes may free none (`MergeConfig::CLOCK`).
     pub(crate) fn merges_in_flight(&self) -> usize {
         match self {
-            CacheLayer::Ttl(layer) => layer.merges_in_flight(),
+            CacheLayer::Ttl(layer) => layer.freeing_merges_in_flight(),
             _ => 0,
         }
     }
