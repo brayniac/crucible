@@ -17,18 +17,30 @@
 //! or frees it. While the worker runs, a buffer is never in the pool, nor
 //! freed, while a read that writes into it is in flight. At its exit the pool
 //! frees its memory without waiting for reads in flight.
+//!
+//! A read that finds every pooled buffer in use waits for one in
+//! [`WAITERS`], first in, first out: [`release`] hands a buffer straight to
+//! the read that has waited longest, and wakes it. No waiter polls, and none
+//! holds a timer slot: [`tick`] gives each new waiter its deadline and ends
+//! the waits whose deadline has passed, which are at the front. The wait is
+//! bounded, in time ([`WAIT_TIMEOUT`]) and in the number that wait
+//! ([`max_waiters`]), so that a stalled disk does not hold every connection
+//! of the worker: a read that finds the list full fails at once.
 
 use super::handler::AsyncDiskIo;
 use crate::disk_io::LargeReadBuffer;
 use cache_core::disk::AlignedBuffer;
 use parking_lot::Mutex;
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
 use std::mem::ManuallyDrop;
 use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
 
 /// The memory a disk read writes into.
 pub(super) enum ReadBuffer {
@@ -67,17 +79,189 @@ impl ReadBuffer {
     }
 }
 
-/// Give `buffer` back: a pooled one to the worker's pool, a large one to the
-/// allocator. Only for a buffer no read in flight writes into.
+/// Give `buffer` back: a pooled one to the read that has waited longest for
+/// one, or to the worker's pool if none waits; a large one to the allocator.
+/// Only for a buffer no read in flight writes into.
 pub(super) fn release(disk_io: &Mutex<Option<AsyncDiskIo>>, buffer: ReadBuffer) {
     match buffer {
         ReadBuffer::Pooled(b) => {
-            if let Some(dio) = disk_io.lock().as_mut() {
+            if let Some(b) = hand_to_waiter(b)
+                && let Some(dio) = disk_io.lock().as_mut()
+            {
                 dio.read_buffer_pool.release(b);
             }
         }
         ReadBuffer::Large(b) => drop(b),
     }
+}
+
+// ── Waiting for a pooled buffer ─────────────────────────────────────────
+
+/// How long a read waits for a pooled buffer before it fails. The wait ends
+/// at the first [`tick`] past it, up to about a tick later (ringline ticks
+/// at least every millisecond).
+pub(super) const WAIT_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// How many reads may wait for a pooled buffer on a worker, by default: a
+/// read that finds this many waiting fails at once.
+pub(super) const DEFAULT_MAX_WAITERS: usize = 256;
+
+/// A read waiting for a pooled buffer.
+#[derive(Default)]
+struct Waiter {
+    /// The buffer [`release`] handed it, until the read takes it.
+    buffer: Option<AlignedBuffer>,
+    /// Whom to wake when it is handed a buffer or its wait ends.
+    waker: Option<Waker>,
+    /// Set by [`tick`] when it first sees the waiter.
+    deadline: Option<Instant>,
+    /// Its deadline passed: it has left the list, and gets no buffer.
+    expired: bool,
+}
+
+thread_local! {
+    /// This worker's reads waiting for a pooled buffer, longest waiting
+    /// first. Only reads that found the pool empty are here, and a buffer
+    /// goes back to the pool only when none is: while one waits, the pool
+    /// is empty.
+    static WAITERS: RefCell<VecDeque<Rc<RefCell<Waiter>>>> =
+        const { RefCell::new(VecDeque::new()) };
+    /// See [`max_waiters`].
+    static MAX_WAITERS: Cell<usize> = const { Cell::new(DEFAULT_MAX_WAITERS) };
+    /// The reaper's waker, while it waits for orphaned reads.
+    static REAPER: RefCell<Option<Waker>> = const { RefCell::new(None) };
+}
+
+/// Set how many reads may wait for a pooled buffer on this worker.
+pub(super) fn configure_worker(max_waiters: usize) {
+    MAX_WAITERS.with(|m| m.set(max_waiters));
+}
+
+/// How many reads may wait for a pooled buffer on this worker.
+pub(super) fn max_waiters() -> usize {
+    MAX_WAITERS.with(Cell::get)
+}
+
+/// Hand `buffer` to the read that has waited longest for one, and wake it.
+/// Gives the buffer back if none waits.
+fn hand_to_waiter(buffer: AlignedBuffer) -> Option<AlignedBuffer> {
+    // `try_with`: the thread may be exiting.
+    let Ok(Some(waiter)) = WAITERS.try_with(|w| w.borrow_mut().pop_front()) else {
+        return Some(buffer);
+    };
+    let mut waiter = waiter.borrow_mut();
+    waiter.buffer = Some(buffer);
+    if let Some(waker) = waiter.waker.take() {
+        waker.wake();
+    }
+    None
+}
+
+/// Take a pooled buffer from `allocate`, or else wait, in turn, for one to
+/// be given back. `None`, at once, if [`max_waiters`] reads already wait;
+/// or if the wait reached its deadline. `give_back` is
+/// how a buffer handed to this read returns if the returned future is
+/// dropped before it takes it: normally [`release`].
+pub(super) async fn take_buffer(
+    allocate: impl FnOnce() -> Option<AlignedBuffer>,
+    give_back: impl FnMut(AlignedBuffer),
+) -> Option<AlignedBuffer> {
+    if let Some(buffer) = allocate() {
+        return Some(buffer);
+    }
+    let waiter = WAITERS.with(|w| {
+        let mut w = w.borrow_mut();
+        (w.len() < max_waiters()).then(|| {
+            let waiter = Rc::new(RefCell::new(Waiter::default()));
+            w.push_back(Rc::clone(&waiter));
+            waiter
+        })
+    })?;
+    let mut wait = Wait {
+        waiter: Some(waiter),
+        give_back,
+    };
+    std::future::poll_fn(|cx| wait.poll(cx)).await
+}
+
+/// A read's place in [`WAITERS`]. Dropped before the read has taken its
+/// buffer, it leaves the list, and a buffer it was handed goes back.
+struct Wait<G: FnMut(AlignedBuffer)> {
+    waiter: Option<Rc<RefCell<Waiter>>>,
+    give_back: G,
+}
+
+impl<G: FnMut(AlignedBuffer)> Wait<G> {
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Option<AlignedBuffer>> {
+        let rc = self.waiter.as_ref().expect("polled after it ended");
+        let mut waiter = rc.borrow_mut();
+        if let Some(buffer) = waiter.buffer.take() {
+            drop(waiter);
+            self.waiter = None;
+            return Poll::Ready(Some(buffer));
+        }
+        if waiter.expired {
+            drop(waiter);
+            self.waiter = None;
+            return Poll::Ready(None);
+        }
+        match &mut waiter.waker {
+            Some(w) => w.clone_from(cx.waker()),
+            None => waiter.waker = Some(cx.waker().clone()),
+        }
+        Poll::Pending
+    }
+}
+
+impl<G: FnMut(AlignedBuffer)> Drop for Wait<G> {
+    fn drop(&mut self) {
+        let Some(rc) = self.waiter.take() else {
+            return;
+        };
+        // Handed a buffer, or expired: no longer in the list.
+        let buffer = rc.borrow_mut().buffer.take();
+        match buffer {
+            Some(buffer) => (self.give_back)(buffer),
+            None => {
+                let _ = WAITERS.try_with(|w| w.borrow_mut().retain(|x| !Rc::ptr_eq(x, &rc)));
+            }
+        }
+    }
+}
+
+/// Give each waiter [`tick`] has not seen yet its deadline, `now` plus
+/// [`WAIT_TIMEOUT`], and end the waits whose deadline is past `now`. As the
+/// waiters are in the order they came and all wait as long, those are at
+/// the front.
+fn expire_waiters(now: Instant) {
+    WAITERS.with(|w| {
+        let mut w = w.borrow_mut();
+        for waiter in w.iter().rev() {
+            let mut waiter = waiter.borrow_mut();
+            if waiter.deadline.is_some() {
+                break;
+            }
+            waiter.deadline = Some(now + WAIT_TIMEOUT);
+        }
+        while let Some(front) = w.front() {
+            let mut waiter = front.borrow_mut();
+            if waiter.deadline.is_some_and(|d| d > now) {
+                break;
+            }
+            waiter.expired = true;
+            if let Some(waker) = waiter.waker.take() {
+                waker.wake();
+            }
+            drop(waiter);
+            w.pop_front();
+        }
+    });
+}
+
+/// How many reads wait for a pooled buffer on this worker.
+#[cfg(test)]
+fn waiting() -> usize {
+    WAITERS.with(|w| w.borrow().len())
 }
 
 /// A read whose task was dropped while it was in flight, and the buffer it
@@ -119,6 +303,11 @@ impl<F: Future<Output = io::Result<i32>> + Unpin + 'static> Drop for InFlight<F>
         // dropped, which leaks its buffer.
         let _ = ORPHANED.try_with(|o| o.borrow_mut().push(orphan));
         let _ = ADDED.try_with(|a| a.set(true));
+        // A running reaper takes the new orphan up at once, not when a read
+        // it already waits on completes: that one could be slow.
+        if let Ok(Some(reaper)) = REAPER.try_with(|r| r.borrow_mut().take()) {
+            reaper.wake();
+        }
     }
 }
 
@@ -156,11 +345,14 @@ pub(super) async fn read<F: Future<Output = io::Result<i32>> + Unpin + 'static>(
     (buffer, result)
 }
 
-/// From `on_tick`: see that the reads of dropped tasks are awaited. Starts
-/// the reaper if orphans were added and none runs. A running one waits for
-/// the read of an earlier orphan, and takes up the new ones when that read
-/// completes.
+/// From `on_tick`: end the waits for a pooled buffer that are past their
+/// deadline, and see that the reads of dropped tasks are awaited. Starts the
+/// reaper if orphans were added and none runs. A running one is woken when
+/// an orphan is added.
 pub(super) fn tick(disk_io: &Arc<Mutex<Option<AsyncDiskIo>>>) {
+    if WAITERS.with(|w| !w.borrow().is_empty()) {
+        expire_waiters(Instant::now());
+    }
     if !ADDED.with(Cell::get) || REAPING.with(Cell::get) {
         return;
     }
@@ -199,8 +391,10 @@ fn poll_orphans(cx: &mut Context<'_>, mut release: impl FnMut(ReadBuffer)) -> Po
     });
     ORPHANED.with(|o| o.borrow_mut().append(&mut orphans));
     if ORPHANED.with(|o| o.borrow().is_empty()) {
+        REAPER.with(|r| *r.borrow_mut() = None);
         Poll::Ready(())
     } else {
+        REAPER.with(|r| *r.borrow_mut() = Some(cx.waker().clone()));
         Poll::Pending
     }
 }
@@ -276,5 +470,173 @@ mod tests {
         assert!(matches!(buffer, ReadBuffer::Pooled(_)));
         drop(reading);
         assert!(ORPHANED.with(|o| o.borrow().is_empty()));
+    }
+
+    /// A buffer given back goes to the waiter `hand_to_waiter` picks, or to
+    /// the pool if none waits: what `release` does.
+    fn give_back(pool: &RefCell<AlignedBufferPool>, buffer: AlignedBuffer) {
+        if let Some(b) = hand_to_waiter(buffer) {
+            pool.borrow_mut().release(b);
+        }
+    }
+
+    /// Start a wait for a buffer of `pool`, polled once.
+    fn start_wait<'a>(
+        pool: &'a RefCell<AlignedBufferPool>,
+        cx: &mut Context<'_>,
+    ) -> Pin<Box<dyn Future<Output = Option<AlignedBuffer>> + 'a>> {
+        let mut f: Pin<Box<dyn Future<Output = Option<AlignedBuffer>> + 'a>> =
+            Box::pin(take_buffer(
+                || pool.borrow_mut().allocate(),
+                |b| give_back(pool, b),
+            ));
+        assert!(f.as_mut().poll(cx).is_pending(), "the pool is empty");
+        f
+    }
+
+    /// Reads that find every buffer in use are given them as they come
+    /// back, longest waiting first.
+    #[test]
+    fn waiting_reads_are_served_in_order() {
+        let pool = RefCell::new(AlignedBufferPool::new(2, 4096, 4096));
+        let mut cx = Context::from_waker(Waker::noop());
+        let a = pool.borrow_mut().allocate().unwrap();
+        let b = pool.borrow_mut().allocate().unwrap();
+        let mut waits: Vec<_> = (0..4).map(|_| start_wait(&pool, &mut cx)).collect();
+        assert_eq!(waiting(), 4);
+
+        give_back(&pool, a);
+        assert!(waits[1].as_mut().poll(&mut cx).is_pending());
+        let Poll::Ready(Some(first)) = waits[0].as_mut().poll(&mut cx) else {
+            panic!("the first to wait is served first");
+        };
+        give_back(&pool, b);
+        assert!(waits[2].as_mut().poll(&mut cx).is_pending());
+        let Poll::Ready(Some(second)) = waits[1].as_mut().poll(&mut cx) else {
+            panic!("then the second");
+        };
+        give_back(&pool, first);
+        give_back(&pool, second);
+        for w in &mut waits[2..] {
+            assert!(matches!(w.as_mut().poll(&mut cx), Poll::Ready(Some(_))));
+        }
+        assert_eq!(waiting(), 0);
+        assert!(pool.borrow_mut().allocate().is_none(), "none went to the pool");
+    }
+
+    /// A waiter whose task is dropped leaves the list, and a buffer handed
+    /// to it before it took it goes on to the next waiter.
+    #[test]
+    fn a_dropped_waiter_loses_no_buffer() {
+        let pool = RefCell::new(AlignedBufferPool::new(1, 4096, 4096));
+        let mut cx = Context::from_waker(Waker::noop());
+        let a = pool.borrow_mut().allocate().unwrap();
+        let w0 = start_wait(&pool, &mut cx);
+        let w1 = start_wait(&pool, &mut cx);
+        let mut w2 = start_wait(&pool, &mut cx);
+        // Dropped while waiting: it leaves the list.
+        drop(w1);
+        assert_eq!(waiting(), 2);
+        // Handed the buffer, then dropped before it takes it: the buffer goes
+        // to the next in turn, skipping the one gone.
+        give_back(&pool, a);
+        assert_eq!(waiting(), 1);
+        drop(w0);
+        assert_eq!(waiting(), 0);
+        let Poll::Ready(Some(a)) = w2.as_mut().poll(&mut cx) else {
+            panic!("the buffer went on to the next waiter");
+        };
+        drop(w2);
+        give_back(&pool, a);
+        assert!(pool.borrow_mut().allocate().is_some(), "back in the pool");
+    }
+
+    /// Past `max_waiters`, a read that finds no buffer fails at once.
+    #[test]
+    fn past_the_bound_a_read_fails_at_once() {
+        configure_worker(2);
+        let pool = RefCell::new(AlignedBufferPool::new(1, 4096, 4096));
+        let mut cx = Context::from_waker(Waker::noop());
+        let a = pool.borrow_mut().allocate().unwrap();
+        let _w0 = start_wait(&pool, &mut cx);
+        let _w1 = start_wait(&pool, &mut cx);
+        let mut third = Box::pin(take_buffer(
+            || pool.borrow_mut().allocate(),
+            |b| give_back(&pool, b),
+        ));
+        assert!(matches!(third.as_mut().poll(&mut cx), Poll::Ready(None)));
+        assert_eq!(waiting(), 2);
+        drop(third);
+        pool.borrow_mut().release(a);
+    }
+
+    /// A wait ends without a buffer at the first tick past its deadline,
+    /// which the first tick to see it sets.
+    #[test]
+    fn a_wait_ends_at_its_deadline() {
+        let pool = RefCell::new(AlignedBufferPool::new(1, 4096, 4096));
+        let mut cx = Context::from_waker(Waker::noop());
+        let a = pool.borrow_mut().allocate().unwrap();
+        let t0 = Instant::now();
+        let mut w0 = start_wait(&pool, &mut cx);
+        expire_waiters(t0);
+        let mut w1 = start_wait(&pool, &mut cx);
+        expire_waiters(t0 + WAIT_TIMEOUT / 2);
+        assert_eq!(waiting(), 2);
+        expire_waiters(t0 + WAIT_TIMEOUT);
+        assert!(matches!(w0.as_mut().poll(&mut cx), Poll::Ready(None)));
+        assert!(w1.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(waiting(), 1);
+        drop(w0);
+        assert_eq!(waiting(), 1, "an expired wait is no longer in the list");
+        expire_waiters(t0 + WAIT_TIMEOUT / 2 + WAIT_TIMEOUT);
+        assert!(matches!(w1.as_mut().poll(&mut cx), Poll::Ready(None)));
+        assert_eq!(waiting(), 0);
+        give_back(&pool, a);
+        assert!(pool.borrow_mut().allocate().is_some());
+    }
+
+    /// A reaper that waits on a slow read is woken when another read is
+    /// orphaned, so that one's buffer comes back when it completes.
+    #[test]
+    fn the_reaper_is_woken_by_a_new_orphan() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Count(AtomicUsize);
+        impl std::task::Wake for Count {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let count = Arc::new(Count(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&count));
+        let mut cx = Context::from_waker(&waker);
+        let mut pool = AlignedBufferPool::new(2, 4096, 4096);
+        let slow = Rc::new(Cell::new(None));
+        let mut reads = Vec::new();
+        for done in [Rc::clone(&slow), Rc::new(Cell::new(None))] {
+            let buffer = ReadBuffer::Pooled(pool.allocate().unwrap());
+            let fake = FakeRead(Rc::clone(&done));
+            let mut r = Box::pin(read(buffer, move |_| Ok(fake)));
+            assert!(r.as_mut().poll(&mut cx).is_pending());
+            reads.push((r, done));
+        }
+        let (fast, fast_done) = reads.pop().unwrap();
+        let (slow_read, _) = reads.pop().unwrap();
+        drop(slow_read);
+        let mut released = Vec::new();
+        assert!(poll_orphans(&mut cx, |b| released.push(b)).is_pending());
+        assert_eq!(count.0.load(Ordering::Relaxed), 0);
+        drop(fast);
+        assert_eq!(count.0.load(Ordering::Relaxed), 1, "the reaper is woken");
+        fast_done.set(Some(4096));
+        assert!(poll_orphans(&mut cx, |b| released.push(b)).is_pending());
+        assert_eq!(released.len(), 1, "the fast read's buffer is back");
+        slow.set(Some(4096));
+        assert!(poll_orphans(&mut cx, |b| released.push(b)).is_ready());
+        assert_eq!(released.len(), 2);
+        for b in released {
+            let ReadBuffer::Pooled(b) = b else { panic!() };
+            pool.release(b);
+        }
     }
 }

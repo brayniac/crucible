@@ -10,6 +10,11 @@ mod timer;
 
 pub use server::{run, run_shared};
 
+/// Pooled disk read buffers per worker. Each disk read of a GET or of a key
+/// holds one while in flight; ringline allows 256 disk commands in flight
+/// per worker, which these share with reads of large items and flushes.
+const READ_BUFFER_COUNT: usize = 64;
+
 mod server {
     use crate::config::{Config, DiskIoBackendConfig};
     use crate::disk_io::DiskIoWorkerConfig;
@@ -111,6 +116,21 @@ mod server {
             .filter(|&n| n > 0)
             .unwrap_or(8192u16);
 
+        // `CRUCIBLE_DISK_READ_BUFFERS`: pooled disk read buffers per worker;
+        // `CRUCIBLE_DISK_READ_WAITERS`: disk reads that may wait for one.
+        // Test hooks, so that tests can fill the pool and the wait list with
+        // a few clients.
+        let env_count = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+        };
+        let read_buffer_count = env_count("CRUCIBLE_DISK_READ_BUFFERS")
+            .filter(|&n| n > 0)
+            .unwrap_or(super::READ_BUFFER_COUNT);
+        let max_disk_read_waiters = env_count("CRUCIBLE_DISK_READ_WAITERS")
+            .unwrap_or(super::disk_read::DEFAULT_MAX_WAITERS);
+
         // Determine disk I/O backend
         let disk_io_backend = config.worker_disk_io_backend();
 
@@ -171,7 +191,7 @@ mod server {
                 Some(DiskIoWorkerConfig {
                     backend: cache_core::DiskIoBackend::DirectIo,
                     path: disk_config.path.to_string_lossy().into_owned(),
-                    read_buffer_count: 64,
+                    read_buffer_count,
                     read_buffer_size: crate::disk_io::read_buffer_size(
                         crate::disk_io::DISK_BLOCK_SIZE,
                     ),
@@ -194,7 +214,7 @@ mod server {
                 Some(DiskIoWorkerConfig {
                     backend: cache_core::DiskIoBackend::Nvme { device_path, nsid },
                     path: String::new(),
-                    read_buffer_count: 64,
+                    read_buffer_count,
                     read_buffer_size: crate::disk_io::read_buffer_size(
                         crate::disk_io::DISK_BLOCK_SIZE,
                     ),
@@ -229,6 +249,7 @@ mod server {
                     send_copy_slot_size: send_copy_slot_size as usize,
                     send_copy_count: send_copy_count as usize,
                     set_retry_timeout_us: config.cache.set_retry_timeout_us,
+                    max_disk_read_waiters,
                     disk_io_config: disk_io_worker_config.as_ref().map(|c| DiskIoWorkerConfig {
                         backend: c.backend.clone(),
                         path: c.path.clone(),

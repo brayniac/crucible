@@ -45,6 +45,8 @@ pub(crate) struct HandlerConfig<C: Cache> {
     /// Maximum time (in microseconds) to retry a SET that failed due to
     /// eviction pressure. 0 disables retry.
     pub set_retry_timeout_us: u64,
+    /// How many disk reads may wait for a pooled read buffer on a worker.
+    pub max_disk_read_waiters: usize,
     /// Disk I/O configuration. When set, workers open the device/file
     /// lazily on first accept and enable disk read support.
     pub disk_io_config: Option<DiskIoWorkerConfig>,
@@ -163,6 +165,7 @@ impl<C: Cache + 'static> AsyncEventHandler for AsyncServerHandler<C> {
 
         let config = take_config::<C>();
         send_pool::configure_worker(config.send_copy_count, config.send_copy_slot_size);
+        disk_read::configure_worker(config.max_disk_read_waiters);
 
         AsyncServerHandler {
             cache: config.cache,
@@ -671,14 +674,6 @@ enum KeyRead {
     Failed,
 }
 
-/// How long `read_key` waits between attempts to take a pooled read buffer.
-const BUFFER_WAIT: std::time::Duration = std::time::Duration::from_micros(50);
-
-/// How long `read_key` tries to take a pooled read buffer before the read
-/// fails. A time and not a count of attempts: a wait without a timer slot
-/// can take a millisecond (see `timer::pause`).
-const BUFFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
-
 /// How often, at most, a worker logs that a disk read found no read buffer.
 const NO_BUFFER_LOG_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -689,30 +684,30 @@ thread_local! {
         const { std::cell::Cell::new((None, 0)) };
 }
 
-/// Take one of the worker's pooled read buffers, waiting up to `timeout` for
-/// one to be returned if all are in use. `None` if disk I/O is not
-/// initialized or none came back in time; the latter is logged, at most once
-/// every [`NO_BUFFER_LOG_EVERY`].
+/// Take one of the worker's pooled read buffers, or wait in turn for one to
+/// be given back if all are in use (see `disk_read`). `None` if disk I/O is
+/// not initialized, or if no buffer came: too many reads already wait, or
+/// the wait reached its deadline. The latter are logged, at most once every
+/// [`NO_BUFFER_LOG_EVERY`].
 async fn take_read_buffer(
     disk_io: &Arc<Mutex<Option<AsyncDiskIo>>>,
-    timeout: std::time::Duration,
 ) -> Option<cache_core::disk::AlignedBuffer> {
-    let mut deadline = None;
-    loop {
-        let allocated = match disk_io.lock().as_mut() {
-            Some(dio) => dio.read_buffer_pool.allocate(),
-            None => return None,
-        };
-        if allocated.is_some() {
-            return allocated;
+    let mut initialized = true;
+    let allocate = || match disk_io.lock().as_mut() {
+        Some(dio) => dio.read_buffer_pool.allocate(),
+        None => {
+            initialized = false;
+            None
         }
-        let deadline = deadline.get_or_insert_with(|| ringline::Deadline::after(timeout));
-        if deadline.remaining().is_zero() {
-            log_no_read_buffer(disk_io);
-            return None;
-        }
-        timer::pause(BUFFER_WAIT).await;
+    };
+    let taken = disk_read::take_buffer(allocate, |b| {
+        disk_read::release(disk_io, ReadBuffer::Pooled(b))
+    })
+    .await;
+    if taken.is_none() && initialized {
+        log_no_read_buffer(disk_io);
     }
+    taken
 }
 
 /// Log that a disk read failed for want of a read buffer, unless this worker
@@ -752,7 +747,7 @@ async fn read_key<'c, C: Cache>(
         segment_id: params.segment_id,
         pool_id: params.pool_id,
     };
-    let Some(buffer) = take_read_buffer(disk_io, BUFFER_TIMEOUT).await else {
+    let Some(buffer) = take_read_buffer(disk_io).await else {
         return KeyRead::Failed;
     };
     DISK_KEY_READS.increment();
@@ -827,9 +822,9 @@ async fn submit_and_await_disk_read<'c, C: Cache>(
         connection.write_miss_response(response_ctx);
     };
 
-    // 1. Take a pooled read buffer. With all in use, the GET is a miss at
-    // once rather than one more task waiting on an overloaded worker.
-    let Some(buffer) = take_read_buffer(disk_io, std::time::Duration::ZERO).await else {
+    // 1. Take a pooled read buffer, waiting in turn for one if all are in
+    // use. Past the wait's bounds, the GET is a miss.
+    let Some(buffer) = take_read_buffer(disk_io).await else {
         DISK_READ_ERRORS.increment();
         MISSES.increment();
         connection.key_memo.clear();
