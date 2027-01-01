@@ -1897,13 +1897,18 @@ impl HeapCache {
     /// each is a distinct slot freed by another thread, and at most the
     /// type's slot count of them are passed over.
     ///
-    /// `OutOfMemory` when no slot of the type holds an item to evict, when
-    /// more than `FULL_TABLE_EVICTIONS` lost evictions find the victim's slot
-    /// not yet freed (a create that has not published it, or a write
-    /// between unlinking and freeing it), or when more than the type's slot
-    /// count find it freed. Every other round returns, so the loop runs at
-    /// most `FULL_TABLE_EVICTIONS + slots + 1` rounds, each of at most
-    /// [`EVICTION_SAMPLES`] samples.
+    /// A round that finds nothing to evict (every slot of the type holds a
+    /// create not yet published, or `key`), or whose victim's slot is not
+    /// yet freed (another write is between unlinking and freeing it), waits
+    /// on other threads: it yields and tries again, up to
+    /// `FULL_TABLE_EVICTIONS` such rounds.
+    ///
+    /// So a create is refused with `OutOfMemory` only after more than
+    /// `FULL_TABLE_EVICTIONS` rounds that waited on others, or more than the
+    /// type's slot count lost to others' progress. Every other round
+    /// returns, so the loop runs at most `FULL_TABLE_EVICTIONS + slots + 1`
+    /// rounds, each of at most [`EVICTION_SAMPLES`] samples; a table with
+    /// nothing to evict is refused after `FULL_TABLE_EVICTIONS + 1`.
     ///
     /// [`Slot::stamp`]: slot::Slot::stamp
     fn allocate_typed(&self, key: &[u8], value_type: ValueType) -> CacheResult<(u32, u16, u32)> {
@@ -1938,7 +1943,14 @@ impl HeapCache {
                     return Ok(self.typed_slot_ids(value_type, idx));
                 }
                 Evicted::Lost { freed: true } if raced < slots => raced += 1,
-                Evicted::Lost { freed: false } if stalled < FULL_TABLE_EVICTIONS => stalled += 1,
+                Evicted::Lost { freed: false } | Evicted::Nothing
+                    if stalled < FULL_TABLE_EVICTIONS =>
+                {
+                    stalled += 1;
+                    // The creates and frees in flight are other threads'
+                    // to finish: let them run before looking again.
+                    std::thread::yield_now();
+                }
                 Evicted::Lost { .. } => {
                     diag(2);
                     return Err(CacheError::OutOfMemory);

@@ -789,17 +789,29 @@ fn a_create_whose_victims_are_all_freed_by_others_is_refused() {
 }
 
 /// A table whose slots are all taken by creates that have not written
-/// their collections has nothing to evict: a create is refused at once.
+/// their collections has nothing to evict: a create waits on them for
+/// `FULL_TABLE_EVICTIONS` rounds, then is refused, and does not spin.
 #[test]
 fn a_table_with_nothing_to_evict_refuses_a_create() {
     for policy in POLICIES {
         let cache = Arc::new(cache(policy, 8, 64 * 1024 * 1024));
         while cache.hash_storage.allocate().is_some() {}
-        let refused = bounded({
+        let (rounds, refused) = bounded({
             let cache = Arc::clone(&cache);
-            move || cache.hset(b"new", b"f", b"v", None).map(|_| ())
+            move || {
+                fn count(_: &HeapCache) {
+                    EVICTIONS.set(EVICTIONS.get() + 1);
+                    PAUSE.set(Some((Pause::Sample, count)));
+                }
+                EVICTIONS.set(0);
+                PAUSE.set(Some((Pause::Sample, count)));
+                let refused = cache.hset(b"new", b"f", b"v", None).map(|_| ());
+                PAUSE.set(None);
+                (EVICTIONS.get(), refused)
+            }
         });
         assert_eq!(refused, Err(CacheError::OutOfMemory), "{policy:?}");
+        assert_eq!(rounds, FULL_TABLE_EVICTIONS + 1, "{policy:?}");
     }
 }
 
