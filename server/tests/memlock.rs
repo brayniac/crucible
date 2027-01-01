@@ -293,8 +293,19 @@ fn pipelined_gets(addr: SocketAddr) -> (TcpStream, Vec<u8>, Vec<u8>, End) {
     (s, got, want, end)
 }
 
+/// How many times a round runs when each run meets a zero-copy send the
+/// kernel refused for what other processes of the user hold.
+const ATTEMPTS: usize = 5;
+
 /// Every reply arrives, in order and with the right bytes, though the
 /// replies in flight are far past the limit.
+///
+/// The limit is shared by every process of the user: other test processes
+/// can use it up, the kernel then refuses a zero-copy send, and the server
+/// closes that connection. Such a refusal is counted in `send_failures`, and
+/// a round that is closed after one runs again; the refusal pauses zero copy
+/// for a second or more, so the next run normally sends by copy. A close
+/// with no refusal counted fails at once.
 /// Serial: the servers of both tests would share the user's one allowance.
 #[test]
 #[serial]
@@ -305,20 +316,36 @@ fn pipelined_large_replies_all_arrive_under_a_low_memlock_limit() {
     let server = start(MEMLOCK, None);
     load(server.addr);
     for round in 0..3 {
-        let (_s, got, want, end) = pipelined_gets(server.addr);
-        assert!(
-            got == want[..got.len()],
-            "round {round}: a reply came out of place after {} bytes",
-            got.iter().zip(&want).take_while(|(a, b)| a == b).count()
-        );
-        assert_eq!(
-            end,
-            End::Full,
-            "round {round}: {} of {} replies arrived (if this machine runs other \
-             io_uring programs as this user, they share the allowance)",
-            got.len() as f64 / reply(0).len() as f64,
-            KEYS
-        );
+        for attempt in 1.. {
+            let failures = metric(&server, "send_failures");
+            let (_s, got, want, end) = pipelined_gets(server.addr);
+            assert!(
+                got == want[..got.len().min(want.len())],
+                "round {round}: a reply came out of place after {} bytes",
+                got.iter().zip(&want).take_while(|(a, b)| a == b).count()
+            );
+            let arrived = got.len() as f64 / reply(0).len() as f64;
+            let refused = metric(&server, "send_failures") > failures;
+            if end == End::Closed && refused {
+                assert!(
+                    attempt < ATTEMPTS,
+                    "round {round}: the kernel refused a zero-copy send in each \
+                     of {ATTEMPTS} attempts (other processes of this user hold \
+                     the allowance)"
+                );
+                eprintln!(
+                    "round {round}: {arrived} of {KEYS} replies arrived, a \
+                     zero-copy send refused; running the round again"
+                );
+                continue;
+            }
+            assert_eq!(
+                end,
+                End::Full,
+                "round {round}: {arrived} of {KEYS} replies arrived, no send refused"
+            );
+            break;
+        }
     }
 }
 
@@ -855,8 +882,18 @@ fn zero_copy_resumes_once_the_allowance_is_free() {
              programs as this user, they share the allowance)"
         );
         std::thread::sleep(Duration::from_millis(250));
+        let failures = metric(&server, "send_failures");
         let (_s, got, want, end) = pipelined_gets(server.addr);
-        assert!(got == want[..got.len()], "a reply came out of place");
+        assert!(
+            got == want[..got.len().min(want.len())],
+            "a reply came out of place"
+        );
+        // Other processes of the user may hold the allowance: a refusal
+        // counted means it is not free yet, and the pause starts again.
+        if end == End::Closed && metric(&server, "send_failures") > failures {
+            eprintln!("a zero-copy send refused: the allowance is not free yet");
+            continue;
+        }
         assert_eq!(end, End::Full, "a send failed with the allowance free");
     }
     // Zero copy is in use again: a reply within the budget is not sent by
