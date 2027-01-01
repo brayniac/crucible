@@ -119,6 +119,9 @@ enum Pause {
     /// After a create of a hash, list or set evicted one of its type for its
     /// slot, before it takes the slot (`HeapCache::allocate_typed`).
     SlotFreed,
+    /// Before an eviction for a create's slot samples its victim
+    /// (`HeapCache::evict_collection`).
+    Sample,
     /// After an eviction for a create's slot has chosen its victim, before
     /// it unlinks it (`HeapCache::evict_collection`).
     Evict,
@@ -1972,6 +1975,52 @@ impl HeapCache {
         (idx, generation, stamp)
     }
 
+    /// Sample an occupied slot of `value_type` (a hash, list or set) that
+    /// an entry of the hashtable names, passing over one that holds `keep`:
+    /// its key, its location and its frequency, read without counting an
+    /// access as LFU eviction does. A slot no entry names is passed over:
+    /// a create that has written its collection but not yet published it,
+    /// or one another write is unlinking. Its unlink would fail, and under
+    /// LFU its frequency, 0, would make it the victim of every sample that
+    /// sees it.
+    fn sample_published_slot(
+        &self,
+        value_type: ValueType,
+        start: u32,
+        offset: u32,
+        keep: &[u8],
+    ) -> Option<(Vec<u8>, TypedLocation, u8)> {
+        let bound = match value_type {
+            ValueType::Hash => self.hash_storage.high_water(),
+            ValueType::List => self.list_storage.high_water(),
+            ValueType::Set => self.set_storage.high_water(),
+            ValueType::String => return None,
+        };
+        sample_slot(start, offset, bound, |idx| {
+            let (key, generation) = match value_type {
+                ValueType::Hash => {
+                    let generation = self.hash_storage.get(idx)?.generation();
+                    (self.hash_storage.get_key(idx, generation)?, generation)
+                }
+                ValueType::List => {
+                    let generation = self.list_storage.get(idx)?.generation();
+                    (self.list_storage.get_key(idx, generation)?, generation)
+                }
+                ValueType::Set => {
+                    let generation = self.set_storage.get(idx)?.generation();
+                    (self.set_storage.get_key(idx, generation)?, generation)
+                }
+                ValueType::String => return None,
+            };
+            if key.as_slice() == keep {
+                return None;
+            }
+            let loc = TypedLocation::with_type(value_type, idx, generation);
+            let freq = self.hashtable.get_item_frequency(&key, loc.to_location())?;
+            Some((key, loc, freq))
+        })
+    }
+
     /// Evict one hash, list or set of `value_type`, not `keep`'s, and keep
     /// its slot for the caller (see [`Evicted`]). Of [`EVICTION_SAMPLES`]
     /// sampled, the least frequently read is evicted under LFU and S3-FIFO,
@@ -1980,27 +2029,17 @@ impl HeapCache {
     /// queue entry is then stale, and dropped when it reaches the head of
     /// its queue.
     fn evict_collection(&self, value_type: ValueType, keep: &[u8]) -> Evicted {
+        #[cfg(all(test, not(feature = "loom")))]
+        self.pause_at(Pause::Sample);
         let start = self.eviction_counter.fetch_add(1, Ordering::Relaxed);
         let random = matches!(self.eviction_state, EvictionState::Random);
         let mut victim: Option<(Vec<u8>, TypedLocation, u8)> = None;
         for i in 0..EVICTION_SAMPLES as u32 {
-            let sampled = match value_type {
-                ValueType::Hash => self.sample_hash_slot(start, i, Some(keep)),
-                ValueType::List => self.sample_list_slot(start, i, Some(keep)),
-                ValueType::Set => self.sample_set_slot(start, i, Some(keep)),
-                ValueType::String => return Evicted::Nothing,
-            };
-            let Some((key, idx, generation)) = sampled else {
+            let Some(sampled) = self.sample_published_slot(value_type, start, i, keep) else {
                 continue;
             };
-            let loc = TypedLocation::with_type(value_type, idx, generation);
-            // Read without counting an access, as LFU eviction does.
-            let freq = self
-                .hashtable
-                .get_item_frequency(&key, loc.to_location())
-                .unwrap_or(0);
-            if victim.as_ref().is_none_or(|v| freq < v.2) {
-                victim = Some((key, loc, freq));
+            if victim.as_ref().is_none_or(|v| sampled.2 < v.2) {
+                victim = Some(sampled);
             }
             if random {
                 break;

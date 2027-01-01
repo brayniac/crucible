@@ -705,63 +705,82 @@ thread_local! {
     static EVICTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// A table whose slots hold items no eviction can unlink (their entries
-/// gone from the hashtable, as when another write unlinks each victim
-/// first) refuses a create after `FULL_TABLE_EVICTIONS + 1` lost evictions,
-/// and does not spin.
+/// Index every hash in storage that the hashtable does not, under its slot's
+/// current generation.
+fn republish(cache: &HeapCache) {
+    for idx in 0..cache.hash_storage.capacity() as u32 {
+        let generation = cache.hash_storage.get(idx).unwrap().generation();
+        if let Some(key) = cache.hash_storage.get_key(idx, generation) {
+            let loc = TypedLocation::with_type(ValueType::Hash, idx, generation);
+            let _ = cache
+                .hashtable
+                .insert(&key, loc.to_location(), &cache.multi_type_verifier())
+                .expect("republish");
+        }
+    }
+}
+
+/// Run an HSET of a new key in `cache` on a thread of its own, with
+/// `on_evict` run, after republishing every hash, between each eviction's
+/// sample and its unlink. Returns how many evictions it made and its
+/// result.
+fn create_with(
+    cache: &Arc<HeapCache>,
+    on_evict: fn(&HeapCache),
+) -> (usize, Result<(), CacheError>) {
+    let cache = Arc::clone(cache);
+    bounded(move || {
+        thread_local! {
+            static ON_EVICT: std::cell::Cell<Option<fn(&HeapCache)>> =
+                const { std::cell::Cell::new(None) };
+        }
+        fn sample(cache: &HeapCache) {
+            republish(cache);
+            PAUSE.set(Some((Pause::Evict, evict)));
+        }
+        fn evict(cache: &HeapCache) {
+            EVICTIONS.set(EVICTIONS.get() + 1);
+            ON_EVICT.get().unwrap()(cache);
+            PAUSE.set(Some((Pause::Sample, sample)));
+        }
+        ON_EVICT.set(Some(on_evict));
+        EVICTIONS.set(0);
+        PAUSE.set(Some((Pause::Sample, sample)));
+        let result = cache.hset(b"new", b"f", b"v", None).map(|_| ());
+        PAUSE.set(None);
+        (EVICTIONS.get(), result)
+    })
+}
+
+/// A create whose every eviction finds its victim unlinked by another
+/// write that has not yet freed its slot (here, every entry unlinked
+/// between the sample and the unlink, the slots left as they are) is
+/// refused after `FULL_TABLE_EVICTIONS + 1` of them, and does not spin.
 #[test]
 fn a_create_whose_evictions_are_all_lost_is_refused() {
     for policy in FILLING_POLICIES {
         let (cache, _) = full_table(policy);
-        let cache = Arc::new(cache);
-        let (evictions, refused) = bounded({
-            let cache = Arc::clone(&cache);
-            move || {
-                fn lose(cache: &HeapCache) {
-                    if EVICTIONS.get() == 0 {
-                        cache.hashtable.clear();
-                    }
-                    EVICTIONS.set(EVICTIONS.get() + 1);
-                    PAUSE.set(Some((Pause::Evict, lose)));
-                }
-                PAUSE.set(Some((Pause::Evict, lose)));
-                let refused = cache.hset(b"new", b"f", b"v", None).map(|_| ());
-                PAUSE.set(None);
-                (EVICTIONS.get(), refused)
-            }
-        });
+        let (evictions, refused) = create_with(&Arc::new(cache), |cache| cache.hashtable.clear());
         assert_eq!(refused, Err(CacheError::OutOfMemory), "{policy:?}");
         assert_eq!(evictions, FULL_TABLE_EVICTIONS + 1, "{policy:?}");
     }
 }
 
 /// A create whose every eviction loses its victim to another write that
-/// frees the slot (here, every slot freed and taken again, by a key the
-/// hashtable does not hold, between each sample and its unlink) passes over
-/// at most the table's slot count of them, then is refused.
+/// frees the slot (here, every entry unlinked and every slot freed and
+/// taken again, by the same key, between each sample and its unlink) passes
+/// over at most the table's slot count of them, then is refused.
 #[test]
 fn a_create_whose_victims_are_all_freed_by_others_is_refused() {
     for policy in FILLING_POLICIES {
         let (cache, slots) = full_table(policy);
-        let cache = Arc::new(cache);
-        let (evictions, refused) = bounded({
-            let cache = Arc::clone(&cache);
-            move || {
-                fn free_all(cache: &HeapCache) {
-                    if EVICTIONS.get() == 0 {
-                        cache.hashtable.clear();
-                    }
-                    EVICTIONS.set(EVICTIONS.get() + 1);
-                    for idx in 0..cache.hash_storage.capacity() as u32 {
-                        cache.hash_storage.reclaim(idx);
-                        cache.hash_storage.init_slot(idx, b"x", None, 0);
-                    }
-                    PAUSE.set(Some((Pause::Evict, free_all)));
-                }
-                PAUSE.set(Some((Pause::Evict, free_all)));
-                let refused = cache.hset(b"new", b"f", b"v", None).map(|_| ());
-                PAUSE.set(None);
-                (EVICTIONS.get(), refused)
+        let (evictions, refused) = create_with(&Arc::new(cache), |cache| {
+            cache.hashtable.clear();
+            for idx in 0..cache.hash_storage.capacity() as u32 {
+                let generation = cache.hash_storage.get(idx).unwrap().generation();
+                let key = cache.hash_storage.get_key(idx, generation).unwrap();
+                cache.hash_storage.reclaim(idx);
+                cache.hash_storage.init_slot(idx, &key, None, 0);
             }
         });
         assert_eq!(refused, Err(CacheError::OutOfMemory), "{policy:?}");
