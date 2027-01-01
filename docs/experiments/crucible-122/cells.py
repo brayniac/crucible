@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Print the CRUCIBLE-122 cells, one shell command per line, in run order.
 
-Usage: cells.py <phase> where phase is control, main-0.70 ... main-0.90,
-ghost, large. Each command appends one JSON line to results/<name>.json.
+Usage: cells.py <phase>... where phase is control, validate, main-0.70 ...
+main-0.90, ghost, large. Each command appends one JSON line to results/<name>.json.
 """
 import sys, os
 sys.path.insert(0, os.path.dirname(__file__))
@@ -25,6 +25,14 @@ def main(phase):
                 n = live(load) // 16
                 yield cmd(f"control-A-{load}-s{s}",
                           f"choices --n 2 --power 16 --live {n} --seed {s} --discard 3 --measure 3")
+    elif phase == "validate":
+        # Real table in lockstep with the slot model, 2^16 buckets, one seed.
+        for ghosts in ["", " --ghosts"]:
+            for load in ["0.80", "0.85", "0.90"]:
+                for n in range(2, 9):
+                    tag = "ghost" if ghosts else "plain"
+                    yield cmd(f"validate-{tag}-{n}-{load}-s1",
+                              f"choices --n {n} --power 16 --live {live(load) // 16}{ghosts} --seed 1 --discard 3 --measure 3")
     elif phase.startswith("main-"):
         load = phase[5:]
         L = live(load)
@@ -32,7 +40,7 @@ def main(phase):
             for n in range(2, 9):
                 arm = "ABCDEFG"[n - 2]
                 yield cmd(f"main-{arm}-{load}-s{s}",
-                          f"choices --n {n} --power 20 --live {L} --seed {s} --discard 3 --measure 20")
+                          f"choices --n {n} --power 20 --live {L} --no-real --seed {s} --discard 3 --measure 20")
             for slots, arm in [(8, "H"), (16, "I")]:
                 lv = ",".join(map(str, SHAPES[(slots, load)]))
                 yield cmd(f"main-{arm}-{load}-s{s}",
@@ -42,14 +50,14 @@ def main(phase):
             for s in SEEDS:
                 for n, arm in [(2, "A"), (6, "E")]:
                     yield cmd(f"ghost-{arm}-{load}-s{s}",
-                              f"choices --n {n} --power 20 --live {live(load)} --ghosts --seed {s} --discard 3 --measure 20")
+                              f"choices --n {n} --power 20 --live {live(load)} --ghosts --no-real --seed {s} --discard 3 --measure 20")
     elif phase == "large":
         for load in ["0.80", "0.85"]:
             L = live(load) * 16
             for n in range(2, 9):
                 arm = "ABCDEFG"[n - 2]
                 yield cmd(f"large-{arm}-{load}-s1",
-                          f"choices --n {n} --power 24 --live {L} --seed 1 --discard 3 --measure 3")
+                          f"choices --n {n} --power 24 --live {L} --no-real --seed 1 --discard 3 --measure 3")
             for slots, arm in [(8, "H"), (16, "I")]:
                 shape = SHAPES[(slots, load)]
                 lv = ",".join(str(x * 16) for x in shape[:-1]) + f",{shape[-1]}"

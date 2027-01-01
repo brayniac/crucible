@@ -11,7 +11,8 @@
 //!   `bucket_indices`, the insert path's passes (matching ghost, empty slot in
 //!   least-full stable order, any ghost) and `lookup`'s scan order. The model
 //!   counts probes; every insert's outcome is compared with the real table's
-//!   and disagreements are reported. `--no-real` runs the model alone.
+//!   and disagreements are reported. `--no-real` runs the model alone, and with no ghosts a
+//!   count-only copy of it (`--slot-model` keeps the slot model).
 //! - `cascade` arms are a model only: level `i` hashes a 32-bit window of the
 //!   key's 64-bit hash, rotated right by `8 * i` bits, onto its buckets with
 //!   `(window * buckets) >> 32`. An insert goes to the first level whose
@@ -251,6 +252,92 @@ fn choice_insert(
     }
 }
 
+/// The N-choice model with no ghosts and no real table: with no ghosts a
+/// bucket has an empty slot exactly when it holds fewer than 8 live entries,
+/// so passes 2 and 4 never fire, pass 3 takes the first of the least-full
+/// candidates, and only the live count per bucket matters. Gives the same
+/// results as `run_choices` for the same arguments, faster.
+fn run_counts(a: &ChoiceArgs, stats: &mut Stats) {
+    let mut rng = a.seed;
+    let seeds = hash_seeds(&mut rng);
+    let hasher = RandomState::with_seeds(seeds[0], seeds[1], seeds[2], seeds[3]);
+    let mask = (1u64 << a.power) - 1;
+    let n = a.n;
+    let mut count = vec![0u8; 1usize << a.power];
+    // Live entries: bucket, its position in the key's scan order and the
+    // number of distinct candidate buckets, packed as bucket << 8 | pos << 4 | lines.
+    let mut live: Vec<u64> = Vec::with_capacity(a.live as usize);
+    let mut id: u64 = 0;
+
+    let insert = |id: u64, counted: bool, stats: &mut Stats, count: &mut [u8]| -> Option<u64> {
+        let hash = hasher.hash_one(&id.to_le_bytes()[..]);
+        let idx = bucket_indices(hash, mask);
+        let choices = &idx[..n];
+        let lines = distinct(choices);
+        if counted {
+            stats.misses += 1;
+            stats.miss_scanned += n as u64;
+            stats.miss_lines += lines;
+        }
+        // Stable sort by count, first entry: the first minimum.
+        let mut best = choices[0];
+        for &b in &choices[1..] {
+            if count[b] < count[best] {
+                best = b;
+            }
+        }
+        if count[best] >= 8 {
+            return None;
+        }
+        count[best] += 1;
+        let pos = choices.iter().position(|&c| c == best).unwrap() as u64;
+        Some((best as u64) << 8 | pos << 4 | lines)
+    };
+
+    while (live.len() as u64) < a.live {
+        stats.attempts_all += 1;
+        match insert(id, false, stats, &mut count) {
+            Some(e) => live.push(e),
+            None => stats.refused_all += 1,
+        }
+        id += 1;
+    }
+
+    let steps = a.live * (a.discard + a.measure);
+    let first_counted = a.live * a.discard;
+    for step in 0..steps {
+        let counted = step >= first_counted;
+        let victim = (next(&mut rng) % a.live) as usize;
+        let e = live[victim];
+        if counted {
+            stats.hits += 1;
+            stats.hit_scanned += ((e >> 4) & 0xF) + 1;
+            stats.hit_lines_prefetch += e & 0xF;
+        }
+        count[(e >> 8) as usize] -= 1;
+        loop {
+            stats.attempts_all += 1;
+            if counted {
+                stats.attempts += 1;
+            }
+            let r = insert(id, counted, stats, &mut count);
+            id += 1;
+            match r {
+                Some(e) => {
+                    live[victim] = e;
+                    break;
+                }
+                None => {
+                    stats.refused_all += 1;
+                    if counted {
+                        stats.refused += 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct ChoiceArgs {
     n: usize,
     power: u8,
@@ -487,7 +574,13 @@ fn main() {
             }
             let ghosts = flag("--ghosts");
             let real = !flag("--no-real");
-            run_choices(
+            let slot_model = flag("--slot-model");
+            let run = if ghosts || real || slot_model {
+                run_choices
+            } else {
+                run_counts
+            };
+            run(
                 &ChoiceArgs {
                     n,
                     power,
