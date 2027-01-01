@@ -5,7 +5,7 @@ Refusals: pooled events / pooled attempts with an exact (Garwood) 95%
 Poisson interval, and the range of per-seed rates. A cell with no events is
 "< 3 / attempts".
 """
-import json, math, os, sys, glob, collections
+import json, math, os, sys, collections
 
 def gammp(a, x):
     """Regularized lower incomplete gamma P(a, x)."""
@@ -44,16 +44,13 @@ def fmt(x):
     if x == 0: return "0"
     return f"{x:.2e}"
 
-def load(dirpath):
+def load(path):
     cells = collections.defaultdict(list)
-    for p in sorted(glob.glob(os.path.join(dirpath, "*.json"))):
-        with open(p) as f:
-            for line in f:
-                line = line.strip()
-                if not line: continue
+    with open(path) as f:
+        for line in f:
+            if line.strip():
                 r = json.loads(line)
-                name = r["label"].rsplit("-s", 1)[0]
-                cells[name].append(r)
+                cells[r["label"].rsplit("-s", 1)[0]].append(r)
     return cells
 
 def pooled(rs):
@@ -117,7 +114,7 @@ def table(cells, prefix, loads):
         print("\n".join(rows))
 
 if __name__ == "__main__" and "--decide" not in sys.argv:
-    d = sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("--") else os.path.join(os.path.dirname(os.path.abspath(__file__)), "results")
+    d = sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("--") else os.path.join(os.path.dirname(os.path.abspath(__file__)), "results.jsonl")
     cells = load(d)
     if "--json" in sys.argv:
         print(json.dumps({k: pooled(v) for k, v in cells.items()}, indent=1)); sys.exit()
@@ -163,4 +160,4 @@ def decision(cells):
                   f"rule passes: {passed}")
 
 if __name__ == "__main__" and "--decide" in sys.argv:
-    decision(load(os.path.join(os.path.dirname(os.path.abspath(__file__)), "results")))
+    decision(load(os.path.join(os.path.dirname(os.path.abspath(__file__)), "results.jsonl")))

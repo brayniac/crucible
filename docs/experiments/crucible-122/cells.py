@@ -2,9 +2,12 @@
 """Print the CRUCIBLE-122 cells, one shell command per line, in run order.
 
 Usage: cells.py <phase>... where phase is control, validate, main-0.70 ...
-main-0.90, ghost, large. Each command appends one JSON line to results/<name>.json.
+main-0.90, ghost, large. Each command writes one JSON line to results/<name>.json
+(not in git). Cells already in results.jsonl are left out; to keep new results,
+run `cat results/*.json >> results.jsonl` and remove results/. Set RERUN=1 to
+print every cell.
 """
-import sys, os
+import json, os, sys
 sys.path.insert(0, os.path.dirname(__file__))
 from shapes import SHAPES, LOADS, live
 
@@ -13,7 +16,15 @@ OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "results")
 SEEDS = [1, 2, 3, 4]
 LIMIT = 1800  # seconds per cell
 
+def finished():
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "results.jsonl")) as f:
+        return {json.loads(line)["label"] for line in f}
+
+DONE = set() if os.environ.get("RERUN") else finished()
+
 def cmd(name, args):
+    if name in DONE:
+        return ""
     path = os.path.join(OUT, name + ".json")
     return (f"test -s {path} || (timeout {LIMIT} {BIN} {args} --label {name} > {path}.tmp "
             f"&& mv {path}.tmp {path} || echo '{{\"label\":\"{name}\",\"cut_short\":true}}' > {path})")
@@ -70,4 +81,5 @@ if __name__ == "__main__":
     os.makedirs(OUT, exist_ok=True)
     for p in sys.argv[1:]:
         for c in main(p):
-            print(c)
+            if c:
+                print(c)
