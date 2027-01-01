@@ -308,6 +308,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   memcached closes it. Affects v0.2.0 to v0.5.1
 
 ### Fixed
+- Proxy: `[metrics] address` was read and ignored: no admin server was started, so the proxy
+  served no metrics, and gave no warning. With it set, the proxy now serves `/health`, `/ready` and
+  `/metrics` there, in the format of `crucible-server`'s admin server (shared with it), with the
+  proxy's metrics and ringline's; an address that cannot be bound stops the proxy at start. Without
+  it, nothing listens: the option now has no default (it was `0.0.0.0:9090`, where nothing
+  listened either). Of the proxy's metrics, all but `proxy_cache_set_errors` were never updated;
+  `proxy_client_connections`, `proxy_client_commands`, `proxy_parse_errors`,
+  `proxy_backend_requests`, `proxy_backend_responses`, `proxy_cache_hits` and `proxy_cache_misses`
+  now count. Affects v0.2.10 to v0.5.1
 - Proxy: a request with a value longer than 1 MiB, such as a SET, was refused as a protocol error
   and the client's connection closed. A client's values may now be up to 512 MiB, Redis's default
   `proto-max-bulk-len`. A command longer than 64 KB is now sent to the backend in pieces, so that
