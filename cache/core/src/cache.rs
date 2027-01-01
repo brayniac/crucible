@@ -8428,6 +8428,68 @@ mod tests {
             assert_eq!(cache.get(KEY).as_deref(), Some(&b"set"[..]));
         }
 
+        /// A DEL after a SET of a key returned, while an ADD of the key has
+        /// published an entry it will withdraw, removes the SET's value
+        /// (CRUCIBLE-217). The ADD's entry is unsettled until it settles,
+        /// and the DEL's lookup passes over it. Before, a DEL whose lookup
+        /// met the ADD's entry first removed it alone and answered `true`;
+        /// the ADD then found its entry gone beside the SET's and answered
+        /// `KeyExists`, and the SET's value stayed.
+        ///
+        /// One choice of bucket. The SET takes the slot after another
+        /// key's, which is then deleted, so the ADD's entry takes the first
+        /// slot and a lookup meets it first.
+        #[test]
+        fn a_del_beside_an_add_that_withdraws_removes_the_sets_value() {
+            let ttl = TtlLayerBuilder::new()
+                .layer_id(0)
+                .pool_id(0)
+                .segment_size(SEGMENT)
+                .heap_size(8 * SEGMENT)
+                .config(LayerConfig::new().with_eviction_strategy(EvictionStrategy::Fifo))
+                .build()
+                .expect("ttl layer");
+            let cache = TieredCacheBuilder::new(Arc::new(MultiChoiceHashtable::with_choices(8, 1)))
+                .with_ttl_layer(ttl)
+                .build();
+            // Another key in the key's one bucket.
+            let other = (0u32..)
+                .map(|i| format!("other{i}").into_bytes())
+                .find(|k| cache.hashtable.first_bucket(k) == cache.hashtable.first_bucket(KEY))
+                .unwrap();
+            cache.set(&other, b"x", b"", TTL).unwrap();
+            let cache_addr = &cache as *const TieredCache<MultiChoiceHashtable> as usize;
+            let deleted = Rc::new(Cell::new(None));
+            let d = Rc::clone(&deleted);
+            let set = Cell::new(None);
+            let hook = interpose::install(Box::new(move |phase| {
+                // SAFETY: `cache` outlives `hook`, which uninstalls this.
+                let cache = unsafe { &*(cache_addr as *const TieredCache<MultiChoiceHashtable>) };
+                if phase == interpose::ADD_AFTER_CHECK && d.get().is_none() {
+                    cache.set(KEY, b"set", b"", TTL).unwrap();
+                    assert!(cache.delete(&other));
+                    let verifier = cache.create_key_verifier();
+                    set.set(cache.hashtable.lookup(KEY, &verifier).map(|(l, _)| l));
+                    d.set(Some(None));
+                } else if phase == interpose::ADD_BEFORE_SETTLE && d.get() == Some(None) {
+                    let order = cache.hashtable.entries_in_lookup_order(KEY);
+                    assert_eq!(order.len(), 2);
+                    assert_eq!(
+                        Some(order[1]),
+                        set.get(),
+                        "the ADD's entry is not first; the test checks nothing"
+                    );
+                    d.set(Some(Some(cache.delete(KEY))));
+                }
+            }));
+            let add = cache.add(KEY, b"add", b"", TTL);
+            drop(hook);
+            assert_eq!(deleted.get(), Some(Some(true)), "the DEL did not run, or missed");
+            // The DEL ran after the SET, and the ADD after the DEL.
+            assert_eq!(add, Ok(()));
+            assert_eq!(cache.get(KEY).as_deref(), Some(&b"add"[..]));
+        }
+
         /// A CAS releases the copy it superseded: one key, one live item.
         #[test]
         fn a_cas_releases_the_item_it_superseded() {

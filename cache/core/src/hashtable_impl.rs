@@ -1798,9 +1798,15 @@ impl MultiChoiceHashtable {
         })
     }
 
+    /// `key`'s first choice of bucket.
+    #[cfg(test)]
+    pub(crate) fn first_bucket(&self, key: &[u8]) -> usize {
+        self.bucket_indices(self.hash_key(key))[0]
+    }
+
     /// The locations of the live entries with `key`'s tag, settled or not,
     /// in the order a lookup meets them. Some can be other keys'.
-    #[cfg(feature = "test-hooks")]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn entries_in_lookup_order(&self, key: &[u8]) -> Vec<Location> {
         let hash = self.hash_key(key);
         let tag = Self::tag_from_hash(hash);
