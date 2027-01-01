@@ -1474,23 +1474,23 @@ impl HeapCache {
     /// Called after a successful hashtable insert of the string item at
     /// `location` when using S3-FIFO policy. `stamp` is its slot's full
     /// generation, read before the item was published (see `Slot::stamp`).
-    /// Nothing is recorded if the key's entry no longer names the item: it
-    /// was removed, or the write that replaced it records its own. Not
-    /// always: an ADD, or the create of a hash, list or set, can publish its
-    /// entry next to this one and then withdraw it, finding the key present
-    /// (see `Hashtable::insert_if_absent_pinned`). If this lookup found the
-    /// withdrawing entry, neither write records an entry for the item left
-    /// indexed, and the S3-FIFO queues do not evict it until the key is
-    /// written again.
+    ///
+    /// The entry is found by its exact location ([`ExactLocationVerifier`]),
+    /// as [`Self::record_collection_insert`] finds a collection's, not by the
+    /// key's first entry: an ADD, or the create of a hash, list or set, can
+    /// publish an entry for the key next to this one and then withdraw it,
+    /// finding the key present (see `Hashtable::insert_if_absent_pinned`),
+    /// and records nothing. Had this recorded nothing on finding that entry
+    /// first, the item left indexed would be in no S3-FIFO queue, and never
+    /// evicted until the key was written again (CRUCIBLE-149). Nothing is
+    /// recorded if no entry names the item any more: another write replaced
+    /// or removed it, and frees it.
     fn maybe_record_insert(&self, key: &[u8], location: cache_core::Location, stamp: u32) {
         if let EvictionState::S3Fifo(policy) = &self.eviction_state {
-            let verifier = self.multi_type_verifier();
+            let verifier = ExactLocationVerifier::new(self.multi_type_verifier(), location);
             if let Some((bucket_index, item_info)) =
                 self.hashtable.lookup_for_tracking(key, &verifier)
             {
-                if item_info & cache_core::Location::MAX_RAW != location.as_raw() {
-                    return;
-                }
                 // When the small queue is full, `record_insert` unlinks
                 // items to make room; this thread frees each location it
                 // returns.
@@ -3875,6 +3875,120 @@ mod tests {
         fn verify(&self, _key: &[u8], location: cache_core::Location, _: bool) -> bool {
             location == self.0
         }
+    }
+
+    /// Publish a string item for `key` without seeing the key's other
+    /// entries, as a write does when its scan runs before another write's
+    /// publish. Returns its location and stamp.
+    fn publish_beside(cache: &HeapCache, key: &[u8], value: &[u8]) -> (cache_core::Location, u32) {
+        let ttl = Duration::from_secs(3600);
+        let (slot_loc, stamp, size) = cache.store_entry(key, value, ttl, true).unwrap();
+        cache.bytes_used.fetch_add(size, Ordering::Relaxed);
+        let location = slot_loc.to_location();
+        let displaced = cache
+            .hashtable
+            .insert(key, location, &OnlyAt(location))
+            .unwrap();
+        assert_eq!(displaced.locations().count(), 0);
+        (location, stamp)
+    }
+
+    /// A SET that records its item while an ADD of the key has published an
+    /// entry it will withdraw records the SET's item, which can then be
+    /// evicted (CRUCIBLE-149).
+    ///
+    /// The order is one a race takes: the SET publishes and settles before
+    /// the ADD publishes, so it does not see the ADD's entry; the ADD's
+    /// entry comes first in a lookup of the key; the SET records its item;
+    /// then the ADD's scan sees the SET's entry and withdraws its own.
+    #[test]
+    fn a_set_beside_an_entry_an_add_withdraws_can_be_evicted() {
+        let cache = HeapCacheBuilder::new()
+            .memory_limit(1024 * 1024)
+            .hashtable_power(10)
+            .initial_fragmentation_ratio(100)
+            .eviction_policy(EvictionPolicy::S3Fifo)
+            .build()
+            .unwrap();
+        // Published first, so a lookup of the key finds it first: the least
+        // full choice bucket is taken, and the ADD's is then the fuller.
+        let (add, _) = publish_beside(&cache, b"k", b"add");
+        let (set, stamp) = publish_beside(&cache, b"k", b"set");
+        let verifier = cache.multi_type_verifier();
+        let first = cache.hashtable.lookup_for_tracking(b"k", &verifier);
+        assert_eq!(
+            first.map(|(_, info)| info & cache_core::Location::MAX_RAW),
+            Some(add.as_raw()),
+            "the ADD's entry is not found first; the test checks nothing"
+        );
+
+        cache.maybe_record_insert(b"k", set, stamp);
+
+        // The ADD withdraws its entry and frees its item.
+        assert!(cache.hashtable.remove(b"k", add));
+        cache.deallocate_typed_slot(TypedLocation::from_location(add));
+        assert_eq!(cache.get_item(b"k"), Some(b"set".to_vec()));
+
+        while cache.evict_one() {}
+        assert_eq!(cache.string_count(), 0, "the SET's item is in no queue");
+        assert_eq!(cache.get_item(b"k"), None);
+        assert_eq!(cache.bytes_used(), 0);
+    }
+
+    /// A write into a collection whose create then withdraws its entry is
+    /// lost, though the write returned success (CRUCIBLE-149). This test
+    /// shows the defect as it is today; a fix makes it fail, and should
+    /// turn it into a test that the write is kept or refused.
+    ///
+    /// The order is one a race takes. An HSET that creates `k` checks that
+    /// the key is absent. A SET of `k` publishes its entry, settles and
+    /// returns. The create publishes its hash, where a lookup of the key
+    /// finds it first. A second HSET, which starts after the SET returned,
+    /// finds the create's hash, writes its field and returns 1. The
+    /// create's scan then sees the SET's entry, withdraws its own and frees
+    /// the hash with the second HSET's field in it. The second HSET should
+    /// have been refused with `WrongType`, as the key holds the SET's
+    /// string; instead it succeeded and its field is gone.
+    ///
+    /// Only an ADD or a create withdraws an entry that other writes can
+    /// have used. Two creates of a key cannot both publish, as each holds
+    /// `add_locks` while it does, so the entry it loses to is a SET's. A
+    /// withdrawn ADD's string cannot lose a write this way: a write to a
+    /// string replaces its entry in place ([`HeapCache::replace_at`]),
+    /// and the ADD then finds its entry gone and leaves it.
+    #[test]
+    fn a_write_into_a_create_that_withdraws_is_lost() {
+        let cache = create_test_cache();
+        // The create has checked that `k` is absent and allocated its hash.
+        let (idx, generation, _) = cache.allocate_typed(b"k", ValueType::Hash).unwrap();
+        let cas_token = cache.cas_counter.fetch_add(1, Ordering::Relaxed);
+        cache.hash_storage.init_slot(idx, b"k", None, cas_token);
+        let base = collection_base_bytes(ValueType::Hash, 1);
+        cache.bytes_used.fetch_add(base, Ordering::Relaxed);
+        let hash = TypedLocation::with_type(ValueType::Hash, idx, generation).to_location();
+        // Published before the SET's entry here only so that a lookup
+        // finds it first (see `publish_beside`); the SET's settle does not
+        // see it in either order, as it ran before the create published.
+        let displaced = cache.hashtable.insert(b"k", hash, &OnlyAt(hash)).unwrap();
+        assert_eq!(displaced.locations().count(), 0);
+        let _ = publish_beside(&cache, b"k", b"set");
+        let verifier = cache.multi_type_verifier();
+        assert_eq!(
+            cache.hashtable.lookup(b"k", &verifier).map(|(l, _)| l),
+            Some(hash),
+            "the create's entry is not found first; the test checks nothing"
+        );
+
+        // The second HSET, after the SET returned.
+        assert_eq!(cache.hset(b"k", b"f", b"v", None), Ok(1));
+
+        // The create withdraws its entry and frees its hash.
+        assert!(cache.hashtable.remove(b"k", hash));
+        cache.deallocate_typed_slot(TypedLocation::from_location(hash));
+
+        // The key holds the SET's string: the HSET that succeeded is lost.
+        assert_eq!(cache.get_item(b"k"), Some(b"set".to_vec()));
+        assert_eq!(cache.hget(b"k", b"f"), Err(CacheError::WrongType));
     }
 
     /// An update of a key with two entries leaves one: its settle removes
