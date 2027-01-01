@@ -85,6 +85,7 @@ address = "0.0.0.0:6379"
 address = "0.0.0.0:9090"
 
 [uring]
+# sqpoll = true is refused at load: see "SQPOLL" in docs/configuration.md
 sqpoll = false
 sqpoll_idle_ms = 1000
 buffer_count = 1024

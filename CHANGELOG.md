@@ -126,6 +126,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   8 MiB table (was 4 MiB), one per process, which indexes the default 64MB heap down to ~128-byte
   items at ~50% load. At 16 the table had 524K slots, 100% load at that item size, so it could
   evict items before the heap filled. Set `cache.hashtable_power = 16` to keep the old size
+- Server: a GET that needs a disk read while all 64 of its worker's disk read buffers are in use
+  waits its turn for one, rather than being answered as a miss at once (counted in
+  `disk_read_errors`) although its value is on disk. Waiting reads are served first in, first out,
+  as buffers come back, without polling or a timer each. A GET waits at most 250 ms, then is a
+  miss; one that finds 256 GETs already waiting is a miss at once. With one worker and 200 clients
+  reading from disk, at most 8 GETs in 6 s missed for want of a buffer (3.8k to 30k before), and
+  CPU time per hit fell from 71-84 µs to 35-49 µs. With 1000 clients, hits about doubled and p99
+  rose by about 40%. A key read, which a command such as SET, DEL or INCR makes when it meets an
+  entry whose key is only on disk, polled for a buffer every 50 µs; it now waits in a list of its
+  own, served before GETs (but for one GET after every three key reads while GETs wait), which no
+  count bounds, for at most one second as before. A new counter, `disk_read_waits`, counts the
+  reads that waited for a buffer: if it keeps rising, the pool is too small for the load
+- Server: the buffer of a disk read whose client left mid-read goes back once that read completes;
+  it could wait for another, slower one abandoned earlier
 - The I/O runtime is ringline 0.6.12 (was 0.6.8), and metrics use metriken 0.11 (was 0.9). Metric
   names and the admin output are unchanged but for a new counter, `ringline_ring_shutdown_stale`,
   which is expected to stay 0
@@ -325,6 +339,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   memcached closes it. Affects v0.2.0 to v0.5.1
 
 ### Fixed
+- Heap backend: with `policy = "s3fifo"`, the default, a SET that raced an ADD of the same absent
+  key (memcache `add`, RESP `SET NX`) could leave its item in no eviction queue, so it was never
+  evicted until the key was written again, and a cache filled with such items refused writes. The
+  ADD publishes its entry and then withdraws it on finding the SET's; a SET that looked its key up
+  in between found the ADD's entry and queued that one, which the ADD then removed, instead of its
+  own. A SET now queues the entry that names its own item, as a create of a hash, list or set
+  already did. Racing SET, ADD and SET on an absent key and then evicting everything
+  left 34 items that could not be evicted in 411,984 rounds. Affects v0.2.0 to v0.5.1
+- `[uring] sqpoll = true` left the server with no worker: the io_uring runtime combines it with a
+  ring flag that the kernel refuses (`IORING_SETUP_COOP_TASKRUN`). In v0.5.0 and v0.5.1 the server
+  exited with an error that blamed an old kernel. In v0.2.18 to v0.4.1 `crucible-server` kept
+  running and closed every connection without a reply, and its log said at most `Invalid argument`.
+  `crucible-server` and `ping-server` now refuse the option when they load the config, and say why.
+  `sqpoll = false` still loads. Affects v0.2.18 to v0.5.1
 - Proxy and server: a connection they closed could stay open for the client. It got the last reply,
   but no end of stream until it sent something more, so a client waiting for the close hung. In
   v0.5.0 and v0.5.1 this happened when the worker's receive buffers (`[uring] buffer_count` ×
@@ -418,8 +446,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   used them up, and so did 256 clients over the life of the process that disconnected while their
   command waited, as the slot of such a wait was never given back. Now a wait takes a slot when one
   is free and otherwise waits without one, for up to about a millisecond longer, and the slot of a
-  client that left is given back. A wait for a disk read buffer is now bounded by time (one
-  second), not by a count of tries. Affects v0.4.0 to v0.5.1 (the read buffer wait from v0.5.0)
+  client that left is given back. A wait for a disk read buffer no longer holds a timer slot, and
+  is bounded by time (250 ms for a GET, one second for a key read), not by a count of tries.
+  Affects v0.4.0 to v0.5.1 (the read buffer wait from v0.5.0)
 - `heap-cache` library: with `data_structures(true)`, hashes, lists and sets passed `memory_limit`
   and could not all be evicted. Their writes never made room, so HSET, HMSET, HSETNX, HINCRBY,
   LPUSH, RPUSH, LPUSHX, RPUSHX, LSET and SADD stored past the limit; under `EvictionPolicy::S3Fifo`,
@@ -976,6 +1005,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   segment that was sealed for it. Affects v0.4.0 to v0.5.1
 
 ### Known issues
+- Heap backend: a write into a hash, list or set that another command is creating can be lost.
+  The create (HSET, LPUSH, SADD or any write that makes the collection) publishes its collection,
+  and withdraws it if it then finds a SET of the same key published meanwhile. A write to the key
+  that found the new collection before the withdrawal writes into it and succeeds, and its change
+  goes with the collection: the key holds the SET's string, though the write returned after that
+  SET had. It should have been refused with `WRONGTYPE`. Shown by the `heap-cache` test
+  `a_write_into_a_create_that_withdraws_is_lost`. Affects the `heap-cache` library in v0.5.0 and
+  v0.5.1, with `data_structures(true)`; `crucible-server` created no hash, list or set in those
+  releases
 - A client that half-closes its connection (`shutdown(SHUT_WR)`, as `nc -N` does at the end of its
   input) after its requests, and then reads until the end of the stream, gets few or none of its
   replies from `crucible-proxy`, `crucible-server` and `ping-server`: the I/O runtime closes the

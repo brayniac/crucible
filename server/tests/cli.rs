@@ -36,3 +36,18 @@ fn version_is_printed_by_both_binaries() {
         assert!(text.contains(env!("CARGO_PKG_VERSION")), "{bin}: {text}");
     }
 }
+
+/// `ping-server` reports a config it refuses as `crucible-server` does.
+#[test]
+fn ping_server_reports_a_refused_config() {
+    let path = std::env::temp_dir().join(format!("ping-sqpoll-{}.toml", std::process::id()));
+    std::fs::write(&path, "[uring]\nsqpoll = true\n").unwrap();
+    let out = run(env!("CARGO_BIN_EXE_ping-server"), &[path.to_str().unwrap()]);
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.starts_with("Failed to load config: [uring] sqpoll = true"),
+        "{err}"
+    );
+}
