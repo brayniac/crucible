@@ -366,13 +366,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   key holds the SET's string
 - On the slab backend a memcache ASCII `get` of two or more keys answered `END`, a miss for every
   key, though a `get` of one of them returned it; so did `gets`. `cas` answered
-  `SERVER_ERROR out of memory` and stored nothing. The server reads a `get` of several keys as a
+  `SERVER_ERROR out of memory` and stored nothing. The server read a `get` of several keys as a
   `gets`, and `slab-cache` had no CAS token. A slab item's token is now a hash of its key and
   value, keyed at random per cache, so an item is no larger, and a SET, a `get` of one key and a
-  binary GET do no more work; `gets`, `cas` and a `get` of several keys hash each value they read.
+  binary GET do no more work; `gets` and `cas` hash each value they read.
   A `cas` stores if the key holds the value the `gets` read, even if another client wrote that same
   value in between, which loses no update; two different values match by chance about once in 2^64.
   Affects v0.2.0 to v0.5.1 (`gets` itself from v0.3.5, the first release to accept it)
+- A memcache ASCII `get` of two or more keys answered each `VALUE` line with a CAS token, as
+  `VALUE a 0 1 17592219598848`, which memcached sends only for `gets`; a client that checks the
+  number of fields rejected the reply. A `get` of one key was right. memcache-proto parses a `get` of
+  several keys as `Command::Gets`; the server now tells the two apart from the command's first bytes,
+  also when the command runs again after a disk read, and a `get` of several keys answers four fields
+  per line, as memcached 1.6.38 does, and makes no token, so on the slab backend it hashes no value.
+  Affects v0.2.0 to v0.5.1 on the segment and heap backends; on slab no release answered a `get` of
+  several keys with any value (see above). `crucible-proxy` speaks only RESP and is not affected
 - A memcache binary `Set` or `SetQ` with a nonzero CAS value stored whatever the key held, on every
   backend: the CAS value was ignored, losing the update it was to guard. It now stores only if the
   key's CAS token is that value, as ASCII `cas` does, and otherwise answers `Key exists`
@@ -395,6 +403,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   running and closed every connection without a reply, and its log said at most `Invalid argument`.
   `crucible-server` and `ping-server` now refuse the option when they load the config, and say why.
   `sqpoll = false` still loads. Affects v0.2.18 to v0.5.1
+- Proxy and server: a client could lose the end of its replies, and the error that said why it was
+  disconnected, when it sent more after a request that closes the connection (memcache `quit`,
+  RESP `QUIT` on `crucible-proxy`, a protocol error, a request too large) and that input arrived
+  after the close: Linux answers data that reaches a closed socket with a reset, which discards
+  what the socket has not yet sent. A reply that did not fit in the socket buffers was cut short
+  in every run (a 4 MB GET then `QUIT` on the proxy, four 900 KB GETs then `quit` on the server,
+  with the client writing again once it had read 3 MB). Once they have queued the replies and the
+  FIN, both now read and drop what the client sends until it closes its side, for 5 seconds at
+  most, and then close. A client that takes longer than that to read what is left in the socket,
+  and then sends more, can still lose the end. A client that never closes holds the connection for
+  those 5 seconds; on `crucible-server` at most 128 connections per worker wait so, and past that
+  one is closed at once, as before. Affects `crucible-server` v0.2.0 to v0.5.1 and
+  `crucible-proxy` v0.2.10 to v0.5.1
 - Proxy and server: a connection they closed could stay open for the client. It got the last reply,
   but no end of stream until it sent something more, so a client waiting for the close hung. In
   v0.5.0 and v0.5.1 this happened when the worker's receive buffers (`[uring] buffer_count` ×
@@ -452,10 +473,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the cache library with few segments per TTL range. A worker now merges other segments, or waits
   briefly for a merge in progress, before it evicts a segment whole. The wait blocks that worker:
   when its CPU is free, 1 ms, and 10 ms more when the SET would be refused otherwise, for each of up
-  to four attempts to make space, so 45 ms at most with the 1 ms of `s3fifo`'s main cache; longer on
-  an overloaded host. With 8 threads the miss ratio fell by 1.5 to 3 points. A heap of 16 segments
-  written by 16 threads can still refuse a few SETs per million. The main cache of `s3fifo` evicts
-  the same way. Affects v0.4.1 (with `merge` set, or `s3fifo`, then the default), v0.5.0 and v0.5.1
+  to four attempts to make space, so at most 45 ms for each try at storing it, with the 1 ms of
+  `s3fifo`'s main cache. The server tries a refused SET again for 1 ms, and a large value can wait
+  once before it is received and once when it is stored. On an overloaded host a wait can be
+  longer. With 8 threads the miss ratio fell by 1.5 to 3 points. A heap of 16 segments written by
+  16 threads can still refuse a few SETs per million. The main cache of `s3fifo` evicts the same
+  way. Affects v0.4.1 (with `merge` set, or `s3fifo`, then the default), v0.5.0 and v0.5.1
 - With the segment backend, the cache could keep almost nothing once its items used more TTL
   ranges than it had segments, or after a few SETs whose TTLs no other item shared. Each TTL range
   in use holds a segment of its own, and eviction took a range's only segment only when no range
@@ -701,7 +724,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and **0 for 32 or more**, when every reply goes by copy and the startup warning says so. What
   operators can do: raise the limit (`LimitMEMLOCK=infinity` in a systemd unit,
   `--ulimit memlock=-1:-1` in Docker, `ulimit -l unlimited`) so large values keep being sent
-  without a copy, and on a release before this one, raise it to avoid the hang. See `docs/operations.md`, "Locked Memory"
+  without a copy, and on a release before this one, raise it to avoid the hang. See
+  `docs/operations.md`, "Locked Memory"
 - A reply that found the worker's send copy pool full was not sent until the client sent another
   request, which a client waiting for that reply never does. Since replies past the zero-copy
   budget now go by copy, a few hundred slow clients of large values could fill the pool and stall

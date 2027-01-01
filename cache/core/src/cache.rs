@@ -11019,6 +11019,53 @@ mod tests {
         assert!(cache.layers[0].free_segment_count() > target);
     }
 
+    /// A write into layer 1 waits for passes in flight there within one
+    /// budget of `MERGE_WAIT`, whatever number of its 64 attempts and 4,096
+    /// yields reach the wait: every wait ends at the same deadline. With no
+    /// budget of its own each attempt could wait `MERGE_WAIT`.
+    ///
+    /// Red proof: remove the `MergeWaitBudget::begin` of
+    /// `write_layer1_pinned`; the wait then runs outside any budget.
+    #[cfg(not(feature = "shuttle"))]
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "a wait runs on the clock to its deadline: too slow under Miri"
+    )]
+    fn a_write_into_layer_1_waits_within_one_budget() {
+        use crate::segment::interpose;
+        const OTHER_TTL: Duration = Duration::from_secs(60);
+        let cache = contended_two_layers();
+        let main = main_cache(&cache);
+        assert_eq!(main.free_segment_count(), 0, "layer 1 full");
+        // Every run held by another thread's pass, which never ends.
+        main.claim_all_but_tail_for_test(CONTENDED_TTL);
+        let pass = crate::layer::MergeInFlight::enter(main);
+        let deadlines = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = std::rc::Rc::clone(&deadlines);
+        let hook = interpose::install(Box::new(move |phase| {
+            if phase == interpose::MERGE_WAIT_YIELD {
+                seen.borrow_mut()
+                    .push(crate::layer::merge_wait_deadline_for_test());
+            }
+        }));
+        let _ = cache.write_layer1_pinned(b"key", &[b'v'; 30_000], b"", OTHER_TTL);
+        drop(hook);
+        drop(pass);
+        let deadlines = deadlines.borrow();
+        assert!(!deadlines.is_empty(), "never waited: the test is vacuous");
+        let first = deadlines[0];
+        assert!(
+            matches!(first, Some(Some(_))),
+            "waited outside a budget: {first:?}"
+        );
+        assert!(
+            deadlines.iter().all(|&d| d == first),
+            "waits of more than one budget: {deadlines:?}"
+        );
+        assert_eq!(crate::layer::merge_wait_deadline_for_test(), None);
+    }
+
     /// After its last wait for a pass in flight, a reservation that no
     /// eviction gave space is made if its item now fits the segment being
     /// written: another writer may have opened one while it waited. Refused,

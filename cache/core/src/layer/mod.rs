@@ -31,6 +31,8 @@ pub use fifo_layer::{EvictResult, FifoLayer, FifoLayerBuilder};
 pub use traits::Layer;
 #[cfg(all(test, not(feature = "loom")))]
 pub(crate) use ttl_layer::MergeInFlight;
+#[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+pub(crate) use ttl_layer::merge_wait_deadline_for_test;
 pub(crate) use ttl_layer::{MergeWaitBudget, clear_deferred_contended, deferred_contended};
 pub use ttl_layer::{TtlLayer, TtlLayerBuilder};
 

@@ -106,7 +106,75 @@ pub(super) struct AsyncDiskIo {
     pub(super) read_buffer_pool: AlignedBufferPool,
 }
 
-/// Krio async event handler for the cache server.
+/// How long a connection task reads and drops what the client sends, after
+/// the server has shut its sending side down, before the connection is
+/// closed: see [`linger`].
+pub(super) const LINGER: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Connections of one worker that linger at once; a connection that closes
+/// while this many do is closed at once. Half of ringline's default of 256
+/// timer slots, so the other half is left for the waits of
+/// [`timer::pause`], which are never refused a slot by lingering connections
+/// alone.
+const LINGER_LIMIT: usize = 128;
+
+thread_local! {
+    /// Connections of this worker in [`linger`] now.
+    static LINGERING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// One of a worker's [`LINGERING`] connections, given back when dropped:
+/// when the wait ends, or when ringline drops the task.
+struct LingerSlot(());
+
+impl LingerSlot {
+    fn take() -> Option<Self> {
+        LINGERING.with(|n| {
+            if n.get() >= LINGER_LIMIT {
+                return None;
+            }
+            n.set(n.get() + 1);
+            Some(LingerSlot(()))
+        })
+    }
+}
+
+impl Drop for LingerSlot {
+    fn drop(&mut self) {
+        // `try_with`: the thread may be exiting.
+        let _ = LINGERING.try_with(|n| n.set(n.get() - 1));
+    }
+}
+
+/// Read and drop what the client sends until it closes its side, or for
+/// [`LINGER`] at most, after the replies and the FIN have been queued.
+///
+/// Linux answers data that reaches a closed socket with a reset, and a reset
+/// discards what the socket has not yet sent or has not had acknowledged. So
+/// a client that sent more after a command that closes the connection
+/// (`quit`, a protocol error), and whose input reaches the server after the
+/// close, could lose the end of its replies (CRUCIBLE-209). Kept open and
+/// read, the socket sends them all; a client that reads to the end of the
+/// stream and then closes ends the wait at once.
+///
+/// Past [`LINGER_LIMIT`] lingering connections, or with no timer slot free,
+/// the connection is closed at once, as before. So a client that never
+/// closes holds its connection for [`LINGER`] at most.
+async fn linger(conn: ConnCtx) {
+    let Some(_slot) = LingerSlot::take() else {
+        return;
+    };
+    timer::within(LINGER, async {
+        while conn
+            .with_data(|data| ringline::ParseResult::Consumed(data.len()))
+            .await
+            > 0
+        {}
+    })
+    .await;
+}
+
+/// Async event handler for the cache server.
 pub(crate) struct AsyncServerHandler<C: Cache> {
     cache: Arc<C>,
     shutdown: Arc<AtomicBool>,
@@ -151,6 +219,7 @@ impl<C: Cache + 'static> AsyncEventHandler for AsyncServerHandler<C> {
             // flight, and a second could reach the next connection that gets
             // the slot.
             conn.shutdown_write();
+            linger(conn).await;
         })
     }
 
@@ -1152,6 +1221,14 @@ impl SendGuard for BytesGuard {
 /// zero-copy send still pins its memory until the peer has acknowledged the
 /// bytes, so what a client that does not read can pin is what its socket's
 /// send buffer holds, plus about two sends.
+///
+/// Each completion wakes the connection's task: ringline registers the
+/// waiter when the send is made, not when its future is polled, and a
+/// future dropped to avoid the wake also drops the result. For a client
+/// that sends one small GET at a time this wake is about a tenth of the
+/// request's instructions. `send_nowait` would avoid it but report
+/// nothing, neither a failure nor the slots it frees, and would let a
+/// client that does not read hold a pool slot per request.
 pub(crate) struct ReplySender {
     slot_size: usize,
     /// The send in flight, its share of the worker's cap on large copies

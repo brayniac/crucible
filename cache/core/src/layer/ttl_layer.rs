@@ -105,8 +105,8 @@ impl Drop for MergeInFlight<'_> {
     }
 }
 
-/// The most one write waits, in all, for merge passes in flight to end
-/// ([`TtlLayer::await_merge_pass`]).
+/// The most one budget ([`MergeWaitBudget`]) waits, in all, for merge passes
+/// in flight to end ([`TtlLayer::await_merge_pass`]).
 ///
 /// A pass copies the survivors of a few segments, so it ends in far less on
 /// an unloaded core: the bound is for a pass whose thread is descheduled.
@@ -117,16 +117,18 @@ impl Drop for MergeInFlight<'_> {
 /// ([`MergeWaitBudget`]), with [`MERGE_WAIT_LAST`] more when `ensure_space`
 /// would refuse the write otherwise. A write that fails after making space
 /// makes it again up to three times (`WRITE_RETRIES`), each with a budget
-/// of its own, so one SET waits at most 4 x (1 + 10) ms = 44 ms, and 1 ms
-/// more when it falls back to layer 1, plus one scheduler time slice per
-/// budget when the clock is read after a `yield_now` that returned late.
+/// of its own, so one call to store waits at most 4 x (1 + 10) ms = 44 ms,
+/// and 1 ms more when it falls back to layer 1, plus one scheduler time
+/// slice per budget when the clock is read after a `yield_now` that returned
+/// late. A write whose segment is taken before it is published is written
+/// again, with new budgets.
 /// One budget per write, retries included, refused more SETs: 7 in 18 runs
 /// of three few-segment cases, against none in 18 (CRUCIBLE-179). Once it is
 /// spent a pass evicts a segment whole instead of waiting. A call of the
 /// layer outside such a budget waits at most this long.
 ///
 /// The server retries a refused SET for 1 ms, every 50 us
-/// (`server/src/connection.rs`).
+/// (`server/src/async_native/handler.rs`).
 const MERGE_WAIT: Duration = Duration::from_millis(1);
 
 /// This thread's write in progress, as far as waiting for merge passes of
@@ -236,6 +238,13 @@ impl Drop for MergeWaitBudget {
             WRITE_WAIT.with(|wait| wait.set(None));
         }
     }
+}
+
+/// The deadline of this thread's [`MergeWaitBudget`]: `None` outside one,
+/// `Some(None)` before its first wait.
+#[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+pub(crate) fn merge_wait_deadline_for_test() -> Option<Option<std::time::Instant>> {
+    WRITE_WAIT.with(|wait| wait.get().map(|w| w.deadline))
 }
 
 /// If this thread's write is deferring ([`MergeWaitBudget::begin_deferring`]),
@@ -2081,7 +2090,7 @@ impl TtlLayer {
         // whole (`pick_unclaimed`).
         let mut spare_id = None;
         // Whether a run was claimed by another pass, or no spare was left:
-        // a whole-segment eviction, then the wait, instead of the merge.
+        // the wait, then a whole-segment eviction, instead of the merge.
         let mut contended = false;
         let mut claimed = None;
         for _ in 0..MERGE_CLAIM_ROUNDS {
@@ -7872,6 +7881,46 @@ mod sole_segment_review {
         }
     }
 
+    /// Write `key` and index it while other threads evict, as
+    /// `TieredCache::set_at` does: the write's append pin is held until the
+    /// entry is published, and an entry published after an eviction took
+    /// its segment is taken out again and the item written again
+    /// (`TieredCache::unpublish_if_condemned`).
+    ///
+    /// Indexed with no pin and never taken out, such an entry outlived its
+    /// segment's incarnation. The 6-bit tag comes round again after 64
+    /// reuses of the segment, and the entry then resolved: a key check read
+    /// the header at its offset while another thread appended an item
+    /// there, which ThreadSanitizer reported (CRUCIBLE-208).
+    fn set(
+        layer: &TtlLayer,
+        hashtable: &MultiChoiceHashtable,
+        key: &[u8],
+        ttl: Duration,
+    ) -> CacheResult<()> {
+        let verifier = SinglePoolVerifier { pool: &layer.pool };
+        loop {
+            let (at, pin) = layer.write_item_pinned(key, &[b'v'; 100], b"", ttl)?;
+            let _ = hashtable.insert(key, at.to_location(), &verifier);
+            // The evictor changes the state, fences, then reads the
+            // hashtable; this publishes, fences, then reads the state.
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            let (_, id, incarnation, _) = at.unpack(layer.pool.layout());
+            let segment = layer.pool.get(id).expect("segment");
+            let state = segment.state();
+            let current = segment.incarnation() == incarnation;
+            if (current && matches!(state, State::Live | State::Sealed))
+                || !hashtable.remove(key, at.to_location())
+            {
+                return Ok(());
+            }
+            if current {
+                layer.mark_deleted(at);
+            }
+            drop(pin);
+        }
+    }
+
     fn keys(prefix: &str, count: usize) -> Vec<String> {
         (0..count).map(|i| format!("{prefix}{i:05}")).collect()
     }
@@ -8141,18 +8190,13 @@ mod sole_segment_review {
                     for thread in 0..THREADS {
                         let (layer, hashtable) = (&layer, &hashtable);
                         s.spawn(move || {
-                            let verifier = SinglePoolVerifier { pool: &layer.pool };
                             // A quarter of the heap a round, over all threads.
                             for key in keys(&format!("c{round}_{thread}_"), HEAP * 8 / 4 / THREADS)
                             {
                                 let ttl = Duration::from_secs(CHAIN_TTL);
-                                let at = loop {
-                                    match layer.write_item(key.as_bytes(), &[b'v'; 100], b"", ttl) {
-                                        Ok(at) => break at.to_location(),
-                                        Err(_) => layer.evict(hashtable),
-                                    };
-                                };
-                                let _ = hashtable.insert(key.as_bytes(), at, &verifier);
+                                while set(layer, hashtable, key.as_bytes(), ttl).is_err() {
+                                    layer.evict(hashtable);
+                                }
                             }
                         });
                     }
@@ -8217,15 +8261,8 @@ mod sole_segment_review {
                             let key = format!("k{thread}_{:03}", i % 500);
                             let ttl = Duration::from_secs(ttl);
                             for _ in 0..8 {
-                                match layer.write_item(key.as_bytes(), &[b'v'; 100], b"", ttl) {
-                                    Ok(at) => {
-                                        let _ = hashtable.insert(
-                                            key.as_bytes(),
-                                            at.to_location(),
-                                            &verifier,
-                                        );
-                                        break;
-                                    }
+                                match set(layer, hashtable, key.as_bytes(), ttl) {
+                                    Ok(()) => break,
                                     Err(_) => {
                                         let _ = layer.evict(hashtable)
                                             || layer.evict_sole_segment(hashtable);

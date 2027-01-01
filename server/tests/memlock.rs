@@ -687,6 +687,50 @@ fn many_parked_connections_some_of_which_go_away() {
     }
 }
 
+/// A pool of one slot, which a client that does not read holds, so that even
+/// small replies find the pool full and park. More of them park than a worker
+/// has timer slots (256), and each is answered once the slot comes free.
+/// Every reply goes by copy, so no send is refused for want of locked memory
+/// (`send_failures`): a reply that does not arrive was lost.
+#[test]
+#[serial]
+fn many_small_replies_that_find_the_pool_full_are_sent_when_it_has_room() {
+    let env = &[
+        ("CRUCIBLE_ZERO_COPY_BUDGET", "0"),
+        ("CRUCIBLE_SEND_POOL_SLOTS", "1"),
+    ];
+    let server = start_with(None, env, BIG_SEGMENTS);
+    load_mid(server.addr);
+    let blocker = blocked_readers(server.addr, 1);
+    std::thread::sleep(Duration::from_millis(500));
+    let mut small: Vec<_> = (0..300)
+        .map(|_| {
+            let mut s = TcpStream::connect(server.addr).unwrap();
+            s.write_all(&cmd(&[b"GET", b"small"])).unwrap();
+            s
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(500));
+    // The slot is taken: nobody has a reply yet.
+    small[0]
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    assert!(
+        small[0].read(&mut [0u8; 7]).is_err(),
+        "the pool was not full"
+    );
+    let failed = read_all(blocker);
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(metric(&server, "send_failures"), 0);
+    for (c, s) in small.iter_mut().enumerate() {
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let mut b = [0u8; 7];
+        s.read_exact(&mut b)
+            .unwrap_or_else(|e| panic!("small reply {c} did not arrive: {e}"));
+        assert_eq!(&b, b"$1\r\nv\r\n");
+    }
+}
+
 /// The ordinary case without a budget: many connections, each with one GET
 /// of a large value and nothing more. At the limit some sends fail, while
 /// their connections wait for a request and not for the send. Each
