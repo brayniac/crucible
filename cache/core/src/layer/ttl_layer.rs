@@ -70,10 +70,10 @@ pub struct TtlLayer {
 /// A merge pass that has claimed its candidates, counted in
 /// `merges_in_flight` from its claim until it is dropped, when the pass
 /// ends by any path.
-struct MergeInFlight<'a>(&'a TtlLayer);
+pub(crate) struct MergeInFlight<'a>(&'a TtlLayer);
 
 impl<'a> MergeInFlight<'a> {
-    fn enter(layer: &'a TtlLayer) -> Self {
+    pub(crate) fn enter(layer: &'a TtlLayer) -> Self {
         layer
             .merges_in_flight
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);

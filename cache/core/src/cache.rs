@@ -10597,4 +10597,77 @@ mod tests {
         });
         assert_eq!(refused, 0, "{refused} of {} SETs refused", THREADS * SETS);
     }
+
+    /// A writer that finds the layer short of space while other writers'
+    /// merge passes will free enough waits for one of them, and evicts
+    /// nothing of its own (CRUCIBLE-179): each starting a pass of its own
+    /// evicted more than was needed, hot items included.
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "waits on another thread for up to a millisecond per try"
+    )]
+    fn a_writer_waits_for_passes_in_flight_that_will_free_enough() {
+        const SEGMENT: usize = 64 * 1024;
+        let build = || {
+            let ttl = TtlLayerBuilder::new()
+                .layer_id(0)
+                .pool_id(0)
+                .segment_size(SEGMENT)
+                .heap_size(8 * SEGMENT)
+                .config(
+                    LayerConfig::new()
+                        .with_eviction_strategy(EvictionStrategy::Merge(MergeConfig::default())),
+                )
+                .build()
+                .expect("ttl layer");
+            let cache = TieredCacheBuilder::new(Arc::new(MultiChoiceHashtable::new(8)))
+                .with_ttl_layer(ttl)
+                .build();
+            let value = vec![b'v'; 16 * 1024];
+            for i in 0..4 * 8 {
+                cache
+                    .set(
+                        format!("k{i}").as_bytes(),
+                        &value,
+                        b"",
+                        Duration::from_secs(3600),
+                    )
+                    .expect("set");
+            }
+            cache
+        };
+        // The thread that ends passes may not run within a wait's
+        // millisecond on a loaded machine: then the writer evicts, and the
+        // next try is on a new cache.
+        let waited = (0..20).any(|_| {
+            let cache = build();
+            let CacheLayer::Ttl(layer) = &cache.layers[0] else {
+                panic!("a TTL layer");
+            };
+            let free = layer.free_segment_count();
+            let evicted = cache.stats().evictions.load(Ordering::Relaxed);
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            let made_space = std::thread::scope(|s| {
+                s.spawn(|| {
+                    let _held = crate::layer::MergeInFlight::enter(layer);
+                    while !stop.load(Ordering::Relaxed) {
+                        drop(crate::layer::MergeInFlight::enter(layer));
+                        std::thread::yield_now();
+                    }
+                });
+                while layer.merges_in_flight() == 0 {
+                    std::thread::yield_now();
+                }
+                // Short of one segment, with one pass in flight to free it.
+                let made_space = cache.evict_until(free);
+                stop.store(true, Ordering::Relaxed);
+                made_space
+            });
+            !made_space
+                && cache.stats().evictions.load(Ordering::Relaxed) == evicted
+                && layer.free_segment_count() == free
+        });
+        assert!(waited, "the writer evicted in each of 20 tries");
+    }
 }
