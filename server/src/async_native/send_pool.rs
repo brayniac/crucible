@@ -155,10 +155,10 @@ impl Drop for CapTicket {
 }
 
 /// Take the slots of a send of `len` bytes from the cap, for a reply whose
-/// place in the queue, if it has one, is `ticket`. The room goes first come, first served: a reply
-/// gets it only at the head of the queue, or when nobody waits. When it
-/// does not get it, it joins the queue (if it is not in it yet) and must
-/// wait with [`queued`] before it tries again.
+/// place in the queue, if it has one, is `ticket`. The room goes first
+/// come, first served: a reply gets it only at the head of the queue, or
+/// when nobody waits. When it does not get it, it joins the queue (if it
+/// is not in it yet) and must wait with [`queued`] before it tries again.
 pub(crate) fn try_take_fair(len: usize, ticket: &mut Option<CapTicket>) -> Option<LargeCopy> {
     let head = CAP_QUEUE.with(|q| q.borrow().front().map(|(id, _)| *id));
     let my_turn = head.is_none() || head == ticket.as_ref().map(|t| t.0);

@@ -1129,9 +1129,8 @@ impl SlabCache {
     /// A slab item has no version field, and a slab location names a slot,
     /// not a version: once an item is retired its slot can hold a newer item
     /// of the same key. So the token is made from what the item holds. It is
-    /// computed only by GETS (a memcache `get` of several keys is one) and
-    /// CAS, so SET and a GET of one key pay nothing for it, and
-    /// an item is no larger.
+    /// computed only by GETS and CAS, so SET and GET pay nothing for it,
+    /// and an item is no larger.
     ///
     /// A CAS then stores if the key's value is the value the GETS read, even
     /// if another client wrote that same value in between. That is a CAS run

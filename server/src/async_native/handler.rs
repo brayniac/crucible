@@ -1221,6 +1221,14 @@ impl SendGuard for BytesGuard {
 /// zero-copy send still pins its memory until the peer has acknowledged the
 /// bytes, so what a client that does not read can pin is what its socket's
 /// send buffer holds, plus about two sends.
+///
+/// Each completion wakes the connection's task: ringline registers the
+/// waiter when the send is made, not when its future is polled, and a
+/// future dropped to avoid the wake also drops the result. For a client
+/// that sends one small GET at a time this wake is about a tenth of the
+/// request's instructions. `send_nowait` would avoid it but report
+/// nothing, neither a failure nor the slots it frees, and would let a
+/// client that does not read hold a pool slot per request.
 pub(crate) struct ReplySender {
     slot_size: usize,
     /// The send in flight, its share of the worker's cap on large copies
