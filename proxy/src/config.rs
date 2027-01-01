@@ -448,3 +448,18 @@ fn parse_cpu_list(s: &str) -> Vec<usize> {
     }
     cpus
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// docs/operations.md, "Hashtable Sizing": items fill at most 60% of the
+    /// slots. The defaults are sized for ~128-byte items.
+    #[test]
+    fn default_hashtable_indexes_the_default_heap() {
+        let config = CacheConfig::default();
+        let items = config.heap_size / 128;
+        let slots = (1usize << config.hashtable_power) * 8;
+        assert!(items * 10 <= slots * 6, "{items} items in {slots} slots");
+    }
+}

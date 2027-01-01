@@ -14,8 +14,7 @@ max_value_size = "64KB"
 # values, ~96 bytes per item here, so this 32MB heap holds at most ~350K
 # items: ~33% load, under the 60% in docs/operations.md ("Hashtable
 # Sizing"). At 2^14 (131K slots) the table, not the heap, limited the
-# cache: runs evicted thousands of items from the table and few or no
-# segments.
+# cache: it held ~130K items, and most evictions were from the table.
 hashtable_power = 17
 
 [[listener]]

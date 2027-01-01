@@ -110,9 +110,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - `crucible-proxy`: the local cache's default `hashtable_power` is 17 (was 16), 1M slots in an
-  8 MiB table, which indexes the default 64MB heap down to ~128-byte items at ~50% load. At 16
-  the table had 524K slots, 100% load at that item size, so it could evict items before the heap
-  filled. Set `cache.hashtable_power = 16` to keep the old size
+  8 MiB table (was 4 MiB), one per process, which indexes the default 64MB heap down to ~128-byte
+  items at ~50% load. At 16 the table had 524K slots, 100% load at that item size, so it could
+  evict items before the heap filled. Set `cache.hashtable_power = 16` to keep the old size
 - The I/O runtime is ringline 0.6.12 (was 0.6.8), and metrics use metriken 0.11 (was 0.9). Metric
   names and the admin output are unchanged but for a new counter, `ringline_ring_shutdown_stale`,
   which is expected to stay 0

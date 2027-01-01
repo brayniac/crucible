@@ -10,12 +10,11 @@ heap_size = "8MB"
 segment_size = "1MB"
 max_value_size = "64KB"
 # 2^16 buckets = 524K slots, 64 bytes each (a 4 MiB table). A disk item
-# keeps its hashtable entry, so this indexes RAM and disk together: 8MB + 8MB
-# of the eviction benchmark's ~96-byte items (16-byte keys, 64-byte values)
-# is ~175K items, ~33% load, under the 60% in docs/operations.md ("Hashtable
-# Sizing"). With this workload the s3fifo small queue, which drops an item
-# not read while in it, keeps the cache well below that (~21K items held
-# after a 45-second run).
+# keeps its hashtable entry, so this indexes RAM and disk together: 8MB of
+# RAM holds ~87K of the eviction benchmark's ~96-byte items (16-byte keys,
+# 64-byte values), and 8MB of disk ~16K, because a disk item takes at least
+# 512 bytes. ~104K items is ~20% load, under the 60% in docs/operations.md
+# ("Hashtable Sizing"). At 2^14 (131K slots) it would be ~79%.
 hashtable_power = 16
 
 [cache.disk]
