@@ -683,14 +683,21 @@ mod tests {
         assert_eq!(waiting(), 2);
         assert_eq!(DISK_READ_WAITS.value(), waits, "it did not wait");
         drop(third);
-        // A key read still waits, past the bound of GETs.
-        let mut key = start_wait_for(ReadKind::Key, &pool, &mut cx);
-        assert_eq!(waiting_for(ReadKind::Key), 1);
-        give_back(&pool, a);
-        let Poll::Ready(Some(a)) = key.as_mut().poll(&mut cx) else {
-            panic!("the key read is served");
-        };
-        pool.borrow_mut().release(a);
+        // Key reads still wait, past the bound of GETs and more of them
+        // than it.
+        let mut keys: Vec<_> = (0..3)
+            .map(|_| start_wait_for(ReadKind::Key, &pool, &mut cx))
+            .collect();
+        assert_eq!(waiting_for(ReadKind::Key), 3);
+        let mut buffer = a;
+        for key in &mut keys {
+            give_back(&pool, buffer);
+            let Poll::Ready(Some(b)) = key.as_mut().poll(&mut cx) else {
+                panic!("each key read is served");
+            };
+            buffer = b;
+        }
+        pool.borrow_mut().release(buffer);
     }
 
     /// A key read waiting behind GETs is served before them.
