@@ -244,6 +244,8 @@ fn assert_pttl_ends_before_the_key_does<C: Cache>(name: &str, cache: &C) {
             }
             std::thread::sleep(Duration::from_millis(5));
         };
+        // A -2 must not come before the key's end: from then on GET misses.
+        assert_eq!(run(cache, &pipeline), "$-1\r\n:-2\r\n", "{name}");
         assert_eq!(run(cache, &req(&[b"TTL", b"k"])), ":-2\r\n", "{name}");
         if deadlines.is_empty() {
             continue;
