@@ -413,6 +413,24 @@ impl CacheLayer {
         dispatch!(self, free_segment_count())
     }
 
+    /// Merge passes of this layer in flight on other threads: each frees a
+    /// segment when it ends. Zero for a layer that does not merge.
+    pub(crate) fn merges_in_flight(&self) -> usize {
+        match self {
+            CacheLayer::Ttl(layer) => layer.merges_in_flight(),
+            _ => 0,
+        }
+    }
+
+    /// Wait for one of this layer's merge passes in flight to end, within
+    /// the write's budget; see [`TtlLayer::await_merge_pass`].
+    pub(crate) fn await_merge_pass(&self) -> bool {
+        match self {
+            CacheLayer::Ttl(layer) => layer.await_merge_pass(),
+            _ => false,
+        }
+    }
+
     /// Get the total number of segments.
     pub fn total_segment_count(&self) -> usize {
         dispatch!(self, total_segment_count())
@@ -1360,7 +1378,8 @@ impl<H: Hashtable> TieredCache<H> {
             {
                 self.evict_from_layer(disk_idx);
             }
-            if self.evict_from_layer(1)
+            if self.await_passes_in_flight(1, 0)
+                || self.evict_from_layer(1)
                 || layer.free_segment_count() > 0
                 || self.evict_from_layer_by(1, true)
             {
@@ -2946,6 +2965,26 @@ impl<H: Hashtable> TieredCache<H> {
         }
     }
 
+    /// When the merge passes in flight on layer `layer_idx` will free enough
+    /// for it to hold more than `target` free segments, wait for one of them
+    /// to end rather than start another, and return `true`: the caller
+    /// checks again. `false` at once when they will not, or when the write's
+    /// budget for waiting is spent.
+    ///
+    /// Every writer that finds the layer short of free segments evicts.
+    /// With several at once each used to start a pass of its own, though
+    /// one pass frees the segment they all need: the rest evicted more than
+    /// was needed, the hot items of the segments they took included, and
+    /// the miss ratio rose with the number of threads (CRUCIBLE-179). When
+    /// all but one lost their claim, as before, their SETs were refused.
+    fn await_passes_in_flight(&self, layer_idx: usize, target: usize) -> bool {
+        let Some(layer) = self.layers.get(layer_idx) else {
+            return false;
+        };
+        let in_flight = layer.merges_in_flight();
+        in_flight > 0 && layer.free_segment_count() + in_flight > target && layer.await_merge_pass()
+    }
+
     /// Evict layer 0's sole bucket segments until it has more than
     /// `eviction_threshold` free segments, for at most
     /// `max_eviction_attempts` segments. Returns whether it got there.
@@ -3004,6 +3043,14 @@ impl<H: Hashtable> TieredCache<H> {
                 continue;
             }
 
+            // Passes of other writers that will free enough: wait for one.
+            if self.await_passes_in_flight(0, target) {
+                if layer.free_segment_count() > target {
+                    return true;
+                }
+                continue;
+            }
+
             // Cascading: ensure downstream layers have space (bottom-up)
             // 1. Evict from disk if full (frees disk segments)
             if let Some(disk_idx) = disk_layer_idx
@@ -3043,6 +3090,7 @@ impl<H: Hashtable> TieredCache<H> {
             if self.layers.len() > 1
                 && let Some(layer1) = self.layers.get(1)
                 && layer1.free_segment_count() == 0
+                && !self.await_passes_in_flight(1, 0)
                 && !self.evict_from_layer(1)
             {
                 self.evict_from_layer_by(1, true);

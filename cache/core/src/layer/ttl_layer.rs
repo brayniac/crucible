@@ -1780,6 +1780,13 @@ impl TtlLayer {
         }
     }
 
+    /// Merge passes counted in flight: claiming their candidates, or past
+    /// the claim and not yet ended.
+    pub(crate) fn merges_in_flight(&self) -> usize {
+        self.merges_in_flight
+            .load(std::sync::atomic::Ordering::Acquire) as usize
+    }
+
     /// Wait for a merge pass in flight to end, within the write's budget of
     /// [`MERGE_WAIT`] ([`MergeWaitBudget`]). Returns whether one ended;
     /// `false` at once when none is in flight or the budget is spent.
@@ -1787,7 +1794,7 @@ impl TtlLayer {
     /// For a merge pass that found every run it could claim held by other
     /// passes, or no spare to merge into. Yields rather than spins: the pass
     /// being waited for may need this core.
-    fn await_merge_pass(&self) -> bool {
+    pub(crate) fn await_merge_pass(&self) -> bool {
         use std::sync::atomic::Ordering::Acquire;
         let ended = self.merges_ended.load(Acquire);
         let one_ended = || self.merges_ended.load(Acquire) != ended;
