@@ -100,7 +100,10 @@ pub(super) fn release(disk_io: &Mutex<Option<AsyncDiskIo>>, buffer: ReadBuffer) 
 /// How long a read waits for a pooled buffer before it fails, by default.
 /// The wait ends at the first [`tick`] past it, up to about a tick later
 /// (ringline ticks at least every millisecond).
-pub(super) const DEFAULT_WAIT_TIMEOUT: Duration = Duration::from_secs(1);
+/// At 1 s, with 1000 clients reading from disk on one worker, the longest
+/// replies were later than those of missing at once; at 250 ms they were
+/// not, beyond the noise.
+pub(super) const DEFAULT_WAIT_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// How many reads may wait for a pooled buffer on a worker, by default: a
 /// read that finds this many waiting fails at once.

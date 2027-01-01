@@ -237,8 +237,14 @@ fn get_at_once(addr: SocketAddr, on_disk: &[usize]) -> (usize, Duration) {
 #[test]
 #[serial]
 fn more_disk_reads_at_once_than_read_buffers_all_hit() {
+    // A long wait, so that a slow test machine does not end one: the test
+    // is of waiting in turn, not of the wait's bound.
+    // SAFETY: the tests of this binary are serial, and the server reads it
+    // at its start.
+    unsafe { std::env::set_var("CRUCIBLE_DISK_READ_WAIT_MS", "30000") };
     let disk_file = TempDiskFile::new();
     let server = start_server(&disk_file.0);
+    unsafe { std::env::remove_var("CRUCIBLE_DISK_READ_WAIT_MS") };
     let addr = server.addr();
     let mut s = connect(addr);
     let on_disk = keys_on_disk(&mut s);

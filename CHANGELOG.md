@@ -112,8 +112,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Server: a GET that needs a disk read while all 64 of its worker's disk read buffers are in use
   waits its turn for one, rather than being answered as a miss at once (counted in
   `disk_read_errors`) although its value is on disk. Waiting reads are served first in, first out,
-  as buffers come back, without polling or a timer each. A read waits at most 1 s, and at most 256
-  wait on a worker; past either bound it is a miss at once, as before. Key reads, which polled for
+  as buffers come back, without polling or a timer each. A read waits at most 250 ms, and at most
+  256 wait on a worker; past either bound it is a miss at once, as before. Key reads, which polled for
   a buffer every 50 µs for up to 1 s, use the same wait. With one worker and 200 clients reading
   from disk, no GET missed for want of a buffer (7.9k to 23k in 6 s before), and CPU time per hit
   fell from 66 to 79 µs to 36 to 47 µs
