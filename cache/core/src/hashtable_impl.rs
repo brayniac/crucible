@@ -1575,6 +1575,19 @@ impl MultiChoiceHashtable {
     /// One exception remains: a write that replaced the ADD's entry in
     /// place and then unlinked another ADD's lower entry, which had already
     /// returned `Ok`, before this scan leaves both ADDs `Ok`.
+    ///
+    /// The ADD published its entry unsettled ([`Hashbucket::UNSETTLED`]),
+    /// and clears the mark when it keeps it ([`Self::settle_at`]). Until
+    /// then reads pass over the entry, so no command acts on an entry that
+    /// is then withdrawn (CRUCIBLE-217): a DEL, an EXPIRE or a write into a
+    /// heap collection meets the key as it was before the ADD, the entry of
+    /// a SET that came first or none, and a GET does not return a value
+    /// that is then withdrawn. Writes see it: a SET, REPLACE or CAS that
+    /// meets it replaces it in place with a settled entry, and the ADD then
+    /// finds its entry gone. If the ADD's thread stops between its publish
+    /// and its settle, the key reads as absent, or as the SET's, until it
+    /// runs again; a write to the key, or an eviction, still replaces or
+    /// removes the entry.
     fn settle_add(
         &self,
         key: &[u8],

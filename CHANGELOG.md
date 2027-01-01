@@ -25,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cache-core` library: `OwnEvictionFallbacks` and `OwnEvictionPending`, the exchange by which a
   read-modify-write whose own write evicted the item it read loses to a DELETE or flush; the slab
   backend uses it as the segment backend does
+- `cache-core` library: feature `test-hooks`, with `add_hooks`, which pauses the hashtable's ADD
+  after its check for the key and after its publish, for the tests of a crate built on it. Enable
+  it only for tests
 - `cache-core` library: `KeyLocks`, striped mutexes keyed by a key's hash. The segment, slab and
   heap backends take one around each ADD's hashtable insert
 - RESP `PTTL key` and `TTL key` on `crucible-server`, answered as Redis does: -2 when the key is
@@ -339,6 +342,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   memcached closes it. Affects v0.2.0 to v0.5.1
 
 ### Fixed
+- All backends: a DEL that raced an ADD of the same absent key (memcache `add`, RESP `SET NX`)
+  and a SET of it could answer that it deleted the key and leave the SET's value, though the SET
+  had returned before the DEL began. The ADD publishes its entry, and withdraws it if it then finds
+  one a SET published meanwhile; a DEL that found the ADD's entry first removed that one alone. An
+  ADD's entry is now unsettled until the ADD has kept or withdrawn it, and reads, DEL and other
+  commands pass over it: they meet the key as it was before the ADD. So a GET no longer returns a
+  value that the ADD then withdraws. Writes (SET, REPLACE, CAS) still replace such an entry. On a
+  heap cache, with the ADD paused between its publish and its check and 40 other keys in the
+  table, 87 of 400 DELs answered so before the fix; how often it happens without the pause is not known. Affects v0.2.0
+  to v0.5.1. The same race lost two changes that no release has: an `EXPIRE` of the key, and, on
+  the heap backend, a write (HSET, LPUSH, SADD and the like) into a hash, list or set that another
+  command was creating. Those commands now take effect, or are refused with `WRONGTYPE` when the
+  key holds the SET's string
 - Heap backend: with `policy = "s3fifo"`, the default, a SET that raced an ADD of the same absent
   key (memcache `add`, RESP `SET NX`) could leave its item in no eviction queue, so it was never
   evicted until the key was written again, and a cache filled with such items refused writes. The
@@ -1005,15 +1021,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   segment that was sealed for it. Affects v0.4.0 to v0.5.1
 
 ### Known issues
-- Heap backend: a write into a hash, list or set that another command is creating can be lost.
-  The create (HSET, LPUSH, SADD or any write that makes the collection) publishes its collection,
-  and withdraws it if it then finds a SET of the same key published meanwhile. A write to the key
-  that found the new collection before the withdrawal writes into it and succeeds, and its change
-  goes with the collection: the key holds the SET's string, though the write returned after that
-  SET had. It should have been refused with `WRONGTYPE`. Shown by the `heap-cache` test
-  `a_write_into_a_create_that_withdraws_is_lost`. Affects the `heap-cache` library in v0.5.0 and
-  v0.5.1, with `data_structures(true)`; `crucible-server` created no hash, list or set in those
-  releases
 - A client that half-closes its connection (`shutdown(SHUT_WR)`, as `nc -N` does at the end of its
   input) after its requests, and then reads until the end of the stream, gets few or none of its
   replies from `crucible-proxy` and `crucible-server`: the I/O runtime (ringline since v0.4.0)
