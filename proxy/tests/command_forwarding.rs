@@ -2465,6 +2465,83 @@ fn a_request_longer_than_the_limit_closes_the_connection() {
     assert_eq!(setup.send(&[b"PING"]), "+PONG\r\n");
 }
 
+/// Write `bytes`, then read until the proxy closes the connection: what was
+/// read, or `None` if the connection was still open `wait` after the last
+/// byte arrived. A reset counts as a close.
+fn closed_within(stream: &mut TcpStream, bytes: &[u8], wait: Duration) -> Option<Vec<u8>> {
+    stream.set_read_timeout(Some(wait)).unwrap();
+    let mut writer = stream.try_clone().unwrap();
+    let bytes = bytes.to_vec();
+    let write = std::thread::spawn(move || {
+        let _ = writer.write_all(&bytes);
+    });
+    let mut got = Vec::new();
+    let mut chunk = [0u8; 65536];
+    let closed = loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break true,
+            Ok(n) => got.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => break true,
+            Err(_) => break false,
+        }
+    };
+    write.join().unwrap();
+    closed.then_some(got)
+}
+
+/// When the proxy closes a client connection after a request longer than its
+/// ring of receive buffers (256 KB here), the client sees the close: after a
+/// request longer than the limit, a malformed request and `QUIT`.
+///
+/// ringline 0.6.12 reads such a request with one-shot "fallback" receives once
+/// the ring is empty, and at the close it cancels its multishot receive but not
+/// a fallback receive in flight: that receive holds the socket open, so no FIN
+/// was sent until the client sent something more (CRUCIBLE-184). The proxy now
+/// shuts the connection's write side down before it closes.
+#[test]
+fn the_close_after_a_request_longer_than_the_receive_ring_is_seen() {
+    const LIMIT: usize = 256 * 1024;
+    let tuning = Tuning {
+        max_request: LIMIT,
+        ..Tuning::default()
+    };
+    let setup = Setup::tuned(false, 1, 30_000, tuning);
+    let arg = b"$1\r\nk\r\n";
+
+    // Longer than the limit: the bytes the proxy has not taken stay in
+    // ringline's accumulator, so ringline receives the rest by fallback.
+    let mut too_large = b"*1000000\r\n$4\r\nMGET\r\n".to_vec();
+    while too_large.len() < 4 * LIMIT {
+        too_large.extend(arg);
+    }
+    // Under the limit, longer than the ring, broken at the end.
+    let mut malformed = b"*40005\r\n$4\r\nMGET\r\n".to_vec();
+    for _ in 0..40_000 {
+        malformed.extend(arg);
+    }
+    malformed.extend(b":1\r\n");
+    // Requests of 200 KB, 2 MB of them, then QUIT.
+    let mut quit = Vec::new();
+    while quit.len() < 2 << 20 {
+        quit.extend(request(&[b"NOSUCH", &[b'x'; 200_000]]));
+    }
+    quit.extend(request(&[b"QUIT"]));
+
+    for (what, bytes, tail) in [
+        ("too large", &too_large, "-ERR request too large\r\n"),
+        ("malformed", &malformed, "\r\n"),
+        ("QUIT", &quit, "+OK\r\n"),
+    ] {
+        for i in 0..8 {
+            let mut stream = setup.connect();
+            let got = closed_within(&mut stream, bytes, Duration::from_secs(3))
+                .unwrap_or_else(|| panic!("{what} #{i}: the connection was left open"));
+            let got = String::from_utf8_lossy(&got);
+            assert!(got.ends_with(tail), "{what} #{i}: {got:?}");
+        }
+    }
+}
+
 /// A request whose framing is broken is refused when the broken line is read,
 /// although the line has not ended: the parser would wait for its end.
 #[test]

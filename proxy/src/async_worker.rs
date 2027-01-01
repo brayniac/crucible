@@ -233,13 +233,18 @@ impl AsyncEventHandler for AsyncProxyHandler {
         let cache = Arc::clone(&self.cache);
         let backends = Arc::clone(&self.backends);
         let ring = self.ring.clone();
-        Box::pin(handle_client(
-            client,
-            ring,
-            backends,
-            cache,
-            self.max_request,
-        ))
+        let max_request = self.max_request;
+        Box::pin(async move {
+            handle_client(client, ring, backends, cache, max_request).await;
+            // The connection is closed when this task ends. Send the FIN
+            // first: ringline 0.6.12 cancels its multishot receive before the
+            // close, but not a one-shot fallback receive, which it uses once
+            // the ring of receive buffers is empty. That receive holds the
+            // socket, so the close alone sent no FIN until the client sent
+            // something more (CRUCIBLE-184). The shutdown goes after the
+            // replies still queued, and the close after the shutdown.
+            client.shutdown_write();
+        })
     }
 
     fn on_tick(&mut self, ctx: &mut DriverCtx<'_>) {

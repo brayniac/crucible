@@ -308,6 +308,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   memcached closes it. Affects v0.2.0 to v0.5.1
 
 ### Fixed
+- Proxy and server: after a request longer than the worker's ring of receive buffers
+  (`[uring] buffer_count` × `buffer_size`: 4 MB by default on the proxy, 32 MB on the server), a
+  connection the proxy or server closed, after a malformed request, the proxy's reply to `QUIT` or
+  to a request over its limit, could stay open for the client: it got the last reply but no FIN
+  until it sent something more, so a client waiting for the close hung, and the socket stayed open
+  meanwhile. Once the ring is empty, ringline reads the rest of such a request with one-shot
+  receives, and at a close it cancels its multishot receive but not such a receive in flight, which
+  holds the socket. The proxy and server now shut the write side down before they close, so the FIN
+  is sent. Seen in 5 to 10 of 25 connections with 7 MB of requests on the proxy. Affects v0.5.0 and
+  v0.5.1
 - Packages: the arm64 `.deb` declared no dependencies, so apt installed it on a system with a glibc
   older than 2.34, where `crucible-server` does not start. It now depends on `libc6 (>= 2.34)`, as
   the amd64 `.deb` does. The arm64 packages are now built on an arm64 runner instead of cross-built,
