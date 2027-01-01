@@ -25,8 +25,11 @@ use smallvec::SmallVec;
 use std::collections::HashMap;
 use std::time::Duration;
 
+use crate::alloc_size::{Table, alloc_bytes, boxed_bytes};
 use crate::location::Unlink;
 use crate::sync::{AtomicU32, AtomicU64, Ordering, spin_loop};
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 
 /// Threshold for switching from SmallVec to HashMap.
 const SMALL_HASH_THRESHOLD: usize = 8;
@@ -34,10 +37,14 @@ const SMALL_HASH_THRESHOLD: usize = 8;
 /// Sentinel value indicating an empty free list.
 const EMPTY_FREE_LIST: u32 = u32::MAX;
 
-/// Bytes `bytes_used` counts per field on top of the field and value:
-/// every write, removal and free of a field uses this one figure, so freeing
-/// a hash subtracts exactly what its writes added.
-const FIELD_OVERHEAD: usize = 16;
+/// Bytes `bytes_used` counts for a field and its value apart from the
+/// container that holds the pair: the two boxes, as the allocator sizes them
+/// (see `alloc_size.rs`). Every write, removal and free of a field uses this
+/// one figure, so freeing a hash subtracts exactly what its writes added.
+#[inline]
+pub(crate) fn field_bytes(field_len: usize, value_len: usize) -> usize {
+    boxed_bytes(field_len) + boxed_bytes(value_len)
+}
 
 /// Storage for hash field-value pairs.
 ///
@@ -53,6 +60,11 @@ pub struct HashStorage {
     /// last `reset_all`. Every occupied slot is below it, so eviction samples
     /// only this prefix of the array.
     high_water: AtomicU32,
+    /// The cache's `bytes_used`. A write that grows or shrinks a hash's
+    /// container changes it by as much, under the slot's lock: a free of the
+    /// hash, which subtracts the container with the rest of its size, then
+    /// cannot subtract the growth before it is added.
+    bytes_used: Arc<AtomicUsize>,
 }
 
 /// A single hash slot with RwLock protection.
@@ -81,13 +93,17 @@ struct HashSlotData {
 
 impl HashSlotData {
     /// The bytes `bytes_used` counts for this hash.
+    ///
+    /// The key's box, the container of the fields at its present capacity,
+    /// and each field and value; the slot itself is allocated with the
+    /// storage. [`HashStorage::base_bytes`] is this for a new hash.
     fn size(&self) -> usize {
         let fields: usize = self
             .fields
             .iter()
-            .map(|(f, v)| f.len() + v.len() + FIELD_OVERHEAD)
+            .map(|(f, v)| field_bytes(f.len(), v.len()))
             .sum();
-        self.key.len() + 16 + fields // key + expire_at + cas_token
+        boxed_bytes(self.key.len()) + self.fields.container_bytes() + fields
     }
 }
 
@@ -99,13 +115,25 @@ enum HashFields {
     /// Small hash with up to 8 fields inline.
     Small(Box<HashFieldVec>),
     /// Large hash using HashMap for O(1) lookup.
-    Large(HashMap<Box<[u8]>, Box<[u8]>>),
+    Large(Table<HashMap<Box<[u8]>, Box<[u8]>>>),
 }
 
 impl HashFields {
     /// Create a new empty hash fields storage.
     fn new() -> Self {
         HashFields::Small(Box::new(SmallVec::new()))
+    }
+
+    /// Bytes the container of the fields uses, apart from the fields and
+    /// values it points to: the boxed `SmallVec`, whose pairs are inline and
+    /// which never spills (a hash moves to a map first), or the map's table
+    /// at its capacity.
+    #[inline]
+    fn container_bytes(&self) -> usize {
+        match self {
+            HashFields::Small(_) => alloc_bytes(std::mem::size_of::<HashFieldVec>()),
+            HashFields::Large(map) => map.bytes(std::mem::size_of::<(Box<[u8]>, Box<[u8]>)>()),
+        }
     }
 
     /// Get a field value.
@@ -137,11 +165,11 @@ impl HashFields {
                     // Upgrade to large
                     let mut map: HashMap<Box<[u8]>, Box<[u8]>> = vec.drain(..).collect();
                     map.insert(field.into(), value.into());
-                    *self = HashFields::Large(map);
+                    *self = HashFields::Large(Table::new(map));
                     true
                 }
             }
-            HashFields::Large(map) => {
+            HashFields::Large(map) => map.with_mut(|map| {
                 use std::collections::hash_map::Entry;
                 match map.entry(field.into()) {
                     Entry::Occupied(mut e) => {
@@ -153,7 +181,7 @@ impl HashFields {
                         true
                     }
                 }
-            }
+            }),
         }
     }
 
@@ -164,14 +192,14 @@ impl HashFields {
             HashFields::Small(vec) => {
                 if let Some(pos) = vec.iter().position(|(f, _)| f.as_ref() == field) {
                     let (f, v) = vec.swap_remove(pos);
-                    Some(f.len() + v.len() + FIELD_OVERHEAD)
+                    Some(field_bytes(f.len(), v.len()))
                 } else {
                     None
                 }
             }
             HashFields::Large(map) => map
-                .remove(field)
-                .map(|v| field.len() + v.len() + FIELD_OVERHEAD),
+                .with_mut(|map| map.remove(field))
+                .map(|v| field_bytes(field.len(), v.len())),
         }
     }
 
@@ -262,8 +290,51 @@ impl HashSlot {
 }
 
 impl HashStorage {
-    /// Create a new hash storage with the given capacity.
+    /// Create a new hash storage with the given capacity, counting its
+    /// hashes' bytes in a counter of its own.
+    #[cfg(test)]
     pub fn new(capacity: usize) -> Self {
+        Self::with_counter(capacity, Arc::default())
+    }
+
+    /// Bytes `bytes_used` counts for a new, empty hash under a key of
+    /// `key_len` bytes: its key and its empty container.
+    #[inline]
+    pub fn base_bytes(key_len: usize) -> usize {
+        // What `HashFields::new()` allocates: see `container_bytes`.
+        boxed_bytes(key_len) + alloc_bytes(std::mem::size_of::<HashFieldVec>())
+    }
+
+    /// The bytes this storage's hashes are counted as holding, with
+    /// whatever else shares the counter.
+    #[cfg(test)]
+    pub fn bytes_used(&self) -> usize {
+        self.bytes_used.load(Ordering::Relaxed)
+    }
+
+    /// Apply the change of a hash's container from `before` bytes to
+    /// `after` to `bytes_used`. Called under the slot's write lock.
+    #[inline]
+    fn count_container(&self, before: usize, after: usize) {
+        if after > before {
+            self.bytes_used.fetch_add(after - before, Ordering::Relaxed);
+        } else if before > after {
+            self.bytes_used.fetch_sub(before - after, Ordering::Relaxed);
+        }
+    }
+
+    /// Set `field` of `fields` to `value`, counting any change of their
+    /// container in `bytes_used`. Called under the slot's write lock.
+    #[inline]
+    fn set_field(&self, fields: &mut HashFields, field: &[u8], value: &[u8]) {
+        let before = fields.container_bytes();
+        fields.set(field, value);
+        self.count_container(before, fields.container_bytes());
+    }
+
+    /// Create a new hash storage with the given capacity, whose writes
+    /// count their containers' growth in `bytes_used`.
+    pub fn with_counter(capacity: usize, bytes_used: Arc<AtomicUsize>) -> Self {
         assert!(capacity > 0, "capacity must be positive");
         assert!(
             capacity <= u32::MAX as usize,
@@ -288,6 +359,7 @@ impl HashStorage {
             free_head: AtomicU64::new(pack_head(0, 0)),
             occupied_count: AtomicU32::new(0),
             high_water: AtomicU32::new(0),
+            bytes_used,
         }
     }
 
@@ -577,15 +649,15 @@ impl HashStorage {
         }
 
         // Calculate size of new field+value
-        let new_size = field.len() + value.len() + FIELD_OVERHEAD;
+        let new_size = field_bytes(field.len(), value.len());
 
         // Check if field exists and get old size
         let (created, bytes_delta) = if let Some(old_value) = data.fields.get(field) {
-            let old_size = field.len() + old_value.len() + FIELD_OVERHEAD;
-            data.fields.set(field, value);
+            let old_size = field_bytes(field.len(), old_value.len());
+            self.set_field(&mut data.fields, field, value);
             (0, new_size as isize - old_size as isize)
         } else {
-            data.fields.set(field, value);
+            self.set_field(&mut data.fields, field, value);
             (1, new_size as isize)
         };
 
@@ -632,14 +704,14 @@ impl HashStorage {
             return Some((false, 0));
         }
         // Sizes as `hset` counts them.
-        let new_size = field.len() + value.len() + FIELD_OVERHEAD;
+        let new_size = field_bytes(field.len(), value.len());
         let bytes_delta = match data.fields.get(field) {
             Some(old_value) => {
-                new_size as isize - (field.len() + old_value.len() + FIELD_OVERHEAD) as isize
+                new_size as isize - field_bytes(field.len(), old_value.len()) as isize
             }
             None => new_size as isize,
         };
-        data.fields.set(field, value);
+        self.set_field(&mut data.fields, field, value);
         Some((true, bytes_delta))
     }
 
@@ -697,14 +769,14 @@ impl HashStorage {
         let value = new_value.to_string();
 
         // Sizes as `hset` counts them.
-        let new_size = field.len() + value.len() + FIELD_OVERHEAD;
+        let new_size = field_bytes(field.len(), value.len());
         let bytes_delta = match data.fields.get(field) {
             Some(old_value) => {
-                new_size as isize - (field.len() + old_value.len() + FIELD_OVERHEAD) as isize
+                new_size as isize - field_bytes(field.len(), old_value.len()) as isize
             }
             None => new_size as isize,
         };
-        data.fields.set(field, value.as_bytes());
+        self.set_field(&mut data.fields, field, value.as_bytes());
 
         Some(Ok((new_value, bytes_delta)))
     }
