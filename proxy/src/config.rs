@@ -343,25 +343,13 @@ impl UringConfig {
 }
 
 /// Metrics server configuration.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct MetricsConfig {
-    /// Address for the admin/metrics server.
-    #[serde(default = "MetricsConfig::default_address")]
-    pub address: SocketAddr,
-}
-
-impl Default for MetricsConfig {
-    fn default() -> Self {
-        Self {
-            address: Self::default_address(),
-        }
-    }
-}
-
-impl MetricsConfig {
-    fn default_address() -> SocketAddr {
-        "0.0.0.0:9090".parse().unwrap()
-    }
+    /// Address for the admin server, which serves `/health`, `/ready` and
+    /// `/metrics` (Prometheus text format), as `crucible-server`'s does. With
+    /// none, no admin server is started.
+    #[serde(default)]
+    pub address: Option<SocketAddr>,
 }
 
 /// Logging configuration.
