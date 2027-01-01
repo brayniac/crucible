@@ -398,7 +398,8 @@ impl TtlBuckets {
     ///
     /// The N are consecutive `Sealed` segments: a segment another pass has
     /// claimed (`Relinking`) is stepped over, with the run started again
-    /// after it. See [`Self::select_unclaimed_merge_candidates`].
+    /// after it, and the walk stops after 64 segments. Fewer than N are
+    /// returned when the walk finds no such run.
     pub fn select_merge_candidates<P: RamPool>(
         &self,
         bucket_index: usize,
@@ -427,7 +428,7 @@ impl TtlBuckets {
     /// With the flag set and too few candidates, the bucket had segments to
     /// merge that other passes hold; the caller can look elsewhere rather
     /// than fall back as it does for a short chain.
-    pub fn select_unclaimed_merge_candidates<P: RamPool>(
+    pub(crate) fn select_unclaimed_merge_candidates<P: RamPool>(
         &self,
         bucket_index: usize,
         count: usize,

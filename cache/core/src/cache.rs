@@ -1332,6 +1332,9 @@ impl<H: Hashtable> TieredCache<H> {
         let mut attempts = 0;
         let mut waits: usize = 0;
         let mut expired = false;
+        // Each attempt may wait for another thread's merge pass: bounded in
+        // all for the write, or 64 attempts and 4,096 yields could each wait.
+        let _wait_budget = crate::layer::MergeWaitBudget::begin();
         loop {
             match layer.write_item_pinned(key, value, optional, ttl) {
                 Err(CacheError::OutOfMemory) if attempts < LAYER1_WRITE_ATTEMPTS => {}
@@ -2923,7 +2926,9 @@ impl<H: Hashtable> TieredCache<H> {
             return Ok(());
         }
 
-        // Try to evict until we have enough space.
+        // Try to evict until we have enough space. The write's waits for
+        // merge passes of other threads are bounded in all.
+        let _wait_budget = crate::layer::MergeWaitBudget::begin();
         let made_space = self.evict_until(self.eviction_threshold)
             || fits.is_some_and(|fits| fits())
             || self.evict_sole_segments();
@@ -3138,7 +3143,7 @@ impl<H: Hashtable> TieredCache<H> {
                 return layer.evict_sole_segment_with_demoter(hashtable, demoter);
             }
             return match layer.evict_nonblocking_with_demoter(hashtable, demoter) {
-                EvictResult::Freed => true,
+                EvictResult::Freed | EvictResult::Waited => true,
                 EvictResult::Deferred => {
                     // Segment was pinned by readers — try emergency evict of a different segment
                     layer.emergency_evict(hashtable)
@@ -3162,6 +3167,9 @@ impl<H: Hashtable> TieredCache<H> {
                 layer.emergency_evict(self.hashtable.as_ref())
             }
             EvictResult::NoCandidate => false,
+            // Another thread's merge pass ended, which may have freed
+            // space: the caller checks again. This one evicted nothing.
+            EvictResult::Waited => return true,
         };
         if result {
             self.stats.evictions.fetch_add(1, Ordering::Relaxed);

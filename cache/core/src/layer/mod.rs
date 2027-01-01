@@ -29,6 +29,7 @@ mod ttl_layer;
 
 pub use fifo_layer::{EvictResult, FifoLayer, FifoLayerBuilder};
 pub use traits::Layer;
+pub(crate) use ttl_layer::MergeWaitBudget;
 pub use ttl_layer::{TtlLayer, TtlLayerBuilder};
 
 use crate::segment::{Segment, SegmentKeyVerify};
