@@ -254,7 +254,7 @@ impl S3FifoPolicy {
             (info & COMPARE_MASK) == (entry.item_info & COMPARE_MASK)
         })?;
 
-        let current_freq = ((current_info >> 44) & 0xFF) as u8;
+        let current_freq = ((current_info >> 44) & 0x7F) as u8;
         let location = current_info & LOCATION_MASK;
 
         if current_freq > self.demotion_threshold {
@@ -342,7 +342,7 @@ impl S3FifoPolicy {
             (info & COMPARE_MASK) == (entry.item_info & COMPARE_MASK)
         })?;
 
-        let current_freq = ((current_info >> 44) & 0xFF) as u8;
+        let current_freq = ((current_info >> 44) & 0x7F) as u8;
         let location = current_info & LOCATION_MASK;
 
         if current_freq > 0 {

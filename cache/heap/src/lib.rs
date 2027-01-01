@@ -101,6 +101,8 @@ mod slot;
 mod storage;
 #[cfg(all(test, not(feature = "loom")))]
 mod string_command_tests;
+#[cfg(all(test, not(feature = "loom")))]
+mod unsettled_add_tests;
 mod sync;
 mod verifier;
 
@@ -3933,68 +3935,6 @@ mod tests {
         assert_eq!(cache.string_count(), 0, "the SET's item is in no queue");
         assert_eq!(cache.get_item(b"k"), None);
         assert_eq!(cache.bytes_used(), 0);
-    }
-
-    /// A write into a collection whose create then withdraws its entry is
-    /// lost, though the write returned success (CRUCIBLE-217). This test
-    /// shows the defect as it is today. It plays the create's steps by hand,
-    /// so only a fix in the second HSET or in the hashtable's lookup makes it
-    /// fail; a fix in the create (`get_or_create_typed`) does not. Either
-    /// fix should replace it with a test that runs a real create, paused
-    /// between its publish and its settle, and asserts that the write is
-    /// kept or refused.
-    ///
-    /// The order is one a race takes. An HSET that creates `k` checks that
-    /// the key is absent. A SET of `k` publishes its entry, settles and
-    /// returns. The create publishes its hash, where a lookup of the key
-    /// finds it first. A second HSET, which starts after the SET returned,
-    /// finds the create's hash, writes its field and returns 1. The
-    /// create's scan then sees the SET's entry, withdraws its own and frees
-    /// the hash with the second HSET's field in it. The second HSET should
-    /// have been refused with `WrongType`, as the key holds the SET's
-    /// string; instead it succeeded and its field is gone.
-    ///
-    /// Only an ADD or a create withdraws an entry for good. Two creates of a
-    /// key cannot both publish, as each holds `add_locks` while it does, so
-    /// the entry it loses to is a string's: a SET's, or that of a write that
-    /// replaced it. A withdrawn ADD's string does not lose a write that
-    /// stores a new item: that replaces the ADD's entry in place, and the
-    /// ADD then finds its entry gone and leaves it. But an EXPIRE changes the
-    /// ADD's item in place and is lost with it, and a DEL that finds the
-    /// ADD's entry removes that one alone and leaves the SET's (CRUCIBLE-217).
-    #[test]
-    fn a_write_into_a_create_that_withdraws_is_lost() {
-        let cache = create_test_cache();
-        // The create has checked that `k` is absent and allocated its hash.
-        let (idx, generation, _) = cache.allocate_typed(b"k", ValueType::Hash).unwrap();
-        let cas_token = cache.cas_counter.fetch_add(1, Ordering::Relaxed);
-        cache.hash_storage.init_slot(idx, b"k", None, cas_token);
-        let base = collection_base_bytes(ValueType::Hash, 1);
-        cache.bytes_used.fetch_add(base, Ordering::Relaxed);
-        let hash = TypedLocation::with_type(ValueType::Hash, idx, generation).to_location();
-        // Published before the SET's entry here only so that a lookup
-        // finds it first (see `publish_beside`); the SET's settle does not
-        // see it in either order, as it ran before the create published.
-        let displaced = cache.hashtable.insert(b"k", hash, &OnlyAt(hash)).unwrap();
-        assert_eq!(displaced.locations().count(), 0);
-        let _ = publish_beside(&cache, b"k", b"set");
-        let verifier = cache.multi_type_verifier();
-        assert_eq!(
-            cache.hashtable.lookup(b"k", &verifier).map(|(l, _)| l),
-            Some(hash),
-            "the create's entry is not found first; the test checks nothing"
-        );
-
-        // The second HSET, after the SET returned.
-        assert_eq!(cache.hset(b"k", b"f", b"v", None), Ok(1));
-
-        // The create withdraws its entry and frees its hash.
-        assert!(cache.hashtable.remove(b"k", hash));
-        cache.deallocate_typed_slot(TypedLocation::from_location(hash));
-
-        // The key holds the SET's string: the HSET that succeeded is lost.
-        assert_eq!(cache.get_item(b"k"), Some(b"set".to_vec()));
-        assert_eq!(cache.hget(b"k", b"f"), Err(CacheError::WrongType));
     }
 
     /// An update of a key with two entries leaves one: its settle removes

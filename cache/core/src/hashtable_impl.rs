@@ -980,6 +980,11 @@ impl MultiChoiceHashtable {
             if let Some((packed, location)) =
                 self.verify_slot(bucket, slot_index, key, verifier, false, packed)?
             {
+                // An ADD's entry that may yet be withdrawn; see
+                // `Hashbucket::UNSETTLED`.
+                if Hashbucket::is_unsettled(packed) {
+                    continue;
+                }
                 // Update frequency (best effort)
                 let freq = Hashbucket::freq(packed);
                 if freq < 127
@@ -1034,8 +1039,9 @@ impl MultiChoiceHashtable {
                 continue;
             }
 
-            if let Some((_, location)) =
+            if let Some((packed, location)) =
                 self.verify_slot(bucket, slot_index, key, verifier, false, packed)?
+                && !Hashbucket::is_unsettled(packed)
             {
                 return Ok(Some(location));
             }
@@ -1079,6 +1085,7 @@ impl MultiChoiceHashtable {
 
             if let Some((packed, _location)) =
                 self.verify_slot(bucket, slot_index, key, verifier, false, packed)?
+                && !Hashbucket::is_unsettled(packed)
             {
                 return Ok(Some(packed));
             }
@@ -1179,6 +1186,7 @@ impl MultiChoiceHashtable {
                 // come through here.)
                 if let Some((packed, _location)) =
                     self.verify_slot(bucket, slot_index, key, verifier, false, packed)?
+                    && !Hashbucket::is_unsettled(packed)
                 {
                     return Ok(Some(Hashbucket::freq(packed)));
                 }
@@ -1609,6 +1617,10 @@ impl MultiChoiceHashtable {
                 return if other { Settle::Taken } else { Settle::Kept };
             };
             if !other {
+                // Reads see the entry from here on. If another write
+                // replaced or unlinked it since the scan, that write came
+                // after the ADD, which is kept all the same.
+                self.settle_at(bucket_index, slot_index, location);
                 return Settle::Kept;
             }
             if verifier.holds_other_key(key, location) {
@@ -1786,6 +1798,28 @@ impl MultiChoiceHashtable {
         })
     }
 
+    /// The locations of the live entries with `key`'s tag, settled or not,
+    /// in the order a lookup meets them. Some can be other keys'.
+    #[cfg(feature = "test-hooks")]
+    pub fn entries_in_lookup_order(&self, key: &[u8]) -> Vec<Location> {
+        let hash = self.hash_key(key);
+        let tag = Self::tag_from_hash(hash);
+        let buckets = self.bucket_indices(hash);
+        let mut found = Vec::new();
+        for &bucket_index in &buckets[..self.num_choices as usize] {
+            for slot in &self.bucket(bucket_index).items {
+                let packed = slot.load(Ordering::Acquire);
+                if packed != 0 && !Hashbucket::is_ghost(packed) && Hashbucket::tag(packed) == tag {
+                    let location = Hashbucket::location(packed);
+                    if !found.contains(&location) {
+                        found.push(location);
+                    }
+                }
+            }
+        }
+        found
+    }
+
     /// Publish an entry for `key` in a free slot without looking for others,
     /// as a write that found the key absent does before it scans.
     #[cfg(all(test, not(feature = "loom")))]
@@ -1798,6 +1832,32 @@ impl MultiChoiceHashtable {
                 .any(|&b| self.try_claim_empty_in_bucket(b, packed)),
             "no free slot"
         );
+    }
+
+    /// Clear the unsettled bit (see [`Hashbucket::UNSETTLED`]) of the entry
+    /// at (`bucket_index`, `slot_index`) while it still holds the live entry
+    /// at `location`. Retries when only the frequency bits changed.
+    fn settle_at(&self, bucket_index: usize, slot_index: usize, location: Location) {
+        let slot = &self.bucket(bucket_index).items[slot_index];
+        let mut packed = slot.load(Ordering::Acquire);
+        loop {
+            if packed == 0
+                || Hashbucket::is_ghost(packed)
+                || Hashbucket::location(packed) != location
+                || !Hashbucket::is_unsettled(packed)
+            {
+                return;
+            }
+            match slot.compare_exchange_weak(
+                packed,
+                packed & !Hashbucket::UNSETTLED,
+                Ordering::Release,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(current) => packed = current,
+            }
+        }
     }
 
     /// Clear the slot at (`bucket_index`, `slot_index`) while it still holds
@@ -2154,7 +2214,7 @@ impl MultiChoiceHashtable {
                 // Re-check after Acquire load
                 if Hashbucket::is_ghost(packed) && Hashbucket::tag(packed) == tag {
                     let freq = Hashbucket::freq(packed);
-                    let new_packed = Hashbucket::pack(tag, freq, location);
+                    let new_packed = Hashbucket::pack(tag, freq, location) | Hashbucket::UNSETTLED;
 
                     match slot.compare_exchange(
                         packed,
@@ -2543,6 +2603,8 @@ impl MultiChoiceHashtable {
 
             #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
             crate::segment::interpose::fire(crate::segment::interpose::ADD_AFTER_CHECK);
+            #[cfg(all(feature = "test-hooks", not(feature = "loom"), not(feature = "shuttle")))]
+            crate::add_hooks::fire(crate::add_hooks::AddPhase::AfterCheck);
 
             // Phases 2-5 publish the ADD's entry, or return.
             let published = 'publish: {
@@ -2560,7 +2622,7 @@ impl MultiChoiceHashtable {
                 // an item nobody read pass a threshold of 1 -- S3-FIFO
                 // promoted every write. `packed` stays nonzero regardless:
                 // the tag is never 0 (see `tag_from_hash`).
-                let new_packed = Hashbucket::pack(tag, 0, location);
+                let new_packed = Hashbucket::pack(tag, 0, location) | Hashbucket::UNSETTLED;
 
                 // Sort buckets by occupancy (least-full first)
                 let mut sorted: Vec<_> = choices.to_vec();
@@ -2653,6 +2715,8 @@ impl MultiChoiceHashtable {
             };
             #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
             crate::segment::interpose::fire(crate::segment::interpose::ADD_BEFORE_SETTLE);
+            #[cfg(all(feature = "test-hooks", not(feature = "loom"), not(feature = "shuttle")))]
+            crate::add_hooks::fire(crate::add_hooks::AddPhase::BeforeSettle);
             match self.settle_add(key, tag, choices, published, location, verifier) {
                 Settle::Kept => return (Ok(()), displaced),
                 Settle::Withdrawn => return (Err(CacheError::KeyExists), displaced),
@@ -3101,13 +3165,24 @@ impl Hashbucket {
         }
     }
 
+    /// The bit that marks an entry as unsettled: an ADD's, or a create's,
+    /// that the ADD has published and may yet withdraw (see
+    /// [`MultiChoiceHashtable::settle_add`]). It is the top bit of the
+    /// frequency field, which no frequency reaches: they stop at 127.
+    ///
+    /// Reads skip an unsettled entry, as if the ADD had not yet run; writes
+    /// and the checks of other ADDs see it. A write that replaces it in
+    /// place stores an entry without the bit.
+    pub const UNSETTLED: u64 = 1 << 51;
+
     /// Pack an entry into a u64.
     ///
-    /// Layout: `[12 bits tag][8 bits freq][44 bits location]`
+    /// Layout: `[12 bits tag][1 bit unsettled][7 bits freq][44 bits location]`.
+    /// The unsettled bit is clear; see [`Self::UNSETTLED`].
     #[inline]
     pub fn pack(tag: u16, freq: u8, location: Location) -> u64 {
         let tag_64 = (tag as u64 & 0xFFF) << 52;
-        let freq_64 = (freq as u64 & 0xFF) << 44;
+        let freq_64 = (freq as u64 & 0x7F) << 44;
         let loc_64 = location.as_raw() & Location::MAX_RAW;
         tag_64 | freq_64 | loc_64
     }
@@ -3118,10 +3193,16 @@ impl Hashbucket {
         (packed >> 52) as u16
     }
 
-    /// Extract frequency (8 bits).
+    /// Extract frequency (7 bits).
     #[inline(always)]
     pub fn freq(packed: u64) -> u8 {
-        ((packed >> 44) & 0xFF) as u8
+        ((packed >> 44) & 0x7F) as u8
+    }
+
+    /// Whether the entry is unsettled; see [`Self::UNSETTLED`].
+    #[inline(always)]
+    pub fn is_unsettled(packed: u64) -> bool {
+        packed & Self::UNSETTLED != 0
     }
 
     /// Extract location (44 bits).
@@ -3148,11 +3229,11 @@ impl Hashbucket {
         Self::pack_ghost(Self::tag(packed), Self::freq(packed))
     }
 
-    /// Update frequency in a packed value.
+    /// Update frequency in a packed value. The unsettled bit is kept.
     #[inline]
     pub fn with_freq(packed: u64, freq: u8) -> u64 {
-        let freq_mask = 0xFF_u64 << 44;
-        (packed & !freq_mask) | ((freq as u64) << 44)
+        let freq_mask = 0x7F_u64 << 44;
+        (packed & !freq_mask) | (((freq & 0x7F) as u64) << 44)
     }
 
     /// Try to update frequency using ASFC algorithm.
@@ -3228,10 +3309,12 @@ mod verification {
         let tag: u16 = kani::any();
         kani::assume(tag <= 0xFFF);
         let freq: u8 = kani::any();
+        kani::assume(freq <= 0x7F);
         let raw: u64 = kani::any();
         kani::assume(raw <= Location::MAX_RAW);
 
         let packed = Hashbucket::pack(tag, freq, Location::new(raw));
+        assert!(!Hashbucket::is_unsettled(packed));
         assert_eq!(Hashbucket::tag(packed), tag);
         assert_eq!(Hashbucket::freq(packed), freq);
         assert_eq!(Hashbucket::location(packed).as_raw(), raw);
@@ -3803,7 +3886,7 @@ mod tests {
     #[test]
     fn test_pack_max_values() {
         let tag = 0xFFF;
-        let freq = 0xFF;
+        let freq = 0x7F;
         let location = Location::new(Location::MAX_RAW - 1); // Not ghost
 
         let packed = Hashbucket::pack(tag, freq, location);

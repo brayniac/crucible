@@ -62,7 +62,7 @@ impl QueueEntry {
     #[allow(dead_code)]
     #[inline]
     pub fn frequency(&self) -> u8 {
-        ((self.item_info >> 44) & 0xFF) as u8
+        ((self.item_info >> 44) & 0x7F) as u8
     }
 
     /// Get the tag from the item info (upper 12 bits).

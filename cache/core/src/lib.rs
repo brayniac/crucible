@@ -63,6 +63,8 @@
 #![warn(clippy::all)]
 
 // Core types
+#[cfg(all(feature = "test-hooks", not(feature = "loom"), not(feature = "shuttle")))]
+pub mod add_hooks;
 pub mod clock;
 mod config;
 mod error;

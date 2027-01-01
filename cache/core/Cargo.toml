@@ -16,6 +16,9 @@ default = []
 # seconds, so wall-clock expiry never fires.
 virtual-clock = []
 loom = ["dep:loom"]
+# `add_hooks`: a pause inside the hashtable's ADD, for the tests of crates
+# built on it. Enable it only through dev-dependencies.
+test-hooks = []
 # Randomized concurrency testing under sequential consistency. Deliberately
 # complementary to `loom`, not a replacement:
 #
