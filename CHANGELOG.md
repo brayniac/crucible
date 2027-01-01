@@ -545,10 +545,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sooner after zero copy resumed than the last pause lasted, the pause doubles too; after zero
   copy has lasted longer, it is 1 second again. New metrics `zero_copy_pauses` and
   `zero_copy_resumes`; `zero_copy_fallbacks` also counts the replies sent by copy during a pause.
-  To avoid the pauses, raise the limit: see `docs/operations.md`, "Locked Memory". (Checked at the
-  tags: v0.2.18 has no zero-copy send; v0.3.0 and v0.3.3 close the connection on a failed send
-  and try zero copy again for the next reply. A failed reply is still not sent again by copy:
-  ringline does not say whether any of its bytes went out)
+  To avoid the pauses, raise the limit: see `docs/operations.md`, "Locked Memory"
 - **A reply lost at the locked-memory limit no longer makes later replies answer the wrong
   requests.** The kernel charges a zero-copy send to `RLIMIT_MEMLOCK` until the client has
   acknowledged the bytes, and at the limit the send fails with `ENOMEM`. The limit is often 8 MiB,
