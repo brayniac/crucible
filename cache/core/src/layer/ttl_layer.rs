@@ -8630,6 +8630,7 @@ mod contended_merge {
             .map(|(_, &id)| id)
             .collect();
         claim(layer, &held);
+        let _passes = MergeInFlight::enter(layer);
         let evicted = cache.stats().evictions.load(Relaxed);
         cache.set(b"small", b"x", b"", TTL).expect("the write fits");
         assert_eq!(cache.stats().evictions.load(Relaxed), evicted);
