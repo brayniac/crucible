@@ -1763,11 +1763,7 @@ fn binary_cas<C: Cache>(
         }
         Err(e) => {
             count_set_error();
-            if e.is_client_error() {
-                BinaryResponse::encode_invalid_arguments(buf, opcode, opaque)
-            } else {
-                BinaryResponse::encode_out_of_memory(buf, opcode, opaque)
-            }
+            encode_binary_cache_error(buf, &e, opcode, opaque)
         }
     }
 }

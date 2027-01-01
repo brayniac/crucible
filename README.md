@@ -194,7 +194,7 @@ ASCII protocol:
 Binary protocol:
 - **Retrieval**: `Get`, `GetK`, `GetQ`, `GetKQ`
 - **Storage**: `Set`, `SetQ`, `Add`, `Replace`
-- **CAS**: a `Set` or `SetQ` with a nonzero CAS value stores only if the key's token, as ASCII `gets` answers it, is that value. The retrieval commands answer CAS 0, as memcached run with `-C` does, so a binary client's CAS needs a token from ASCII `gets`
+- **CAS**: a `Set` or `SetQ` with a nonzero CAS value stores only if the key's token, as ASCII `gets` answers it, is that value. The retrieval commands answer CAS 0, as memcached run with `-C` does, so a binary client's CAS needs a token from ASCII `gets`. The other binary commands ignore their CAS value
 - **Deletion**: `Delete`, `DeleteQ`
 - **Counters**: `Increment`, `Decrement`
 - **Admin**: `Noop`, `Version`, `Quit`, `Stat`, `Flush`

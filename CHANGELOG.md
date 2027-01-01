@@ -339,20 +339,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   memcached closes it. Affects v0.2.0 to v0.5.1
 
 ### Fixed
-- Memcache `gets` and `cas` on the slab backend: `gets` answered `END`, a miss, for a key that
-  `get` returned, and `cas` answered `CLIENT_ERROR operation not supported`, because `slab-cache`
-  had no CAS token and the server fell back to the `Cache` trait's defaults. A slab item's token is
-  now a hash of its key and value, keyed at random per cache, so an item is no larger and GET and
-  SET do no more work; only `gets` and `cas` hash the value. A `cas` stores if the key holds the
-  value the `gets` read, even if another client wrote that same value in between, which loses no
-  update; two different values match with probability 2^-64. Affects v0.2.0 to v0.5.1
+- On the slab backend a memcache ASCII `get` of two or more keys answered `END`, a miss for every
+  key, though a `get` of one of them returned it; so did `gets`. `cas` answered
+  `SERVER_ERROR out of memory` and stored nothing. The server reads a `get` of several keys as a
+  `gets`, and `slab-cache` had no CAS token. A slab item's token is now a hash of its key and
+  value, keyed at random per cache, so an item is no larger, and a SET, a `get` of one key and a
+  binary GET do no more work; `gets`, `cas` and a `get` of several keys hash each value they read.
+  A `cas` stores if the key holds the value the `gets` read, even if another client wrote that same
+  value in between, which loses no update; two different values match by chance about once in 2^64.
+  Affects v0.2.0 to v0.5.1 (`gets` itself from v0.3.5, the first release to accept it)
 - A memcache binary `Set` or `SetQ` with a nonzero CAS value stored whatever the key held, on every
   backend: the CAS value was ignored, losing the update it was to guard. It now stores only if the
   key's CAS token is that value, as ASCII `cas` does, and otherwise answers `Key exists`
   (`0x0002`), or `Key not found` (`0x0001`) for an absent key. A binary `Get`, `GetK`, `GetQ` or
   `GetKQ` still answers CAS 0, as memcached run with `-C` does, so the token comes from ASCII
-  `gets`; a client that reads CAS 0 and sends it back stores unconditionally, as before. Affects
-  v0.2.0 to v0.5.1
+  `gets`; a client that reads CAS 0 and sends it back stores unconditionally, as before. `Add`,
+  `Replace`, `Append`, `Prepend`, `Delete`, `Increment` and `Decrement` still ignore theirs.
+  Affects v0.2.0 to v0.5.1
 - `[uring] sqpoll = true` left the server with no worker: the io_uring runtime combines it with a
   ring flag that the kernel refuses (`IORING_SETUP_COOP_TASKRUN`). In v0.5.0 and v0.5.1 the server
   exited with an error that blamed an old kernel. In v0.2.18 to v0.4.1 `crucible-server` kept

@@ -4215,6 +4215,8 @@ mod tests {
         sets: std::sync::atomic::AtomicUsize,
         /// Every key, value and TTL stored, in order.
         stored: std::sync::Mutex<Vec<StoredItem>>,
+        /// The CAS value of every `cas`, in order.
+        cas_values: std::sync::Mutex<Vec<u64>>,
     }
 
     fn unknown() -> cache_core::Location {
@@ -4262,6 +4264,17 @@ mod tests {
             ttl: Option<std::time::Duration>,
         ) -> Result<(), cache_core::CacheError> {
             self.set(key, value, ttl)
+        }
+
+        fn cas(
+            &self,
+            key: &[u8],
+            value: &[u8],
+            ttl: Option<std::time::Duration>,
+            cas: u64,
+        ) -> Result<bool, cache_core::CacheError> {
+            self.cas_values.lock().unwrap().push(cas);
+            self.set(key, value, ttl).map(|()| true)
         }
 
         fn delete(&self, _key: &[u8]) -> bool {
@@ -5452,6 +5465,61 @@ mod tests {
         let reply = conn.pending_write_data();
         assert_eq!(binary_statuses(reply), [0]);
         assert_eq!(reply[12..16], 7u32.to_be_bytes(), "opaque");
+    }
+
+    /// An ASCII `cas` and a binary SET or SETQ with a CAS value that wait on
+    /// a disk key run again as the request that arrived, with the same CAS
+    /// value. The 70,000-byte binary values are streamed.
+    #[test]
+    fn a_cas_waiting_on_a_disk_key_runs_again_with_its_cas_value() {
+        const CAS: u64 = 0x0102_0304_0506_0708;
+        let extras = [0, 0, 0, 0, 0, 0, 0, 60];
+        for len in [1, 70_000] {
+            let value = vec![b'v'; len];
+            let mut ascii = format!("cas k 0 60 {len} {CAS}\r\n").into_bytes();
+            ascii.extend_from_slice(&value);
+            ascii.extend_from_slice(b"\r\n");
+            for (name, request) in [
+                ("ascii", ascii),
+                (
+                    "SET",
+                    binary_request_cas(OP_SET, &extras, b"k", &value, CAS),
+                ),
+                (
+                    "SETQ",
+                    binary_request_cas(OP_SETQ, &extras, b"k", &value, CAS),
+                ),
+            ] {
+                let what = format!("{name}, {len} bytes");
+                let cache = UnknownOnceCache::default();
+                let mut conn = Connection::new(1024 * 1024);
+                process_with_memo(&mut conn, &mut TestRecvBuf::new(&request), &cache);
+                match &conn.suspended {
+                    Some(Suspended::Command(command)) => {
+                        assert!(command[..] == request[..], "{what}: another request")
+                    }
+                    _ => panic!("{what}: the command did not suspend"),
+                }
+                assert!(conn.pending_write_data().is_empty(), "{what}");
+
+                conn.key_memo.record(unknown(), Some(b"another".to_vec()));
+                let memo = conn.key_memo.clone();
+                cache_core::with_key_memo(&memo, || conn.resume(&cache));
+                assert!(conn.suspended.is_none(), "{what}");
+                assert_eq!(*cache.cas_values.lock().unwrap(), [CAS, CAS], "{what}");
+                assert_eq!(
+                    *cache.stored.lock().unwrap(),
+                    [(b"k".to_vec(), value.clone(), Some(LARGE_SET_TTL))],
+                    "{what}"
+                );
+                let reply = conn.pending_write_data();
+                match name {
+                    "ascii" => assert_eq!(reply, b"STORED\r\n", "{what}"),
+                    "SET" => assert_eq!(binary_statuses(reply), [0], "{what}"),
+                    _ => assert!(reply.is_empty(), "{what}: a quiet success answered"),
+                }
+            }
+        }
     }
 
     /// A `noreply` SET that waits for memory stays silent however it ends.
@@ -7235,6 +7303,13 @@ mod tests {
                 replies_in_chunks(cache, &input, input.len()),
                 expected,
                 "{what}"
+            );
+            // The parser reads a `get` of several keys as a `gets`.
+            let input = format!("get absent {key}\r\n").into_bytes();
+            let out = replies_in_chunks(cache, &input, input.len());
+            assert!(
+                out.starts_with(format!("VALUE {key} 0 {len}").as_bytes()),
+                "{what}: a get of two keys missed the present one"
             );
             let a = ascii_gets(cache, &key, &v(b'a'), &what);
             assert_eq!(
