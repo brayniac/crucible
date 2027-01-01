@@ -928,7 +928,9 @@ async fn run_command(
 
 /// Whether [`process_command`] sends `cmd` to the backend. PING, and the
 /// commands the proxy does not support, are answered without it; MGET is run
-/// by [`run_mget`].
+/// by [`run_mget`]. A command that `process_command` gains or loses an arm for
+/// must be kept in step here, or it is counted wrongly in
+/// `proxy_backend_requests`.
 fn reaches_backend(cmd: &Command<'_>) -> bool {
     !matches!(
         cmd,
