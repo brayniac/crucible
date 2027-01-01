@@ -252,6 +252,20 @@ fn choice_insert(
     }
 }
 
+/// Prefetch hint; a no-op off x86_64.
+#[inline]
+fn prefetch<T>(value: &T) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: a prefetch is a hint and never faults.
+    unsafe {
+        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+            std::ptr::from_ref(value).cast::<i8>(),
+        );
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = value;
+}
+
 /// The N-choice model with no ghosts and no real table: with no ghosts a
 /// bucket has an empty slot exactly when it holds fewer than 8 live entries,
 /// so passes 2 and 4 never fire, pass 3 takes the first of the least-full
@@ -305,9 +319,16 @@ fn run_counts(a: &ChoiceArgs, stats: &mut Stats) {
 
     let steps = a.live * (a.discard + a.measure);
     let first_counted = a.live * a.discard;
+    // Victims are drawn one step ahead, in the same order, so the next one's
+    // entry can be prefetched.
+    let mut victim_ahead = (next(&mut rng) % a.live) as usize;
     for step in 0..steps {
         let counted = step >= first_counted;
-        let victim = (next(&mut rng) % a.live) as usize;
+        let victim = victim_ahead;
+        if step + 1 < steps {
+            victim_ahead = (next(&mut rng) % a.live) as usize;
+            prefetch(&live[victim_ahead]);
+        }
         let e = live[victim];
         if counted {
             stats.hits += 1;
