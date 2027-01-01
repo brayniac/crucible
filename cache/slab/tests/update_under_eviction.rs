@@ -74,12 +74,49 @@ fn a_prepend_that_evicts_its_own_slab_stores() {
     assert_eq!(cache.get(b"prepnd").unwrap().value(), b"ba");
 }
 
+/// An INCR that must evict while every slab has a reference held answers
+/// `OutOfMemory`, and counts once they are released.
+///
+/// An eviction does not wait for a slab's references: a drain is abandoned
+/// if one taken before it is still held after a few microseconds, and a
+/// write that finds every eviction abandoned gives up after a few tries. A
+/// thread descheduled between taking a slab reference and releasing it --
+/// a writer filling a slot, a reader copying a value -- holds it for a
+/// whole time slice, as the `ValueRef`s here do. So no write in a full
+/// cache is guaranteed to succeed under arbitrary scheduling; see
+/// `increments_in_an_evicting_cache_count`.
+#[test]
+fn an_increment_while_every_slab_is_held_answers_out_of_memory() {
+    let capacity = slab_capacity();
+    let cache = cache(2);
+    for i in 0..2 * capacity {
+        cache.set(filler(i).as_bytes(), b"0", TTL).unwrap();
+    }
+    let held: Vec<_> = [0, capacity]
+        .iter()
+        .map(|&i| cache.get_value_ref(filler(i).as_bytes()).unwrap())
+        .collect();
+    assert_eq!(
+        cache.increment(b"count0", 1, Some(0), TTL),
+        Err(cache_core::CacheError::OutOfMemory)
+    );
+    drop(held);
+    assert_eq!(cache.increment(b"count0", 1, Some(0), TTL), Ok(1));
+}
+
 /// Threads that SET other keys and INCR their own counter in a small cache,
 /// so that slabs holding counters are evicted, or their eviction abandoned,
 /// while the counters are being updated: each INCR returns the previous
-/// value plus one, or 1 after the counter was evicted. With `no_oom`, no
-/// SET or INCR fails for want of memory either.
-fn increments_in_an_evicting_cache_count(slabs: usize, no_oom: bool) {
+/// value plus one, or 1 after the counter was evicted.
+///
+/// A SET or INCR may also answer `OutOfMemory`, when every eviction it
+/// tries is abandoned (see
+/// `an_increment_while_every_slab_is_held_answers_out_of_memory`). With
+/// `max_oom`, at most that fraction of each (1 in `max_oom`) may, and no
+/// other error is allowed; without it, any number may fail.
+fn increments_in_an_evicting_cache_count(slabs: usize, max_oom: Option<usize>) {
+    use cache_core::CacheError;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     const THREADS: usize = 8;
     const OPS: usize = 200_000;
@@ -87,17 +124,25 @@ fn increments_in_an_evicting_cache_count(slabs: usize, no_oom: bool) {
     let set_errors = AtomicUsize::new(0);
     let incr_errors = AtomicUsize::new(0);
     let wrong = AtomicUsize::new(0);
+    // Errors other than `OutOfMemory`, as (operation, error).
+    let other_errors = Mutex::new(Vec::new());
     std::thread::scope(|s| {
         for t in 0..THREADS {
-            let (cache, set_errors, incr_errors, wrong) =
-                (&cache, &set_errors, &incr_errors, &wrong);
+            let (cache, set_errors, incr_errors, wrong, other_errors) =
+                (&cache, &set_errors, &incr_errors, &wrong, &other_errors);
             s.spawn(move || {
+                let other = |op: &'static str, e: CacheError| {
+                    if e != CacheError::OutOfMemory {
+                        other_errors.lock().unwrap().push((op, e));
+                    }
+                };
                 let counter = format!("counter-{t}");
                 let mut last = 0;
                 for i in 0..OPS {
                     let key = format!("k-{t}-{i}");
-                    if cache.set(key.as_bytes(), b"1", TTL).is_err() {
+                    if let Err(e) = cache.set(key.as_bytes(), b"1", TTL) {
                         set_errors.fetch_add(1, Ordering::Relaxed);
+                        other("SET", e);
                     }
                     match cache.increment(counter.as_bytes(), 1, Some(0), TTL) {
                         Ok(value) => {
@@ -106,8 +151,9 @@ fn increments_in_an_evicting_cache_count(slabs: usize, no_oom: bool) {
                             }
                             last = value;
                         }
-                        Err(_) => {
+                        Err(e) => {
                             incr_errors.fetch_add(1, Ordering::Relaxed);
+                            other("INCR", e);
                         }
                     }
                 }
@@ -117,22 +163,32 @@ fn increments_in_an_evicting_cache_count(slabs: usize, no_oom: bool) {
     let set_errors = set_errors.into_inner();
     let incr_errors = incr_errors.into_inner();
     let wrong = wrong.into_inner();
-    let failed = if no_oom {
-        (set_errors, incr_errors)
-    } else {
-        (0, 0)
-    };
-    assert_eq!(
-        (failed, wrong),
-        ((0, 0), 0),
-        "{set_errors} SETs and {incr_errors} INCRs failed; {wrong} INCRs returned neither the \
-         previous value plus one nor 1"
+    let other_errors = other_errors.into_inner().unwrap();
+    let message = format!(
+        "{set_errors} SETs and {incr_errors} INCRs of {} each failed, {} not with \
+         OutOfMemory: {:?}; {wrong} INCRs returned neither the previous value plus one nor 1",
+        THREADS * OPS,
+        other_errors.len(),
+        &other_errors[..other_errors.len().min(8)],
     );
+    assert_eq!(wrong, 0, "{message}");
+    if let Some(max_oom) = max_oom {
+        let limit = THREADS * OPS / max_oom;
+        assert!(other_errors.is_empty(), "{message}");
+        assert!(
+            set_errors <= limit && incr_errors <= limit,
+            "more than {limit} failed: {message}"
+        );
+    }
 }
 
+/// A few INCRs a run answer `OutOfMemory` on a loaded machine (1 to 3 in
+/// the runs that did, CRUCIBLE-81), never a wrong value. At most 1 in
+/// 10,000 may: writers that stop finding slabs to evict fail far more
+/// often than that (944 of 1,000 streamed SETs before CRUCIBLE-46).
 #[test]
 fn increments_in_an_evicting_cache_count_with_eight_slabs() {
-    increments_in_an_evicting_cache_count(8, true);
+    increments_in_an_evicting_cache_count(8, Some(10_000));
 }
 
 /// With fewer slabs, more evictions are abandoned. Before CRUCIBLE-53, an
@@ -143,5 +199,5 @@ fn increments_in_an_evicting_cache_count_with_eight_slabs() {
 /// and hundreds of stores a run return `OutOfMemory`, before this fix too.
 #[test]
 fn increments_in_an_evicting_cache_count_with_four_slabs() {
-    increments_in_an_evicting_cache_count(4, false);
+    increments_in_an_evicting_cache_count(4, None);
 }

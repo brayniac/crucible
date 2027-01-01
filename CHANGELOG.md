@@ -109,6 +109,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the cache was built
 
 ### Changed
+- `crucible-proxy`: the local cache's default `hashtable_power` is 17 (was 16), 1M slots in an
+  8 MiB table (was 4 MiB), one per process, which indexes the default 64MB heap down to ~128-byte
+  items at ~50% load. At 16 the table had 524K slots, 100% load at that item size, so it could
+  evict items before the heap filled. Set `cache.hashtable_power = 16` to keep the old size
 - Server: a GET that needs a disk read while all 64 of its worker's disk read buffers are in use
   waits its turn for one, rather than being answered as a miss at once (counted in
   `disk_read_errors`) although its value is on disk. Waiting reads are served first in, first out,
@@ -324,6 +328,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and the release workflow fails if a `.deb` or `.rpm` does not depend on the newest glibc its
   binary needs, or if that glibc is newer than the one docs/INSTALL.md gives. The `.rpm` packages
   already required glibc 2.34 on both architectures. Affects the arm64 `.deb` of v0.5.0 and v0.5.1
+- Proxy: on a host with no idle CPU, the proxy's process could take many seconds to exit after its
+  shutdown was complete (68 s was seen). ringline started a pool of 4 threads for blocking work,
+  which the proxy never uses, at `SCHED_IDLE`, a priority that gets almost no CPU time while other
+  threads want it, and a process ends only when each of its threads has run its exit. The proxy now
+  starts no such pool. Affects v0.5.0 and v0.5.1
 - Proxy: `[metrics] address` was read and ignored: no admin server was started, so the proxy
   served no metrics, and gave no warning. With it set, the proxy now serves `/health`, `/ready` and
   `/metrics` there, in the format of `crucible-server`'s admin server (shared with it), with the
