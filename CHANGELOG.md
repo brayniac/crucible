@@ -321,9 +321,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   starts no such pool. Affects v0.5.0 and v0.5.1
 - Server: `crucible-server` (and `ping-server`) started the same pool of 4 `SCHED_IDLE` threads
   from ringline, which neither uses, so on a host with no idle CPU their process could exit many
-  seconds after its shutdown was complete. They now start no such pool; the disk tier's I/O
-  threads are a different pool and are unchanged. Affects v0.5.0 and v0.5.1 (ringline 0.6.8);
-  v0.4.x used a ringline without this pool
+  seconds after its shutdown was complete: with 2 CPUs and 6 busy loops, `crucible-server` took
+  39 s at the median and up to 111 s from SIGTERM to its end, and now at most 1.1 s. They now
+  start no such pool; ringline's disk I/O threads are a different pool, not at `SCHED_IDLE`.
+  Affects v0.5.0 and v0.5.1 (ringline 0.6.8); v0.4.x used a ringline without this pool
 - Proxy: `[metrics] address` was read and ignored: no admin server was started, so the proxy
   served no metrics, and gave no warning. With it set, the proxy now serves `/health`, `/ready` and
   `/metrics` there, in the format of `crucible-server`'s admin server (shared with it), with the
