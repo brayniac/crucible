@@ -599,7 +599,8 @@ fn a_write_that_cannot_fit_with_its_base_bytes_evicts_nothing() {
             // value is counted as is rounded as the allocator rounds it, so
             // it is searched for rather than worked out.
             let stores = |n: usize| {
-                let empty = cache(policy, 16, SMALL_LIMIT);
+                // The fit does not depend on the table's size: the smallest.
+                let empty = cache(policy, 4, SMALL_LIMIT);
                 empty.set_fragmentation_ratio(100);
                 match write(&empty, key, &vec![2u8; n]) {
                     Ok(()) => true,

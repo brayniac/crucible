@@ -25,7 +25,7 @@ use smallvec::SmallVec;
 use std::collections::HashSet;
 use std::time::Duration;
 
-use crate::alloc_size::{Table, alloc_bytes, boxed_bytes};
+use crate::alloc_size::{Table, alloc_bytes, boxed_bytes, hash_table_bytes};
 use crate::location::Unlink;
 use crate::sync::{AtomicU32, AtomicU64, Ordering, spin_loop};
 use std::sync::Arc;
@@ -107,6 +107,16 @@ impl SetSlotData {
     }
 }
 
+/// Bytes a set's container of `capacity` (see [`SetMembers::capacity`])
+/// uses.
+#[inline]
+fn container_bytes(capacity: Option<usize>) -> usize {
+    match capacity {
+        None => alloc_bytes(std::mem::size_of::<SetMemberVec>()),
+        Some(capacity) => hash_table_bytes(capacity, std::mem::size_of::<Box<[u8]>>()),
+    }
+}
+
 /// Type alias for set member storage.
 type SetMemberVec = SmallVec<[Box<[u8]>; SMALL_SET_THRESHOLD]>;
 
@@ -124,15 +134,24 @@ impl SetMembers {
         SetMembers::Small(Box::new(SmallVec::new()))
     }
 
+    /// What the container of the members has room for: the small form
+    /// (`None`), or a `HashSet`'s table of so many entries. Cheaper to
+    /// compare than [`Self::container_bytes`] is to work out, and the same
+    /// when equal.
+    #[inline]
+    fn capacity(&self) -> Option<usize> {
+        match self {
+            SetMembers::Small(_) => None,
+            SetMembers::Large(set) => Some(set.allocated_capacity()),
+        }
+    }
+
     /// Bytes the container of the members uses, apart from the members it
     /// points to: the boxed `SmallVec`, which never spills (a set moves to a
     /// `HashSet` first), or the `HashSet`'s table at its capacity.
     #[inline]
     fn container_bytes(&self) -> usize {
-        match self {
-            SetMembers::Small(_) => alloc_bytes(std::mem::size_of::<SetMemberVec>()),
-            SetMembers::Large(set) => set.bytes(std::mem::size_of::<Box<[u8]>>()),
-        }
+        container_bytes(self.capacity())
     }
 
     /// Add a member, returning the bytes it is counted as if it is new, or
@@ -623,7 +642,7 @@ impl SetStorage {
 
         let mut added = 0;
         let mut bytes_added = 0;
-        let before = data.members.container_bytes();
+        let before = data.members.capacity();
         for member in members {
             if let Some(bytes) = data.members.add(member) {
                 added += 1;
@@ -631,11 +650,14 @@ impl SetStorage {
             }
         }
         // Under the lock; see `bytes_used`.
-        let after = data.members.container_bytes();
-        if after > before {
-            self.bytes_used.fetch_add(after - before, Ordering::Relaxed);
-        } else if before > after {
-            self.bytes_used.fetch_sub(before - after, Ordering::Relaxed);
+        let after = data.members.capacity();
+        if after != before {
+            let (before, after) = (container_bytes(before), container_bytes(after));
+            if after > before {
+                self.bytes_used.fetch_add(after - before, Ordering::Relaxed);
+            } else {
+                self.bytes_used.fetch_sub(before - after, Ordering::Relaxed);
+            }
         }
         Some((added, bytes_added))
     }

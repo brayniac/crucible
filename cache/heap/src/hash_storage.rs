@@ -25,7 +25,7 @@ use smallvec::SmallVec;
 use std::collections::HashMap;
 use std::time::Duration;
 
-use crate::alloc_size::{Table, alloc_bytes, boxed_bytes};
+use crate::alloc_size::{Table, alloc_bytes, boxed_bytes, hash_table_bytes};
 use crate::location::Unlink;
 use crate::sync::{AtomicU32, AtomicU64, Ordering, spin_loop};
 use std::sync::Arc;
@@ -127,16 +127,24 @@ impl HashFields {
         HashFields::Small(Box::new(SmallVec::new()))
     }
 
+    /// What the container of the fields has room for: the small form, or a
+    /// map's table of so many entries. Cheaper to compare than
+    /// [`Self::container_bytes`] is to work out, and the same when equal.
+    #[inline]
+    fn capacity(&self) -> FieldsCapacity {
+        match self {
+            HashFields::Small(_) => FieldsCapacity::Small,
+            HashFields::Large(map) => FieldsCapacity::Table(map.allocated_capacity()),
+        }
+    }
+
     /// Bytes the container of the fields uses, apart from the fields and
     /// values it points to: the boxed `SmallVec`, whose pairs are inline and
     /// which never spills (a hash moves to a map first), or the map's table
     /// at its capacity.
     #[inline]
     fn container_bytes(&self) -> usize {
-        match self {
-            HashFields::Small(_) => alloc_bytes(std::mem::size_of::<HashFieldVec>()),
-            HashFields::Large(map) => map.bytes(std::mem::size_of::<(Box<[u8]>, Box<[u8]>)>()),
-        }
+        self.capacity().bytes()
     }
 
     /// Get a field value.
@@ -253,6 +261,29 @@ impl HashFields {
     }
 }
 
+/// What a hash's container has room for (see [`HashFields::capacity`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FieldsCapacity {
+    /// The boxed `SmallVec`.
+    Small,
+    /// A map's table, of this capacity.
+    Table(usize),
+}
+
+impl FieldsCapacity {
+    /// Bytes a container of this capacity uses: as
+    /// [`HashFields::container_bytes`].
+    #[inline]
+    fn bytes(self) -> usize {
+        match self {
+            FieldsCapacity::Small => alloc_bytes(std::mem::size_of::<HashFieldVec>()),
+            FieldsCapacity::Table(capacity) => {
+                hash_table_bytes(capacity, std::mem::size_of::<(Box<[u8]>, Box<[u8]>)>())
+            }
+        }
+    }
+}
+
 impl HashSlot {
     /// Create a new empty slot.
     fn new() -> Self {
@@ -323,9 +354,11 @@ impl HashStorage {
     /// container in `bytes_used`. Called under the slot's write lock.
     #[inline]
     fn set_field(&self, fields: &mut HashFields, field: &[u8], value: &[u8]) {
-        let before = fields.container_bytes();
+        let before = fields.capacity();
         fields.set(field, value);
-        self.count_container(before, fields.container_bytes());
+        if fields.capacity() != before {
+            self.count_container(before.bytes(), fields.capacity().bytes());
+        }
     }
 
     /// Create a new hash storage with the given capacity, whose writes

@@ -387,13 +387,12 @@ fn collection_base_bytes(value_type: ValueType, key_len: usize) -> usize {
     }
 }
 
-/// The largest of [`collection_base_bytes`] over the collection types.
+/// The largest of [`collection_base_bytes`] over the collection types: a
+/// hash's or a set's, whose empty containers are allocated; a list's is its
+/// key alone.
+#[inline]
 fn largest_collection_base_bytes(key_len: usize) -> usize {
-    [ValueType::Hash, ValueType::List, ValueType::Set]
-        .into_iter()
-        .map(|t| collection_base_bytes(t, key_len))
-        .max()
-        .unwrap_or(0)
+    HashStorage::base_bytes(key_len).max(SetStorage::base_bytes(key_len))
 }
 
 /// Random slots tried per eviction sample before the sample gives up.

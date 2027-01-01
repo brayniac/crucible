@@ -164,13 +164,14 @@ impl ListStorage {
         boxed_bytes(key_len)
     }
 
-    /// Add the growth of a list's buffer from `before` bytes to `after` to
-    /// `bytes_used`. Called under the slot's lock.
+    /// Add the growth of a list's buffer from a capacity of `before`
+    /// elements to `after` to `bytes_used`. Called under the slot's lock.
     #[inline]
     fn count_buffer(&self, before: usize, after: usize) {
         debug_assert!(after >= before, "a push never shrinks the buffer");
         if after > before {
-            self.bytes_used.fetch_add(after - before, Ordering::Relaxed);
+            let grown = vec_bytes::<Box<[u8]>>(after) - vec_bytes::<Box<[u8]>>(before);
+            self.bytes_used.fetch_add(grown, Ordering::Relaxed);
         }
     }
 
@@ -489,14 +490,14 @@ impl ListStorage {
         }
 
         let mut bytes_added = 0;
-        let before = data.buffer_bytes();
+        let before = data.items.capacity();
         // Each value is pushed onto the head in turn, as Redis does: the
         // last one ends up first.
         for value in values {
             bytes_added += element_bytes(value.len());
             data.items.push_front((*value).into());
         }
-        self.count_buffer(before, data.buffer_bytes());
+        self.count_buffer(before, data.items.capacity());
 
         Some((data.items.len(), bytes_added))
     }
@@ -535,12 +536,12 @@ impl ListStorage {
         }
 
         let mut bytes_added = 0;
-        let before = data.buffer_bytes();
+        let before = data.items.capacity();
         for value in values {
             bytes_added += element_bytes(value.len());
             data.items.push_back((*value).into());
         }
-        self.count_buffer(before, data.buffer_bytes());
+        self.count_buffer(before, data.items.capacity());
 
         Some((data.items.len(), bytes_added))
     }

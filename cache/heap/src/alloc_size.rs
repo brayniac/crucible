@@ -152,10 +152,11 @@ impl<M: TableCapacity> Table<M> {
         result
     }
 
-    /// Bytes the table uses, for entries of `entry_size` bytes.
+    /// The capacity the table was allocated with, which [`hash_table_bytes`]
+    /// sizes it by.
     #[inline]
-    pub(crate) fn bytes(&self, entry_size: usize) -> usize {
-        hash_table_bytes(self.capacity, entry_size)
+    pub(crate) fn allocated_capacity(&self) -> usize {
+        self.capacity
     }
 }
 
