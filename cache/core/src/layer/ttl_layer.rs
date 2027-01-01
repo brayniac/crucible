@@ -136,6 +136,8 @@ struct WriteWait {
     deferring: bool,
     /// Whether it gave up so since deferring was set.
     contended: bool,
+    /// Whether it was given [`MERGE_WAIT_LAST`] already.
+    last_wait: bool,
 }
 
 /// How much more a write waits for a merge pass in flight to end when it
@@ -155,7 +157,9 @@ std::thread_local! {
 
 /// One write's budget of [`MERGE_WAIT`] for waiting on merge passes of other
 /// threads, on this thread, until dropped. Nested budgets share the
-/// outermost one.
+/// outermost one's deadline and its [`MERGE_WAIT_LAST`], so a write that
+/// makes space again to retry waits no longer in all: each nested one sets
+/// only whether the write defers, until it is dropped.
 ///
 /// Begun [`deferring`](Self::begin_deferring), a merge pass that finds
 /// every run it could take held by other passes, or no spare, gives up at
@@ -163,7 +167,9 @@ std::thread_local! {
 /// whether its item fits the segment being written before it waits for a
 /// segment or evicts one whole ([`Self::stop_deferring`]).
 pub(crate) struct MergeWaitBudget {
-    outermost: bool,
+    /// `None` for the outermost budget, else the enclosing one's
+    /// `deferring` and `contended`, restored on drop.
+    enclosing: Option<(bool, bool)>,
 }
 
 impl MergeWaitBudget {
@@ -176,18 +182,24 @@ impl MergeWaitBudget {
     }
 
     fn open(deferring: bool) -> Self {
-        let outermost = WRITE_WAIT.with(|wait| {
-            let outermost = wait.get().is_none();
-            if outermost {
-                wait.set(Some(WriteWait {
+        let enclosing = WRITE_WAIT.with(|wait| {
+            let enclosing = wait.get();
+            wait.set(Some(match enclosing {
+                None => WriteWait {
                     deadline: None,
                     deferring,
                     contended: false,
-                }));
-            }
-            outermost
+                    last_wait: false,
+                },
+                Some(w) => WriteWait {
+                    deferring,
+                    contended: false,
+                    ..w
+                },
+            }));
+            enclosing.map(|w| (w.deferring, w.contended))
         });
-        Self { outermost }
+        Self { enclosing }
     }
 
     /// Whether, deferring, the write gave up because other passes held what
@@ -197,18 +209,24 @@ impl MergeWaitBudget {
     }
 
     /// Give the write [`MERGE_WAIT_LAST`] more to wait, from now, and stop
-    /// deferring: for a write that would be refused otherwise.
-    pub(crate) fn extend_for_last_wait(&self) {
+    /// deferring: for a write that would be refused otherwise. Once per
+    /// write: `false`, and nothing given, if it had it already.
+    pub(crate) fn extend_for_last_wait(&self) -> bool {
         let deadline = std::time::Instant::now() + MERGE_WAIT_LAST;
-        WRITE_WAIT.with(|wait| {
-            if wait.get().is_some() {
+        WRITE_WAIT.with(|wait| match wait.get() {
+            Some(w) if !w.last_wait => {
+                #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+                WAITS_GRANTED.with(|g| g.set((g.get().0, g.get().1 + 1)));
                 wait.set(Some(WriteWait {
                     deadline: Some(deadline),
                     deferring: false,
                     contended: false,
+                    last_wait: true,
                 }));
+                true
             }
-        });
+            _ => false,
+        })
     }
 
     /// From now on the write waits, and evicts a segment whole, as a write
@@ -228,10 +246,30 @@ impl MergeWaitBudget {
 
 impl Drop for MergeWaitBudget {
     fn drop(&mut self) {
-        if self.outermost {
-            WRITE_WAIT.with(|wait| wait.set(None));
-        }
+        WRITE_WAIT.with(|wait| match (self.enclosing, wait.get()) {
+            (Some((deferring, contended)), Some(w)) => wait.set(Some(WriteWait {
+                deferring,
+                contended,
+                ..w
+            })),
+            _ => wait.set(None),
+        });
     }
+}
+
+#[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+std::thread_local! {
+    /// Budgets of waiting given on this thread: of [`MERGE_WAIT`] (a
+    /// deadline set) and of [`MERGE_WAIT_LAST`]. Counted, so that a test
+    /// shows how often a write is given one without reading the clock.
+    static WAITS_GRANTED: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Take this thread's count of budgets given ([`MERGE_WAIT`],
+/// [`MERGE_WAIT_LAST`]) and reset it.
+#[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+pub(crate) fn take_waits_granted() -> (u32, u32) {
+    WAITS_GRANTED.with(|g| g.replace((0, 0)))
 }
 
 /// If this thread's write is deferring ([`MergeWaitBudget::begin_deferring`]),
@@ -1968,6 +2006,8 @@ impl TtlLayer {
         let deadline = WRITE_WAIT.with(|wait| match wait.get() {
             None => now + MERGE_WAIT,
             Some(w @ WriteWait { deadline: None, .. }) => {
+                #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+                WAITS_GRANTED.with(|g| g.set((g.get().0 + 1, g.get().1)));
                 wait.set(Some(WriteWait {
                     deadline: Some(now + MERGE_WAIT),
                     ..w
