@@ -95,7 +95,7 @@ const MAX_CONNECTIONS: u32 = 16_000;
 
 /// How long a client task reads and drops what the client sends, after the
 /// proxy has shut its sending side down, before the connection is closed:
-/// see [`linger`].
+/// see `linger`.
 pub const LINGER: Duration = Duration::from_secs(5);
 
 /// Read and drop what the client sends until it closes its side, or for

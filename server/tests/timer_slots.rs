@@ -18,6 +18,7 @@ use serial_test::serial;
 use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::os::fd::AsRawFd;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
@@ -329,4 +330,50 @@ fn more_clients_leave_while_waiting_than_a_worker_has_timer_slots() {
     // The waits of the clients that left gave their slots back: no wait
     // went without one.
     assert_eq!(server.metric("ringline_pool_timer_exhausted"), 0);
+}
+
+/// Connections of one worker that linger at once (`LINGER_LIMIT`).
+const LINGER_LIMIT: usize = 128;
+
+/// More connections than may linger at once are closed by the server while
+/// their clients stay: only so many are kept, and the others are closed at
+/// once. Clients that leave, closing or with a reset, give their places
+/// back, and their timer slots.
+#[test]
+#[serial]
+fn lingering_connections_are_limited_and_give_their_places_back() {
+    let server = Server::start();
+    for round in 0..4 {
+        let mut conns: Vec<TcpStream> = (0..LINGER_LIMIT + 40).map(|_| server.connect()).collect();
+        for s in &mut conns {
+            s.write_all(b"*1\r\n:1\r\n").unwrap();
+            let mut reply = Vec::new();
+            s.read_to_end(&mut reply).unwrap();
+            assert!(reply.starts_with(b"-ERR"), "round {round}: {reply:?}");
+        }
+        server.wait_for_active(LINGER_LIMIT as i64);
+        if round % 2 == 1 {
+            for s in &conns {
+                let linger = libc::linger {
+                    l_onoff: 1,
+                    l_linger: 0,
+                };
+                // SAFETY: a valid socket, and a `linger` of the length given.
+                let r = unsafe {
+                    libc::setsockopt(
+                        s.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_LINGER,
+                        (&raw const linger).cast(),
+                        size_of::<libc::linger>() as libc::socklen_t,
+                    )
+                };
+                assert_eq!(r, 0);
+            }
+        }
+        drop(conns);
+        server.wait_for_active(0);
+    }
+    assert_eq!(server.metric("ringline_pool_timer_exhausted"), 0);
+    server.answers();
 }
