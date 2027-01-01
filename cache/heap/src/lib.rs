@@ -3803,10 +3803,13 @@ mod tests {
             "the location was never reused; the test checks nothing"
         );
 
+        let before = (cache.len(), cache.bytes_used());
         assert_eq!(
             cache.replace_at(b"counter", location, token, b"1", ttl),
             Ok(false)
         );
+        // The item it allocated is freed and no longer counted.
+        assert_eq!((cache.len(), cache.bytes_used()), before);
         let value = count.to_string();
         assert_eq!(cache.get_item(b"counter"), Some(value.into_bytes()));
     }

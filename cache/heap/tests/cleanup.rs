@@ -88,8 +88,9 @@ fn run(policy: EvictionPolicy) {
     });
     // Not asserted: a CAS whose token a write changed in between returns
     // `Ok(false)` before it allocates, so this count includes CASs that
-    // cannot leak, and where the threads share few CPUs it can be as low as
-    // 1 while the test still finds a leak. Printed for whoever reads the
+    // cannot leak. It leaves out the lost swaps of INCR, DECR, APPEND and
+    // PREPEND, which can. Where the threads share few CPUs it can be 0
+    // while the test still finds a leak. Printed for whoever reads the
     // output with `--nocapture`.
     let lost_cas = lost_cas.into_inner();
     println!("{policy:?}: {lost_cas} CASs lost a race");
