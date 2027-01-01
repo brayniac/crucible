@@ -563,7 +563,7 @@ fn scrape_metrics(metrics_port: u16) -> Option<String> {
 /// printed anyway because a *non-zero* value would mean a small-value SET took
 /// a path this test does not expect.
 fn metrics_summary(body: &str) -> String {
-    const KEYS: [&str; 8] = [
+    const KEYS: [&str; 9] = [
         "cache_gets",
         "cache_sets",
         "cache_hits",
@@ -572,6 +572,7 @@ fn metrics_summary(body: &str) -> String {
         "set_errors",
         "connections_accepted",
         "connections_active",
+        "send_failures",
     ];
     let mut lines: Vec<String> = Vec::new();
     for key in KEYS {

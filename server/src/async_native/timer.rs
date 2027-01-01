@@ -11,8 +11,8 @@
 //!   giving its slot back (ringline 0.6.12). Each such disconnect would lose
 //!   a slot for the life of the process.
 //!
-//! [`pause`] handles both, and [`within`] the second. It takes a slot with `ringline::try_sleep`; when
-//! none is free, it waits in [`WAITING`], which `on_tick` wakes at most once
+//! [`pause`] handles both, and [`within`] the second. `pause` takes a slot
+//! with `ringline::try_sleep`; when none is free, it waits in [`WAITING`], which `on_tick` wakes at most once
 //! every [`WAKE_EVERY`], and returns once the wait's time has passed. No
 //! task spins, and none panics. A wait whose task is dropped hands its timer
 //! to [`ORPHANED`], and `on_tick`, where the driver state is installed,

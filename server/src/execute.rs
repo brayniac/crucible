@@ -1739,6 +1739,35 @@ pub fn execute_memcache<C: Cache>(
     (close, None)
 }
 
+/// A memcache binary SET or SETQ that carries a CAS value: store only if
+/// the key's CAS token is still `cas`, as ASCII `cas` does. Returns the
+/// length of the reply written to `buf`; a quiet success writes none.
+#[allow(clippy::too_many_arguments)]
+fn binary_cas<C: Cache>(
+    cache: &C,
+    key: &[u8],
+    value: &[u8],
+    ttl: Option<Duration>,
+    cas: u64,
+    opcode: Opcode,
+    opaque: u32,
+    quiet: bool,
+    buf: &mut [u8],
+) -> usize {
+    match cache.cas(key, value, ttl, cas) {
+        Ok(true) if quiet => 0,
+        Ok(true) => BinaryResponse::encode_stored(buf, opcode, opaque, 0),
+        Ok(false) => BinaryResponse::encode_exists(buf, opcode, opaque),
+        Err(cache_core::CacheError::KeyNotFound) => {
+            BinaryResponse::encode_not_found(buf, opcode, opaque)
+        }
+        Err(e) => {
+            count_set_error();
+            encode_binary_cache_error(buf, &e, opcode, opaque)
+        }
+    }
+}
+
 /// Execute a Memcache binary protocol command against the cache.
 /// Returns true if the connection should be closed.
 #[inline]
@@ -1808,11 +1837,28 @@ pub fn execute_memcache_binary<C: Cache>(
             key,
             value,
             expiration,
+            cas,
             opaque,
             ..
         } => {
             SETS.increment();
             let ttl = memcache_ttl(*expiration);
+
+            if *cas != 0 {
+                let len = binary_cas(
+                    cache,
+                    key,
+                    value,
+                    ttl,
+                    *cas,
+                    Opcode::Set,
+                    *opaque,
+                    false,
+                    buf,
+                );
+                unsafe { write_buf.set_len(write_buf.len() + len) };
+                return (false, None);
+            }
 
             match cache.set(key, value, ttl) {
                 Ok(()) => {
@@ -1854,11 +1900,28 @@ pub fn execute_memcache_binary<C: Cache>(
             key,
             value,
             expiration,
+            cas,
             opaque,
             ..
         } => {
             SETS.increment();
             let ttl = memcache_ttl(*expiration);
+
+            if *cas != 0 {
+                let len = binary_cas(
+                    cache,
+                    key,
+                    value,
+                    ttl,
+                    *cas,
+                    Opcode::SetQ,
+                    *opaque,
+                    true,
+                    buf,
+                );
+                unsafe { write_buf.set_len(write_buf.len() + len) };
+                return (false, None);
+            }
 
             match cache.set(key, value, ttl) {
                 Ok(()) => {}

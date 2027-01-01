@@ -310,7 +310,8 @@ Eviction behavior depends on the storage backend and policy. General flow:
    └── Merge: prune low-frequency items, retain high-frequency (segment backend)
 
 3. For each victim:
-   ├── If disk tier enabled: demote to disk
+   ├── If a layer below exists and the item has enough reads: demote to it
+   │   (s3fifo: small queue → main cache → disk)
    ├── Else if ghosts enabled: convert to ghost entry
    └── Else: remove from hashtable
 

@@ -106,7 +106,6 @@ pub(super) struct AsyncDiskIo {
     pub(super) read_buffer_pool: AlignedBufferPool,
 }
 
-/// Krio async event handler for the cache server.
 /// How long a connection task reads and drops what the client sends, after
 /// the server has shut its sending side down, before the connection is
 /// closed: see [`linger`].
@@ -175,6 +174,7 @@ async fn linger(conn: ConnCtx) {
     .await;
 }
 
+/// Async event handler for the cache server.
 pub(crate) struct AsyncServerHandler<C: Cache> {
     cache: Arc<C>,
     shutdown: Arc<AtomicBool>,
