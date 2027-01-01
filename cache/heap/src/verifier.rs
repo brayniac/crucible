@@ -156,12 +156,12 @@ impl KeyVerifier for StringCommandVerifier<'_> {
 /// Matches `key` at one location only, `location`, checked as
 /// [`MultiTypeVerifier`] checks it.
 ///
-/// A create of a hash, list or set records its entry for S3-FIFO with it.
-/// Looking the key up with any location would find whichever entry of the
-/// key comes first, and while an ADD or another create of the key has
-/// published an entry it is about to withdraw, that can be the other entry:
-/// the create would record nothing, and its collection would never be
-/// evicted (CRUCIBLE-149).
+/// A write records its entry for S3-FIFO with it: a SET, REPLACE or update
+/// of a string, and a create of a hash, list or set. Looking the key up with
+/// any location would find whichever entry of the key comes first, and while
+/// an ADD or a create of the key has published an entry it is about to
+/// withdraw, that can be the other entry: the write would record nothing,
+/// and its item would never be evicted (CRUCIBLE-149).
 pub struct ExactLocationVerifier<'a> {
     inner: MultiTypeVerifier<'a>,
     location: Location,
