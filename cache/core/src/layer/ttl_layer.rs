@@ -8522,6 +8522,61 @@ mod contended_merge {
         assert_eq!(free(&layer), before);
     }
 
+    /// A write that finds other passes holding every run it could merge,
+    /// and that fits the segment being written, is stored without a wait or
+    /// an eviction: those passes free the segment the next write needs.
+    /// Evicting a segment whole first, as each writer did that found the
+    /// layer short, evicted more than was needed, hot items included.
+    #[test]
+    fn a_write_that_fits_evicts_nothing_round_passes_of_other_threads() {
+        use crate::cache::{CacheLayer, TieredCacheBuilder};
+        let layer = TtlLayerBuilder::new()
+            .layer_id(0)
+            .pool_id(0)
+            .segment_size(64 * 1024)
+            .heap_size(16 * 64 * 1024)
+            .config(
+                LayerConfig::new()
+                    .with_eviction_strategy(EvictionStrategy::Merge(Default::default())),
+            )
+            .build()
+            .expect("layer");
+        let cache = TieredCacheBuilder::new(Arc::new(MultiChoiceHashtable::new(10)))
+            .with_ttl_layer(layer)
+            .build();
+        let Some(CacheLayer::Ttl(layer)) = cache.layer(0) else {
+            panic!("a TTL layer");
+        };
+        let value = vec![b'v'; 30_000];
+        let mut i = 0;
+        while layer.free_segment_count() > 1 {
+            cache
+                .set(format!("k{i}").as_bytes(), &value, b"", TTL)
+                .expect("fill");
+            i += 1;
+        }
+        let bucket = layer.buckets.get_bucket(TTL);
+        let mut ids = vec![bucket.head().unwrap()];
+        while let Some(next) = layer.pool.get(*ids.last().unwrap()).unwrap().next() {
+            ids.push(next);
+        }
+        assert!(ids.len() >= 5, "{ids:?}");
+        // Every segment but the tail and the third is held by other passes,
+        // so no run of two is left, and the third could be evicted whole.
+        let held: Vec<u32> = ids[..ids.len() - 1]
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != 2)
+            .map(|(_, &id)| id)
+            .collect();
+        claim(layer, &held);
+        let evicted = cache.stats().evictions.load(Relaxed);
+        cache.set(b"small", b"x", b"", TTL).expect("the write fits");
+        assert_eq!(cache.stats().evictions.load(Relaxed), evicted);
+        assert_eq!(state(layer, ids[2]), State::Sealed, "evicted whole");
+        assert!(cache.get(b"small").is_some());
+    }
+
     /// A pass that loses every round gives its spare back before it evicts
     /// a segment whole.
     #[test]
