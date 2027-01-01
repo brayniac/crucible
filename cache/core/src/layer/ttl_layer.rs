@@ -22,7 +22,7 @@ use crate::layer::Layer;
 use crate::layer::fifo_layer::EvictResult;
 use crate::location::Location;
 use crate::memory_pool::{MemoryPool, MemoryPoolBuilder};
-use crate::organization::{TtlBucket, TtlBuckets};
+use crate::organization::{MERGE_WALK_MAX, TtlBucket, TtlBuckets};
 use crate::pool::RamPool;
 use crate::segment::{Segment, SegmentGuard, SegmentKeyVerify};
 use crate::slice_segment::{MAX_APPEND_PINS, SliceSegment};
@@ -58,11 +58,67 @@ pub struct TtlLayer {
     /// Current write segment ID per bucket (optimization to avoid walking chain).
     /// Uses u32::MAX to indicate no current write segment.
     current_write_segments: Vec<std::sync::atomic::AtomicU32>,
+
+    /// Merge passes that have claimed their candidates and not yet ended.
+    merges_in_flight: std::sync::atomic::AtomicU32,
+
+    /// Merge passes that have ended since the layer was built, committed or
+    /// not. What [`TtlLayer::await_merge_pass`] waits to see change.
+    merges_ended: std::sync::atomic::AtomicU64,
 }
+
+/// A merge pass that has claimed its candidates, counted in
+/// `merges_in_flight` from its claim until it is dropped, when the pass
+/// ends by any path.
+struct MergeInFlight<'a>(&'a TtlLayer);
+
+impl<'a> MergeInFlight<'a> {
+    fn enter(layer: &'a TtlLayer) -> Self {
+        layer
+            .merges_in_flight
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self(layer)
+    }
+}
+
+impl Drop for MergeInFlight<'_> {
+    fn drop(&mut self) {
+        // Ended first, so a waiter that sees none in flight and then reads
+        // `merges_ended` sees this pass counted.
+        self.0
+            .merges_ended
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.0
+            .merges_in_flight
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// The longest [`TtlLayer::await_merge_pass`] waits for a merge pass in
+/// flight to end.
+///
+/// A pass copies the survivors of at most two segments, so it ends in far
+/// less on an unloaded core: this bound is for a thread that is descheduled
+/// mid-pass, past which the waiting write is failed as it was before.
+/// The server retries a refused SET for 1 ms, every 50 us
+/// (`server/src/connection.rs`); a wait of the same length serves it
+/// without the retry's sleeps.
+#[cfg(not(feature = "loom"))]
+const MERGE_WAIT: Duration = Duration::from_millis(1);
 
 /// The most segments that are their TTL bucket's only one that a review
 /// looks at ([`TtlLayer::review_sole_segments`]).
 const SOLE_REVIEW_MAX: usize = 4;
+
+/// How many runs of candidates one merge pass tries to claim before it
+/// evicts one segment whole instead (see `TtlLayer::try_merge_eviction`).
+///
+/// A run is lost only to another pass that claimed one of its segments
+/// between the walk and the claim, and the next walk steps over what that
+/// pass holds, so a second round nearly always wins. The bound keeps a
+/// thread from walking chains while other threads keep taking what it
+/// finds.
+const MERGE_CLAIM_ROUNDS: usize = 4;
 
 /// A reviewed sole segment counts as read if more than 1/this of its live
 /// bytes were.
@@ -1047,8 +1103,9 @@ impl TtlLayer {
             // Merge and Clock reach `evict` through `try_merge_eviction` and
             // only land here when it declines; random-FIFO is the fallback
             // they have always had.
-            EvictionStrategy::RandomFifo | EvictionStrategy::Merge(_) | EvictionStrategy::Clock => {
-                self.pick_randomfifo(self.buckets.next_random())
+            EvictionStrategy::RandomFifo => self.pick_randomfifo(self.buckets.next_random()),
+            EvictionStrategy::Merge(_) | EvictionStrategy::Clock => {
+                self.pick_unclaimed(self.buckets.next_random())
             }
         }
     }
@@ -1174,6 +1231,45 @@ impl TtlLayer {
     fn pick_randomfifo(&self, draw: u64) -> Option<u32> {
         let (_, bucket) = self.buckets.select_bucket_for_eviction_with(draw)?;
         bucket.head()
+    }
+
+    /// Merge's whole-segment choice: [`pick_randomfifo`]'s bucket, and its
+    /// oldest segment no merge pass holds; failing that, the layer's oldest
+    /// such segment ([`pick_fifo`]).
+    ///
+    /// With one thread evicting this is [`pick_randomfifo`]: a chosen
+    /// bucket holds two or more segments, and its head is `Sealed`. With
+    /// several, the head is often what another thread's pass has claimed,
+    /// and a whole-segment eviction is what a pass falls back to when it
+    /// finds every run of candidates claimed or no spare to merge into.
+    /// Taking the head there failed the eviction as the lost claim had
+    /// (CRUCIBLE-179). The walk is bounded by `MERGE_WALK_MAX` and reads
+    /// the chain without its mutex; [`detach`] checks the segment again
+    /// under it.
+    ///
+    /// [`pick_randomfifo`]: Self::pick_randomfifo
+    /// [`pick_fifo`]: Self::pick_fifo
+    /// [`detach`]: Self::detach
+    fn pick_unclaimed(&self, draw: u64) -> Option<u32> {
+        if let Some((_, bucket)) = self.buckets.select_bucket_for_eviction_with(draw) {
+            let tail = bucket.tail();
+            let mut current = bucket.head();
+            let mut steps = 0;
+            while let Some(id) = current
+                && Some(id) != tail
+                && steps < MERGE_WALK_MAX
+            {
+                steps += 1;
+                let Some(segment) = self.pool.get(id) else {
+                    break;
+                };
+                if segment.state() == State::Sealed {
+                    return Some(id);
+                }
+                current = segment.next();
+            }
+        }
+        self.pick_fifo()
     }
 
     /// Unlink `segment_id` from its bucket chain, leaving it Draining.
@@ -1623,6 +1719,66 @@ impl TtlLayer {
         }
     }
 
+    /// Wait for a merge pass in flight to end, for at most [`MERGE_WAIT`].
+    /// Returns whether one ended; `false` at once when none is in flight.
+    ///
+    /// For a merge pass that found every segment it or its whole-segment
+    /// fallback could take claimed by other passes. Yields rather than
+    /// spins: the pass being waited for may need this core.
+    fn await_merge_pass(&self) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        let ended = self.merges_ended.load(Acquire);
+        let one_ended = || self.merges_ended.load(Acquire) != ended;
+        // Under loom, one yield: the model explores the pass ending before
+        // it or not, and a longer wait adds only states.
+        #[cfg(feature = "loom")]
+        {
+            if self.merges_in_flight.load(Acquire) > 0 {
+                crate::sync::yield_now();
+            }
+            one_ended()
+        }
+        #[cfg(not(feature = "loom"))]
+        {
+            let deadline = std::time::Instant::now() + MERGE_WAIT;
+            loop {
+                if one_ended() {
+                    return true;
+                }
+                if self.merges_in_flight.load(Acquire) == 0 {
+                    // Ended between the two loads, or none was in flight.
+                    return one_ended();
+                }
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                crate::sync::yield_now();
+            }
+        }
+    }
+
+    /// Claim every candidate of a merge pass, `Sealed -> Relinking`, in
+    /// order. On a lost claim, the ones already claimed go back to `Sealed`
+    /// and this returns `false`.
+    fn claim_merge_candidates(&self, candidates: &[u32]) -> bool {
+        for (i, &cand_id) in candidates.iter().enumerate() {
+            let won = self
+                .pool
+                .get(cand_id)
+                .is_some_and(|seg| seg.cas_metadata(State::Sealed, State::Relinking, None, None));
+            if !won {
+                // Rollback previously transitioned candidates
+                for &prev_id in &candidates[..i] {
+                    if let Some(prev) = self.pool.get(prev_id) {
+                        prev.cas_metadata(State::Relinking, State::Sealed, None, None);
+                    }
+                }
+                return false;
+            }
+        }
+        true
+    }
+
     /// Merge eviction: SSD garbage-collection style.
     ///
     /// Selects N candidate segments from the head of a bucket, reserves a spare,
@@ -1660,64 +1816,95 @@ impl TtlLayer {
         H: Hashtable,
         F: FnMut(&[u8], &[u8], &[u8], Duration, Location),
     {
-        // Select a bucket for eviction (weighted by segment count)
-        let (bucket_idx, bucket) = match self.buckets.select_bucket_for_eviction() {
-            Some(b) => b,
-            None => return false,
-        };
+        // Claim a run of candidates. Several threads that need space at once
+        // start from the same bucket, and all but one used to lose the claim
+        // and give up their attempt at once, while the winner's pass ran:
+        // with ten attempts per write, SETs were refused (CRUCIBLE-179). A
+        // thread that loses one takes the next unclaimed run of the bucket,
+        // or of another bucket, for `MERGE_CLAIM_ROUNDS` rounds, keeping its
+        // spare. One that finds none, or no spare, evicts one unclaimed
+        // segment whole (`pick_unclaimed`), and only when every segment is
+        // held by other passes waits, bounded, for one of them to end.
+        let mut spare_id = None;
+        // Whether a run was claimed by another pass, or no spare was left:
+        // a whole-segment eviction, then the wait, instead of the merge.
+        let mut contended = false;
+        let mut claimed = None;
+        for _ in 0..MERGE_CLAIM_ROUNDS {
+            // Select a bucket for eviction (weighted by segment count)
+            let Some((bucket_idx, bucket)) = self.buckets.select_bucket_for_eviction() else {
+                break;
+            };
 
-        // Get N candidates from the head of the bucket
-        let mut candidates =
-            self.buckets
-                .select_merge_candidates(bucket_idx, merge_config.min_segments, &self.pool);
+            // Get N candidates from the bucket's cursor or head, past any
+            // run another pass holds.
+            let (candidates, skipped) = self.buckets.select_unclaimed_merge_candidates(
+                bucket_idx,
+                merge_config.min_segments,
+                &self.pool,
+            );
 
-        // Need at least min_segments candidates
-        if candidates.len() < merge_config.min_segments {
-            // Fall back to random eviction
-            return self.evict_selected_or_demote(hashtable, demoter);
-        }
-
-        // Reserve a spare segment for compaction
-        let spare_id = match self.pool.reserve_spare() {
-            Some(id) => id,
-            None => return self.evict_selected_or_demote(hashtable, demoter),
-        };
-
-        let spare = match self.pool.get(spare_id) {
-            Some(s) => s,
-            None => {
-                self.pool.release(spare_id);
-                return false;
-            }
-        };
-
-        #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
-        crate::segment::interpose::fire(crate::segment::interpose::RELOCATE_BEFORE_CLAIM);
-
-        // Transition all candidates: Sealed → Relinking
-        for (i, &cand_id) in candidates.iter().enumerate() {
-            if let Some(seg) = self.pool.get(cand_id) {
-                if !seg.cas_metadata(State::Sealed, State::Relinking, None, None) {
-                    // Rollback previously transitioned candidates
-                    for &prev_id in &candidates[..i] {
-                        if let Some(prev) = self.pool.get(prev_id) {
-                            prev.cas_metadata(State::Relinking, State::Sealed, None, None);
-                        }
-                    }
+            // Need at least min_segments candidates
+            if candidates.len() < merge_config.min_segments {
+                if skipped {
+                    contended = true;
+                    continue;
+                }
+                if let Some(spare_id) = spare_id {
                     self.pool.release(spare_id);
-                    return false;
                 }
-            } else {
-                // Rollback
-                for &prev_id in &candidates[..i] {
-                    if let Some(prev) = self.pool.get(prev_id) {
-                        prev.cas_metadata(State::Relinking, State::Sealed, None, None);
+                // Fall back to random eviction
+                return self.evict_selected_or_demote(hashtable, demoter);
+            }
+
+            // Reserve a spare segment for compaction
+            let id = match spare_id {
+                Some(id) => id,
+                None => match self.pool.reserve_spare() {
+                    Some(id) => *spare_id.insert(id),
+                    None => {
+                        contended = true;
+                        break;
                     }
-                }
-                self.pool.release(spare_id);
+                },
+            };
+            if self.pool.get(id).is_none() {
+                self.pool.release(id);
                 return false;
             }
+
+            #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+            crate::segment::interpose::fire(crate::segment::interpose::RELOCATE_BEFORE_CLAIM);
+
+            // Transition all candidates: Sealed → Relinking
+            if self.claim_merge_candidates(&candidates) {
+                claimed = Some((bucket, candidates));
+                break;
+            }
+            contended = true;
         }
+        let Some((bucket, mut candidates)) = claimed else {
+            if let Some(spare_id) = spare_id {
+                self.pool.release(spare_id);
+            }
+            if !contended {
+                return false;
+            }
+            if self.evict_selected_or_demote(hashtable, demoter) {
+                return true;
+            }
+            // Every segment a pass or the fallback could take is held by a
+            // pass in flight: a small heap, or a bucket with few segments,
+            // and several threads evicting at once. Those passes free their
+            // candidates when they end, and nothing else here can, so the
+            // write waits for one rather than be refused.
+            return self.await_merge_pass();
+        };
+        let (Some(spare_id), Some(spare)) = (spare_id, spare_id.and_then(|id| self.pool.get(id)))
+        else {
+            unreachable!("a claimed pass has reserved its spare, and checked it");
+        };
+        let _in_flight = MergeInFlight::enter(self);
 
         // Pairs with the fence in `TieredCache::commit_segment_set`: either
         // the item reads below see a streamed item that commit published, or
@@ -2695,6 +2882,8 @@ impl TtlLayerBuilder {
             pool,
             buckets,
             current_write_segments,
+            merges_in_flight: std::sync::atomic::AtomicU32::new(0),
+            merges_ended: std::sync::atomic::AtomicU64::new(0),
         })
     }
 }

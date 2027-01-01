@@ -10483,4 +10483,62 @@ mod tests {
             assert_eq!(cache.resident_items(), readable);
         }
     }
+
+    /// Several threads that need space at once under `merge` are all given
+    /// it while segments can be evicted (CRUCIBLE-179).
+    ///
+    /// They all chose the same bucket's two oldest segments. The first
+    /// claimed them and merged; each other one lost the claim and gave up
+    /// its eviction attempt at once, and used up its ten while the first
+    /// pass ran: the SET failed with `OutOfMemory`, with every segment but
+    /// the two in the pass evictable. On 48e512e this test failed ten runs
+    /// of ten, debug build, with 6 to 53 of the 12,000 SETs refused. Sixteen
+    /// segments and eight writers, so all of a chain can be held by passes
+    /// at once and a write may have to wait for one to end.
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "eight threads contending for eviction: too slow under Miri to contend"
+    )]
+    fn concurrent_merge_evictions_do_not_refuse_sets() {
+        const SEGMENT: usize = 64 * 1024;
+        const THREADS: usize = 8;
+        const SETS: usize = 1500;
+        let ttl = TtlLayerBuilder::new()
+            .layer_id(0)
+            .pool_id(0)
+            .segment_size(SEGMENT)
+            .heap_size(16 * SEGMENT)
+            .config(
+                LayerConfig::new()
+                    .with_ghosts(true)
+                    .with_eviction_strategy(EvictionStrategy::Merge(MergeConfig::default())),
+            )
+            .build()
+            .expect("ttl layer");
+        let cache = TieredCacheBuilder::new(Arc::new(MultiChoiceHashtable::new(12)))
+            .with_ttl_layer(ttl)
+            .build();
+        let value = vec![b'v'; 2048];
+        let ttl = Duration::from_secs(3600);
+        let start = std::sync::Barrier::new(THREADS);
+        let refused: usize = std::thread::scope(|s| {
+            let writers: Vec<_> = (0..THREADS)
+                .map(|t| {
+                    let (cache, value, start) = (&cache, &value, &start);
+                    s.spawn(move || {
+                        start.wait();
+                        (0..SETS)
+                            .filter(|i| {
+                                let key = format!("t{t}-{i:05}");
+                                cache.set(key.as_bytes(), value, b"", ttl).is_err()
+                            })
+                            .count()
+                    })
+                })
+                .collect();
+            writers.into_iter().map(|w| w.join().expect("writer")).sum()
+        });
+        assert_eq!(refused, 0, "{refused} of {} SETs refused", THREADS * SETS);
+    }
 }

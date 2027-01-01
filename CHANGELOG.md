@@ -308,6 +308,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   memcached closes it. Affects v0.2.0 to v0.5.1
 
 ### Fixed
+- With the segment backend and `policy = "merge"`, the default, SETs were refused when several
+  workers needed space at once, with segments the cache could evict. Each chose the same two oldest
+  segments to merge; one took them, and each other gave up that attempt at once and, after ten,
+  the SET. `crucible-server` retries such a SET for 1 ms, then answers `+OK` or `STORED` and counts
+  it in `SET_ERRORS`, so a client saw a later miss, not an error. Measured with 16 workers under a
+  load of SETs that evicts, `SET_ERRORS` counted up to 0.16% of SETs at the default settings and
+  0.03% with 1 MB segments; on the cache library with 8 threads, up to 3% of SETs were refused,
+  and up to 17% with a heap of few segments per TTL range. A pass now takes the next segments no
+  other pass holds, evicts one whole segment when it finds none, as `randomfifo` does, and when
+  other passes hold every segment it could take, waits up to 1 ms for one of them to end. None of
+  those SETs are refused now, and each costs less CPU.
+  Affects v0.5.0 and v0.5.1, and v0.4.1 with `policy = "merge"` set
 - Proxy: a request with a value longer than 1 MiB, such as a SET, was refused as a protocol error
   and the client's connection closed. A client's values may now be up to 512 MiB, Redis's default
   `proto-max-bulk-len`. A command longer than 64 KB is now sent to the backend in pieces, so that
