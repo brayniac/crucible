@@ -435,5 +435,11 @@ fn key_reads_wait_past_the_bound_of_gets() {
         "no GET found the wait list full: the test did not load the buffer"
     );
     assert!(key_reads > 0, "no command read a key from disk");
-    assert!(failed.is_empty(), "writes failed: {failed:?}");
+    assert!(
+        failed.is_empty(),
+        "{} of {} writes failed, first {:?}",
+        failed.len(),
+        write_keys.len(),
+        &failed[..failed.len().min(3)]
+    );
 }
