@@ -560,3 +560,87 @@ fn test_flush_with_an_argument() {
 
     stop_test_server(server);
 }
+
+/// When the server closes a connection after a malformed request longer than
+/// its ring of receive buffers (64 KB here), the client sees the close.
+///
+/// ringline 0.6.12 reads such a request with one-shot "fallback" receives once
+/// the ring is empty, and at the close it cancels its multishot receive but not
+/// a fallback receive in flight: that receive holds the socket open, so no FIN
+/// was sent until the client sent something more (CRUCIBLE-184). The server now
+/// shuts the connection's write side down before it closes.
+#[test]
+#[serial]
+fn test_close_after_a_request_longer_than_the_receive_ring_is_seen() {
+    let server = TestServer::start(common::resp_ping, move |cache_port, shutdown| {
+        let config = common::config(&format!(
+            r#"
+            [workers]
+            threads = 1
+
+            [cache]
+            backend = "segment"
+            heap_size = "16MB"
+            segment_size = "1MB"
+            hashtable_power = 16
+
+            [[listener]]
+            protocol = "resp"
+            address = "127.0.0.1:{cache_port}"
+
+            [metrics]
+            address = "127.0.0.1:0"
+
+            [uring]
+            buffer_count = 16
+            buffer_size = 4096
+            "#
+        ))?;
+        let cache = segcache::SegCache::builder()
+            .heap_size(config.cache.heap_size)
+            .segment_size(config.cache.segment_size)
+            .hashtable_power(config.cache.hashtable_power)
+            .build()
+            .map_err(|e| format!("cache: {e:?}"))?;
+        common::run(&config, cache, shutdown, Duration::from_millis(500))
+    });
+
+    // An MGET of 500 KB whose last argument is not a bulk string.
+    let mut malformed = b"*64005\r\n$4\r\nMGET\r\n".to_vec();
+    for _ in 0..64_000 {
+        malformed.extend(b"$1\r\nk\r\n");
+    }
+    malformed.extend(b":1\r\n");
+
+    let mut left_open = Vec::new();
+    for i in 0..8 {
+        let mut stream = server.connect();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        let bytes = malformed.clone();
+        let write = thread::spawn(move || {
+            let _ = writer.write_all(&bytes);
+        });
+        let mut got = Vec::new();
+        let mut chunk = [0u8; 65536];
+        let closed = loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break true,
+                Ok(n) => got.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => break true,
+                Err(_) => break false,
+            }
+        };
+        write.join().unwrap();
+        if !closed || !got.starts_with(b"-ERR") {
+            left_open.push((i, closed, String::from_utf8_lossy(&got).into_owned()));
+        }
+    }
+    stop_test_server(server);
+    assert!(
+        left_open.is_empty(),
+        "(connection, closed, reply) not closed after an error: {left_open:?}"
+    );
+}

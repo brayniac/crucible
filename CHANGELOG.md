@@ -312,6 +312,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   memcached closes it. Affects v0.2.0 to v0.5.1
 
 ### Fixed
+- Proxy and server: a connection they closed could stay open for the client. It got the last reply,
+  but no end of stream until it sent something more, so a client waiting for the close hung. In
+  v0.5.0 and v0.5.1 this happened when the worker's receive buffers (`[uring] buffer_count` ×
+  `buffer_size`: 4 MB by default on the proxy, 32 MB on the server) ran out while the client's last
+  requests arrived; in v0.4.0 and v0.4.1, after requests of any length. Affects v0.4.0 to v0.5.1
 - Packages: the arm64 `.deb` declared no dependencies, so apt installed it on a system with a glibc
   older than 2.34, where `crucible-server` does not start. It now depends on `libc6 (>= 2.34)`, as
   the amd64 `.deb` does. The arm64 packages are now built on an arm64 runner instead of cross-built,

@@ -132,6 +132,18 @@ impl<C: Cache + 'static> AsyncEventHandler for AsyncServerHandler<C> {
         Box::pin(async move {
             let _active = active;
             handle_connection(conn, cache, cfg, disk_io).await;
+            // The connection is closed when this task ends. Send the FIN
+            // first: ringline 0.6.12 cancels its multishot receive before the
+            // close, but not a one-shot fallback receive, which it uses once
+            // the ring of receive buffers is empty. That receive holds the
+            // socket, so the close alone sent no FIN until the client sent
+            // something more (CRUCIBLE-184). The shutdown goes after the
+            // replies still queued, and the close after the shutdown.
+            //
+            // Call it once per connection: ringline tracks one shutdown in
+            // flight, and a second could reach the next connection that gets
+            // the slot.
+            conn.shutdown_write();
         })
     }
 
@@ -570,7 +582,8 @@ async fn handle_connection<C: Cache>(
 
         if connection.should_close() {
             drain_all_pending(&conn, &mut connection, &mut sender).await;
-            conn.close();
+            // `on_accept` shuts the write side down, once, and the connection
+            // is closed when the task ends.
             break;
         }
     }
