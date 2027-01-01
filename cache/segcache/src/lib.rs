@@ -272,8 +272,9 @@ pub struct DiskTierConfig {
     pub path: PathBuf,
     /// Total size of disk storage in bytes.
     pub size: usize,
-    /// Frequency threshold for promoting items from disk to RAM.
-    /// Items with frequency > threshold are promoted on read.
+    /// Frequency threshold for promoting items from disk to RAM. Has no
+    /// effect: it is accepted but never read, and a disk hit is served from
+    /// disk without promotion.
     pub promotion_threshold: u8,
     /// Synchronization mode for disk writes.
     pub sync_mode: SyncMode,
@@ -300,7 +301,9 @@ pub struct IoUringDiskTierConfig {
     pub segment_count: usize,
     /// I/O block size (default 4096).
     pub block_size: u32,
-    /// Frequency threshold for promoting items from disk to RAM.
+    /// Frequency threshold for promoting items from disk to RAM. Has no
+    /// effect: it is accepted but never read, and a disk hit is served from
+    /// disk without promotion.
     pub promotion_threshold: u8,
     /// Number of write buffers for staging segment data before disk flush.
     /// Under pressure, demotion degrades to discard. Default: 16.
@@ -339,7 +342,7 @@ impl DiskTierConfig {
         }
     }
 
-    /// Set the promotion threshold.
+    /// Set the promotion threshold. Has no effect; see the field.
     pub fn promotion_threshold(mut self, threshold: u8) -> Self {
         self.promotion_threshold = threshold;
         self
@@ -711,8 +714,8 @@ impl SegCacheBuilder {
     /// Enable disk tier with the given configuration.
     ///
     /// When enabled, items evicted from RAM are demoted to disk storage
-    /// instead of being discarded. On disk hit, items can be promoted
-    /// back to RAM based on access frequency.
+    /// instead of being discarded. A disk hit is served from disk; the item
+    /// is not promoted back to RAM.
     ///
     /// # Example
     ///
