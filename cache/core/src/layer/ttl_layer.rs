@@ -2092,7 +2092,13 @@ impl TtlLayer {
             if let Some(spare_id) = spare_id {
                 self.pool.release(spare_id);
             }
-            if !contended || defer_contended() {
+            if !contended {
+                return EvictResult::NoCandidate;
+            }
+            // Deferring, the write gives up for passes in flight, which free
+            // space when they end. With none in flight, nothing else will:
+            // no spare was left, and a segment is evicted whole at once.
+            if self.merges_in_flight() > 0 && defer_contended() {
                 return EvictResult::NoCandidate;
             }
             // Other passes hold the runs this one could merge, or the spares
