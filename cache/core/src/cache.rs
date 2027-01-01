@@ -2968,6 +2968,8 @@ impl<H: Hashtable> TieredCache<H> {
             // `MERGE_WAIT_LAST`, rather than refuse the SET.
             || (layer.merges_in_flight() > 0 && {
                 wait_budget.extend_for_last_wait();
+                #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+                crate::segment::interpose::fire(crate::segment::interpose::ENSURE_SPACE_LAST_WAIT);
                 layer.await_merge_pass()
                     && (self.evict_until(self.eviction_threshold)
                         || fits.is_some_and(|fits| fits()))
@@ -10701,5 +10703,64 @@ mod tests {
                 && layer.free_segment_count() == free
         });
         assert!(waited, "the writer evicted in each of 20 tries");
+    }
+
+    /// An eviction that waited for another thread's merge pass to end
+    /// evicted nothing itself, and is not counted as an eviction.
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "waits on another thread for up to a millisecond per try"
+    )]
+    fn a_wait_for_another_pass_is_not_counted_as_an_eviction() {
+        const SEGMENT: usize = 64 * 1024;
+        const TTL: Duration = Duration::from_secs(3600);
+        let ttl = TtlLayerBuilder::new()
+            .layer_id(0)
+            .pool_id(0)
+            .segment_size(SEGMENT)
+            .heap_size(8 * SEGMENT)
+            .config(
+                LayerConfig::new()
+                    .with_eviction_strategy(EvictionStrategy::Merge(MergeConfig::default())),
+            )
+            .build()
+            .expect("ttl layer");
+        let cache = TieredCacheBuilder::new(Arc::new(MultiChoiceHashtable::new(8)))
+            .with_ttl_layer(ttl)
+            .build();
+        let CacheLayer::Ttl(layer) = &cache.layers[0] else {
+            panic!("a TTL layer");
+        };
+        let value = vec![b'v'; 30_000];
+        for i in 0..6 {
+            cache
+                .set(format!("k{i}").as_bytes(), &value, b"", TTL)
+                .expect("set");
+        }
+        layer.claim_all_but_tail_for_test(TTL);
+        let evicted = cache.stats().evictions.load(Ordering::Relaxed);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let waited = std::thread::scope(|s| {
+            s.spawn(|| {
+                let _held = crate::layer::MergeInFlight::enter(layer);
+                while !stop.load(Ordering::Relaxed) {
+                    drop(crate::layer::MergeInFlight::enter(layer));
+                    std::thread::yield_now();
+                }
+            });
+            while layer.merges_in_flight() == 0 {
+                std::thread::yield_now();
+            }
+            let waited = (0..100).any(|_| self::tests_evict_layer0(&cache));
+            stop.store(true, Ordering::Relaxed);
+            waited
+        });
+        assert!(waited, "no eviction waited");
+        assert_eq!(cache.stats().evictions.load(Ordering::Relaxed), evicted);
+    }
+
+    fn tests_evict_layer0(cache: &TieredCache<MultiChoiceHashtable>) -> bool {
+        cache.evict_from_layer(0)
     }
 }

@@ -1877,6 +1877,21 @@ impl TtlLayer {
         }
     }
 
+    /// Claim every segment of the chain of TTL `ttl` but its tail, as merge
+    /// passes of other threads would.
+    #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+    pub(crate) fn claim_all_but_tail_for_test(&self, ttl: Duration) {
+        let bucket = self.buckets.get_bucket(ttl);
+        let mut current = bucket.head();
+        while let Some(id) = current
+            && Some(id) != bucket.tail()
+        {
+            let segment = self.pool.get(id).expect("segment");
+            assert!(segment.cas_metadata(State::Sealed, State::Relinking, None, None));
+            current = segment.next();
+        }
+    }
+
     /// Merge passes counted in flight: claiming their candidates, or past
     /// the claim and not yet ended.
     pub(crate) fn merges_in_flight(&self) -> usize {
@@ -8602,6 +8617,87 @@ mod contended_merge {
         assert_eq!(cache.stats().evictions.load(Relaxed), evicted);
         assert_eq!(state(layer, ids[2]), State::Sealed, "evicted whole");
         assert!(cache.get(b"small").is_some());
+    }
+
+    /// A write that needs a new segment, while other threads' passes hold
+    /// every one it could take for longer than its budget of `MERGE_WAIT`,
+    /// waits once more, for up to `MERGE_WAIT_LAST`, for one of them to
+    /// end, rather than be refused.
+    #[test]
+    fn a_write_that_would_be_refused_waits_once_more_for_a_pass() {
+        use crate::cache::{CacheLayer, TieredCacheBuilder};
+        use std::sync::atomic::AtomicBool;
+        let stored = (0..10).any(|_| {
+            let layer = TtlLayerBuilder::new()
+                .layer_id(0)
+                .pool_id(0)
+                .segment_size(64 * 1024)
+                .heap_size(16 * 64 * 1024)
+                .config(
+                    LayerConfig::new()
+                        .with_eviction_strategy(EvictionStrategy::Merge(Default::default())),
+                )
+                .build()
+                .expect("layer");
+            let cache = TieredCacheBuilder::new(Arc::new(MultiChoiceHashtable::new(10)))
+                .with_ttl_layer(layer)
+                .build();
+            let Some(CacheLayer::Ttl(layer)) = cache.layer(0) else {
+                panic!("a TTL layer");
+            };
+            let value = vec![b'v'; 30_000];
+            let mut i = 0;
+            while layer.free_segment_count() > 1 || layer.write_segment_has_room(TTL, 3, 60_000, 0)
+            {
+                cache
+                    .set(format!("k{i}").as_bytes(), &value, b"", TTL)
+                    .expect("fill");
+                i += 1;
+            }
+            let bucket = layer.buckets.get_bucket(TTL);
+            let mut ids = vec![bucket.head().unwrap()];
+            while let Some(next) = layer.pool.get(*ids.last().unwrap()).unwrap().next() {
+                ids.push(next);
+            }
+            let held = ids[..ids.len() - 1].to_vec();
+            claim(layer, &held);
+            let (waiting, stop) = (Arc::new(AtomicBool::new(false)), AtomicBool::new(false));
+            std::thread::scope(|s| {
+                let (stop, held) = (&stop, &held);
+                let helper_waiting = Arc::clone(&waiting);
+                let in_flight = MergeInFlight::enter(layer);
+                s.spawn(move || {
+                    // A pass that ends once the writer is in its last wait,
+                    // and gives its candidates back; another stays in flight.
+                    let _other = MergeInFlight::enter(layer);
+                    while !helper_waiting.load(Relaxed) && !stop.load(Relaxed) {
+                        std::thread::yield_now();
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                    for &id in held {
+                        layer.pool.get(id).unwrap().cas_metadata(
+                            State::Relinking,
+                            State::Sealed,
+                            None,
+                            None,
+                        );
+                    }
+                    drop(in_flight);
+                    while !stop.load(Relaxed) {
+                        std::thread::yield_now();
+                    }
+                });
+                let _hook = interpose::install(Box::new(move |phase| {
+                    if phase == interpose::ENSURE_SPACE_LAST_WAIT {
+                        waiting.store(true, Relaxed);
+                    }
+                }));
+                let stored = cache.set(b"big", &[b'b'; 60_000], b"", TTL).is_ok();
+                stop.store(true, Relaxed);
+                stored
+            })
+        });
+        assert!(stored, "refused in each of 10 tries");
     }
 
     /// A pass that loses every round gives its spare back before it evicts

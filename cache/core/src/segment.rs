@@ -409,6 +409,7 @@ pub(crate) mod interpose {
     /// `TieredCache::delete`: after its first lookup and removal, before it
     /// asks whether it must look again (see `own_eviction`).
     pub(crate) const DELETE_BEFORE_SECOND_LOOK: u8 = 25;
+    pub(crate) const ENSURE_SPACE_LAST_WAIT: u8 = 26;
 
     /// `MultiChoiceHashtable`'s ADD: after its check that the key is
     /// absent, before it publishes its entry.
