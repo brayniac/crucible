@@ -2622,7 +2622,11 @@ impl MultiChoiceHashtable {
 
             #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
             crate::segment::interpose::fire(crate::segment::interpose::ADD_AFTER_CHECK);
-            #[cfg(all(feature = "test-hooks", not(feature = "loom"), not(feature = "shuttle")))]
+            #[cfg(all(
+                feature = "test-hooks",
+                not(feature = "loom"),
+                not(feature = "shuttle")
+            ))]
             crate::add_hooks::fire(crate::add_hooks::AddPhase::AfterCheck);
 
             // Phases 2-5 publish the ADD's entry, or return.
@@ -2734,7 +2738,11 @@ impl MultiChoiceHashtable {
             };
             #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
             crate::segment::interpose::fire(crate::segment::interpose::ADD_BEFORE_SETTLE);
-            #[cfg(all(feature = "test-hooks", not(feature = "loom"), not(feature = "shuttle")))]
+            #[cfg(all(
+                feature = "test-hooks",
+                not(feature = "loom"),
+                not(feature = "shuttle")
+            ))]
             crate::add_hooks::fire(crate::add_hooks::AddPhase::BeforeSettle);
             match self.settle_add(key, tag, choices, published, location, verifier) {
                 Settle::Kept => return (Ok(()), displaced),

@@ -79,10 +79,17 @@ struct Round {
 
 /// Run `add` on `key`, with a SET of `key` after its check and `command`
 /// after its publish.
-fn round(cache: &Rc<HeapCache>, key: &[u8], add: Add, command: impl FnOnce(&HeapCache) + 'static) -> Round {
+fn round(
+    cache: &Rc<HeapCache>,
+    key: &[u8],
+    add: Add,
+    command: impl FnOnce(&HeapCache) + 'static,
+) -> Round {
     let add_first = Rc::new(Cell::new(false));
     // The entries with the key's tag after the SET, and the SET's.
-    let before = Rc::new(RefCell::new(None::<(Vec<cache_core::Location>, cache_core::Location)>));
+    let before = Rc::new(RefCell::new(
+        None::<(Vec<cache_core::Location>, cache_core::Location)>,
+    ));
     let mut command = Some(command);
     let _hook = {
         let (cache, key, add_first) = (cache.clone(), key.to_vec(), add_first.clone());
@@ -167,9 +174,7 @@ fn an_lpush_beside_a_create_takes_effect_or_is_refused() {
     rounds(
         Add::List,
         |c, k| c.lpush(k, &[b"w"], None),
-        |c, k, r, _| {
-            r.is_err() || c.lrange(k, 0, -1).is_ok_and(|l| l.contains(&b"w".to_vec()))
-        },
+        |c, k, r, _| r.is_err() || c.lrange(k, 0, -1).is_ok_and(|l| l.contains(&b"w".to_vec())),
     );
 }
 
@@ -238,7 +243,8 @@ fn a_del_beside_a_create_takes_effect() {
         |c, k| c.delete(k),
         |c, k, r, add_ok| {
             !*r || (c.get_item(k).is_none()
-                && (c.hget(k, b"f") == Ok(None) || add_ok && c.hget(k, b"f") == Ok(Some(b"v".to_vec()))))
+                && (c.hget(k, b"f") == Ok(None)
+                    || add_ok && c.hget(k, b"f") == Ok(Some(b"v".to_vec()))))
         },
     );
 }

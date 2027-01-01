@@ -101,9 +101,9 @@ mod slot;
 mod storage;
 #[cfg(all(test, not(feature = "loom")))]
 mod string_command_tests;
+mod sync;
 #[cfg(all(test, not(feature = "loom")))]
 mod unsettled_add_tests;
-mod sync;
 mod verifier;
 
 pub use location::ValueType;

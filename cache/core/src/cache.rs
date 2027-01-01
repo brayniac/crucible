@@ -8484,7 +8484,11 @@ mod tests {
             }));
             let add = cache.add(KEY, b"add", b"", TTL);
             drop(hook);
-            assert_eq!(deleted.get(), Some(Some(true)), "the DEL did not run, or missed");
+            assert_eq!(
+                deleted.get(),
+                Some(Some(true)),
+                "the DEL did not run, or missed"
+            );
             // The DEL ran after the SET, and the ADD after the DEL.
             assert_eq!(add, Ok(()));
             assert_eq!(cache.get(KEY).as_deref(), Some(&b"add"[..]));
