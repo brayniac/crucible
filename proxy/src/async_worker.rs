@@ -601,6 +601,9 @@ async fn handle_client(
         // What is left is one incomplete request: one that has not all
         // arrived in `max_request` bytes is longer than the limit.
         if buf.len() >= max_request {
+            // Refused, like a request whose framing is broken, without
+            // being read as a command.
+            crate::metrics::PARSE_ERRORS.increment();
             warn!(limit = max_request, "Client request too large");
             client.send(REQUEST_TOO_LARGE);
             client.flush().await;
@@ -860,12 +863,17 @@ async fn run_command(
             }
             return false;
         };
+        // Counted before the wait for the reply: the task ends there if the
+        // client leaves.
+        if reaches_backend(cmd) {
+            crate::metrics::BACKEND_REQUESTS.increment();
+        }
         let timed = bounded(
             read_timeout(node.backends),
             process_command(cmd, client, backend, node, cache),
         )
         .await;
-        count_backend_command(timed.as_ref());
+        count_backend_response(timed.as_ref());
         let Some(result) = timed else {
             abandon(conns, idx, cmd, cache);
             client.send(b"-ERR backend timed out\r\n");
@@ -894,8 +902,8 @@ async fn run_command(
                     client.send(b"-ERR backend disconnected\r\n");
                     return true;
                 };
-                let timed = bounded(read_timeout(node.backends), backend.get(*key)).await;
                 crate::metrics::BACKEND_REQUESTS.increment();
+                let timed = bounded(read_timeout(node.backends), backend.get(*key)).await;
                 if timed.as_ref().is_some_and(replied) {
                     crate::metrics::BACKEND_RESPONSES.increment();
                 }
@@ -918,16 +926,29 @@ async fn run_command(
     }
 }
 
-/// Count one attempt of [`run_command`] in the backend metrics: `None` if it
-/// timed out. PING and unsupported commands are answered without a backend.
-fn count_backend_command(result: Option<&CommandResult>) {
-    match result {
-        Some(CommandResult::Responded) => {}
-        Some(CommandResult::ForwardedAndResponded) => {
-            crate::metrics::BACKEND_REQUESTS.increment();
-            crate::metrics::BACKEND_RESPONSES.increment();
-        }
-        _ => crate::metrics::BACKEND_REQUESTS.increment(),
+/// Whether [`process_command`] sends `cmd` to the backend. PING, and the
+/// commands the proxy does not support, are answered without it; MGET is run
+/// by [`run_mget`]. A command that `process_command` gains or loses an arm for
+/// must be kept in step here, or it is counted wrongly in
+/// `proxy_backend_requests`.
+fn reaches_backend(cmd: &Command<'_>) -> bool {
+    !matches!(
+        cmd,
+        Command::Ping
+            | Command::MGet { .. }
+            | Command::Asking
+            | Command::ReadOnly
+            | Command::ReadWrite
+            | Command::Hello { .. }
+    )
+}
+
+/// Count the reply to one attempt of [`run_command`] in
+/// `proxy_backend_responses`: `result` is `None` if it timed out. The request
+/// was counted before the wait.
+fn count_backend_response(result: Option<&CommandResult>) {
+    if let Some(CommandResult::ForwardedAndResponded) = result {
+        crate::metrics::BACKEND_RESPONSES.increment();
     }
 }
 
@@ -964,8 +985,8 @@ async fn run_mget(
                 }
                 return false;
             };
-            let timed = bounded(read_timeout(backends), backend.cmd(&req)).await;
             crate::metrics::BACKEND_REQUESTS.increment();
+            let timed = bounded(read_timeout(backends), backend.cmd(&req)).await;
             if timed.as_ref().is_some_and(replied) {
                 crate::metrics::BACKEND_RESPONSES.increment();
             }
@@ -1110,8 +1131,8 @@ async fn run_on_node(
         let Some(backend) = conns.get_or_connect(backends, idx).await else {
             return Err("backend unavailable".into());
         };
-        let timed = bounded(read_timeout(backends), forward_raw_value(backend, cmd)).await;
         crate::metrics::BACKEND_REQUESTS.increment();
+        let timed = bounded(read_timeout(backends), forward_raw_value(backend, cmd)).await;
         if timed.as_ref().is_some_and(replied) {
             crate::metrics::BACKEND_RESPONSES.increment();
         }
