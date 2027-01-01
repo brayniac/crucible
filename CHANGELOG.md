@@ -1011,8 +1011,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that found the new collection before the withdrawal writes into it and succeeds, and its change
   goes with the collection: the key holds the SET's string, though the write returned after that
   SET had. It should have been refused with `WRONGTYPE`. Shown by the `heap-cache` test
-  `a_write_into_a_create_that_withdraws_is_lost`. No release is affected: up to v0.5.1 a create
-  did not withdraw its collection
+  `a_write_into_a_create_that_withdraws_is_lost`. Affects the `heap-cache` library in v0.5.0 and
+  v0.5.1, with `data_structures(true)`; `crucible-server` created no hash, list or set in those
+  releases
 - A client that half-closes its connection (`shutdown(SHUT_WR)`, as `nc -N` does at the end of its
   input) after its requests, and then reads until the end of the stream, gets few or none of its
   replies from `crucible-proxy` and `crucible-server`: the I/O runtime (ringline since v0.4.0)

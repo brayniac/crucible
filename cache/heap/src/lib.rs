@@ -3936,9 +3936,13 @@ mod tests {
     }
 
     /// A write into a collection whose create then withdraws its entry is
-    /// lost, though the write returned success (CRUCIBLE-149). This test
-    /// shows the defect as it is today; a fix makes it fail, and should
-    /// turn it into a test that the write is kept or refused.
+    /// lost, though the write returned success (CRUCIBLE-217). This test
+    /// shows the defect as it is today. It plays the create's steps by hand,
+    /// so only a fix in the second HSET or in the hashtable's lookup makes it
+    /// fail; a fix in the create (`get_or_create_typed`) does not. Either
+    /// fix should replace it with a test that runs a real create, paused
+    /// between its publish and its settle, and asserts that the write is
+    /// kept or refused.
     ///
     /// The order is one a race takes. An HSET that creates `k` checks that
     /// the key is absent. A SET of `k` publishes its entry, settles and
@@ -3950,12 +3954,14 @@ mod tests {
     /// have been refused with `WrongType`, as the key holds the SET's
     /// string; instead it succeeded and its field is gone.
     ///
-    /// Only an ADD or a create withdraws an entry that other writes can
-    /// have used. Two creates of a key cannot both publish, as each holds
-    /// `add_locks` while it does, so the entry it loses to is a SET's. A
-    /// withdrawn ADD's string cannot lose a write this way: a write to a
-    /// string replaces its entry in place ([`HeapCache::replace_at`]),
-    /// and the ADD then finds its entry gone and leaves it.
+    /// Only an ADD or a create withdraws an entry for good. Two creates of a
+    /// key cannot both publish, as each holds `add_locks` while it does, so
+    /// the entry it loses to is a string's: a SET's, or that of a write that
+    /// replaced it. A withdrawn ADD's string does not lose a write that
+    /// stores a new item: that replaces the ADD's entry in place, and the
+    /// ADD then finds its entry gone and leaves it. But an EXPIRE changes the
+    /// ADD's item in place and is lost with it, and a DEL that finds the
+    /// ADD's entry removes that one alone and leaves the SET's (CRUCIBLE-217).
     #[test]
     fn a_write_into_a_create_that_withdraws_is_lost() {
         let cache = create_test_cache();
