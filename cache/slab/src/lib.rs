@@ -174,6 +174,9 @@ pub struct SlabCache {
     /// meets a DELETE or a flush before its publish; see
     /// [`Self::replace_at`].
     fallbacks: cache_core::OwnEvictionFallbacks,
+    /// Keys the hash that makes an item's CAS token; see
+    /// [`Self::cas_token`].
+    cas_hasher: ahash::RandomState,
 }
 
 impl SlabCache {
@@ -1120,6 +1123,84 @@ impl SlabCache {
         None
     }
 
+    /// The CAS token of `key`'s item holding `value`: a hash of the key and
+    /// the value, keyed per cache, and never 0 (memcache's "no CAS").
+    ///
+    /// A slab item has no version field, and a slab location names a slot,
+    /// not a version: once an item is retired its slot can hold a newer item
+    /// of the same key. So the token is made from what the item holds. It is
+    /// computed only by GETS and CAS, so SET and GET pay nothing for it, and
+    /// an item is no larger.
+    ///
+    /// A CAS then stores if the key's value is the value the GETS read, even
+    /// if another client wrote that same value in between. That is a CAS run
+    /// after that write, whose GETS read the value it would have read then,
+    /// so no update is lost. Two different values of a key match with
+    /// probability 2^-64 per CAS.
+    fn cas_token(&self, key: &[u8], value: &[u8]) -> u64 {
+        use std::hash::{BuildHasher, Hasher};
+        let mut hasher = self.cas_hasher.build_hasher();
+        hasher.write_usize(key.len());
+        hasher.write(key);
+        hasher.write(value);
+        hasher.finish().max(1)
+    }
+
+    /// Access an item, as [`Self::with_item`] does for one in RAM and
+    /// [`Self::get_item`] for one in the disk tier, with its CAS token (see
+    /// [`Self::cas_token`]).
+    pub fn with_item_cas<F, R>(&self, key: &[u8], f: F) -> Option<(R, u64)>
+    where
+        F: FnOnce(&[u8]) -> R,
+    {
+        if let Some((slab_loc, pin)) = self.pin_ram_item(key) {
+            self.allocator.touch_slab(slab_loc);
+            // SAFETY: the pin holds a live item.
+            let value = unsafe { pin.header().value() };
+            return Some((f(value), self.cas_token(key, value)));
+        }
+        if self.disk_layer.is_some() {
+            let value = self.get_item(key)?;
+            let token = self.cas_token(key, &value);
+            return Some((f(&value), token));
+        }
+        self.cleanup_expired(key);
+        None
+    }
+
+    /// Store `value` for `key` only if the key's item has the CAS token
+    /// `expected` (see [`Self::cas_token`]): `Ok(true)` if stored,
+    /// `Ok(false)` if the key holds another value, and
+    /// `Err(CacheError::KeyNotFound)` if it is absent or expired.
+    ///
+    /// The token is compared with the item read as a read-modify-write
+    /// reads it, and the new item is stored only over that item, so a write
+    /// that lands in between makes the CAS look again.
+    pub fn cas_item(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        ttl: Duration,
+        expected: u64,
+    ) -> CacheResult<bool> {
+        loop {
+            // Before the read: a flush that has not ended by now may clear
+            // the key after the write's own eviction unlinks it.
+            let flushes_seen = self.fallbacks.flushes_finished();
+            let Some((location, matches, read)) =
+                self.read_for_update(key, |current| self.cas_token(key, current) == expected)
+            else {
+                return Err(CacheError::KeyNotFound);
+            };
+            if !matches {
+                return Ok(false);
+            }
+            if self.replace_at(key, location, read, value, ttl, flushes_seen)? {
+                return Ok(true);
+            }
+        }
+    }
+
     /// Delete an item from the cache.
     pub fn delete_item(&self, key: &[u8]) -> bool {
         // A read-modify-write whose own write evicted the item it read can be
@@ -1411,6 +1492,28 @@ impl Cache for SlabCache {
     fn add(&self, key: &[u8], value: &[u8], ttl: Option<Duration>) -> Result<(), CacheError> {
         let ttl = ttl.unwrap_or(self.default_ttl);
         self.add_item(key, value, ttl)
+    }
+
+    fn get_with_cas(&self, key: &[u8]) -> Option<(Vec<u8>, u64)> {
+        self.with_item_cas(key, <[u8]>::to_vec)
+    }
+
+    fn with_value_cas<F, R>(&self, key: &[u8], f: F) -> Option<(R, u64)>
+    where
+        F: FnOnce(&[u8]) -> R,
+    {
+        self.with_item_cas(key, f)
+    }
+
+    fn cas(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        ttl: Option<Duration>,
+        cas: u64,
+    ) -> Result<bool, CacheError> {
+        let ttl = ttl.unwrap_or(self.default_ttl);
+        self.cas_item(key, value, ttl, cas)
     }
 
     fn replace(&self, key: &[u8], value: &[u8], ttl: Option<Duration>) -> Result<(), CacheError> {
@@ -1748,6 +1851,7 @@ impl SlabCacheBuilder {
             promotion_threshold,
             add_locks: cache_core::KeyLocks::new(),
             fallbacks: cache_core::OwnEvictionFallbacks::new(),
+            cas_hasher: ahash::RandomState::new(),
         })
     }
 }

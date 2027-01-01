@@ -178,6 +178,9 @@ enum StreamingState {
         opaque: u32,
         /// The request's expiration field, as the client sent it
         expiration: u32,
+        /// The request's CAS field. A SET with one runs as a CAS, so it is
+        /// received here rather than into a reservation.
+        cas: u64,
     },
 }
 
@@ -766,13 +769,14 @@ fn binary_body_is_too_long(data: &[u8]) -> bool {
     !storage && body > MAX_BINARY_EXTRAS_AND_KEY
 }
 
-/// The request bytes of an ADD, REPLACE, APPEND or PREPEND whose value was
-/// received into `request`.
+/// The request bytes of an ADD, REPLACE, APPEND, PREPEND, or SET with a CAS
+/// value, whose value was received into `request`.
 fn binary_value_request(
     request: &SetReservation,
     opcode: memcache_proto::binary::Opcode,
     opaque: u32,
     expiration: u32,
+    cas: u64,
 ) -> Vec<u8> {
     use memcache_proto::binary::Opcode;
     let extras: &[u8] = if matches!(
@@ -794,7 +798,7 @@ fn binary_value_request(
     bytes.extend_from_slice(&[0, 0, 0]);
     bytes.extend_from_slice(&(body as u32).to_be_bytes());
     bytes.extend_from_slice(&opaque.to_be_bytes());
-    bytes.extend_from_slice(&[0; 8]);
+    bytes.extend_from_slice(&cas.to_be_bytes());
     if !extras.is_empty() {
         bytes.extend_from_slice(&[0; 4]);
         bytes.extend_from_slice(&expiration.to_be_bytes());
@@ -2765,6 +2769,7 @@ impl Connection {
                     let opcode = header.opcode;
                     let opaque = header.opaque;
                     let expiration = header.expiration;
+                    let cas = header.cas;
                     let ttl = crate::execute::memcache_ttl(header.expiration);
 
                     // Calculate how much of the header we've consumed
@@ -2788,9 +2793,10 @@ impl Connection {
                     }
 
                     use memcache_proto::binary::Opcode;
-                    // Only SET stores through a reservation. The others read the
-                    // stored value, so they run once the value has arrived.
-                    if !matches!(opcode, Opcode::Set | Opcode::SetQ) {
+                    // Only SET stores through a reservation. The others, and a
+                    // SET with a CAS value, read the stored value, so they run
+                    // once the value has arrived.
+                    if !matches!(opcode, Opcode::Set | Opcode::SetQ) || cas != 0 {
                         let mut reservation = SetReservation::new(
                             &key,
                             value_len,
@@ -2805,6 +2811,7 @@ impl Connection {
                             opcode,
                             opaque,
                             expiration,
+                            cas,
                         };
                         continue;
                     }
@@ -2844,6 +2851,7 @@ impl Connection {
                                 opcode,
                                 opaque,
                                 expiration,
+                                cas,
                             };
                         }
                         Err(e) => {
@@ -2932,9 +2940,9 @@ impl Connection {
         }
     }
 
-    /// Run a memcache binary ADD, REPLACE, APPEND or PREPEND whose value has
-    /// all arrived, as the parser would run it had the request been complete
-    /// in the receive buffer.
+    /// Run a memcache binary ADD, REPLACE, APPEND, PREPEND, or SET with a
+    /// CAS value, whose value has all arrived, as the parser would run it
+    /// had the request been complete in the receive buffer.
     fn run_binary_value_command<C: Cache>(
         &mut self,
         cache: &C,
@@ -2942,13 +2950,14 @@ impl Connection {
         opcode: memcache_proto::binary::Opcode,
         opaque: u32,
         expiration: u32,
+        cas: u64,
     ) {
         use memcache_proto::binary::{BinarySetHeader, complete_binary_set};
         let header = BinarySetHeader {
             key: request.key(),
             flags: 0,
             expiration,
-            cas: 0,
+            cas,
             opaque,
             opcode,
         };
@@ -2962,7 +2971,7 @@ impl Connection {
             // The request, whole, runs again once the key is read.
             self.write_buf.truncate(checkpoint.write_len);
             self.suspended = Some(Suspended::Command(binary_value_request(
-                request, opcode, opaque, expiration,
+                request, opcode, opaque, expiration, cas,
             )));
         } else {
             self.drop_quiet_success(checkpoint.write_len, opcode);
@@ -3025,6 +3034,7 @@ impl Connection {
                 opcode,
                 opaque,
                 expiration,
+                cas,
             } => {
                 let value_len = reservation.value_len();
                 let remaining = value_len - *received;
@@ -3045,12 +3055,16 @@ impl Connection {
                 let opcode_val = *opcode;
                 let opaque_val = *opaque;
                 let expiration_val = *expiration;
+                let cas_val = *cas;
                 let state = std::mem::replace(&mut self.streaming_state, StreamingState::None);
                 if let StreamingState::MemcacheBinaryVec { reservation, .. } = state {
-                    if matches!(
-                        opcode_val,
-                        memcache_proto::binary::Opcode::Set | memcache_proto::binary::Opcode::SetQ
-                    ) {
+                    if cas_val == 0
+                        && matches!(
+                            opcode_val,
+                            memcache_proto::binary::Opcode::Set
+                                | memcache_proto::binary::Opcode::SetQ
+                        )
+                    {
                         self.commit_buffered(
                             cache,
                             reservation,
@@ -3066,6 +3080,7 @@ impl Connection {
                             opcode_val,
                             opaque_val,
                             expiration_val,
+                            cas_val,
                         );
                     }
                 }
