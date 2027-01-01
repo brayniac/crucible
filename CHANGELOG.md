@@ -150,6 +150,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   checked
 - Building from source needs Rust 1.95 or later: the workspace now uses `parking_lot` 0.13 (was
   0.12), whose minimum that is. The README said 1.85, but dependencies had already raised it to 1.88
+- `cache-core` library: `TtlBuckets::select_merge_candidates` returns consecutive `Sealed` segments
+  only, stepping over those another merge pass holds, and walks at most 64 segments. `EvictResult`
+  has a new variant, `Waited`: the eviction waited for another thread's merge pass to end and freed
+  nothing itself. Check for space again; it is not counted as an eviction
 - `cache-core` library: `TieredCache::begin_segment_set`, and so `SegCache`'s, answer
   `Unsupported` instead of `OutOfMemory` when layer 0 cannot make space for the reservation, under
   any segment policy. `Unsupported` is the answer for a reservation layer 0 must refuse: receive
@@ -403,6 +407,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   none for another strategy unless `spare_capacity` is called. Affects v0.2.13 to v0.5.1, and
   `randomfifo` from v0.5.0, when it became a policy. From v0.2.13 to v0.4.0 no strategy took a
   spare, so `merge` and the `s3fifo` main cache lost them too
+- With the segment backend and `policy = "merge"` (the default), SETs were refused when several
+  workers needed space at once, although segments could be evicted: all chose the same two segments
+  to merge, and all but one gave up. The server answered `+OK` or `STORED` and counted them in
+  `SET_ERRORS`, so a client saw a later miss: up to 0.16% of SETs with 16 workers, and up to 17% on
+  the cache library with few segments per TTL range. A worker now merges other segments, or waits
+  briefly for a merge in progress, before it evicts a segment whole. The wait blocks that worker:
+  when its CPU is free, 1 ms, and 10 ms more when the SET would be refused otherwise, for each of up
+  to four attempts to make space, so 45 ms at most with the 1 ms of `s3fifo`'s main cache; longer on
+  an overloaded host. With 8 threads the miss ratio fell by 1.5 to 3 points. A heap of 16 segments
+  written by 16 threads can still refuse a few SETs per million. The main cache of `s3fifo` evicts
+  the same way. Affects v0.4.1 (with `merge` set, or `s3fifo`, then the default), v0.5.0 and v0.5.1
 - With the segment backend, the cache could keep almost nothing once its items used more TTL
   ranges than it had segments, or after a few SETs whose TTLs no other item shared. Each TTL range
   in use holds a segment of its own, and eviction took a range's only segment only when no range

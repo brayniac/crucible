@@ -395,6 +395,11 @@ impl TtlBuckets {
     ///
     /// Returns the N oldest segment IDs from the given bucket.
     /// Used for merge eviction which combines multiple segments.
+    ///
+    /// The N are consecutive `Sealed` segments: a segment another pass has
+    /// claimed (`Relinking`) is stepped over, with the run started again
+    /// after it, and the walk stops after 64 segments. Fewer than N are
+    /// returned when the walk finds no such run.
     pub fn select_merge_candidates<P: RamPool>(
         &self,
         bucket_index: usize,
@@ -404,25 +409,68 @@ impl TtlBuckets {
     where
         P::Segment: Segment,
     {
+        self.select_unclaimed_merge_candidates(bucket_index, count, pool)
+            .0
+    }
+
+    /// As [`Self::select_merge_candidates`], and whether a segment that was
+    /// not `Sealed` was stepped over to find them.
+    ///
+    /// Several threads that need space at once all pick the same bucket's
+    /// cursor or head. Returning the same two segments to each made every
+    /// one but the first lose its claim and give up its eviction attempt,
+    /// for the length of the first one's pass (CRUCIBLE-179). Stepping over
+    /// the claimed run gives each the next run instead. The walk is bounded
+    /// by `MERGE_WALK_MAX` segments, and reads the chain without its
+    /// mutex, as the walk always has: every candidate is checked again
+    /// after it is claimed.
+    ///
+    /// With the flag set and too few candidates, the bucket had segments to
+    /// merge that other passes hold; the caller can look elsewhere rather
+    /// than fall back as it does for a short chain.
+    pub(crate) fn select_unclaimed_merge_candidates<P: RamPool>(
+        &self,
+        bucket_index: usize,
+        count: usize,
+        pool: &P,
+    ) -> (Vec<u32>, bool)
+    where
+        P::Segment: Segment,
+    {
         let bucket = &self.buckets[bucket_index.min(MAX_TTL_BUCKET_IDX)];
         let index = bucket.index();
 
         let head = match bucket.head() {
             Some(id) => id,
-            None => return Vec::new(),
+            None => return (Vec::new(), false),
         };
         let tail = bucket.tail().unwrap_or(INVALID_SEGMENT_ID);
+        let skipped = std::cell::Cell::new(false);
 
-        // Walk `count` segments from `start`, stopping before the live tail.
+        // Walk to `count` consecutive `Sealed` segments from `start`,
+        // stopping before the live tail. A segment in any other state is
+        // claimed by another pass or mid-transition, and its claim would
+        // fail; the run starts again after it.
         let walk = |start: u32| {
             let mut candidates = Vec::with_capacity(count);
             let mut current = start;
-            while candidates.len() < count && current != INVALID_SEGMENT_ID && current != tail {
-                candidates.push(current);
-                match pool.get(current) {
-                    Some(segment) => current = segment.next().unwrap_or(INVALID_SEGMENT_ID),
-                    None => break,
+            let mut steps = 0;
+            while candidates.len() < count
+                && current != INVALID_SEGMENT_ID
+                && current != tail
+                && steps < MERGE_WALK_MAX
+            {
+                steps += 1;
+                let Some(segment) = pool.get(current) else {
+                    break;
+                };
+                if segment.state() == State::Sealed {
+                    candidates.push(current);
+                } else {
+                    candidates.clear();
+                    skipped.set(true);
                 }
+                current = segment.next().unwrap_or(INVALID_SEGMENT_ID);
             }
             candidates
         };
@@ -452,7 +500,7 @@ impl TtlBuckets {
                 // pass would fall back to the head and re-sweep the same
                 // segment, which is the opposite of a clock hand.
                 if candidates.len() >= count {
-                    return candidates;
+                    return (candidates, skipped.get());
                 }
             } else {
                 // Stale. Clear it so the next pass does not pay the lookup
@@ -461,9 +509,21 @@ impl TtlBuckets {
             }
         }
 
-        walk(head)
+        let candidates = walk(head);
+        (candidates, skipped.get())
     }
 }
+
+/// How many segments [`TtlBuckets::select_unclaimed_merge_candidates`]
+/// walks to find a run it can claim.
+///
+/// Each thread evicting at once holds one run of `min_segments` (two by
+/// default), so 64 steps over the runs of 16 such threads at two segments
+/// and of 8 at four. A longer walk finds a run in a chain held further
+/// along, at the cost of reading more segment headers without the chain's
+/// mutex; a thread that finds none waits, bounded, for a pass in flight to
+/// end, and only then evicts one whole segment.
+pub(crate) const MERGE_WALK_MAX: usize = 64;
 
 impl Default for TtlBuckets {
     fn default() -> Self {
