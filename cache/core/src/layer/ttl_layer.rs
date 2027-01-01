@@ -8661,6 +8661,9 @@ mod contended_merge {
             }
             let held = ids[..ids.len() - 1].to_vec();
             claim(layer, &held);
+            // The spares of the passes in flight: no free segment is left.
+            let spares: Vec<u32> = std::iter::from_fn(|| layer.pool.reserve_spare()).collect();
+            let spares = &spares;
             let (waiting, stop) = (Arc::new(AtomicBool::new(false)), AtomicBool::new(false));
             std::thread::scope(|s| {
                 let (stop, held) = (&stop, &held);
@@ -8681,6 +8684,9 @@ mod contended_merge {
                             None,
                             None,
                         );
+                    }
+                    for &id in spares {
+                        layer.pool.release(id);
                     }
                     drop(in_flight);
                     while !stop.load(Relaxed) {
