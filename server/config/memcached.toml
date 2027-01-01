@@ -71,6 +71,7 @@ hugepage = "none"  # Options: "none", "2mb", "1gb"
 
 # Maximum time (microseconds) to retry a SET that failed due to eviction
 # pressure (async server only). 0 = disable, default: 1000 (1ms).
+# A SET of 64 KiB or more is not retried; see example.toml.
 # set_retry_timeout_us = 1000
 
 # Disk tier: not supported by this backend. `[cache.disk] enabled = true` is

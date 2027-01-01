@@ -205,6 +205,30 @@ fn quit_closes_the_connection_without_a_delay() {
     }
 }
 
+/// A connection the server closes shuts its write side down once. ringline
+/// tracks one shutdown in flight, and with a second the connection's slot can
+/// go to the next client before that shutdown runs, which then ends the next
+/// client's connection. ringline counts a shutdown that completes after its
+/// connection has gone.
+#[test]
+#[serial]
+fn a_quit_sends_one_shutdown() {
+    use ringline::metrics::{RING, ring};
+
+    let stale = || RING.value(ring::SHUTDOWN_STALE).unwrap_or(0);
+    let server = start(segment_cache);
+    let before = stale();
+    for _ in 0..2_000 {
+        let mut stream = server.connect();
+        stream.write_all(b"quit\r\n").unwrap();
+        read_to_close(&mut stream).expect("the server closes the connection");
+    }
+    // A reply on a later connection: the closes before it are done.
+    let (out, _) = exchange(&server, b"version\r\nquit\r\n");
+    assert!(out.starts_with(b"VERSION"));
+    assert_eq!(stale() - before, 0, "stale shutdowns in 2,000 closes");
+}
+
 /// Send `input` on a new connection and read until the server closes it or
 /// three seconds pass. Returns what was read and whether the server closed
 /// the connection. The server may close before it has read all of `input`,

@@ -316,6 +316,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   memcached closes it. Affects v0.2.0 to v0.5.1
 
 ### Fixed
+- Proxy and server: a connection they closed could stay open for the client. It got the last reply,
+  but no end of stream until it sent something more, so a client waiting for the close hung. In
+  v0.5.0 and v0.5.1 this happened when the worker's receive buffers (`[uring] buffer_count` ×
+  `buffer_size`: 4 MB by default on the proxy, 32 MB on the server) ran out while the client's last
+  requests arrived; in v0.4.0 and v0.4.1, after requests of any length. Affects v0.4.0 to v0.5.1
 - Packages: the arm64 `.deb` declared no dependencies, so apt installed it on a system with a glibc
   older than 2.34, where `crucible-server` does not start. It now depends on `libc6 (>= 2.34)`, as
   the amd64 `.deb` does. The arm64 packages are now built on an arm64 runner instead of cross-built,
@@ -327,6 +332,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   which the proxy never uses, at `SCHED_IDLE`, a priority that gets almost no CPU time while other
   threads want it, and a process ends only when each of its threads has run its exit. The proxy now
   starts no such pool. Affects v0.5.0 and v0.5.1
+- Server: `crucible-server` (and `ping-server`) started the same pool of 4 `SCHED_IDLE` threads
+  from ringline, which neither uses, so on a host with no idle CPU their process could exit many
+  seconds after its shutdown was complete: with 2 CPUs and 6 busy loops, `crucible-server` took
+  39 s at the median and up to 111 s from SIGTERM to its end, and now at most 1.1 s. They now
+  start no such pool; ringline's disk I/O threads are a different pool, not at `SCHED_IDLE`.
+  Affects v0.5.0 and v0.5.1 (ringline 0.6.8); v0.4.x used a ringline without this pool
 - Proxy: `[metrics] address` was read and ignored: no admin server was started, so the proxy
   served no metrics, and gave no warning. With it set, the proxy now serves `/health`, `/ready` and
   `/metrics` there, in the format of `crucible-server`'s admin server (shared with it), with the
@@ -456,8 +467,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in 1,000 REPLACEs of a present key in our runs, with 10 kB values and 16 slabs. The SET answered
   null (memcache replace answered `NOT_STORED`, and the binary protocol "key not found"), and the
   key was gone, though no other client had touched it. The new value is now stored, as on the
-  segment backend; a DEL or flush of the key by another client in between still wins. Affects
-  v0.2.0 to v0.5.1
+  segment backend; a DEL or flush of the key by another client in between still wins. It is also
+  stored when another write's eviction of the slab holding the key was under way, and then
+  abandoned, just before this write's own eviction of it. Affects v0.2.0 to v0.5.1
 - With the segment backend and a disk tier, a DEL by another client could be undone by an INCR,
   DECR, EXPIRE, APPEND, PREPEND or memcache cas whose own write was evicting the disk segment that
   held the key: the DEL answered that there was no key, and the command then stored it again. The

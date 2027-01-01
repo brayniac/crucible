@@ -93,9 +93,9 @@ pub struct LayerConfig {
     /// Not used for adaptive merge eviction (which computes threshold dynamically).
     pub demotion_threshold: u8,
 
-    /// Frequency threshold for promotion (disk layers only).
-    /// On read, if `freq > threshold`, item is promoted to memory layer.
-    /// `None` for memory layers (no promotion needed).
+    /// Frequency threshold for promotion (disk layers only). Stored but
+    /// never read: `TieredCache` serves a disk hit from disk and does not
+    /// promote the item to a memory layer.
     pub promotion_threshold: Option<u8>,
 
     /// Eviction strategy for this layer.

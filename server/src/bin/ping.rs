@@ -195,6 +195,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .pin_to_core(false)
         .core_offset(0)
         .tcp_nodelay(true)
+        // No blocking pool, which ringline runs at `SCHED_IDLE`: nothing
+        // here calls `spawn_blocking`, and on a busy machine such a thread
+        // can delay the process's exit by seconds.
+        .blocking_threads(0)
         .build()?;
 
     let workers = if threads == 0 {

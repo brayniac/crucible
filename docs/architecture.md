@@ -261,7 +261,7 @@ rather than measurement overhead.
    ├── Hashtable lookup (lock-free CAS)
    ├── Increment frequency counter
    ├── Read value from storage (RAM or disk)
-   └── If disk hit with high frequency: promote to RAM
+   └── A disk hit is served from disk; the item is not promoted to RAM
 
 5. Protocol encoder builds response
    └── $3\r\nbar\r\n (or $-1\r\n for miss)

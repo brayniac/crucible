@@ -31,7 +31,9 @@ use std::time::Duration;
 ///
 /// Layer 2 or lower in a tiered cache hierarchy:
 /// - Receives items demoted from RAM layers (Layer 0/1)
-/// - Items can be promoted back to RAM on read based on frequency
+/// - A read is served from disk. The layer promotes nothing to RAM itself,
+///   and `TieredCache` does not either; `slab-cache` does, by its own
+///   `promotion_threshold`
 /// - Provides larger but slower storage tier
 ///
 /// # File Layout
