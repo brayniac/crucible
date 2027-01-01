@@ -3114,17 +3114,24 @@ impl<H: Hashtable> TieredCache<H> {
             //    range's one segment can still have room, and evicting
             //    one every pass loses hot items of a cache that is not
             //    stuck.
+            //
+            //    A write that defers gives up on layer 1 at once when other
+            //    threads' passes hold what it could take there, and goes on
+            //    to layer 0, as it did when it lost a claim: layer 0's
+            //    demotions then find no room and are dropped. Ending the
+            //    round there instead left layer 0 full, and every such write
+            //    waited in the second round.
             if self.layers.len() > 1
                 && let Some(layer1) = self.layers.get(1)
                 && layer1.free_segment_count() == 0
-                && !self.await_passes_in_flight(1, 0)
-                && !self.evict_from_layer(1)
             {
-                self.evict_from_layer_by(1, true);
-            }
-
-            if crate::layer::deferred_contended() {
-                return false;
+                let contended = crate::layer::deferred_contended();
+                if !self.await_passes_in_flight(1, 0) && !self.evict_from_layer(1) {
+                    self.evict_from_layer_by(1, true);
+                }
+                if !contended {
+                    crate::layer::clear_deferred_contended();
+                }
             }
 
             // 3. Evict from Layer 0 (demotes to Layer 1)

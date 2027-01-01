@@ -31,7 +31,7 @@ pub use fifo_layer::{EvictResult, FifoLayer, FifoLayerBuilder};
 pub use traits::Layer;
 #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
 pub(crate) use ttl_layer::MergeInFlight;
-pub(crate) use ttl_layer::{MergeWaitBudget, deferred_contended};
+pub(crate) use ttl_layer::{MergeWaitBudget, clear_deferred_contended, deferred_contended};
 pub use ttl_layer::{TtlLayer, TtlLayerBuilder};
 
 use crate::segment::{Segment, SegmentKeyVerify};

@@ -249,6 +249,18 @@ pub(crate) fn defer_contended() -> bool {
     })
 }
 
+/// Forget that this thread's write gave up for passes of other threads.
+pub(crate) fn clear_deferred_contended() {
+    WRITE_WAIT.with(|wait| {
+        if let Some(w) = wait.get() {
+            wait.set(Some(WriteWait {
+                contended: false,
+                ..w
+            }));
+        }
+    });
+}
+
 /// Whether this thread's write is deferring and has given up for passes of
 /// other threads.
 pub(crate) fn deferred_contended() -> bool {
