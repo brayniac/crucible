@@ -48,12 +48,21 @@ pub(super) fn mark() {
 
 /// From `on_tick`: run the periodic checks of [`send_pool`], [`timer`] and
 /// [`disk_read`] if something may wait for them.
+///
+/// Inlined, so that a pass with nothing waiting costs the test of the flag
+/// alone: out of line, the function saved its registers before the test.
+#[inline(always)]
 pub(super) fn on_tick(disk_io: &Arc<Mutex<Option<AsyncDiskIo>>>) {
-    if !DUE.replace(false) {
+    if DUE.replace(false) {
+        run_checks(disk_io);
+    } else {
         #[cfg(debug_assertions)]
         check_nothing_waits();
-        return;
     }
+}
+
+#[inline(never)]
+fn run_checks(disk_io: &Arc<Mutex<Option<AsyncDiskIo>>>) {
     send_pool::tick();
     timer::tick();
     disk_read::tick(disk_io);
