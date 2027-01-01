@@ -3148,11 +3148,10 @@ impl<H: Hashtable> TieredCache<H> {
                 }
             }
 
-            // 3. Evict from Layer 0 (demotes to Layer 1)
+            // 3. Evict from Layer 0 (demotes to Layer 1). A deferring write
+            //    that gave up here for other passes ends at the next round's
+            //    check above.
             self.evict_from_layer(0);
-            if crate::layer::deferred_contended() {
-                return layer.free_segment_count() > target;
-            }
 
             if layer.free_segment_count() > target {
                 return true;
@@ -10864,20 +10863,28 @@ mod tests {
         );
     }
 
-    /// A single `merge` layer of 8 segments, filled with one TTL range's
+    /// A single `merge` layer of 16 segments, filled with one TTL range's
     /// items, none indexed; every segment but the tail claimed as other
     /// threads' merge passes would, one of them counted in flight.
     fn contended_layer0() -> TieredCache<MultiChoiceHashtable> {
+        let cache = filled_layer0(MergeConfig::default(), 0);
+        let CacheLayer::Ttl(layer) = &cache.layers[0] else {
+            panic!("a TTL layer");
+        };
+        layer.claim_all_but_tail_for_test(CONTENDED_TTL);
+        cache
+    }
+
+    /// A single layer of 16 segments merging by `merge`, filled with one TTL
+    /// range's items, none indexed, until `free` segments are left.
+    fn filled_layer0(merge: MergeConfig, free: usize) -> TieredCache<MultiChoiceHashtable> {
         const SEGMENT: usize = 64 * 1024;
         let ttl = TtlLayerBuilder::new()
             .layer_id(0)
             .pool_id(0)
             .segment_size(SEGMENT)
-            .heap_size(8 * SEGMENT)
-            .config(
-                LayerConfig::new()
-                    .with_eviction_strategy(EvictionStrategy::Merge(MergeConfig::default())),
-            )
+            .heap_size(16 * SEGMENT)
+            .config(LayerConfig::new().with_eviction_strategy(EvictionStrategy::Merge(merge)))
             .build()
             .expect("ttl layer");
         let cache = TieredCacheBuilder::new(Arc::new(MultiChoiceHashtable::new(8)))
@@ -10885,18 +10892,21 @@ mod tests {
             .build();
         let value = vec![b'v'; 30_000];
         for i in 0.. {
-            if cache.layers[0].free_segment_count() == 0 {
+            if cache.layers[0].free_segment_count() == free {
                 break;
             }
             cache.layers[0]
                 .write_item(format!("k{i}").as_bytes(), &value, b"", CONTENDED_TTL)
                 .expect("write");
         }
+        cache
+    }
+
+    fn ttl_layer0(cache: &TieredCache<MultiChoiceHashtable>) -> &crate::layer::TtlLayer {
         let CacheLayer::Ttl(layer) = &cache.layers[0] else {
             panic!("a TTL layer");
         };
-        layer.claim_all_but_tail_for_test(CONTENDED_TTL);
-        cache
+        layer
     }
 
     /// A write's budget for waiting on other threads' merge passes is not
@@ -10940,5 +10950,109 @@ mod tests {
         let (waits, last_waits) = crate::layer::take_waits_granted();
         assert_eq!(waits, 1, "budgets of MERGE_WAIT given");
         assert_eq!(last_waits, 1, "budgets of MERGE_WAIT_LAST given");
+    }
+
+    /// A deferring write that finds passes in flight on layer 0 that will
+    /// free enough gives up at once, evicting nothing: those passes free
+    /// the segment the next write needs. Going on to merge another run, or
+    /// to evict layer 1, evicted more than was needed (CRUCIBLE-179).
+    #[test]
+    fn a_deferring_write_evicts_nothing_round_passes_that_will_free_enough() {
+        // One free segment: a spare for a pass of its own.
+        let cache = filled_layer0(MergeConfig::default(), 1);
+        let layer = ttl_layer0(&cache);
+        layer.claim_head_for_test(CONTENDED_TTL, 2);
+        let _pass = crate::layer::MergeInFlight::enter(layer);
+        let before = layer.chain_states_for_test(CONTENDED_TTL);
+        let free = layer.free_segment_count();
+        let made_space = {
+            let _budget = crate::layer::MergeWaitBudget::begin_deferring();
+            cache.evict_until(free)
+        };
+        assert!(!made_space);
+        assert_eq!(layer.chain_states_for_test(CONTENDED_TTL), before);
+        assert_eq!(layer.free_segment_count(), free);
+    }
+
+    /// 6b26c76: a `MergeConfig::CLOCK` pass in flight, which may free no
+    /// segment, is neither waited on nor given up for: a deferring write
+    /// evicts at once. Taken for one that frees a segment, it left the
+    /// write with nothing freed.
+    #[test]
+    fn a_deferring_write_does_not_give_up_for_a_clock_pass() {
+        let cache = filled_layer0(MergeConfig::CLOCK, 0);
+        let layer = ttl_layer0(&cache);
+        let _pass = crate::layer::MergeInFlight::enter(layer);
+        assert_eq!(cache.layers[0].merges_in_flight(), 0);
+        let free = layer.free_segment_count();
+        let made_space = {
+            let _budget = crate::layer::MergeWaitBudget::begin_deferring();
+            cache.evict_until(free)
+        };
+        assert!(made_space, "nothing evicted");
+        assert!(layer.free_segment_count() > free);
+    }
+
+    /// dce6707: contention in layer 1 does not end a deferring write's
+    /// round: layer 0 is evicted, and the next round runs. Ended there,
+    /// layer 0 stayed short and every such write waited in its second
+    /// round.
+    #[test]
+    fn contention_in_layer_1_does_not_end_a_deferring_round() {
+        let cache = contended_two_layers();
+        let main = main_cache(&cache);
+        main.claim_head_for_test(CONTENDED_TTL, 2);
+        let _pass = crate::layer::MergeInFlight::enter(main);
+        // Two rounds' worth: one layer-0 eviction is not enough.
+        let target = cache.layers[0].free_segment_count() + 1;
+        let made_space = {
+            let _budget = crate::layer::MergeWaitBudget::begin_deferring();
+            cache.evict_until(target)
+        };
+        assert!(made_space, "the round ended at layer 1's contention");
+        assert!(cache.layers[0].free_segment_count() > target);
+    }
+
+    /// After its last wait for a pass in flight, a reservation that no
+    /// eviction gave space is made if its item now fits the segment being
+    /// written: another writer may have opened one while it waited. Refused,
+    /// the server receives the value into a buffer; a SET writes its item
+    /// whatever `ensure_space` answers.
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "a wait runs on the clock to its deadline: too slow under Miri"
+    )]
+    fn a_reservation_that_fits_after_its_last_wait_is_made() {
+        use crate::segment::interpose;
+        const OTHER_TTL: Duration = Duration::from_secs(60);
+        let cache = filled_layer0(MergeConfig::default(), 1);
+        let layer = ttl_layer0(&cache);
+        layer.claim_all_but_tail_for_test(CONTENDED_TTL);
+        let pass = crate::layer::MergeInFlight::enter(layer);
+        let cache_ptr: *const TieredCache<MultiChoiceHashtable> = &cache;
+        let (mut last, mut opened) = (false, false);
+        let hook = interpose::install(Box::new(move |phase| {
+            // SAFETY: `cache` outlives `hook`, which uninstalls this.
+            let cache = unsafe { &*cache_ptr };
+            match phase {
+                interpose::ENSURE_SPACE_LAST_WAIT => last = true,
+                interpose::MERGE_WAIT_YIELD if last => {
+                    // Another writer opens a segment of the write's TTL
+                    // range with the layer's last free one.
+                    if !std::mem::replace(&mut opened, true) {
+                        cache.layers[0]
+                            .write_item(b"other", b"v", b"", OTHER_TTL)
+                            .expect("write");
+                    }
+                    drop(crate::layer::MergeInFlight::enter(ttl_layer0(cache)));
+                }
+                _ => {}
+            }
+        }));
+        let result = cache.begin_segment_set(b"key", 5, OTHER_TTL);
+        drop(hook);
+        drop(pass);
+        assert!(result.is_ok(), "{:?}", result.err());
     }
 }

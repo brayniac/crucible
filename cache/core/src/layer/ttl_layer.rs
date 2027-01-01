@@ -2023,6 +2023,8 @@ impl TtlLayer {
         }
         loop {
             crate::sync::yield_now();
+            #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+            crate::segment::interpose::fire(crate::segment::interpose::MERGE_WAIT_YIELD);
             if one_ended() {
                 return true;
             }
@@ -8663,6 +8665,32 @@ mod contended_merge {
         });
         assert!(woke);
         assert_eq!(free(&layer), before);
+    }
+
+    /// da0e191: a deferring write whose pass finds no spare, with no pass
+    /// in flight to free one, evicts a segment whole at once: nothing else
+    /// will free space. Giving up for contention there, the write waited
+    /// and made a second round for nothing.
+    #[test]
+    fn a_deferring_pass_with_no_spare_and_none_in_flight_evicts_whole() {
+        let (layer, hashtable, ids) = chain(6);
+        let mut reserved = Vec::new();
+        while let Some(id) = layer.pool.reserve_spare() {
+            reserved.push(id);
+        }
+        assert!(!reserved.is_empty());
+        let result = {
+            let _budget = MergeWaitBudget::begin_deferring();
+            layer.evict_nonblocking(&hashtable)
+        };
+        assert!(
+            matches!(result, EvictResult::Freed | EvictResult::Deferred),
+            "{result:?}"
+        );
+        assert_ne!(state(&layer, ids[0]), State::Sealed, "evicted whole");
+        for id in reserved {
+            layer.pool.release(id);
+        }
     }
 
     /// A write that finds other passes holding every run it could merge,

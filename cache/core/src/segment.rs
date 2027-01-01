@@ -409,7 +409,12 @@ pub(crate) mod interpose {
     /// `TieredCache::delete`: after its first lookup and removal, before it
     /// asks whether it must look again (see `own_eviction`).
     pub(crate) const DELETE_BEFORE_SECOND_LOOK: u8 = 25;
+    /// `TieredCache::ensure_space`: its last wait for a merge pass in
+    /// flight was given, before the wait.
     pub(crate) const ENSURE_SPACE_LAST_WAIT: u8 = 26;
+    /// `TtlLayer::await_merge_pass`: after each yield, before it checks
+    /// whether a pass ended.
+    pub(crate) const MERGE_WAIT_YIELD: u8 = 27;
 
     /// `MultiChoiceHashtable`'s ADD: after its check that the key is
     /// absent, before it publishes its entry.
