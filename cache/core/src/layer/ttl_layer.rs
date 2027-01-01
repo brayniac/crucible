@@ -117,16 +117,18 @@ impl Drop for MergeInFlight<'_> {
 /// ([`MergeWaitBudget`]), with [`MERGE_WAIT_LAST`] more when `ensure_space`
 /// would refuse the write otherwise. A write that fails after making space
 /// makes it again up to three times (`WRITE_RETRIES`), each with a budget
-/// of its own, so one SET waits at most 4 x (1 + 10) ms = 44 ms, and 1 ms
-/// more when it falls back to layer 1, plus one scheduler time slice per
-/// budget when the clock is read after a `yield_now` that returned late.
+/// of its own, so one call to store waits at most 4 x (1 + 10) ms = 44 ms,
+/// and 1 ms more when it falls back to layer 1, plus one scheduler time
+/// slice per budget when the clock is read after a `yield_now` that returned
+/// late. A write whose segment is taken before it is published is written
+/// again, with new budgets.
 /// One budget per write, retries included, refused more SETs: 7 in 18 runs
 /// of three few-segment cases, against none in 18 (CRUCIBLE-179). Once it is
 /// spent a pass evicts a segment whole instead of waiting. A call of the
 /// layer outside such a budget waits at most this long.
 ///
 /// The server retries a refused SET for 1 ms, every 50 us
-/// (`server/src/connection.rs`).
+/// (`server/src/async_native/handler.rs`).
 const MERGE_WAIT: Duration = Duration::from_millis(1);
 
 /// This thread's write in progress, as far as waiting for merge passes of
@@ -236,6 +238,13 @@ impl Drop for MergeWaitBudget {
             WRITE_WAIT.with(|wait| wait.set(None));
         }
     }
+}
+
+/// The deadline of this thread's [`MergeWaitBudget`]: `None` outside one,
+/// `Some(None)` before its first wait.
+#[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+pub(crate) fn merge_wait_deadline_for_test() -> Option<Option<std::time::Instant>> {
+    WRITE_WAIT.with(|wait| wait.get().map(|w| w.deadline))
 }
 
 /// If this thread's write is deferring ([`MergeWaitBudget::begin_deferring`]),
@@ -2081,7 +2090,7 @@ impl TtlLayer {
         // whole (`pick_unclaimed`).
         let mut spare_id = None;
         // Whether a run was claimed by another pass, or no spare was left:
-        // a whole-segment eviction, then the wait, instead of the merge.
+        // the wait, then a whole-segment eviction, instead of the merge.
         let mut contended = false;
         let mut claimed = None;
         for _ in 0..MERGE_CLAIM_ROUNDS {
