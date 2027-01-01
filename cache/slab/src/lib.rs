@@ -523,7 +523,7 @@ impl SlabCache {
     /// On a full cache the write of the new item makes space first, and
     /// that eviction can take the slab that holds the key's item. The key is
     /// then stored as an ADD, and a DELETE or a flush meanwhile still wins;
-    /// see [`Self::replace_at`] and `cache_core::OwnEvictionFallbacks`.
+    /// see `cache_core::OwnEvictionFallbacks`.
     pub fn replace_item(&self, key: &[u8], value: &[u8], ttl: Duration) -> CacheResult<()> {
         // Validate key length
         if key.len() > 255 {
