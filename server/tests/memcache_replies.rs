@@ -174,17 +174,60 @@ fn read_to_close(stream: &mut TcpStream) -> std::io::Result<usize> {
 }
 
 /// The replies queued ahead of a `quit` reach a client that reads them late.
+///
+/// They go by zero copy, which the kernel charges to `RLIMIT_MEMLOCK`, and
+/// that limit is shared by every process of the user: other test processes
+/// can use it up, the kernel then refuses a send, and the server closes that
+/// connection without the rest of its replies (see `server/src/memlock.rs`).
+/// Such a refusal is counted in `send_failures`, and a case that meets one
+/// runs again; the refusal pauses zero copy, so the next run sends by copy.
 #[test]
 #[serial]
 fn replies_queued_before_quit_are_delivered() {
+    use server::metrics::SEND_FAILURES;
+
+    const ATTEMPTS: usize = 5;
     let server = start(segment_cache);
     for gets in [1, 4] {
-        let mut stream = send_gets_then(&server, gets, b"quit\r\n");
-        // The client takes nothing while the server works through the commands.
-        thread::sleep(Duration::from_millis(500));
-        let total = read_to_close(&mut stream).expect("the server closes the connection");
-        assert_eq!(total, gets * big_get_reply_len(), "{gets} GETs");
+        let expected = gets * big_get_reply_len();
+        for attempt in 1.. {
+            let refused_before = SEND_FAILURES.value();
+            let mut stream = send_gets_then(&server, gets, b"quit\r\n");
+            // The client takes nothing while the server works through the commands.
+            thread::sleep(Duration::from_millis(500));
+            let total = read_to_close(&mut stream).expect("the server closes the connection");
+            let refused = SEND_FAILURES.value() > refused_before;
+            if total == expected || !refused {
+                assert_eq!(total, expected, "{gets} GETs; {}", zero_copy_counters());
+                break;
+            }
+            assert!(
+                attempt < ATTEMPTS,
+                "{gets} GETs: the kernel refused a zero-copy send in each of \
+                 {ATTEMPTS} attempts; {}",
+                zero_copy_counters()
+            );
+            eprintln!(
+                "{gets} GETs: {total} of {expected} bytes, a zero-copy send refused; \
+                 running the case again"
+            );
+        }
     }
+}
+
+/// The server's counters of zero-copy sends refused for want of locked
+/// memory, for the message of a test that loses a reply.
+fn zero_copy_counters() -> String {
+    use server::metrics::{SEND_FAILURES, ZC_COPY_FALLBACKS, ZC_PAUSES};
+    format!(
+        "send_failures {}, zero_copy_pauses {}, zero_copy_fallbacks {}, \
+         zero-copy bytes in flight {}, memlock {:?}",
+        SEND_FAILURES.value(),
+        ZC_PAUSES.value(),
+        ZC_COPY_FALLBACKS.value(),
+        server::memlock::in_flight(),
+        server::memlock::report(),
+    )
 }
 
 /// A connection with no reply waiting closes at once.
