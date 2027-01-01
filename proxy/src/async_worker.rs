@@ -243,6 +243,10 @@ impl AsyncEventHandler for AsyncProxyHandler {
             // socket, so the close alone sent no FIN until the client sent
             // something more (CRUCIBLE-184). The shutdown goes after the
             // replies still queued, and the close after the shutdown.
+            //
+            // Call it once per connection: ringline tracks one shutdown in
+            // flight, and a second could reach the next connection that gets
+            // the slot.
             client.shutdown_write();
         })
     }

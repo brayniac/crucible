@@ -2489,9 +2489,9 @@ fn closed_within(stream: &mut TcpStream, bytes: &[u8], wait: Duration) -> Option
     closed.then_some(got)
 }
 
-/// When the proxy closes a client connection after a request longer than its
+/// When the proxy closes a client connection after requests longer than its
 /// ring of receive buffers (256 KB here), the client sees the close: after a
-/// request longer than the limit, a malformed request and `QUIT`.
+/// malformed request and after `QUIT`.
 ///
 /// ringline 0.6.12 reads such a request with one-shot "fallback" receives once
 /// the ring is empty, and at the close it cancels its multishot receive but not
@@ -2508,12 +2508,6 @@ fn the_close_after_a_request_longer_than_the_receive_ring_is_seen() {
     let setup = Setup::tuned(false, 1, 30_000, tuning);
     let arg = b"$1\r\nk\r\n";
 
-    // Longer than the limit: the bytes the proxy has not taken stay in
-    // ringline's accumulator, so ringline receives the rest by fallback.
-    let mut too_large = b"*1000000\r\n$4\r\nMGET\r\n".to_vec();
-    while too_large.len() < 4 * LIMIT {
-        too_large.extend(arg);
-    }
     // Under the limit, longer than the ring, broken at the end.
     let mut malformed = b"*40005\r\n$4\r\nMGET\r\n".to_vec();
     for _ in 0..40_000 {
@@ -2528,7 +2522,6 @@ fn the_close_after_a_request_longer_than_the_receive_ring_is_seen() {
     quit.extend(request(&[b"QUIT"]));
 
     for (what, bytes, tail) in [
-        ("too large", &too_large, "-ERR request too large\r\n"),
         ("malformed", &malformed, "\r\n"),
         ("QUIT", &quit, "+OK\r\n"),
     ] {

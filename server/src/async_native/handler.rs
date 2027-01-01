@@ -139,6 +139,10 @@ impl<C: Cache + 'static> AsyncEventHandler for AsyncServerHandler<C> {
             // socket, so the close alone sent no FIN until the client sent
             // something more (CRUCIBLE-184). The shutdown goes after the
             // replies still queued, and the close after the shutdown.
+            //
+            // Call it once per connection: ringline tracks one shutdown in
+            // flight, and a second could reach the next connection that gets
+            // the slot.
             conn.shutdown_write();
         })
     }
@@ -578,9 +582,8 @@ async fn handle_connection<C: Cache>(
 
         if connection.should_close() {
             drain_all_pending(&conn, &mut connection, &mut sender).await;
-            // Before the close: see `on_accept`.
-            conn.shutdown_write();
-            conn.close();
+            // `on_accept` shuts the write side down, once, and the connection
+            // is closed when the task ends.
             break;
         }
     }
