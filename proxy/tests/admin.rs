@@ -412,9 +412,12 @@ fn an_address_that_cannot_be_bound_fails_the_start() {
 }
 
 /// A proxy with an admin server, in front of `nodes` fake backends.
+///
+/// Dropped, as when a test fails, it stops them, so that a test that fails
+/// leaves no admin server for the next one to find.
 struct Running {
     backends: Vec<Backend>,
-    proxy: JoinHandle<ProxyResult>,
+    proxy: Option<JoinHandle<ProxyResult>>,
     shutdown: Arc<AtomicBool>,
     addr: SocketAddr,
     admin: SocketAddr,
@@ -445,7 +448,7 @@ impl Running {
         common::wait_for_listener(&admin.to_string(), || proxy.is_finished());
         Running {
             backends,
-            proxy,
+            proxy: Some(proxy),
             shutdown,
             addr,
             admin,
@@ -480,13 +483,31 @@ impl Running {
         }
     }
 
-    fn stop(self) {
+    /// Stop the proxy and the backends; the proxy must end without an error.
+    fn stop(mut self) {
+        let result = self.halt();
+        result.unwrap();
+    }
+
+    fn halt(&mut self) -> ProxyResult {
         SILENT.store(false, Ordering::SeqCst);
         self.shutdown.store(true, Ordering::SeqCst);
-        self.proxy.join().unwrap().unwrap();
-        for backend in self.backends {
+        let result = match self.proxy.take() {
+            Some(proxy) => proxy
+                .join()
+                .unwrap_or_else(|_| Err("the proxy panicked".into())),
+            None => Ok(()),
+        };
+        for backend in self.backends.drain(..) {
             backend.stop();
         }
+        result
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.halt();
     }
 }
 
@@ -565,18 +586,24 @@ fn a_request_is_counted_when_it_is_sent() {
 fn a_closed_client_connection_is_no_longer_counted() {
     let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let running = Running::start(1, false);
-    let before = running.metrics().get("proxy_client_connections");
+    let gauge = |m: &Metrics| m.get("proxy_client_connections");
 
     let mut client = running.client();
     assert_eq!(command(&mut client, b"*1\r\n$4\r\nPING\r\n"), "+PONG\r\n");
-    assert_eq!(
-        running.metrics().get("proxy_client_connections"),
-        before + 1
-    );
+    // Compared with the value while the client is connected, not with one
+    // read before: a connection of an earlier test's proxy, which is gone,
+    // can still be taken off the gauge meanwhile.
+    let open = gauge(&running.metrics());
+    assert!(open >= 1, "the connection is not counted: {open}");
 
     drop(client);
-    let m = running.wait_for(|m| m.get("proxy_client_connections") == before);
-    assert_eq!(m.get("proxy_client_connections"), before, "{}", m.0);
+    let m = running.wait_for(|m| gauge(m) < open);
+    assert!(
+        gauge(&m) < open,
+        "the closed connection is still counted: {} while open, {} now",
+        open,
+        gauge(&m)
+    );
     running.stop();
 }
 
