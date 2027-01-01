@@ -3654,10 +3654,10 @@ mod own_eviction_races {
     }
 
     /// One command against one DELETE of the same key on another thread, on
-    /// a full cache, round after round for about two seconds: an EXPIRE
-    /// leaves the key absent, an INCR absent or created again as `1`. The
-    /// DELETE is delayed by a time that varies by round, so that it lands
-    /// at every point of the command, including the fallback's window.
+    /// a full cache, round after round for about two seconds: an EXPIRE or a
+    /// REPLACE leaves the key absent, an INCR absent or created again as
+    /// `1`. The DELETE is delayed by a time that varies by round, so that it
+    /// lands at every point of the command, including the fallback's window.
     #[test]
     fn a_delete_racing_a_command_whose_write_evicts_wins() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -3694,27 +3694,23 @@ mod own_eviction_races {
         while start.elapsed() < Duration::from_secs(2)
             || (own_eviction_hook::evicted() == fired && start.elapsed() < Duration::from_secs(60))
         {
-            let incr = rounds % 2 == 0;
+            let command = ["INCR", "EXPIRE", "REPLACE"][(rounds % 3) as usize];
             // In the slab's last slot, the eviction gets to the key long after
             // it locked the slab.
-            let slot = if rounds % 4 < 2 { 0 } else { capacity - 1 };
+            let slot = if rounds % 6 < 3 { 0 } else { capacity - 1 };
             let cache = Arc::new(fill(self::cache(), capacity, slot));
             *current.lock().unwrap() = Some(cache.clone());
             barrier.wait();
-            let answer = if incr {
-                format!("{:?}", cache.increment(KEY, 1, Some(0), Some(TTL)))
-            } else {
-                format!("{:?}", Cache::expire(&*cache, KEY, TTL))
+            let answer = match command {
+                "INCR" => format!("{:?}", cache.increment(KEY, 1, Some(0), Some(TTL))),
+                "EXPIRE" => format!("{:?}", Cache::expire(&*cache, KEY, TTL)),
+                _ => format!("{:?}", cache.replace_item(KEY, b"42", TTL)),
             };
             barrier.wait();
             let left = cache.get_item(KEY);
-            let ok = if incr {
-                left.is_none() || left.as_deref() == Some(&b"1"[..])
-            } else {
-                left.is_none()
-            };
+            // A REPLACE ran before the DELETE or found the key absent.
+            let ok = left.is_none() || (command == "INCR" && left.as_deref() == Some(&b"1"[..]));
             if !ok && wrong.len() < 10 {
-                let command = if incr { "INCR" } else { "EXPIRE" };
                 wrong.push(format!("{command} answered {answer}, left {left:?}"));
             }
             rounds += 1;
