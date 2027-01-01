@@ -47,6 +47,8 @@ pub(crate) struct HandlerConfig<C: Cache> {
     pub set_retry_timeout_us: u64,
     /// How many disk reads may wait for a pooled read buffer on a worker.
     pub max_disk_read_waiters: usize,
+    /// How long a disk read may wait for a pooled read buffer.
+    pub disk_read_wait_timeout: std::time::Duration,
     /// Disk I/O configuration. When set, workers open the device/file
     /// lazily on first accept and enable disk read support.
     pub disk_io_config: Option<DiskIoWorkerConfig>,
@@ -165,7 +167,7 @@ impl<C: Cache + 'static> AsyncEventHandler for AsyncServerHandler<C> {
 
         let config = take_config::<C>();
         send_pool::configure_worker(config.send_copy_count, config.send_copy_slot_size);
-        disk_read::configure_worker(config.max_disk_read_waiters);
+        disk_read::configure_worker(config.max_disk_read_waiters, config.disk_read_wait_timeout);
 
         AsyncServerHandler {
             cache: config.cache,

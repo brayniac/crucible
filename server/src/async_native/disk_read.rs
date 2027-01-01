@@ -23,7 +23,7 @@
 //! the read that has waited longest, and wakes it. No waiter polls, and none
 //! holds a timer slot: [`tick`] gives each new waiter its deadline and ends
 //! the waits whose deadline has passed, which are at the front. The wait is
-//! bounded, in time ([`WAIT_TIMEOUT`]) and in the number that wait
+//! bounded, in time ([`wait_timeout`]) and in the number that wait
 //! ([`max_waiters`]), so that a stalled disk does not hold every connection
 //! of the worker: a read that finds the list full fails at once.
 
@@ -97,10 +97,10 @@ pub(super) fn release(disk_io: &Mutex<Option<AsyncDiskIo>>, buffer: ReadBuffer) 
 
 // ── Waiting for a pooled buffer ─────────────────────────────────────────
 
-/// How long a read waits for a pooled buffer before it fails. The wait ends
-/// at the first [`tick`] past it, up to about a tick later (ringline ticks
-/// at least every millisecond).
-pub(super) const WAIT_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long a read waits for a pooled buffer before it fails, by default.
+/// The wait ends at the first [`tick`] past it, up to about a tick later
+/// (ringline ticks at least every millisecond).
+pub(super) const DEFAULT_WAIT_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// How many reads may wait for a pooled buffer on a worker, by default: a
 /// read that finds this many waiting fails at once.
@@ -128,13 +128,22 @@ thread_local! {
         const { RefCell::new(VecDeque::new()) };
     /// See [`max_waiters`].
     static MAX_WAITERS: Cell<usize> = const { Cell::new(DEFAULT_MAX_WAITERS) };
+    /// See [`wait_timeout`].
+    static WAIT_TIMEOUT: Cell<Duration> = const { Cell::new(DEFAULT_WAIT_TIMEOUT) };
     /// The reaper's waker, while it waits for orphaned reads.
     static REAPER: RefCell<Option<Waker>> = const { RefCell::new(None) };
 }
 
-/// Set how many reads may wait for a pooled buffer on this worker.
-pub(super) fn configure_worker(max_waiters: usize) {
+/// Set how many reads may wait for a pooled buffer on this worker, and for
+/// how long.
+pub(super) fn configure_worker(max_waiters: usize, wait_timeout: Duration) {
     MAX_WAITERS.with(|m| m.set(max_waiters));
+    WAIT_TIMEOUT.with(|t| t.set(wait_timeout));
+}
+
+/// How long a read waits for a pooled buffer on this worker before it fails.
+pub(super) fn wait_timeout() -> Duration {
+    WAIT_TIMEOUT.with(Cell::get)
 }
 
 /// How many reads may wait for a pooled buffer on this worker.
@@ -224,10 +233,11 @@ impl<G: FnMut(AlignedBuffer)> Drop for Wait<G> {
 }
 
 /// Give each waiter [`tick`] has not seen yet its deadline, `now` plus
-/// [`WAIT_TIMEOUT`], and end the waits whose deadline is past `now`. As the
+/// [`wait_timeout`], and end the waits whose deadline is past `now`. As the
 /// waiters are in the order they came and all wait as long, those are at
 /// the front.
 fn expire_waiters(now: Instant) {
+    let timeout = wait_timeout();
     WAITERS.with(|w| {
         let mut w = w.borrow_mut();
         for waiter in w.iter().rev() {
@@ -235,7 +245,7 @@ fn expire_waiters(now: Instant) {
             if waiter.deadline.is_some() {
                 break;
             }
-            waiter.deadline = Some(now + WAIT_TIMEOUT);
+            waiter.deadline = Some(now + timeout);
         }
         while let Some(front) = w.front() {
             let mut waiter = front.borrow_mut();
@@ -549,7 +559,7 @@ mod tests {
     /// Past `max_waiters`, a read that finds no buffer fails at once.
     #[test]
     fn past_the_bound_a_read_fails_at_once() {
-        configure_worker(2);
+        configure_worker(2, DEFAULT_WAIT_TIMEOUT);
         let pool = RefCell::new(AlignedBufferPool::new(1, 4096, 4096));
         let mut cx = Context::from_waker(Waker::noop());
         let a = pool.borrow_mut().allocate().unwrap();
@@ -569,6 +579,7 @@ mod tests {
         let pool = RefCell::new(AlignedBufferPool::new(1, 4096, 4096));
         let mut cx = Context::from_waker(Waker::noop());
         let a = pool.borrow_mut().allocate().unwrap();
+        const WAIT_TIMEOUT: Duration = DEFAULT_WAIT_TIMEOUT;
         let t0 = Instant::now();
         let mut w0 = start_wait(&pool, &mut cx);
         expire_waiters(t0);

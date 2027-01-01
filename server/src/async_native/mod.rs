@@ -117,7 +117,8 @@ mod server {
             .unwrap_or(8192u16);
 
         // `CRUCIBLE_DISK_READ_BUFFERS`: pooled disk read buffers per worker;
-        // `CRUCIBLE_DISK_READ_WAITERS`: disk reads that may wait for one.
+        // `CRUCIBLE_DISK_READ_WAITERS`: disk reads that may wait for one;
+        // `CRUCIBLE_DISK_READ_WAIT_MS`: how long, in milliseconds.
         // Test hooks, so that tests can fill the pool and the wait list with
         // a few clients.
         let env_count = |name: &str| {
@@ -130,6 +131,10 @@ mod server {
             .unwrap_or(super::READ_BUFFER_COUNT);
         let max_disk_read_waiters = env_count("CRUCIBLE_DISK_READ_WAITERS")
             .unwrap_or(super::disk_read::DEFAULT_MAX_WAITERS);
+        let disk_read_wait_timeout = env_count("CRUCIBLE_DISK_READ_WAIT_MS")
+            .map_or(super::disk_read::DEFAULT_WAIT_TIMEOUT, |ms| {
+                std::time::Duration::from_millis(ms as u64)
+            });
 
         // Determine disk I/O backend
         let disk_io_backend = config.worker_disk_io_backend();
@@ -250,6 +255,7 @@ mod server {
                     send_copy_count: send_copy_count as usize,
                     set_retry_timeout_us: config.cache.set_retry_timeout_us,
                     max_disk_read_waiters,
+                    disk_read_wait_timeout,
                     disk_io_config: disk_io_worker_config.as_ref().map(|c| DiskIoWorkerConfig {
                         backend: c.backend.clone(),
                         path: c.path.clone(),
