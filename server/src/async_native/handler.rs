@@ -1561,7 +1561,10 @@ mod tests {
     fn a_batch_under_the_zero_copy_threshold_has_no_guards() {
         const SLOT: usize = 16384;
         // A 2 KB reply, alone or with its header.
-        assert_eq!(plan_zc_batch(&parts(&[2048]), SLOT, MAX_GUARDS), (1, 0, 2048));
+        assert_eq!(
+            plan_zc_batch(&parts(&[2048]), SLOT, MAX_GUARDS),
+            (1, 0, 2048)
+        );
         assert_eq!(
             plan_zc_batch(&parts(&[8, 2048, 2]), SLOT, MAX_GUARDS),
             (3, 0, 2058)
@@ -1581,7 +1584,10 @@ mod tests {
             plan_zc_batch(&parts(&[2000, 20_000]), SLOT, MAX_GUARDS),
             (2, 2, 22_000)
         );
-        assert_eq!(plan_zc_batch(&parts(&[2000, 20_000]), SLOT, 1), (1, 0, 2000));
+        assert_eq!(
+            plan_zc_batch(&parts(&[2000, 20_000]), SLOT, 1),
+            (1, 0, 2000)
+        );
     }
 
     /// A probe that is not sent, because its submission failed or the send

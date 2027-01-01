@@ -216,8 +216,12 @@ reach. The server keeps below it in this way:
   `zero_copy_pauses` counts the pause. After a second, one send tries zero
   copy again. If it succeeds, zero copy resumes (`zero_copy_resumes`, and
   an info log); if it fails, its connection is closed and the pause
-  doubles, up to 64 seconds. A `zero_copy_pauses` that keeps growing means
-  other processes of the user hold the allowance: raise the limit.
+  doubles, up to 64 seconds. When a send is refused again sooner after zero
+  copy resumed than the last pause lasted, there is room for one send but
+  not for all of them, and the pause doubles too; once zero copy has lasted
+  longer than that, the next pause is a second again. A
+  `zero_copy_pauses` that keeps growing means other processes of the user
+  hold the allowance: raise the limit.
 
 The budget is half of what the soft limit leaves after a reserve for the
 io_uring rings, and the reserve grows with the number of workers:

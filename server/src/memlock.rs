@@ -744,7 +744,10 @@ mod tests {
             let old = probe(&p, 101);
             // The old probe's own deadline runs out before it reports.
             let newer = probe(&p, 201);
-            assert_eq!(p.completed(newer, true, false, 202), PauseChange::Paused(200));
+            assert_eq!(
+                p.completed(newer, true, false, 202),
+                PauseChange::Paused(200)
+            );
             assert_eq!(report(&p, old, 203), PauseChange::None, "late {late}");
             assert_eq!(p.mode(|| 401), ZcMode::No, "late {late} after a refusal");
             assert_eq!(p.next_ms.load(Ordering::Relaxed), 200, "late {late}");
@@ -810,7 +813,10 @@ mod tests {
         now += MAX_PAUSE_MS;
         for _ in 0..10 {
             let m = probe(&p, now);
-            assert!(matches!(p.completed(m, true, false, now), PauseChange::Paused(_)));
+            assert!(matches!(
+                p.completed(m, true, false, now),
+                PauseChange::Paused(_)
+            ));
             now += p.next_ms.load(Ordering::Relaxed);
         }
         assert_eq!(p.next_ms.load(Ordering::Relaxed), longest);
