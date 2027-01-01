@@ -29,7 +29,7 @@ mod ttl_layer;
 
 pub use fifo_layer::{EvictResult, FifoLayer, FifoLayerBuilder};
 pub use traits::Layer;
-#[cfg(test)]
+#[cfg(all(test, not(feature = "loom")))]
 pub(crate) use ttl_layer::MergeInFlight;
 pub(crate) use ttl_layer::{MergeWaitBudget, clear_deferred_contended, deferred_contended};
 pub use ttl_layer::{TtlLayer, TtlLayerBuilder};

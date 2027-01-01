@@ -1891,7 +1891,7 @@ impl TtlLayer {
 
     /// Claim every segment of the chain of TTL `ttl` but its tail, as merge
     /// passes of other threads would.
-    #[cfg(test)]
+    #[cfg(all(test, not(feature = "loom")))]
     pub(crate) fn claim_all_but_tail_for_test(&self, ttl: Duration) {
         let bucket = self.buckets.get_bucket(ttl);
         let mut current = bucket.head();
