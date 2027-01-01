@@ -48,7 +48,6 @@ metriken = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
-
 # Jemalloc allocator (optional)
 tikv-jemallocator = { workspace = true, optional = true }
 
