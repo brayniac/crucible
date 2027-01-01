@@ -694,6 +694,7 @@ dependencies = [
  "smallvec",
  "tempfile",
  "tikv-jemalloc-ctl",
+ "tikv-jemallocator",
 ]
 
 [[package]]

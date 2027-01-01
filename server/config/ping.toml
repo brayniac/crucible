@@ -25,5 +25,5 @@ buffer_count = 512
 # Submission queue depth
 sq_depth = 512
 
-# Enable submission queue polling (reduces latency, uses more CPU)
+# sqpoll = true is refused at load: see "SQPOLL" in docs/configuration.md
 sqpoll = false

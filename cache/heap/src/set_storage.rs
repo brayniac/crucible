@@ -25,8 +25,11 @@ use smallvec::SmallVec;
 use std::collections::HashSet;
 use std::time::Duration;
 
+use crate::alloc_size::{Table, alloc_bytes, boxed_bytes, hash_table_bytes};
 use crate::location::Unlink;
 use crate::sync::{AtomicU32, AtomicU64, Ordering, spin_loop};
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 
 /// Threshold for switching from SmallVec to HashSet.
 const SMALL_SET_THRESHOLD: usize = 16;
@@ -34,10 +37,14 @@ const SMALL_SET_THRESHOLD: usize = 16;
 /// Sentinel value indicating an empty free list.
 const EMPTY_FREE_LIST: u32 = u32::MAX;
 
-/// Bytes `bytes_used` counts per member on top of the member itself:
-/// every add, removal and free of a member uses this one figure, so freeing
-/// a set subtracts exactly what its adds counted.
-const MEMBER_OVERHEAD: usize = 8;
+/// Bytes `bytes_used` counts for a member of `len` bytes apart from the
+/// container that holds it: its box, as the allocator sizes it (see
+/// `alloc_size.rs`). Every add, removal and free of a member uses this one
+/// figure, so freeing a set subtracts exactly what its adds counted.
+#[inline]
+pub(crate) fn member_bytes(len: usize) -> usize {
+    boxed_bytes(len)
+}
 
 /// Storage for set data structures.
 ///
@@ -53,6 +60,11 @@ pub struct SetStorage {
     /// last `reset_all`. Every occupied slot is below it, so eviction samples
     /// only this prefix of the array.
     high_water: AtomicU32,
+    /// The cache's `bytes_used`. An add that grows a set's
+    /// container changes it by as much, under the slot's lock: a free of the
+    /// set, which subtracts the container with the rest of its size, then
+    /// cannot subtract the growth before it is added.
+    bytes_used: Arc<AtomicUsize>,
 }
 
 /// A single set slot with RwLock protection.
@@ -81,13 +93,27 @@ struct SetSlotData {
 
 impl SetSlotData {
     /// The bytes `bytes_used` counts for this set.
+    ///
+    /// The key's box, the container of the members at its present capacity,
+    /// and each member's box; the slot itself is allocated with the storage.
+    /// [`SetStorage::base_bytes`] is this for a new set.
     fn size(&self) -> usize {
         let members: usize = self
             .members
             .members_iter()
-            .map(|m| m.len() + MEMBER_OVERHEAD)
+            .map(|m| member_bytes(m.len()))
             .sum();
-        self.key.len() + 16 + members // key + expire_at + cas_token
+        boxed_bytes(self.key.len()) + self.members.container_bytes() + members
+    }
+}
+
+/// Bytes a set's container of `capacity` (see [`SetMembers::capacity`])
+/// uses.
+#[inline]
+fn container_bytes(capacity: Option<usize>) -> usize {
+    match capacity {
+        None => alloc_bytes(std::mem::size_of::<SetMemberVec>()),
+        Some(capacity) => hash_table_bytes(capacity, std::mem::size_of::<Box<[u8]>>()),
     }
 }
 
@@ -99,7 +125,7 @@ enum SetMembers {
     /// Small set with up to 16 members inline, sorted for binary search.
     Small(Box<SetMemberVec>),
     /// Large set using HashSet for O(1) lookup.
-    Large(HashSet<Box<[u8]>>),
+    Large(Table<HashSet<Box<[u8]>>>),
 }
 
 impl SetMembers {
@@ -108,56 +134,69 @@ impl SetMembers {
         SetMembers::Small(Box::new(SmallVec::new()))
     }
 
-    /// Add a member. Returns true if the member was newly added.
-    /// Add a member, returning the bytes added if new (0 if already exists).
-    fn add(&mut self, member: &[u8]) -> usize {
+    /// What the container of the members has room for: the small form
+    /// (`None`), or a `HashSet`'s table of so many entries. Cheaper to
+    /// compare than [`Self::container_bytes`] is to work out, and the same
+    /// when equal.
+    #[inline]
+    fn capacity(&self) -> Option<usize> {
+        match self {
+            SetMembers::Small(_) => None,
+            SetMembers::Large(set) => Some(set.allocated_capacity()),
+        }
+    }
+
+    /// Bytes the container of the members uses, apart from the members it
+    /// points to: the boxed `SmallVec`, which never spills (a set moves to a
+    /// `HashSet` first), or the `HashSet`'s table at its capacity.
+    #[inline]
+    fn container_bytes(&self) -> usize {
+        container_bytes(self.capacity())
+    }
+
+    /// Add a member, returning the bytes it is counted as if it is new, or
+    /// `None` if it is already a member. The member's bytes only: a change
+    /// of the container is [`Self::container_bytes`]'s.
+    fn add(&mut self, member: &[u8]) -> Option<usize> {
+        let size = member_bytes(member.len());
         match self {
             SetMembers::Small(vec) => {
                 // Binary search to check if exists
                 match vec.binary_search_by(|m| m.as_ref().cmp(member)) {
-                    Ok(_) => 0, // Already exists
+                    Ok(_) => None, // Already exists
                     Err(pos) => {
-                        let size = member.len() + MEMBER_OVERHEAD;
                         if vec.len() < SMALL_SET_THRESHOLD {
                             vec.insert(pos, member.into());
-                            size
                         } else {
                             // Upgrade to large
                             let mut set: HashSet<Box<[u8]>> = vec.drain(..).collect();
                             set.insert(member.into());
-                            *self = SetMembers::Large(set);
-                            size
+                            *self = SetMembers::Large(Table::new(set));
                         }
+                        Some(size)
                     }
                 }
             }
-            SetMembers::Large(set) => {
-                if set.insert(member.into()) {
-                    member.len() + MEMBER_OVERHEAD
-                } else {
-                    0
-                }
-            }
+            SetMembers::Large(set) => set
+                .with_mut(|set| set.insert(member.into()))
+                .then_some(size),
         }
     }
 
-    /// Remove a member. Returns the bytes freed if removed, 0 otherwise.
-    fn remove(&mut self, member: &[u8]) -> usize {
+    /// Remove a member, returning the bytes it was counted as if it was a
+    /// member, or `None`.
+    fn remove(&mut self, member: &[u8]) -> Option<usize> {
         match self {
             SetMembers::Small(vec) => match vec.binary_search_by(|m| m.as_ref().cmp(member)) {
                 Ok(pos) => {
                     let m = vec.remove(pos);
-                    m.len() + MEMBER_OVERHEAD
+                    Some(member_bytes(m.len()))
                 }
-                Err(_) => 0,
+                Err(_) => None,
             },
-            SetMembers::Large(set) => {
-                if set.remove(member) {
-                    member.len() + MEMBER_OVERHEAD
-                } else {
-                    0
-                }
-            }
+            SetMembers::Large(set) => set
+                .with_mut(|set| set.remove(member))
+                .then(|| member_bytes(member.len())),
         }
     }
 
@@ -209,15 +248,15 @@ impl SetMembers {
                     // Use a simple "random" selection - just take the last one
                     // (for true randomness, would need to integrate with rand)
                     let m = vec.pop().unwrap();
-                    let bytes_freed = m.len() + MEMBER_OVERHEAD;
+                    let bytes_freed = member_bytes(m.len());
                     Some((m.to_vec(), bytes_freed))
                 }
             }
             SetMembers::Large(set) => {
                 // HashSet doesn't have pop, so take first element
                 let member = set.iter().next()?.to_vec();
-                let bytes_freed = member.len() + MEMBER_OVERHEAD;
-                set.remove(&member as &[u8]);
+                let bytes_freed = member_bytes(member.len());
+                set.with_mut(|set| set.remove(&member as &[u8]));
                 Some((member, bytes_freed))
             }
         }
@@ -272,8 +311,24 @@ impl SetSlot {
 }
 
 impl SetStorage {
-    /// Create a new set storage with the given capacity.
+    /// Create a new set storage with the given capacity, counting its sets'
+    /// bytes in a counter of its own.
+    #[cfg(all(test, not(feature = "loom")))]
     pub fn new(capacity: usize) -> Self {
+        Self::with_counter(capacity, Arc::default())
+    }
+
+    /// Bytes `bytes_used` counts for a new, empty set under a key of
+    /// `key_len` bytes: its key and its empty container.
+    #[inline]
+    pub fn base_bytes(key_len: usize) -> usize {
+        // What `SetMembers::new()` allocates: see `container_bytes`.
+        boxed_bytes(key_len) + alloc_bytes(std::mem::size_of::<SetMemberVec>())
+    }
+
+    /// Create a new set storage with the given capacity, whose adds count
+    /// their containers' growth in `bytes_used`.
+    pub fn with_counter(capacity: usize, bytes_used: Arc<AtomicUsize>) -> Self {
         assert!(capacity > 0, "capacity must be positive");
         assert!(
             capacity <= u32::MAX as usize,
@@ -298,6 +353,7 @@ impl SetStorage {
             free_head: AtomicU64::new(pack_head(0, 0)),
             occupied_count: AtomicU32::new(0),
             high_water: AtomicU32::new(0),
+            bytes_used,
         }
     }
 
@@ -586,11 +642,21 @@ impl SetStorage {
 
         let mut added = 0;
         let mut bytes_added = 0;
+        let before = data.members.capacity();
         for member in members {
-            let bytes = data.members.add(member);
-            if bytes > 0 {
+            if let Some(bytes) = data.members.add(member) {
                 added += 1;
                 bytes_added += bytes;
+            }
+        }
+        // Under the lock; see `bytes_used`.
+        let after = data.members.capacity();
+        if after != before {
+            let (before, after) = (container_bytes(before), container_bytes(after));
+            if after > before {
+                self.bytes_used.fetch_add(after - before, Ordering::Relaxed);
+            } else {
+                self.bytes_used.fetch_sub(before - after, Ordering::Relaxed);
             }
         }
         Some((added, bytes_added))
@@ -623,8 +689,7 @@ impl SetStorage {
         let mut removed = 0;
         let mut bytes_freed = 0;
         for member in members {
-            let bytes = data.members.remove(member);
-            if bytes > 0 {
+            if let Some(bytes) = data.members.remove(member) {
                 removed += 1;
                 bytes_freed += bytes;
             }
@@ -1136,11 +1201,11 @@ mod tests {
     fn test_set_members_small() {
         let mut members = SetMembers::new();
 
-        // Add members - returns bytes_added (> 0 for new, 0 for existing)
-        assert!(members.add(b"b") > 0);
-        assert!(members.add(b"a") > 0);
-        assert!(members.add(b"c") > 0);
-        assert_eq!(members.add(b"a"), 0); // Already exists
+        // Add members: the bytes added for a new one, `None` for one there
+        assert!(members.add(b"b").is_some());
+        assert!(members.add(b"a").is_some());
+        assert!(members.add(b"c").is_some());
+        assert_eq!(members.add(b"a"), None); // Already exists
 
         assert_eq!(members.len(), 3);
         assert!(members.contains(b"a"));
@@ -1148,9 +1213,9 @@ mod tests {
         assert!(members.contains(b"c"));
         assert!(!members.contains(b"d"));
 
-        // Remove - returns bytes_freed (> 0 for removed, 0 for not found)
-        assert!(members.remove(b"b") > 0);
-        assert_eq!(members.remove(b"b"), 0); // Already removed
+        // Remove: the bytes freed, `None` if it is not found
+        assert!(members.remove(b"b").is_some());
+        assert_eq!(members.remove(b"b"), None); // Already removed
         assert_eq!(members.len(), 2);
     }
 
@@ -1160,14 +1225,14 @@ mod tests {
 
         // Fill up to threshold
         for i in 0..SMALL_SET_THRESHOLD {
-            assert!(members.add(format!("member{:02}", i).as_bytes()) > 0);
+            assert!(members.add(format!("member{:02}", i).as_bytes()).is_some());
         }
 
         // Should still be small
         assert!(matches!(members, SetMembers::Small(_)));
 
         // One more should upgrade
-        assert!(members.add(b"overflow") > 0);
+        assert!(members.add(b"overflow").is_some());
         assert!(matches!(members, SetMembers::Large(_)));
         assert_eq!(members.len(), SMALL_SET_THRESHOLD + 1);
     }

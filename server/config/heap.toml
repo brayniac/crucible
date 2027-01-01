@@ -17,7 +17,9 @@ policy = "s3fifo"  # or "lfu"
 
 # Limit on item memory. An item is charged (24 + key + value) bytes times a
 # fragmentation ratio (1.2 at startup), so 1GB holds ~3.5M items of 256 bytes
-# including the 24-byte header.
+# including the 24-byte header. With data_structures = true, a hash, list or
+# set is charged what it allocates, which for a small one is much more than
+# its elements (a hash of one short field: 384 bytes under glibc).
 heap_size = "1GB"
 
 # Hashtable power: 2^power buckets of 8 slots, 64 bytes per bucket.
@@ -68,6 +70,7 @@ address = "127.0.0.1:6379"
 address = "127.0.0.1:9090"
 
 [uring]
+# sqpoll = true is refused at load: see "SQPOLL" in docs/configuration.md
 sqpoll = false
 buffer_count = 2048
 buffer_size = "16KB"

@@ -182,11 +182,9 @@ Access metrics at `http://localhost:9090/metrics`.
 
 ```toml
 [uring]
-# SQPOLL mode: kernel thread polls submission queue
-# Eliminates syscalls but uses CPU
-# Requires root or CAP_SYS_NICE
+# SQPOLL mode: must be false (see "SQPOLL" below)
 sqpoll = false
-sqpoll_idle_ms = 1000
+sqpoll_idle_ms = 1000       # Unused while sqpoll is refused
 
 # Buffer pool settings
 buffer_count = 2048         # Number of buffers
@@ -197,6 +195,24 @@ sq_depth = 1024
 ```
 
 The driver uses a hybrid recv mode that automatically switches between multishot recv (efficient for small requests) and direct recv (zero-copy for large values).
+
+#### SQPOLL
+
+`sqpoll = true` is refused when the config is loaded, by `crucible-server` and
+`ping-server` alike, which exit with status 1:
+
+```
+Failed to load config: [uring] sqpoll = true is not supported: the io_uring runtime (ringline 0.6) sets up each worker's ring with IORING_SETUP_COOP_TASKRUN, which the kernel refuses together with IORING_SETUP_SQPOLL (io_uring_setup fails with EINVAL), so no worker could start. Set sqpoll = false or remove it
+```
+
+The io_uring runtime, ringline 0.6, sets up every worker's ring with
+`IORING_SETUP_COOP_TASKRUN` and, for SQPOLL, adds `IORING_SETUP_SQPOLL`. The
+kernel refuses that pair: `io_uring_setup(2)` fails with `EINVAL`, so no
+worker could start with it (releases 0.2.18 to 0.5.1 accept the option and
+then run into this; see "SQPOLL Refused" in [operations.md](operations.md)).
+The option stays in the config so configs that set it
+to `false` keep loading, and it is allowed again once ringline sets up an
+SQPOLL ring without `COOP_TASKRUN`. `sqpoll_idle_ms` is accepted and unused.
 
 ## Complete Server Example
 

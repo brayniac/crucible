@@ -87,9 +87,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   new hash, list or set evicts one of its kind, the least read of 5 sampled (under `random`, the
   first sampled). Under `s3fifo` a collection that is not read or written again is evicted, as a
   string is, once newer inserts have filled the small queue's `small_queue_percent` of the
-  hashtable's slots, even with memory free. `memory_limit` counts much less than small collections
-  use: 524,288 collections of one element are counted as 24 to 29 MiB, while the process's
-  resident memory grows by about 192 MiB for hashes, 176 MiB for sets and 72 MiB for lists.
+  hashtable's slots, even with memory free. `memory_limit` counts what a collection allocates, as
+  the allocator rounds it: under glibc a hash of one small field is counted as about 384 bytes, a
+  set of one member 352 and a list of one element 144 (see Changed).
   The string commands see a hash, list or set under their key, as Redis's do: `GET`, `APPEND`,
   `INCR`, `DECR`, `INCRBY` and `DECRBY` answer WRONGTYPE, `SET` (with or without `XX`) replaces it
   and frees its memory, `SET NX` does not store, `MGET` answers nil for it, and `TTL` and `PTTL`
@@ -109,10 +109,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the cache was built
 
 ### Changed
+- **`heap-cache` library: the same `memory_limit` holds fewer small hashes, lists and sets**, and
+  resident memory now stays near the limit. With 12-byte keys and 8-byte elements under glibc, it
+  holds about 6 times fewer hashes and 8 times fewer sets of one element, and about 3.3 times
+  fewer lists, or hashes and sets of 10 to 100 elements; under jemalloc 6, 8 and 2 times fewer.
+  `bytes_used` counted an element's length and 8 or 16 bytes, so a cache of one-field hashes used
+  6.4 times what was counted. It now counts each allocation as the allocator rounds it (glibc's, or
+  jemalloc's with the `jemalloc` feature): the key, the container at its capacity, and each
+  element. The `collection_memory` example measures counted bytes within 3% of the growth of
+  resident memory under glibc and 12% under jemalloc. A container keeps its capacity, and its
+  count, as elements are removed, until the collection is freed. Its growth is evicted for after
+  the write: a push that doubles a very large list's buffer can evict many items. If the list alone
+  no longer fits, `s3fifo` evicts it too; `lfu` and `random` leave it over the limit, and writes to
+  it fail with `OutOfMemory` until another key's write evicts it
 - `crucible-proxy`: the local cache's default `hashtable_power` is 17 (was 16), 1M slots in an
   8 MiB table (was 4 MiB), one per process, which indexes the default 64MB heap down to ~128-byte
   items at ~50% load. At 16 the table had 524K slots, 100% load at that item size, so it could
   evict items before the heap filled. Set `cache.hashtable_power = 16` to keep the old size
+- Server: a GET that needs a disk read while all 64 of its worker's disk read buffers are in use
+  waits its turn for one, rather than being answered as a miss at once (counted in
+  `disk_read_errors`) although its value is on disk. Waiting reads are served first in, first out,
+  as buffers come back, without polling or a timer each. A GET waits at most 250 ms, then is a
+  miss; one that finds 256 GETs already waiting is a miss at once. With one worker and 200 clients
+  reading from disk, at most 8 GETs in 6 s missed for want of a buffer (3.8k to 30k before), and
+  CPU time per hit fell from 71-84 µs to 35-49 µs. With 1000 clients, hits about doubled and p99
+  rose by about 40%. A key read, which a command such as SET, DEL or INCR makes when it meets an
+  entry whose key is only on disk, polled for a buffer every 50 µs; it now waits in a list of its
+  own, served before GETs (but for one GET after every three key reads while GETs wait), which no
+  count bounds, for at most one second as before. A new counter, `disk_read_waits`, counts the
+  reads that waited for a buffer: if it keeps rising, the pool is too small for the load
+- Server: the buffer of a disk read whose client left mid-read goes back once that read completes;
+  it could wait for another, slower one abandoned earlier
 - The I/O runtime is ringline 0.6.12 (was 0.6.8), and metrics use metriken 0.11 (was 0.9). Metric
   names and the admin output are unchanged but for a new counter, `ringline_ring_shutdown_stale`,
   which is expected to stay 0
@@ -316,6 +343,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   memcached closes it. Affects v0.2.0 to v0.5.1
 
 ### Fixed
+- `[uring] sqpoll = true` left the server with no worker: the io_uring runtime combines it with a
+  ring flag that the kernel refuses (`IORING_SETUP_COOP_TASKRUN`). In v0.5.0 and v0.5.1 the server
+  exited with an error that blamed an old kernel. In v0.2.18 to v0.4.1 `crucible-server` kept
+  running and closed every connection without a reply, and its log said at most `Invalid argument`.
+  `crucible-server` and `ping-server` now refuse the option when they load the config, and say why.
+  `sqpoll = false` still loads. Affects v0.2.18 to v0.5.1
 - Proxy and server: a connection they closed could stay open for the client. It got the last reply,
   but no end of stream until it sent something more, so a client waiting for the close hung. In
   v0.5.0 and v0.5.1 this happened when the worker's receive buffers (`[uring] buffer_count` ×
@@ -420,8 +453,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   used them up, and so did 256 clients over the life of the process that disconnected while their
   command waited, as the slot of such a wait was never given back. Now a wait takes a slot when one
   is free and otherwise waits without one, for up to about a millisecond longer, and the slot of a
-  client that left is given back. A wait for a disk read buffer is now bounded by time (one
-  second), not by a count of tries. Affects v0.4.0 to v0.5.1 (the read buffer wait from v0.5.0)
+  client that left is given back. A wait for a disk read buffer no longer holds a timer slot, and
+  is bounded by time (250 ms for a GET, one second for a key read), not by a count of tries.
+  Affects v0.4.0 to v0.5.1 (the read buffer wait from v0.5.0)
 - `heap-cache` library: with `data_structures(true)`, hashes, lists and sets passed `memory_limit`
   and could not all be evicted. Their writes never made room, so HSET, HMSET, HSETNX, HINCRBY,
   LPUSH, RPUSH, LPUSHX, RPUSHX, LSET and SADD stored past the limit; under `EvictionPolicy::S3Fifo`,
