@@ -308,6 +308,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   memcached closes it. Affects v0.2.0 to v0.5.1
 
 ### Fixed
+- Packages: the arm64 `.deb` declared no dependencies, so apt installed it on a system with a glibc
+  older than 2.34, where `crucible-server` does not start. It now depends on `libc6 (>= 2.34)`, as
+  the amd64 `.deb` does. The arm64 packages are now built on an arm64 runner instead of cross-built,
+  and the release workflow fails if a `.deb` or `.rpm` does not depend on the newest glibc its
+  binary needs, or if that glibc is newer than the one docs/INSTALL.md gives. The `.rpm` packages
+  already required glibc 2.34 on both architectures. Affects the arm64 `.deb` of v0.5.0 and v0.5.1
 - Proxy: a request with a value longer than 1 MiB, such as a SET, was refused as a protocol error
   and the client's connection closed. A client's values may now be up to 512 MiB, Redis's default
   `proto-max-bulk-len`. A command longer than 64 KB is now sent to the backend in pieces, so that
@@ -406,6 +412,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   other client had touched it. The write now reports when its own eviction took the key's item, and
   the new value is stored; a DEL or flush of the key by another client in between still wins.
   Affects v0.2.0 to v0.5.1
+- With the slab backend and the cache full, RESP `SET` with `XX` and memcache replace (ASCII and
+  binary) could lose the key when the write of the new value evicted the slab holding it: up to 6
+  in 1,000 REPLACEs of a present key in our runs, with 10 kB values and 16 slabs. The SET answered
+  null (memcache replace answered `NOT_STORED`, and the binary protocol "key not found"), and the
+  key was gone, though no other client had touched it. The new value is now stored, as on the
+  segment backend; a DEL or flush of the key by another client in between still wins. Affects
+  v0.2.0 to v0.5.1
 - With the segment backend and a disk tier, a DEL by another client could be undone by an INCR,
   DECR, EXPIRE, APPEND, PREPEND or memcache cas whose own write was evicting the disk segment that
   held the key: the DEL answered that there was no key, and the command then stored it again. The
