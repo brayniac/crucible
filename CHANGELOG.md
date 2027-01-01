@@ -308,6 +308,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   memcached closes it. Affects v0.2.0 to v0.5.1
 
 ### Fixed
+- Packages: the arm64 `.deb` declared no dependencies, so apt installed it on a system with a glibc
+  older than 2.34, where `crucible-server` does not start. It now depends on `libc6 (>= 2.34)`, as
+  the amd64 `.deb` does. The arm64 packages are now built on an arm64 runner instead of cross-built,
+  and the release workflow fails if a `.deb` or `.rpm` does not depend on the newest glibc its
+  binary needs, or if that glibc is newer than the one docs/INSTALL.md gives. The `.rpm` packages
+  already required glibc 2.34 on both architectures. Affects the arm64 `.deb` of v0.5.0 and v0.5.1
 - Proxy: a request with a value longer than 1 MiB, such as a SET, was refused as a protocol error
   and the client's connection closed. A client's values may now be up to 512 MiB, Redis's default
   `proto-max-bulk-len`. A command longer than 64 KB is now sent to the backend in pieces, so that
