@@ -240,7 +240,8 @@ pub struct CacheConfig {
     #[serde(default)]
     pub eviction: EvictionPolicy,
 
-    /// Hashtable power (2^power buckets).
+    /// Hashtable power (2^power buckets of 8 slots). Default 17, which
+    /// indexes the default 64MB heap down to ~128-byte items.
     #[serde(default = "CacheConfig::default_hashtable_power")]
     pub hashtable_power: u8,
 }
@@ -293,7 +294,12 @@ impl CacheConfig {
     }
 
     fn default_hashtable_power() -> u8 {
-        16 // 64K buckets
+        // 2^17 buckets of 8 slots = 1M slots, an 8 MiB table. It indexes the
+        // default 64MB heap down to ~128-byte items (~524K, ~50% load; see
+        // docs/operations.md, "Hashtable Sizing", for the 60% limit). 2^16
+        // was 100% load at that size, so the table, not the heap, limited
+        // the cache.
+        17
     }
 }
 

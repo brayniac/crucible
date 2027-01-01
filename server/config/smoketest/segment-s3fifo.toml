@@ -9,7 +9,14 @@ policy = "s3fifo"
 heap_size = "32MB"
 segment_size = "1MB"
 max_value_size = "64KB"
-hashtable_power = 14
+# 2^17 buckets = 1M slots, 64 bytes each (an 8 MiB table). The eviction
+# benchmark (benchmark-eviction-test.toml) stores 16-byte keys and 64-byte
+# values, ~96 bytes per item here, so this 32MB heap holds ~350K items: ~33%
+# load, under the 60% in docs/operations.md ("Hashtable Sizing"). At 2^14
+# (131K slots) the table was not what limited this config: the small queue
+# is 10% of the heap, and an item not read while in it leaves the cache, so
+# with this workload the cache holds a few thousand items either way.
+hashtable_power = 17
 
 [[listener]]
 protocol = "resp"

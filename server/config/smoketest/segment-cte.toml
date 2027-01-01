@@ -9,7 +9,13 @@ policy = "cte"
 heap_size = "32MB"
 segment_size = "1MB"
 max_value_size = "64KB"
-hashtable_power = 14
+# 2^17 buckets = 1M slots, 64 bytes each (an 8 MiB table). The eviction
+# benchmark (benchmark-eviction-test.toml) stores 16-byte keys and 64-byte
+# values, ~96 bytes per item here, so this 32MB heap holds ~350K items: ~33%
+# load, under the 60% in docs/operations.md ("Hashtable Sizing"). At 2^14
+# (131K slots) the table, not the heap, limited the cache: runs evicted
+# thousands of items from the table and few or no segments.
+hashtable_power = 17
 
 [[listener]]
 protocol = "resp"
