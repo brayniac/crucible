@@ -180,7 +180,8 @@ fn read_to_close(stream: &mut TcpStream) -> std::io::Result<usize> {
 /// can use it up, the kernel then refuses a send, and the server closes that
 /// connection without the rest of its replies (see `server/src/memlock.rs`).
 /// Such a refusal is counted in `send_failures`, and a case that meets one
-/// runs again; the refusal pauses zero copy, so the next run sends by copy.
+/// runs again; the refusal pauses zero copy for a second or more, so the
+/// next run normally sends by copy.
 #[test]
 #[serial]
 fn replies_queued_before_quit_are_delivered() {
