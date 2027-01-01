@@ -7,6 +7,7 @@
 
 use super::disk_read::{self, ReadBuffer};
 use super::send_pool::{self, LargeCopy};
+use super::tick;
 use super::timer;
 use crate::connection::{Connection, PendingDiskReadInfo, SliceRecvBuf, Suspended};
 use crate::disk_io::DiskBackend;
@@ -227,9 +228,7 @@ impl<C: Cache + 'static> AsyncEventHandler for AsyncServerHandler<C> {
         if self.shutdown.load(Ordering::Relaxed) {
             ctx.request_shutdown();
         }
-        send_pool::tick();
-        timer::tick();
-        disk_read::tick(&self.disk_io);
+        tick::on_tick(&self.disk_io);
     }
 
     fn on_start(&self) -> Option<Pin<Box<dyn Future<Output = ()> + 'static>>> {
@@ -1228,7 +1227,9 @@ impl SendGuard for BytesGuard {
 /// that sends one small GET at a time this wake is about a tenth of the
 /// request's instructions. `send_nowait` would avoid it but report
 /// nothing, neither a failure nor the slots it frees, and would let a
-/// client that does not read hold a pool slot per request.
+/// client that does not read hold a pool slot for each send. Awaiting only
+/// every second send does not bound it either: the waiter gets the first
+/// completion on the connection, which may be the other send's.
 pub(crate) struct ReplySender {
     slot_size: usize,
     /// The send in flight, its share of the worker's cap on large copies

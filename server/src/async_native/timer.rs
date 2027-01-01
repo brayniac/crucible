@@ -17,6 +17,9 @@
 //! the wait's time has passed. No task spins, and none panics. A wait whose task is dropped hands its timer
 //! to [`ORPHANED`], and `on_tick`, where the driver state is installed,
 //! drops it there, which gives the slot back.
+//!
+//! Both lists are ones that `on_tick` must see: each wait added to them calls
+//! `tick::mark`, or `on_tick` would not look (see the `tick` module).
 
 use std::cell::{Cell, RefCell};
 use std::future::Future;
@@ -96,6 +99,7 @@ fn woken() -> impl Future<Output = ()> {
         } else {
             registered = true;
             WAITING.with(|w| w.borrow_mut().push(cx.waker().clone()));
+            super::tick::mark();
             Poll::Pending
         }
     })
@@ -110,6 +114,7 @@ impl Drop for HeldTimer {
         if let Some(sleep) = self.0.take() {
             // `try_with`: the thread may be exiting, when the pool goes too.
             let _ = ORPHANED.try_with(|t| t.borrow_mut().push(sleep));
+            super::tick::mark();
         }
     }
 }
@@ -138,6 +143,12 @@ pub(crate) fn tick() {
     for w in waiting {
         w.wake();
     }
+}
+
+/// Whether a task waits without a timer slot, or a timer of a dropped task
+/// is yet to be dropped: whether [`tick`] has work.
+pub(crate) fn waits() -> bool {
+    WAITING.with(|w| !w.borrow().is_empty()) || ORPHANED.with(|o| !o.borrow().is_empty())
 }
 
 #[cfg(test)]
@@ -177,5 +188,59 @@ mod tests {
         for f in &mut futs {
             assert!(f.as_mut().poll(&mut cx).is_ready());
         }
+    }
+
+    /// Each wait that only `tick` ends sets the flag in front of it, so that
+    /// `on_tick` runs it: a task waiting without a slot, and the timer of a
+    /// task dropped mid-wait.
+    #[test]
+    fn each_wait_sets_the_tick_flag() {
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(!super::super::tick::take_due());
+        let mut wait = std::pin::pin!(woken());
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        assert!(waits());
+        assert!(super::super::tick::take_due(), "a wait without a slot");
+
+        // `ringline::sleep` takes its slot when first polled: this one has
+        // none, and its drop touches no driver.
+        #[allow(clippy::disallowed_methods)]
+        drop(HeldTimer(Some(ringline::sleep(Duration::from_secs(1)))));
+        assert!(super::super::tick::take_due(), "an orphaned timer");
+        LAST_WAKE.with(|t| t.set(Instant::now().checked_sub(WAKE_EVERY)));
+        tick();
+        assert!(!waits());
+        assert!(wait.as_mut().poll(&mut cx).is_ready());
+    }
+
+    /// `on_tick` keeps running the checks while something waits, and stops
+    /// once nothing does.
+    #[test]
+    fn the_checks_run_while_something_waits() {
+        let disk_io = std::sync::Arc::new(parking_lot::Mutex::new(None));
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut wait = std::pin::pin!(woken());
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        // Not woken yet: the flag stays.
+        LAST_WAKE.with(|t| t.set(Some(Instant::now() + Duration::from_secs(3600))));
+        super::super::tick::on_tick(&disk_io);
+        assert!(super::super::tick::take_due());
+        super::super::tick::mark();
+        // Woken: nothing waits, and the flag is cleared.
+        LAST_WAKE.with(|t| t.set(Instant::now().checked_sub(WAKE_EVERY)));
+        super::super::tick::on_tick(&disk_io);
+        assert!(wait.as_mut().poll(&mut cx).is_ready());
+        assert!(!super::super::tick::take_due());
+    }
+
+    /// In a debug build, a wait added without setting the flag panics at the
+    /// next `on_tick`, rather than waiting for ever.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "a timer wait did not call tick::mark")]
+    fn a_wait_that_does_not_set_the_flag_panics() {
+        let disk_io = std::sync::Arc::new(parking_lot::Mutex::new(None));
+        WAITING.with(|w| w.borrow_mut().push(Waker::noop().clone()));
+        super::super::tick::on_tick(&disk_io);
     }
 }

@@ -6,6 +6,7 @@
 mod disk_read;
 mod handler;
 mod send_pool;
+mod tick;
 mod timer;
 
 /// How long a connection the server closes waits for the client to close

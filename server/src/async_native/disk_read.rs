@@ -32,6 +32,10 @@
 //! for at most one), with a longer timeout ([`key_wait_timeout`]). They are
 //! served before GETs, but for one GET after every [`KEY_READS_PER_GET`]
 //! while GETs wait.
+//!
+//! A read that starts to wait for a buffer, and a read dropped in flight,
+//! call `tick::mark`, so that `on_tick` runs [`tick`] until the wait has
+//! ended and the orphan has been taken up (see the `tick` module).
 
 use super::handler::AsyncDiskIo;
 use crate::disk_io::LargeReadBuffer;
@@ -266,6 +270,8 @@ pub(super) async fn wait_for_buffer(
             waiter
         })
     })?;
+    // Its deadline is set, and the wait ended at it, by `tick`.
+    super::tick::mark();
     DISK_READ_WAITS.increment();
     let mut wait = Wait {
         waiter: Some(waiter),
@@ -409,6 +415,7 @@ impl<F: Future<Output = io::Result<i32>> + Unpin + 'static> Drop for InFlight<F>
         // dropped, which leaks its buffer.
         let _ = ORPHANED.try_with(|o| o.borrow_mut().push(orphan));
         let _ = ADDED.try_with(|a| a.set(true));
+        super::tick::mark();
         // A running reaper takes the new orphan up at once, not when a read
         // it already waits on completes: that one could be slow.
         if let Ok(Some(reaper)) = REAPER.try_with(|r| r.borrow_mut().take()) {
@@ -468,6 +475,12 @@ pub(super) fn tick(disk_io: &Arc<Mutex<Option<AsyncDiskIo>>>) {
     if ringline::spawn(reap(disk_io)).is_ok() {
         REAPING.with(|r| r.set(true));
     }
+}
+
+/// Whether a read waits for a pooled buffer, or an orphan was added that no
+/// reaper has taken up: whether [`tick`] has work.
+pub(super) fn waits() -> bool {
+    WAITERS.with(|w| !w.borrow().is_empty()) || ADDED.with(Cell::get)
 }
 
 /// Await the orphaned reads, returning each one's buffer once it completes,
@@ -877,6 +890,46 @@ mod tests {
         for b in released {
             let ReadBuffer::Pooled(b) = b else { panic!() };
             pool.release(b);
+        }
+    }
+
+    /// Each wait that only `tick` ends or takes up sets the flag in front of
+    /// it, so that `on_tick` runs it: a read waiting for a buffer, of either
+    /// kind, and a read dropped in flight.
+    #[test]
+    fn each_wait_sets_the_tick_flag() {
+        let pool = RefCell::new(AlignedBufferPool::new(1, 4096, 4096));
+        let mut cx = Context::from_waker(Waker::noop());
+        let a = pool.borrow_mut().allocate().unwrap();
+        assert!(!super::super::tick::take_due());
+        for kind in [ReadKind::Value, ReadKind::Key] {
+            let w = start_wait_for(kind, &pool, &mut cx);
+            assert!(waits());
+            assert!(super::super::tick::take_due(), "a wait for a buffer");
+            drop(w);
+            assert!(!waits());
+        }
+
+        let done = Rc::new(Cell::new(None));
+        let fake = FakeRead(Rc::clone(&done));
+        let mut reading = Box::pin(read(ReadBuffer::Pooled(a), move |_| Ok(fake)));
+        assert!(reading.as_mut().poll(&mut cx).is_pending());
+        assert!(
+            !super::super::tick::take_due(),
+            "a read in flight waits for no tick"
+        );
+        drop(reading);
+        assert!(waits());
+        assert!(super::super::tick::take_due(), "a read dropped in flight");
+        done.set(Some(4096));
+        let mut released = Vec::new();
+        assert!(poll_orphans(&mut cx, |b| released.push(b)).is_ready());
+        assert!(!waits());
+        for b in released {
+            let ReadBuffer::Pooled(b) = b else {
+                panic!("not the pooled buffer")
+            };
+            pool.borrow_mut().release(b);
         }
     }
 }

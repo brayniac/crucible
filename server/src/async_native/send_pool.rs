@@ -27,6 +27,10 @@
 //!   connection has at most one send in flight, so only as many clients that
 //!   do not read as that half has slots (4096 with the default pool) could
 //!   fill it.
+//!
+//! A connection that parks, and a reply that joins the cap's queue, call
+//! `tick::mark`, so that `on_tick` runs [`tick`] while they wait (see the
+//! `tick` module).
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -75,6 +79,7 @@ pub(crate) fn parked() -> impl Future<Output = ()> {
         } else {
             registered = true;
             PARKED.with(|p| p.borrow_mut().push(cx.waker().clone()));
+            super::tick::mark();
             Poll::Pending
         }
     })
@@ -113,6 +118,12 @@ pub(crate) fn tick() {
     }
 }
 
+/// Whether a connection is parked, or a reply is in the cap's queue:
+/// whether [`tick`] has work.
+pub(crate) fn waits() -> bool {
+    PARKED.with(|p| !p.borrow().is_empty()) || CAP_QUEUE.with(|q| !q.borrow().is_empty())
+}
+
 /// Wake the reply at the head of the cap's queue.
 fn wake_queue_head() {
     let waker = CAP_QUEUE.with(|q| q.borrow_mut().front_mut().and_then(|(_, w)| w.take()));
@@ -134,6 +145,7 @@ impl CapTicket {
             id
         });
         CAP_QUEUE.with(|q| q.borrow_mut().push_back((id, None)));
+        super::tick::mark();
         CapTicket(id)
     }
 }
@@ -337,5 +349,30 @@ mod tests {
         tick();
         assert_eq!(parked_count(), 0);
         assert_eq!(count.0.load(Ordering::Relaxed), 301);
+    }
+
+    /// Each wait that `tick` may have to wake sets the flag in front of it,
+    /// so that `on_tick` runs it: a parked connection, and a reply in the
+    /// cap's queue.
+    #[test]
+    fn each_wait_sets_the_tick_flag() {
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(!super::super::tick::take_due());
+        let mut f = std::pin::pin!(parked());
+        assert!(f.as_mut().poll(&mut cx).is_pending());
+        assert!(waits());
+        assert!(super::super::tick::take_due(), "a parked connection");
+        wake_parked();
+        assert!(!waits());
+
+        configure_worker(2, 1000);
+        let (mut a, mut b) = (None, None);
+        let held = try_take_fair(1000, &mut a).unwrap();
+        assert!(!super::super::tick::take_due(), "nothing waits");
+        assert!(try_take_fair(1000, &mut b).is_none());
+        assert!(waits());
+        assert!(super::super::tick::take_due(), "a reply in the cap's queue");
+        drop((held, b));
+        assert!(!waits());
     }
 }
