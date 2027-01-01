@@ -37,6 +37,7 @@ pub mod cache {
     pub const DISK_FLUSHES: usize = 6;
     pub const DISK_FLUSH_ERRORS: usize = 7;
     pub const DISK_KEY_READS: usize = 8;
+    pub const DISK_READ_WAITS: usize = 9;
 }
 
 /// Counter slot indices for error metrics.
@@ -101,7 +102,7 @@ pub static DISK_READ_MISSES: Counter = Counter::new(&CACHE, cache::DISK_READ_MIS
 
 #[metric(
     name = "disk_read_errors",
-    description = "Disk reads that failed (I/O error, buffer exhausted)"
+    description = "Disk reads that failed (I/O error, or no read buffer came within the wait's bounds)"
 )]
 pub static DISK_READ_ERRORS: Counter = Counter::new(&CACHE, cache::DISK_READ_ERRORS);
 
@@ -122,6 +123,12 @@ pub static DISK_FLUSH_ERRORS: Counter = Counter::new(&CACHE, cache::DISK_FLUSH_E
     description = "Disk reads of an item's key, for a command that met an entry whose key is only on disk"
 )]
 pub static DISK_KEY_READS: Counter = Counter::new(&CACHE, cache::DISK_KEY_READS);
+
+#[metric(
+    name = "disk_read_waits",
+    description = "Disk reads that found every read buffer of their worker in use and waited for one; if it keeps rising, the pool is too small for the load"
+)]
+pub static DISK_READ_WAITS: Counter = Counter::new(&CACHE, cache::DISK_READ_WAITS);
 
 // Errors
 #[metric(

@@ -126,6 +126,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   8 MiB table (was 4 MiB), one per process, which indexes the default 64MB heap down to ~128-byte
   items at ~50% load. At 16 the table had 524K slots, 100% load at that item size, so it could
   evict items before the heap filled. Set `cache.hashtable_power = 16` to keep the old size
+- Server: a GET that needs a disk read while all 64 of its worker's disk read buffers are in use
+  waits its turn for one, rather than being answered as a miss at once (counted in
+  `disk_read_errors`) although its value is on disk. Waiting reads are served first in, first out,
+  as buffers come back, without polling or a timer each. A GET waits at most 250 ms, then is a
+  miss; one that finds 256 GETs already waiting is a miss at once. With one worker and 200 clients
+  reading from disk, at most 8 GETs in 6 s missed for want of a buffer (3.8k to 30k before), and
+  CPU time per hit fell from 71-84 µs to 35-49 µs. With 1000 clients, hits about doubled and p99
+  rose by about 40%. A key read, which a command such as SET, DEL or INCR makes when it meets an
+  entry whose key is only on disk, polled for a buffer every 50 µs; it now waits in a list of its
+  own, served before GETs (but for one GET after every three key reads while GETs wait), which no
+  count bounds, for at most one second as before. A new counter, `disk_read_waits`, counts the
+  reads that waited for a buffer: if it keeps rising, the pool is too small for the load
+- Server: the buffer of a disk read whose client left mid-read goes back once that read completes;
+  it could wait for another, slower one abandoned earlier
 - The I/O runtime is ringline 0.6.12 (was 0.6.8), and metrics use metriken 0.11 (was 0.9). Metric
   names and the admin output are unchanged but for a new counter, `ringline_ring_shutdown_stale`,
   which is expected to stay 0
@@ -424,8 +438,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   used them up, and so did 256 clients over the life of the process that disconnected while their
   command waited, as the slot of such a wait was never given back. Now a wait takes a slot when one
   is free and otherwise waits without one, for up to about a millisecond longer, and the slot of a
-  client that left is given back. A wait for a disk read buffer is now bounded by time (one
-  second), not by a count of tries. Affects v0.4.0 to v0.5.1 (the read buffer wait from v0.5.0)
+  client that left is given back. A wait for a disk read buffer no longer holds a timer slot, and
+  is bounded by time (250 ms for a GET, one second for a key read), not by a count of tries.
+  Affects v0.4.0 to v0.5.1 (the read buffer wait from v0.5.0)
 - `heap-cache` library: with `data_structures(true)`, hashes, lists and sets passed `memory_limit`
   and could not all be evicted. Their writes never made room, so HSET, HMSET, HSETNX, HINCRBY,
   LPUSH, RPUSH, LPUSHX, RPUSHX, LSET and SADD stored past the limit; under `EvictionPolicy::S3Fifo`,

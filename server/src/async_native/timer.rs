@@ -3,8 +3,8 @@
 //! A worker has a fixed number of timer slots (ringline's default, 256), and
 //! `ringline::sleep` panics when none is free. Two things could use them up:
 //!
-//! - **Many waits at once.** Each connection task waiting to retry a SET,
-//!   or for a disk read buffer, holds a slot while it waits.
+//! - **Many waits at once.** Each connection task waiting to retry a SET
+//!   holds a slot while it waits.
 //! - **Tasks dropped mid-wait.** ringline drops the task of a connection
 //!   whose client leaves while the task waits, outside the poll where its
 //!   driver state is installed, and `SleepFuture::drop` then returns without
