@@ -17,4 +17,5 @@ mod fifo;
 mod ttl_buckets;
 
 pub use fifo::{ChainError, FifoChain};
+pub(crate) use ttl_buckets::MERGE_WALK_MAX;
 pub use ttl_buckets::{Appended, MAX_TTL_BUCKETS, TtlBucket, TtlBucketError, TtlBuckets};

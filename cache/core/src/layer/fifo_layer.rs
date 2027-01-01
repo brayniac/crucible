@@ -759,6 +759,10 @@ pub enum EvictResult {
     Deferred,
     /// No segment could be evicted at all.
     NoCandidate,
+    /// Nothing was evicted: the eviction waited for another thread's to end,
+    /// which may have freed space. Check again; not an eviction of this
+    /// call's.
+    Waited,
 }
 
 /// Non-blocking eviction methods for FifoLayer.
