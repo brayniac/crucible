@@ -74,12 +74,14 @@ hashtable_power = 21
 # Maximum time (microseconds) to retry a SET that failed due to eviction
 # pressure (out of memory, or hashtable full). When the cache is full and
 # readers hold pinned segments, the server can sleep and retry instead of
-# silently dropping the item. At the timeout it answers OK and drops it.
+# silently dropping the item. At the timeout it answers OK (STORED in
+# memcache) and drops it; a value the key already had can still be served.
 # Set to 0 to disable (silent drop immediately). Default: 1000 (1ms).
 # A SET whose value is 64 KiB or more is not retried, whatever this is set to
 # (a RESP SET with EX, PX, NX or XX is the exception: it is retried as a small
-# one is). It is stored once; if the cache has no space for it, the client
-# gets an error: "-ERR Failed to store value" in RESP, NOT_STORED in memcache.
+# one is). It is tried once; if the cache has no space for it, the client
+# gets an error: "-ERR Failed to store value" in RESP, NOT_STORED in memcache
+# ASCII, status "Item not stored" in memcache binary.
 # set_retry_timeout_us = 1000
 
 # Disk tier - extend cache capacity beyond RAM (optional)

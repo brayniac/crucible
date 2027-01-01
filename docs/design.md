@@ -243,9 +243,8 @@ The segment backend supports optional disk tiering for extended capacity beyond 
 
 When enabled:
 - Items evicted from RAM are **demoted** to disk instead of discarded
-- A disk hit is served from disk. The item is not promoted back to RAM: it stays on disk until a
-  later write of the key stores it in RAM again. `[cache.disk] promotion_threshold` is accepted
-  and has no effect
+- A disk hit is served from disk. The item is not promoted back to RAM; only a later write of
+  the key stores it in RAM again. `[cache.disk] promotion_threshold` is accepted and has no effect
 - Effectively gives you a much larger cache; items served from disk are slower than RAM hits
 
 The slab and heap backends do not support disk tiering; a configuration that enables it is refused at startup.
