@@ -8507,6 +8507,10 @@ mod contended_merge {
     /// for it rather than evict a segment whole, hot items included; the
     /// wait is not an eviction.
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "another thread ends passes while this one waits on the clock: too slow under Miri"
+    )]
     fn a_pass_waits_for_one_in_flight_before_it_evicts_a_segment_whole() {
         // On a loaded machine the thread that ends passes may not run
         // within the wait's millisecond: some runs evict whole, each on a
@@ -8539,6 +8543,10 @@ mod contended_merge {
     /// With every segment held and nothing to evict whole, the pass waits
     /// for one to end, within its bound, and keeps no spare.
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "another thread ends passes while this one waits on the clock: too slow under Miri"
+    )]
     fn a_pass_that_finds_every_segment_held_waits_for_one_to_end() {
         let (layer, hashtable, ids) = chain(6);
         claim(&layer, &ids[..5]);
@@ -8643,6 +8651,10 @@ mod contended_merge {
     /// waits once more, for up to `MERGE_WAIT_LAST`, for one of them to
     /// end, rather than be refused.
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "another thread ends passes while this one waits on the clock: too slow under Miri"
+    )]
     fn a_write_that_would_be_refused_waits_once_more_for_a_pass() {
         use crate::cache::{CacheLayer, TieredCacheBuilder};
         use std::sync::atomic::AtomicBool;
