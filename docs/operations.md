@@ -177,9 +177,8 @@ buffer_size = "16KB"
 # Higher values allow more batching
 sq_depth = 2048
 
-# SQPOLL: kernel polls submission queue
-# Reduces latency but uses CPU
-# Requires root or CAP_SYS_NICE
+# SQPOLL: must be false, true is refused at load
+# (see "SQPOLL" in configuration.md)
 sqpoll = false
 ```
 
@@ -374,17 +373,14 @@ Common causes:
 - Running in container without io_uring access
 - Seccomp blocking io_uring syscalls
 
-### SQPOLL Permission Denied
+### SQPOLL Refused
 
-SQPOLL mode requires elevated privileges:
-
-```bash
-# Option 1: Run as root
-sudo ./target/release/crucible-server config.toml
-
-# Option 2: Grant capability
-sudo setcap cap_sys_nice+ep ./target/release/crucible-server
-```
+`sqpoll = true` under `[uring]` is refused when the config is loaded
+("`[uring] sqpoll = true is not supported`"), and the server exits with
+status 1. Set `sqpoll = false` or remove it. Releases 0.2.18 to 0.5.1 instead
+fail to start with `io_uring_setup(2): Invalid argument (os error 22)
+(EINVAL)`; the cause is the same. See "SQPOLL" in
+[configuration.md](configuration.md).
 
 ### High Latency
 
@@ -495,9 +491,6 @@ spec:
         memory: "16Gi"
         cpu: "8"
         hugepages-2Mi: "17Gi"  # 16Gi heap + 1Gi hashtable (hashtable_power = 24)
-    securityContext:
-      capabilities:
-        add: ["SYS_NICE"]  # For SQPOLL
     volumeMounts:
     - name: hugepage
       mountPath: /dev/hugepages

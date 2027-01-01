@@ -58,10 +58,9 @@ Features we use:
 | **Multishot recv** | One submission handles multiple receives | Eliminates per-recv syscall overhead |
 | **Ring-provided buffers** | Kernel manages buffer pool | Zero-copy receive path |
 | **SendZc** | DMA directly from user buffers | Zero-copy send path |
-| **SQPOLL** | Kernel thread polls submission queue | Eliminates all syscalls in hot path |
 | **Registered file descriptors** | Pre-registered FDs with kernel | Faster FD lookup |
 
-With all features enabled on Linux 6.0+, Crucible can handle a request with **zero memory copies** and **zero system calls** in the steady state.
+With all features enabled on Linux 6.0+, Crucible can handle a request with **zero memory copies** in the steady state. SQPOLL, a kernel thread polling the submission queue so that submitting takes no system call, is not supported: `sqpoll = true` is refused at load (see "SQPOLL" in [configuration.md](configuration.md)).
 
 ### 3. Buffer Lifecycle Management
 

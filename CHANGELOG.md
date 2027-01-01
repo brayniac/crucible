@@ -312,6 +312,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   memcached closes it. Affects v0.2.0 to v0.5.1
 
 ### Fixed
+- `[uring] sqpoll = true` is refused when the config is loaded, by `crucible-server` and
+  `ping-server` alike, with a message that says why, and the process exits with status 1. The
+  io_uring runtime (ringline 0.6.8, and 0.6.12 now) sets every worker's ring up with
+  `IORING_SETUP_COOP_TASKRUN` and adds `IORING_SETUP_SQPOLL` for the option; the kernel refuses
+  that pair, so `io_uring_setup(2)` failed with `EINVAL` and the server did not start, with a
+  message blaming the kernel's age. Every released version from 0.2.18 to 0.5.1 fails that way
+  (0.2.18 unless `io_engine = "mio"`, the option then gone); 0.2.17 and earlier set SQPOLL without
+  COOP_TASKRUN. The option is kept, so configs that set it to `false` still load, and is to be
+  allowed again once ringline sets an SQPOLL ring up without `COOP_TASKRUN`. The shipped configs
+  keep `sqpoll = false`, now commented as required
 - Packages: the arm64 `.deb` declared no dependencies, so apt installed it on a system with a glibc
   older than 2.34, where `crucible-server` does not start. It now depends on `libc6 (>= 2.34)`, as
   the amd64 `.deb` does. The arm64 packages are now built on an arm64 runner instead of cross-built,

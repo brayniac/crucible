@@ -123,6 +123,7 @@ address = "127.0.0.1:9090"
 
 # io_uring specific settings (native runtime on Linux only)
 [uring]
+# sqpoll = true is refused at load: see "SQPOLL" in docs/configuration.md
 sqpoll = false
 sqpoll_idle_ms = 1000
 buffer_count = 2048
