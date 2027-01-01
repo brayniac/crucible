@@ -552,6 +552,93 @@ fn test_disk_tier_memcache_overwrites_keys_only_on_disk() {
     );
 }
 
+/// The fields of each `VALUE` line of a memcache ASCII retrieval reply
+/// that ends with `END`, with the value after each line.
+fn value_lines(mut reply: &[u8]) -> Vec<(Vec<String>, Vec<u8>)> {
+    let mut lines = Vec::new();
+    loop {
+        let eol = reply.windows(2).position(|w| w == b"\r\n").unwrap();
+        let line = std::str::from_utf8(&reply[..eol]).unwrap();
+        reply = &reply[eol + 2..];
+        if line == "END" {
+            assert!(reply.is_empty(), "bytes after END");
+            return lines;
+        }
+        let fields: Vec<String> = line.split(' ').map(str::to_owned).collect();
+        assert_eq!(fields[0], "VALUE", "line {line:?}");
+        let len: usize = fields[3].parse().unwrap();
+        lines.push((fields, reply[..len].to_vec()));
+        assert_eq!(&reply[len..len + 2], b"\r\n");
+        reply = &reply[len + 2..];
+    }
+}
+
+/// A `get` of several keys, some only on disk, waits for their key reads
+/// and answers four fields per `VALUE` line, as memcached does; a `gets`
+/// answers five, the last its CAS token. Before, a `get` of several keys
+/// answered tokens too.
+#[test]
+#[serial]
+fn test_disk_tier_memcache_get_of_several_keys_answers_no_tokens() {
+    let name = "mcmulti";
+    let (value_size, num_keys) = (2 * 1024, 3000);
+    let disk_file = TempDiskFile::new(name);
+    let server = start_disk_test_server_with(&disk_file.path, "memcache", "64KB");
+    let mut stream = connect(&server);
+
+    let key = |i: usize| format!("{name}:{i}");
+    for i in 0..num_keys {
+        let value = make_value(i, value_size);
+        let cmd = format!("set {} 0 0 {}\r\n{value}\r\n", key(i), value.len());
+        stream.write_all(cmd.as_bytes()).unwrap();
+        assert_eq!(read_until(&mut stream, b"\r\n"), b"STORED\r\n", "set {i}");
+    }
+    thread::sleep(Duration::from_millis(500));
+
+    // An early key, demoted to disk, with a late one, still in memory:
+    // a command run again after its key read still answers the late one.
+    for (command, fields) in [("get", 4), ("gets", 5)] {
+        let (mut served, mut served_after_a_key_read) = (0, 0);
+        for i in 0..num_keys / 2 {
+            let late = num_keys - 1 - i;
+            let request = format!("{command} {} absent {}\r\n", key(i), key(late));
+            let key_reads_before = server::metrics::DISK_KEY_READS.value();
+            stream.write_all(request.as_bytes()).unwrap();
+            let reply = read_until(&mut stream, b"END\r\n");
+            let lines = value_lines(&reply);
+            for (line, value) in &lines {
+                assert_eq!(line.len(), fields, "{command}: {line:?}");
+                let j: usize = line[1]
+                    .strip_prefix(&format!("{name}:"))
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                assert!(j == i || j == late, "{command}: {line:?} for {i}");
+                assert_eq!(
+                    value,
+                    make_value(j, value_size).as_bytes(),
+                    "{command}: {j}"
+                );
+                if fields == 5 {
+                    assert_ne!(line[4], "0", "{command}: token of {j}");
+                }
+            }
+            served += lines.len();
+            if !lines.is_empty() && server::metrics::DISK_KEY_READS.value() > key_reads_before {
+                served_after_a_key_read += 1;
+            }
+        }
+        assert!(
+            served_after_a_key_read > 0,
+            "no {command} of several keys answered after waiting for a key read from disk"
+        );
+        assert!(
+            served > num_keys / 4,
+            "{command}: only {served} of {num_keys} keys were served"
+        );
+    }
+}
+
 /// A streamed SET (a value large enough to be received into its segment
 /// directly) over a key whose item is only on disk waits on the key read at
 /// its commit, then stores: the served value is the streamed one.

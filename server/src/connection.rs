@@ -83,7 +83,7 @@ use std::time::Duration;
 
 use crate::execute::{
     PendingSetRetry, RespVersion, SetCondition, execute_memcache, execute_memcache_binary,
-    execute_resp,
+    execute_memcache_get_keys, execute_resp,
 };
 use crate::metrics::PROTOCOL_ERRORS;
 
@@ -182,6 +182,16 @@ enum StreamingState {
         /// received here rather than into a reservation.
         cas: u64,
     },
+}
+
+/// Whether the memcache ASCII command line at the start of `data` is a
+/// `gets`, not a `get`. memcache-proto parses both, with two or more keys,
+/// as `Command::Gets`, and takes the command only from the line's first
+/// bytes, exactly `get`, `GET`, `gets` or `GETS` then a space: no space
+/// comes before it. A command run again after a disk read is parsed again
+/// from its own bytes, so it is told apart the same way.
+fn memcache_line_is_gets(data: &[u8]) -> bool {
+    matches!(data.get(..5), Some(b"gets " | b"GETS "))
 }
 
 /// Info saved when a GET hits a committed disk segment and needs async I/O.
@@ -2250,13 +2260,21 @@ impl Connection {
                             | memcache_proto::Command::Delete { .. }
                             | memcache_proto::Command::FlushAll
                     ) && command_line_has_noreply(data);
-                    let (close, retry) = execute_memcache(
-                        &cmd,
-                        cache,
-                        &mut self.write_buf,
-                        self.allow_flush,
-                        self.retry_on_eviction,
-                    );
+                    let (close, retry) = match &cmd {
+                        // memcache-proto parses a `get` of several keys as
+                        // `Gets`; only `gets` answers CAS tokens.
+                        memcache_proto::Command::Gets { keys } if !memcache_line_is_gets(data) => {
+                            execute_memcache_get_keys(keys, cache, &mut self.write_buf);
+                            (false, None)
+                        }
+                        _ => execute_memcache(
+                            &cmd,
+                            cache,
+                            &mut self.write_buf,
+                            self.allow_flush,
+                            self.retry_on_eviction,
+                        ),
+                    };
                     let finished = self.finish_command(buf, consumed, checkpoint);
                     if finished == Finished::Discarded {
                         break;
@@ -7304,12 +7322,13 @@ mod tests {
                 expected,
                 "{what}"
             );
-            // The parser reads a `get` of several keys as a `gets`.
+            // A `get` of several keys answers as a `get` of one, with no
+            // token, though the parser reads it as a `gets`.
             let input = format!("get absent {key}\r\n").into_bytes();
-            let out = replies_in_chunks(cache, &input, input.len());
-            assert!(
-                out.starts_with(format!("VALUE {key} 0 {len}").as_bytes()),
-                "{what}: a get of two keys missed the present one"
+            assert_eq!(
+                replies_in_chunks(cache, &input, input.len()),
+                expected,
+                "{what}: a get of two keys"
             );
             let a = ascii_gets(cache, &key, &v(b'a'), &what);
             assert_eq!(
@@ -7382,5 +7401,197 @@ mod tests {
     #[test]
     fn gets_and_cas_on_heap() {
         check_gets_and_cas(&heap_cache(), "heap");
+    }
+
+    // ── get and gets of several keys ───────────────────────────────────
+
+    /// The fields of each `VALUE` line in a memcache ASCII reply to a
+    /// retrieval, in order, checking that the reply ends with `END`.
+    fn value_line_fields(mut out: &[u8]) -> Vec<Vec<String>> {
+        let mut lines = Vec::new();
+        loop {
+            let eol = out
+                .windows(2)
+                .position(|w| w == b"\r\n")
+                .unwrap_or_else(|| panic!("unterminated reply {:?}", String::from_utf8_lossy(out)));
+            let line = std::str::from_utf8(&out[..eol]).unwrap();
+            out = &out[eol + 2..];
+            if line == "END" {
+                assert!(out.is_empty(), "bytes after END: {out:?}");
+                return lines;
+            }
+            let fields: Vec<String> = line.split(' ').map(str::to_owned).collect();
+            assert_eq!(fields[0], "VALUE", "line {line:?}");
+            let len: usize = fields[3].parse().unwrap();
+            assert_eq!(&out[len..len + 2], b"\r\n", "value of {line:?}");
+            out = &out[len + 2..];
+            lines.push(fields);
+        }
+    }
+
+    /// `get` and `gets` of several keys answer as memcached 1.6.38 does:
+    /// `get a b` answers `VALUE a 0 1\r\n1\r\nVALUE b 0 2\r\n22\r\nEND\r\n`,
+    /// four fields per line, and `gets a b` adds the token, five. Before,
+    /// `get a b` answered tokens too: memcache-proto parses a `get` of
+    /// several keys as `Command::Gets`. Each is also sent a byte at a
+    /// time, and in upper case.
+    fn check_get_and_gets_of_several_keys<C: Cache>(cache: &C, what: &str) {
+        cache.set(b"a", b"1", None).unwrap();
+        cache.set(b"b", b"22", None).unwrap();
+        for chunk in [1, 64] {
+            for (get, gets) in [("get", "gets"), ("GET", "GETS")] {
+                let what = format!("{what}, {get}, {chunk}-byte chunks");
+                let input = format!("{get} a absent b\r\n").into_bytes();
+                assert_eq!(
+                    String::from_utf8(replies_in_chunks(cache, &input, chunk)).unwrap(),
+                    "VALUE a 0 1\r\n1\r\nVALUE b 0 2\r\n22\r\nEND\r\n",
+                    "{what}"
+                );
+                let input = format!("{gets} a absent b\r\n").into_bytes();
+                let out = replies_in_chunks(cache, &input, chunk);
+                let lines = value_line_fields(&out);
+                assert_eq!(lines.len(), 2, "{what}: {gets} answered {lines:?}");
+                for (line, (key, len)) in lines.iter().zip([("a", "1"), ("b", "2")]) {
+                    assert_eq!(line.len(), 5, "{what}: {gets} line {line:?}");
+                    assert_eq!((&line[1][..], &line[2][..], &line[3][..]), (key, "0", len));
+                    let cas: u64 = line[4].parse().unwrap();
+                    assert_ne!(cas, 0, "{what}: {gets} token of {key}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn get_and_gets_of_several_keys_on_slab() {
+        check_get_and_gets_of_several_keys(&slab_cache_1mb(), "slab");
+    }
+
+    #[test]
+    fn get_and_gets_of_several_keys_on_segment() {
+        check_get_and_gets_of_several_keys(&segment_cache(), "segment");
+    }
+
+    #[test]
+    fn get_and_gets_of_several_keys_on_heap() {
+        check_get_and_gets_of_several_keys(&heap_cache(), "heap");
+    }
+
+    /// A cache holding `a` = `1` and `b` = `22`. Until `resolve` is called,
+    /// a read of `b` reports its key only on disk, as `TieredCache`'s
+    /// verifier does. Counts the reads that make a CAS token.
+    #[derive(Default)]
+    struct DiskKeyBCache {
+        resolved: std::sync::atomic::AtomicBool,
+        cas_reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl DiskKeyBCache {
+        fn read<R>(&self, key: &[u8], f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+            use std::sync::atomic::Ordering;
+            match key {
+                b"a" => Some(f(b"1")),
+                b"b" if !self.resolved.load(Ordering::Relaxed) => {
+                    cache_core::key_memo::need(unknown());
+                    None
+                }
+                b"b" => Some(f(b"22")),
+                _ => None,
+            }
+        }
+    }
+
+    impl Cache for DiskKeyBCache {
+        fn get(&self, _key: &[u8]) -> Option<cache_core::OwnedGuard> {
+            None
+        }
+
+        fn with_value<F, R>(&self, key: &[u8], f: F) -> Option<R>
+        where
+            F: FnOnce(&[u8]) -> R,
+        {
+            self.read(key, f)
+        }
+
+        fn with_value_cas<F, R>(&self, key: &[u8], f: F) -> Option<(R, u64)>
+        where
+            F: FnOnce(&[u8]) -> R,
+        {
+            self.cas_reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.read(key, f).map(|r| (r, 7))
+        }
+
+        fn get_value_ref(&self, _key: &[u8]) -> Option<cache_core::ValueRef> {
+            None
+        }
+
+        fn set(
+            &self,
+            _key: &[u8],
+            _value: &[u8],
+            _ttl: Option<std::time::Duration>,
+        ) -> Result<(), cache_core::CacheError> {
+            Ok(())
+        }
+
+        fn delete(&self, _key: &[u8]) -> bool {
+            false
+        }
+
+        fn contains(&self, _key: &[u8]) -> bool {
+            false
+        }
+
+        fn flush(&self) {}
+    }
+
+    /// A `get` or `gets` of several keys that meets a key only on disk
+    /// suspends, and once the key is read runs again from its own bytes
+    /// with the same reply a `get` or `gets` answers: no token after a
+    /// `get`, a token after a `gets`. A `get` makes no token at all, so on
+    /// slab it hashes no value.
+    #[test]
+    fn get_and_gets_of_several_keys_after_a_disk_read() {
+        use std::sync::atomic::Ordering;
+        for (request, expected, cas_reads) in [
+            (
+                &b"get a b\r\n"[..],
+                &b"VALUE a 0 1\r\n1\r\nVALUE b 0 2\r\n22\r\nEND\r\n"[..],
+                0,
+            ),
+            (
+                b"gets a b\r\n",
+                b"VALUE a 0 1 7\r\n1\r\nVALUE b 0 2 7\r\n22\r\nEND\r\n",
+                // Each key read once before the suspension, once after.
+                4,
+            ),
+        ] {
+            let what = String::from_utf8_lossy(request);
+            let cache = DiskKeyBCache::default();
+            let mut conn = Connection::default();
+            let mut buf = TestRecvBuf::new(request);
+            process_with_memo(&mut conn, &mut buf, &cache);
+            assert!(
+                matches!(conn.suspended, Some(Suspended::Command(_))),
+                "{what}: did not suspend"
+            );
+            assert!(conn.pending_write_data().is_empty(), "{what}");
+
+            cache.resolved.store(true, Ordering::Relaxed);
+            conn.key_memo.record(unknown(), Some(b"b".to_vec()));
+            let memo = conn.key_memo.clone();
+            cache_core::with_key_memo(&memo, || conn.resume(&cache));
+            assert!(conn.suspended.is_none(), "{what}: suspended again");
+            assert_eq!(
+                String::from_utf8_lossy(conn.pending_write_data()),
+                String::from_utf8_lossy(expected),
+                "{what}"
+            );
+            assert_eq!(
+                cache.cas_reads.load(Ordering::Relaxed),
+                cas_reads,
+                "{what}: reads that made a token"
+            );
+        }
     }
 }

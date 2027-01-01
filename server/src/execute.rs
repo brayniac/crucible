@@ -1441,6 +1441,63 @@ pub(crate) fn memcache_ttl(expiration: u32) -> Option<Duration> {
     ))
 }
 
+/// Answer a memcache ASCII `get` of several keys: a `VALUE <key> <flags>
+/// <bytes>` line and the value for each present key, without the CAS token
+/// only `gets` answers, then `END`. memcache-proto parses such a `get` as
+/// [`MemcacheCommand::Gets`], so the caller tells the two apart from the
+/// command line (see `memcache_line_is_gets`). No token is made, so a
+/// backend that computes one, as slab does by hashing the value, does no
+/// such work.
+pub fn execute_memcache_get_keys<C: Cache>(keys: &[&[u8]], cache: &C, write_buf: &mut BytesMut) {
+    for key in keys {
+        GETS.increment();
+        let hit = cache.with_value(key, |value| {
+            write_buf.extend_from_slice(b"VALUE ");
+            write_buf.extend_from_slice(key);
+            write_buf.extend_from_slice(b" 0 ");
+            let mut len_buf = itoa::Buffer::new();
+            write_buf.extend_from_slice(len_buf.format(value.len()).as_bytes());
+            write_buf.extend_from_slice(b"\r\n");
+            write_buf.extend_from_slice(value);
+            write_buf.extend_from_slice(b"\r\n");
+        });
+        if hit.is_some() {
+            HITS.increment();
+        } else {
+            MISSES.increment();
+        }
+    }
+    write_buf.extend_from_slice(b"END\r\n");
+}
+
+/// Answer a memcache ASCII `gets`: as [`execute_memcache_get_keys`], with
+/// each key's CAS token after its byte count.
+fn execute_memcache_gets<C: Cache>(keys: &[&[u8]], cache: &C, write_buf: &mut BytesMut) {
+    for key in keys {
+        GETS.increment();
+        // The token is returned after the value is read, and goes before it
+        // in the reply, so the value is copied.
+        let hit = cache.with_value_cas(key, |value| value.to_vec());
+
+        if let Some((value, cas)) = hit {
+            HITS.increment();
+            write_buf.extend_from_slice(b"VALUE ");
+            write_buf.extend_from_slice(key);
+            write_buf.extend_from_slice(b" 0 ");
+            let mut len_buf = itoa::Buffer::new();
+            write_buf.extend_from_slice(len_buf.format(value.len()).as_bytes());
+            write_buf.extend_from_slice(b" ");
+            write_buf.extend_from_slice(len_buf.format(cas).as_bytes());
+            write_buf.extend_from_slice(b"\r\n");
+            write_buf.extend_from_slice(&value);
+            write_buf.extend_from_slice(b"\r\n");
+        } else {
+            MISSES.increment();
+        }
+    }
+    write_buf.extend_from_slice(b"END\r\n");
+}
+
 /// Execute a Memcache ASCII command against the cache.
 /// Returns true if the connection should be closed.
 #[inline]
@@ -1474,31 +1531,7 @@ pub fn execute_memcache<C: Cache>(
             false
         }
         MemcacheCommand::Gets { keys } => {
-            for key in keys {
-                GETS.increment();
-                // Use with_value_cas to get value and CAS token together
-                let hit = cache.with_value_cas(key, |value| {
-                    // We need the value for the response, so return a copy
-                    value.to_vec()
-                });
-
-                if let Some((value, cas)) = hit {
-                    HITS.increment();
-                    write_buf.extend_from_slice(b"VALUE ");
-                    write_buf.extend_from_slice(key);
-                    write_buf.extend_from_slice(b" 0 ");
-                    let mut len_buf = itoa::Buffer::new();
-                    write_buf.extend_from_slice(len_buf.format(value.len()).as_bytes());
-                    write_buf.extend_from_slice(b" ");
-                    write_buf.extend_from_slice(len_buf.format(cas).as_bytes());
-                    write_buf.extend_from_slice(b"\r\n");
-                    write_buf.extend_from_slice(&value);
-                    write_buf.extend_from_slice(b"\r\n");
-                } else {
-                    MISSES.increment();
-                }
-            }
-            write_buf.extend_from_slice(b"END\r\n");
+            execute_memcache_gets(keys, cache, write_buf);
             false
         }
         MemcacheCommand::Set {
