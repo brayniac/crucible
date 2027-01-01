@@ -1825,6 +1825,16 @@ impl TtlLayer {
     /// order. On a lost claim, the ones already claimed go back to `Sealed`
     /// and this returns `false`.
     fn claim_merge_candidates(&self, candidates: &[u32]) -> bool {
+        // A pass is counted before it holds anything a waiter could wait
+        // on: one counted only after its claim, descheduled in between,
+        // leaves every waiter with candidates claimed and nothing to wait
+        // for, and each evicts a segment whole.
+        debug_assert!(
+            self.merges_in_flight
+                .load(std::sync::atomic::Ordering::Relaxed)
+                > 0,
+            "a merge pass claims before it is counted in flight"
+        );
         for (i, &cand_id) in candidates.iter().enumerate() {
             let won = self
                 .pool
@@ -8203,5 +8213,247 @@ mod sole_segment_review {
             location(&layer, &hashtable, "full_00000").is_none(),
             "the idle segment was kept"
         );
+    }
+}
+
+/// Each way a merge pass steps round the segments other passes hold
+/// (CRUCIBLE-179).
+#[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+mod contended_merge {
+    use super::*;
+    use crate::MultiChoiceHashtable;
+    use crate::segment::interpose;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    const TTL: Duration = Duration::from_secs(3600);
+
+    /// A merge layer with `n` segments in one chain, and their ids, oldest
+    /// first. The last is the live tail.
+    fn chain(n: usize) -> (Arc<TtlLayer>, MultiChoiceHashtable, Vec<u32>) {
+        let layer = TtlLayerBuilder::new()
+            .layer_id(0)
+            .pool_id(0)
+            .segment_size(64 * 1024)
+            .heap_size(16 * 64 * 1024)
+            .spare_capacity(2)
+            .config(
+                LayerConfig::new()
+                    .with_eviction_strategy(EvictionStrategy::Merge(Default::default())),
+            )
+            .build()
+            .expect("layer");
+        let value = vec![b'v'; 30_000];
+        let bucket = layer.buckets.get_bucket(TTL);
+        for i in 0.. {
+            if bucket.segment_count() == n {
+                break;
+            }
+            layer
+                .write_item(format!("k{i}").as_bytes(), &value, b"", TTL)
+                .expect("write");
+        }
+        let mut ids = vec![bucket.head().unwrap()];
+        while let Some(next) = layer.pool.get(*ids.last().unwrap()).unwrap().next() {
+            ids.push(next);
+        }
+        assert_eq!(ids.len(), n);
+        (Arc::new(layer), MultiChoiceHashtable::new(10), ids)
+    }
+
+    /// Claim `ids` as another pass would.
+    fn claim(layer: &TtlLayer, ids: &[u32]) {
+        for &id in ids {
+            assert!(layer.pool.get(id).unwrap().cas_metadata(
+                State::Sealed,
+                State::Relinking,
+                None,
+                None
+            ));
+        }
+    }
+
+    fn free(layer: &TtlLayer) -> usize {
+        layer.pool.free_count() + layer.pool.spare_count() as usize
+    }
+
+    fn state(layer: &TtlLayer, id: u32) -> State {
+        layer.pool.get(id).unwrap().state()
+    }
+
+    fn ended(layer: &TtlLayer) -> u64 {
+        layer.merges_ended.load(Relaxed)
+    }
+
+    /// The walk: a pass merges the run after one another pass holds.
+    #[test]
+    fn a_pass_merges_the_run_after_one_another_pass_holds() {
+        let (layer, hashtable, ids) = chain(8);
+        claim(&layer, &ids[..2]);
+        let before = free(&layer);
+        assert!(matches!(
+            layer.evict_nonblocking(&hashtable),
+            EvictResult::Freed
+        ));
+        assert_eq!(free(&layer), before + 1);
+        assert_eq!(ended(&layer), 1, "a merge pass ran");
+        for &id in &ids[2..4] {
+            assert_ne!(state(&layer, id), State::Sealed, "{id} was not merged");
+        }
+        for &id in &ids[4..7] {
+            assert_eq!(state(&layer, id), State::Sealed);
+        }
+    }
+
+    /// The rounds: a claim lost after the walk is tried again on the next
+    /// run, with the same spare. The lost claim is not a pass that ended.
+    #[test]
+    fn a_pass_that_loses_its_claim_merges_another_run() {
+        let (layer, hashtable, ids) = chain(8);
+        let before = free(&layer);
+        let (rival, taken) = (Arc::clone(&layer), ids[..2].to_vec());
+        let mut first = true;
+        let _hook = interpose::install(Box::new(move |phase| {
+            if phase == interpose::RELOCATE_BEFORE_CLAIM && std::mem::take(&mut first) {
+                claim(&rival, &taken);
+            }
+        }));
+        assert!(matches!(
+            layer.evict_nonblocking(&hashtable),
+            EvictResult::Freed
+        ));
+        assert_eq!(free(&layer), before + 1);
+        assert_eq!(state(&layer, ids[4]), State::Sealed);
+        assert_ne!(
+            state(&layer, ids[3]),
+            State::Sealed,
+            "merged, not evicted whole"
+        );
+        assert_eq!(ended(&layer), 1, "the lost claim counted as a pass");
+        assert_eq!(layer.merges_in_flight.load(Relaxed), 0);
+    }
+
+    /// `pick_unclaimed`: with no two neighbours free and no pass in flight
+    /// to wait for, the oldest unclaimed segment is evicted whole.
+    #[test]
+    fn a_pass_that_finds_no_run_evicts_an_unclaimed_segment() {
+        let (layer, hashtable, ids) = chain(6);
+        claim(&layer, &[ids[0], ids[1], ids[3]]);
+        let before = free(&layer);
+        assert!(matches!(
+            layer.evict_nonblocking(&hashtable),
+            EvictResult::Freed | EvictResult::Deferred
+        ));
+        assert_eq!(free(&layer), before + 1);
+        assert_ne!(state(&layer, ids[2]), State::Sealed, "evicted whole");
+    }
+
+    /// Passes that keep ending on another thread while one more stays in
+    /// flight, until `stop`.
+    fn passes_ending(layer: &TtlLayer, stop: &std::sync::atomic::AtomicBool) {
+        let _held = MergeInFlight::enter(layer);
+        while !stop.load(Relaxed) {
+            drop(MergeInFlight::enter(layer));
+            std::thread::yield_now();
+        }
+    }
+
+    /// The wait: with no run to claim and a pass in flight, a pass waits
+    /// for it rather than evict a segment whole, hot items included; the
+    /// wait is not an eviction.
+    #[test]
+    fn a_pass_waits_for_one_in_flight_before_it_evicts_a_segment_whole() {
+        // On a loaded machine the thread that ends passes may not run
+        // within the wait's millisecond: some runs evict whole, each on a
+        // new layer, and one that waits is what is asked for.
+        let waited = (0..50).any(|_| {
+            let (layer, hashtable, ids) = chain(6);
+            claim(&layer, &[ids[0], ids[1], ids[3]]);
+            let before = free(&layer);
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            let result = std::thread::scope(|s| {
+                s.spawn(|| passes_ending(&layer, &stop));
+                while layer.merges_in_flight.load(Relaxed) == 0 {
+                    std::thread::yield_now();
+                }
+                let result = layer.evict_nonblocking(&hashtable);
+                stop.store(true, Relaxed);
+                result
+            });
+            let waited = matches!(result, EvictResult::Waited);
+            if waited {
+                assert_eq!(free(&layer), before, "a wait evicts nothing");
+                assert_eq!(state(&layer, ids[2]), State::Sealed, "evicted whole");
+                assert_eq!(state(&layer, ids[4]), State::Sealed, "evicted whole");
+            }
+            waited
+        });
+        assert!(waited, "no pass waited in 50 runs");
+    }
+
+    /// With every segment held and nothing to evict whole, the pass waits
+    /// for one to end, within its bound, and keeps no spare.
+    #[test]
+    fn a_pass_that_finds_every_segment_held_waits_for_one_to_end() {
+        let (layer, hashtable, ids) = chain(6);
+        claim(&layer, &ids[..5]);
+        let before = free(&layer);
+        assert!(
+            matches!(
+                layer.evict_nonblocking(&hashtable),
+                EvictResult::NoCandidate
+            ),
+            "no pass in flight: nothing to wait for"
+        );
+        assert_eq!(free(&layer), before, "the spare was not given back");
+        let pass = MergeInFlight::enter(&layer);
+        let started = std::time::Instant::now();
+        assert!(matches!(
+            layer.evict_nonblocking(&hashtable),
+            EvictResult::NoCandidate
+        ));
+        assert!(started.elapsed() >= MERGE_WAIT, "did not wait");
+        drop(pass);
+        // A write's budget is spent by its first wait: the next returns at
+        // once.
+        let pass = MergeInFlight::enter(&layer);
+        {
+            let _budget = MergeWaitBudget::begin();
+            assert!(!layer.await_merge_pass());
+            let started = std::time::Instant::now();
+            assert!(!layer.await_merge_pass());
+            assert!(started.elapsed() < MERGE_WAIT, "waited past the budget");
+        }
+        drop(pass);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let woke = std::thread::scope(|s| {
+            s.spawn(|| passes_ending(&layer, &stop));
+            let woke = (0..10_000)
+                .any(|_| matches!(layer.evict_nonblocking(&hashtable), EvictResult::Waited));
+            stop.store(true, Relaxed);
+            woke
+        });
+        assert!(woke);
+        assert_eq!(free(&layer), before);
+    }
+
+    /// A pass that loses every round gives its spare back before it evicts
+    /// a segment whole.
+    #[test]
+    fn a_pass_that_loses_every_claim_gives_its_spare_back() {
+        let (layer, hashtable, ids) = chain(12);
+        let before = free(&layer);
+        let (rival, chain_ids) = (Arc::clone(&layer), ids.clone());
+        let mut round = 0;
+        let _hook = interpose::install(Box::new(move |phase| {
+            if phase == interpose::RELOCATE_BEFORE_CLAIM {
+                claim(&rival, &chain_ids[2 * round..2 * round + 2]);
+                round += 1;
+            }
+        }));
+        assert!(layer.evict(&hashtable));
+        assert_eq!(free(&layer), before + 1);
+        assert_eq!(ended(&layer), 0, "no pass ran");
+        assert_eq!(layer.merges_in_flight.load(Relaxed), 0);
     }
 }
