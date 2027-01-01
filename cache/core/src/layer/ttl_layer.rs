@@ -110,14 +110,15 @@ impl Drop for MergeInFlight<'_> {
 ///
 /// A pass copies the survivors of a few segments, so it ends in far less on
 /// an unloaded core: the bound is for a pass whose thread is descheduled.
-/// The budget is the write's, not the wait's: `TieredCache` makes up to ten
-/// eviction attempts per pass of `ensure_space`, and up to 64 attempts and
-/// 4,096 yields in `write_layer1_pinned`, each of which may reach the wait.
-/// Each of those two opens a budget of its own ([`MergeWaitBudget`]), so one
-/// SET waits at most twice this, plus one scheduler time slice per budget
-/// when the clock is read after a `yield_now` that returned late. Once it is
-/// spent a pass evicts a segment whole instead of waiting. A call of the
-/// layer outside such a budget waits at most this long.
+/// The budget is the write's, not the wait's: `TieredCache::ensure_space`
+/// makes up to ten eviction rounds, and `evict_sole_segments` ten more, and
+/// `write_layer1_pinned` up to 64 attempts and 4,096 yields, each of which
+/// may reach the wait. Each of those two opens a budget of its own
+/// ([`MergeWaitBudget`]), so one SET waits at most twice this, plus one
+/// scheduler time slice per budget when the clock is read after a
+/// `yield_now` that returned late. Once it is spent a pass evicts a segment
+/// whole instead of waiting. A call of the layer outside such a budget
+/// waits at most this long.
 ///
 /// The server retries a refused SET for 1 ms, every 50 us
 /// (`server/src/connection.rs`).
