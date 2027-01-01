@@ -427,7 +427,7 @@ fn a_full_table_eviction_passes_over_the_key_being_created() {
             (ValueType::Set, b"k3"),
         ] {
             assert!(
-                !cache.evict_collection(value_type, key),
+                matches!(cache.evict_collection(value_type, key), Evicted::Nothing),
                 "{policy:?} {value_type:?}: evicted the key being created"
             );
             assert_eq!(cache.collection_type(key), Some(value_type), "{policy:?}");
@@ -469,9 +469,9 @@ fn a_full_table_evicts_the_least_read_of_its_sample() {
     );
 }
 
-/// Many writers creating hashes in a full table: each slot freed can be
-/// taken by another writer's create, so a create tries more than once, and
-/// none is refused.
+/// Many writers creating hashes in a full table: an eviction can lose its
+/// victim to another writer's, so a create tries more than once, and none is
+/// refused.
 #[test]
 fn concurrent_creates_in_a_full_table_are_not_refused() {
     const THREADS: u32 = 16;
@@ -643,31 +643,230 @@ fn rewriting_a_field_does_not_grow_the_count() {
     }
 }
 
-/// A create that finds no slot evicts `FULL_TABLE_EVICTIONS` times and no
-/// more: an eviction after its last try would lose an item for nothing.
-#[test]
-fn a_refused_create_does_not_evict_after_its_last_try() {
-    let cache = cache(EvictionPolicy::Lfu, 8, 64 * 1024 * 1024);
-    let slots = (1 << 8) * 8 / 4;
+/// The policies that fill a table's hash slots: S3-FIFO's queues evict
+/// before they are all taken.
+const FILLING_POLICIES: [EvictionPolicy; 2] = [EvictionPolicy::Lfu, EvictionPolicy::Random];
+
+/// A table of `2^power` hashtable buckets, its hash slots all taken by `c{i}`.
+fn full_table(policy: EvictionPolicy, power: u8) -> (HeapCache, usize) {
+    let cache = cache(policy, power, 64 * 1024 * 1024);
+    let slots = (1 << power) * 8 / 4;
     for i in 0..slots {
         cache
             .hset(format!("c{i}").as_bytes(), b"f", b"v", None)
             .unwrap();
     }
-    assert_eq!(cache.hash_count(), slots, "the table is not full");
-    // Every slot freed is taken at once, as by other writers' creates.
-    fn take(cache: &HeapCache) {
-        cache.hash_storage.allocate().expect("the slot freed");
+    assert_eq!(
+        cache.hash_count(),
+        slots,
+        "{policy:?}: the table is not full"
+    );
+    (cache, slots)
+}
+
+/// Run `f` on a thread of its own, and fail if it has not returned within
+/// a minute: a create that cannot find a slot must not spin.
+fn bounded<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(f()).unwrap());
+    rx.recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the create did not return")
+}
+
+/// A create in a full table takes the slot its eviction freed: no other
+/// create can take it between the eviction and the create's use of it.
+#[test]
+fn a_create_takes_the_slot_its_eviction_freed() {
+    for policy in FILLING_POLICIES {
+        let (cache, slots) = full_table(policy, 4);
+        // Another writer's create, between the eviction and the take.
+        fn take(cache: &HeapCache) {
+            assert!(
+                cache.hash_storage.allocate().is_none(),
+                "the slot freed is free for any create"
+            );
+        }
         PAUSE.set(Some((Pause::SlotFreed, take)));
+        cache.hset(b"new", b"f", b"v", None).expect("HSET");
+        PAUSE.set(None);
+        assert_eq!(cache.hash_count(), slots, "{policy:?}");
+        assert!(
+            cache.hexists(b"new", b"f").unwrap(),
+            "{policy:?}: the create lost"
+        );
+        let left = (0..slots)
+            .filter(|i| cache.collection_type(format!("c{i}").as_bytes()).is_some())
+            .count();
+        assert_eq!(left, slots - 1, "{policy:?}: more than one evicted");
     }
-    PAUSE.set(Some((Pause::SlotFreed, take)));
-    let refused = cache.hset(b"new", b"f", b"v", None);
-    PAUSE.set(None);
-    assert_eq!(refused.map(|_| ()), Err(CacheError::OutOfMemory));
-    let left = (0..slots)
-        .filter(|i| cache.collection_type(format!("c{i}").as_bytes()).is_some())
-        .count();
-    assert_eq!(left, slots - FULL_TABLE_EVICTIONS);
+}
+
+thread_local! {
+    static EVICTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Index every hash in storage that the hashtable does not, under its slot's
+/// current generation.
+fn republish(cache: &HeapCache) {
+    for idx in 0..cache.hash_storage.capacity() as u32 {
+        let generation = cache.hash_storage.get(idx).unwrap().generation();
+        if let Some(key) = cache.hash_storage.get_key(idx, generation) {
+            let loc = TypedLocation::with_type(ValueType::Hash, idx, generation);
+            let _ = cache
+                .hashtable
+                .insert(&key, loc.to_location(), &cache.multi_type_verifier())
+                .expect("republish");
+        }
+    }
+}
+
+/// Run an HSET of a new key in `cache` on a thread of its own, with
+/// `on_evict` run, after republishing every hash, between each eviction's
+/// sample and its unlink. Returns how many evictions it made and its
+/// result.
+fn create_with(
+    cache: &Arc<HeapCache>,
+    on_evict: fn(&HeapCache),
+) -> (usize, Result<(), CacheError>) {
+    let cache = Arc::clone(cache);
+    bounded(move || {
+        thread_local! {
+            static ON_EVICT: std::cell::Cell<Option<fn(&HeapCache)>> =
+                const { std::cell::Cell::new(None) };
+        }
+        fn sample(cache: &HeapCache) {
+            republish(cache);
+            PAUSE.set(Some((Pause::Evict, evict)));
+        }
+        fn evict(cache: &HeapCache) {
+            EVICTIONS.set(EVICTIONS.get() + 1);
+            ON_EVICT.get().unwrap()(cache);
+            PAUSE.set(Some((Pause::Sample, sample)));
+        }
+        ON_EVICT.set(Some(on_evict));
+        EVICTIONS.set(0);
+        PAUSE.set(Some((Pause::Sample, sample)));
+        let result = cache.hset(b"new", b"f", b"v", None).map(|_| ());
+        PAUSE.set(None);
+        (EVICTIONS.get(), result)
+    })
+}
+
+/// A create whose every eviction finds its victim unlinked by another
+/// write that has not yet freed its slot (here, every entry unlinked
+/// between the sample and the unlink, the slots left as they are) is
+/// refused after `FULL_TABLE_WAITS + 1` of them, and does not spin.
+#[test]
+fn a_create_whose_evictions_are_all_lost_is_refused() {
+    for policy in FILLING_POLICIES {
+        let (cache, _) = full_table(policy, 4);
+        let (evictions, refused) = create_with(&Arc::new(cache), |cache| cache.hashtable.clear());
+        assert_eq!(refused, Err(CacheError::OutOfMemory), "{policy:?}");
+        assert_eq!(evictions, FULL_TABLE_WAITS + 1, "{policy:?}");
+    }
+}
+
+/// A create whose every eviction loses its victim to another write that
+/// frees the slot (here, every entry unlinked and every slot freed and
+/// taken again, by the same key, between each sample and its unlink) passes
+/// over at most the table's slot count of them, then is refused.
+#[test]
+fn a_create_whose_victims_are_all_freed_by_others_is_refused() {
+    for policy in FILLING_POLICIES {
+        let (cache, slots) = full_table(policy, 4);
+        let (evictions, refused) = create_with(&Arc::new(cache), |cache| {
+            cache.hashtable.clear();
+            for idx in 0..cache.hash_storage.capacity() as u32 {
+                let generation = cache.hash_storage.get(idx).unwrap().generation();
+                let key = cache.hash_storage.get_key(idx, generation).unwrap();
+                cache.hash_storage.reclaim(idx);
+                cache.hash_storage.init_slot(idx, &key, None, 0);
+            }
+        });
+        assert_eq!(refused, Err(CacheError::OutOfMemory), "{policy:?}");
+        assert_eq!(evictions, slots + 1, "{policy:?}");
+    }
+}
+
+/// A table whose slots are all taken by creates that have not written
+/// their collections has nothing to evict: a create waits on them for
+/// `FULL_TABLE_WAITS` rounds, then is refused, and does not spin.
+#[test]
+fn a_table_with_nothing_to_evict_refuses_a_create() {
+    for policy in POLICIES {
+        let cache = Arc::new(cache(policy, 8, 64 * 1024 * 1024));
+        while cache.hash_storage.allocate().is_some() {}
+        let (rounds, refused) = bounded({
+            let cache = Arc::clone(&cache);
+            move || {
+                fn count(_: &HeapCache) {
+                    EVICTIONS.set(EVICTIONS.get() + 1);
+                    PAUSE.set(Some((Pause::Sample, count)));
+                }
+                EVICTIONS.set(0);
+                PAUSE.set(Some((Pause::Sample, count)));
+                let refused = cache.hset(b"new", b"f", b"v", None).map(|_| ());
+                PAUSE.set(None);
+                (EVICTIONS.get(), refused)
+            }
+        });
+        assert_eq!(refused, Err(CacheError::OutOfMemory), "{policy:?}");
+        assert_eq!(rounds, FULL_TABLE_WAITS + 1, "{policy:?}");
+    }
+}
+
+/// The sample passes over a create that has written its collection but not
+/// yet published it: with every slot but one held by such creates, a create
+/// evicts the one collection published, in its first round.
+#[test]
+fn a_full_table_eviction_passes_over_unpublished_creates() {
+    for policy in FILLING_POLICIES {
+        let cache = cache(policy, 8, 64 * 1024 * 1024);
+        cache.hset(b"published", b"f", b"v", None).unwrap();
+        while let Some((idx, _)) = cache.hash_storage.allocate() {
+            let key = format!("u{idx}");
+            cache.hash_storage.init_slot(idx, key.as_bytes(), None, 0);
+        }
+        assert!(
+            matches!(
+                cache.evict_collection(ValueType::Hash, b"new"),
+                Evicted::Slot(_)
+            ),
+            "{policy:?}: sampled a create not yet published"
+        );
+        assert_eq!(cache.collection_type(b"published"), None, "{policy:?}");
+    }
+}
+
+/// `reclaim` keeps the slot off the free list for lists and sets too.
+#[test]
+fn a_create_of_any_type_keeps_the_slot_its_eviction_freed() {
+    for (name, write) in WRITES {
+        let cache = cache(EvictionPolicy::Lfu, 8, 64 * 1024 * 1024);
+        let slots = (1 << 8) * 8 / 4;
+        for i in 0..slots {
+            write(&cache, format!("c{i}").as_bytes(), b"v").unwrap();
+        }
+        fn take(cache: &HeapCache) {
+            let free = [
+                cache.hash_storage.occupied() as usize == cache.hash_storage.capacity()
+                    && cache.hash_storage.allocate().is_some(),
+                cache.list_storage.occupied() as usize == cache.list_storage.capacity()
+                    && cache.list_storage.allocate().is_some(),
+                cache.set_storage.occupied() as usize == cache.set_storage.capacity()
+                    && cache.set_storage.allocate().is_some(),
+            ];
+            assert_eq!(free, [false; 3], "the slot freed is free for any create");
+            EVICTIONS.set(1);
+        }
+        EVICTIONS.set(0);
+        PAUSE.set(Some((Pause::SlotFreed, take)));
+        write(&cache, b"new", b"v").unwrap();
+        PAUSE.set(None);
+        assert_eq!(EVICTIONS.get(), 1, "{name}: no eviction kept its slot");
+        let n = cache.hash_count() + cache.list_count() + cache.set_count();
+        assert_eq!(n, slots, "{name}");
+    }
 }
 
 /// Collection writes count towards the next calibration of the
