@@ -203,12 +203,25 @@ reach. The server keeps below it in this way:
   zero-copy bytes in flight. A reply that would take it past the budget is
   sent by copy. The metric `zero_copy_fallbacks` counts these. With an
   infinite limit or `CAP_IPC_LOCK` there is no budget.
-- Other processes of the same user can still use up the allowance. If a
-  send fails anyway, the server closes that connection: a lost reply would
-  make the later replies answer the wrong requests. The metric
-  `send_failures` counts the sends the kernel refused for want of memory
-  (`ENOMEM`, `ENOBUFS`). It does not count clients that disconnect in
-  mid-reply. Clients reconnect and retry.
+- Other processes of the same user can still use up the allowance: two
+  servers of one user on one machine, in a rolling restart or one per NUMA
+  node, share it. If a send fails anyway, the server closes that
+  connection: a lost reply would make the later replies answer the wrong
+  requests. The metric `send_failures` counts the sends the kernel refused
+  for want of memory (`ENOMEM`, `ENOBUFS`). It does not count clients that
+  disconnect in mid-reply. Clients reconnect and retry.
+- Such a failure pauses zero copy for the whole process, so that only the
+  sends already in flight are lost: the replies after it go by copy, and
+  `zero_copy_fallbacks` counts them too. The server logs a warning and
+  `zero_copy_pauses` counts the pause. After a second, one send tries zero
+  copy again. If it succeeds, zero copy resumes (`zero_copy_resumes`, and
+  an info log); if it fails, its connection is closed and the pause
+  doubles, up to 64 seconds. When a send is refused again sooner after zero
+  copy resumed than the last pause lasted, there is room for one send but
+  not for all of them, and the pause doubles too; once zero copy has lasted
+  longer than that, the next pause is a second again. A
+  `zero_copy_pauses` that keeps growing means other processes of the user
+  hold the allowance: raise the limit.
 
 The budget is half of what the soft limit leaves after a reserve for the
 io_uring rings, and the reserve grows with the number of workers:
@@ -322,7 +335,9 @@ Key metrics:
 | `bytes_received_total` | Total bytes received |
 | `bytes_sent_total` | Total bytes sent |
 | `send_failures` | Connections closed because the kernel refused a reply send for want of memory, `ENOMEM` or `ENOBUFS` (see [Locked Memory](#locked-memory-rlimit_memlock)) |
-| `zero_copy_fallbacks` | Replies sent by copy because the zero-copy memlock budget was spent |
+| `zero_copy_fallbacks` | Replies sent by copy because the zero-copy memlock budget was spent, or while zero copy was paused after a failure |
+| `zero_copy_pauses` | Times zero copy was paused, or the pause doubled, because the kernel refused a zero-copy send for want of locked memory |
+| `zero_copy_resumes` | Times zero copy resumed after a pause |
 | `cache_admission_bypasses` | Segment backend, `policy = "s3fifo"`: SETs stored in the main cache because the small queue could make no space. Its segments are held while GETs still send from them and large SETs are still received into them, or other workers' writes and evictions have taken them. A count that keeps growing means the small queue is too small for that load: such items skip admission and can evict hot items from the main cache |
 
 ### Grafana Dashboard
