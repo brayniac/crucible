@@ -65,7 +65,7 @@ def pooled(rs):
     w = lambda key, wkey: sum(r[key] * r[wkey] for r in rs) / sum(r[wkey] for r in rs)
     out = dict(seeds=len(rs), events=k, attempts=n, rate=k / n,
                lo=lo / n, hi=hi / n, rmin=min(rates), rmax=max(rates),
-               mismatches=sum(r.get("mismatches", 0) for r in rs),
+               mismatches=sum(r.get("mismatches", 0) for r in rs) if all(r.get("real") for r in rs) else "model only",
                hit_scanned=w("hit_scanned", "hits"),
                hit_lines_prefetch=w("hit_lines_prefetch", "hits"),
                hit_lines_none=w("hit_lines_none", "hits"),
@@ -116,8 +116,8 @@ def table(cells, prefix, loads):
         print("|---|---|---|---|---|---|---|---|---|---|---|")
         print("\n".join(rows))
 
-if __name__ == "__main__":
-    d = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "results")
+if __name__ == "__main__" and "--decide" not in sys.argv:
+    d = sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("--") else os.path.join(os.path.dirname(os.path.abspath(__file__)), "results")
     cells = load(d)
     if "--json" in sys.argv:
         print(json.dumps({k: pooled(v) for k, v in cells.items()}, indent=1)); sys.exit()
@@ -125,3 +125,42 @@ if __name__ == "__main__":
                           ("main", ["0.70", "0.75", "0.80", "0.85", "0.90"]),
                           ("ghost", ["0.80", "0.85"]), ("large", ["0.80", "0.85"])]:
         table(cells, prefix, loads)
+
+# Mean-field predictions (meanfield.py), refusals per attempt, N = 2..8.
+PRED = {
+    "0.70": [1.9e-3, 3.3e-8, 8.4e-17, 3.6e-30, 2.1e-49, 1e-75, 1.9e-110],
+    "0.75": [1.1e-2, 2.1e-5, 8.2e-10, 3.8e-16, 1.6e-24, 5.2e-35, 1e-47],
+    "0.80": [3.8e-2, 1.2e-3, 8.4e-6, 1.2e-8, 3.2e-12, 1.4e-16, 9.3e-22],
+    "0.85": [1.0e-1, 1.6e-2, 1.4e-3, 8.6e-5, 3.6e-6, 1.1e-7, 2.5e-9],
+    "0.90": [2.3e-1, 8.8e-2, 2.9e-2, 8.4e-3, 2.3e-3, 5.8e-4, 1.4e-4],
+}
+
+def decision(cells):
+    print("\n## Decision rule and prediction\n")
+    for load in ["0.70", "0.75", "0.80", "0.85", "0.90"]:
+        got = {a: pooled(cells[f"main-{a}-{load}"]) for a in ARMS if cells.get(f"main-{a}-{load}")}
+        if not got: continue
+        print(f"\n### load {load}\n")
+        for arm, n in zip("ABCDEFG", range(2, 9)):
+            p = got.get(arm)
+            if not p: continue
+            pred = PRED[load][n - 2]
+            ratio = p["rate"] / pred if pred > 0 else float("inf")
+            print(f"- {n} choices: measured {fmt(p['rate'])} [{fmt(p['lo'])}, {fmt(p['hi'])}], "
+                  f"predicted {pred:.2g}, measured/predicted {ratio:.3g}, "
+                  f"95% upper < 1e-6: {p['hi'] < 1e-6}")
+        for c in "HI":
+            p = got.get(c)
+            if not p: continue
+            within = p["miss_lines"] <= 8
+            rivals = {a: q for a, q in got.items() if a in "ABCDEFG" and q["miss_lines"] <= p["miss_lines"]}
+            beats = [a for a, q in rivals.items() if p["hi"] < q["lo"]]
+            passed = within and len(beats) == len(rivals) and p["events"] >= 0
+            ties = [a for a, q in rivals.items() if q["events"] == 0 and p["events"] == 0]
+            print(f"- {ARMS[c]}: {p['miss_lines']:.0f} lines/miss (<= 8: {within}); "
+                  f"upper {fmt(p['hi'])}; rivals {''.join(sorted(rivals))}; "
+                  f"beats {''.join(sorted(beats))}; zero-event ties {''.join(sorted(ties))}; "
+                  f"rule passes: {passed}")
+
+if __name__ == "__main__" and "--decide" in sys.argv:
+    decision(load(os.path.join(os.path.dirname(os.path.abspath(__file__)), "results")))
