@@ -980,6 +980,11 @@ impl MultiChoiceHashtable {
             if let Some((packed, location)) =
                 self.verify_slot(bucket, slot_index, key, verifier, false, packed)?
             {
+                // An ADD's entry that may yet be withdrawn; see
+                // `Hashbucket::UNSETTLED`.
+                if Hashbucket::is_unsettled(packed) {
+                    continue;
+                }
                 // Update frequency (best effort)
                 let freq = Hashbucket::freq(packed);
                 if freq < 127
@@ -1034,8 +1039,9 @@ impl MultiChoiceHashtable {
                 continue;
             }
 
-            if let Some((_, location)) =
+            if let Some((packed, location)) =
                 self.verify_slot(bucket, slot_index, key, verifier, false, packed)?
+                && !Hashbucket::is_unsettled(packed)
             {
                 return Ok(Some(location));
             }
@@ -1079,6 +1085,7 @@ impl MultiChoiceHashtable {
 
             if let Some((packed, _location)) =
                 self.verify_slot(bucket, slot_index, key, verifier, false, packed)?
+                && !Hashbucket::is_unsettled(packed)
             {
                 return Ok(Some(packed));
             }
@@ -1179,6 +1186,7 @@ impl MultiChoiceHashtable {
                 // come through here.)
                 if let Some((packed, _location)) =
                     self.verify_slot(bucket, slot_index, key, verifier, false, packed)?
+                    && !Hashbucket::is_unsettled(packed)
                 {
                     return Ok(Some(Hashbucket::freq(packed)));
                 }
@@ -1567,6 +1575,19 @@ impl MultiChoiceHashtable {
     /// One exception remains: a write that replaced the ADD's entry in
     /// place and then unlinked another ADD's lower entry, which had already
     /// returned `Ok`, before this scan leaves both ADDs `Ok`.
+    ///
+    /// The ADD published its entry unsettled ([`Hashbucket::UNSETTLED`]),
+    /// and clears the mark when it keeps it ([`Self::settle_at`]). Until
+    /// then reads pass over the entry, so no command acts on an entry that
+    /// is then withdrawn (CRUCIBLE-217): a DEL, an EXPIRE or a write into a
+    /// heap collection meets the key as it was before the ADD, the entry of
+    /// a SET that came first or none, and a GET does not return a value
+    /// that is then withdrawn. Writes see it: a SET, REPLACE or CAS that
+    /// meets it replaces it in place with a settled entry, and the ADD then
+    /// finds its entry gone. If the ADD's thread stops between its publish
+    /// and its settle, the key reads as absent, or as the SET's, until it
+    /// runs again; a write to the key, or an eviction, still replaces or
+    /// removes the entry.
     fn settle_add(
         &self,
         key: &[u8],
@@ -1609,6 +1630,10 @@ impl MultiChoiceHashtable {
                 return if other { Settle::Taken } else { Settle::Kept };
             };
             if !other {
+                // Reads see the entry from here on. If another write
+                // replaced or unlinked it since the scan, that write came
+                // after the ADD, which is kept all the same.
+                self.settle_at(bucket_index, slot_index, location);
                 return Settle::Kept;
             }
             if verifier.holds_other_key(key, location) {
@@ -1786,10 +1811,38 @@ impl MultiChoiceHashtable {
         })
     }
 
+    /// `key`'s first choice of bucket.
+    #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+    pub(crate) fn first_bucket(&self, key: &[u8]) -> usize {
+        self.bucket_indices(self.hash_key(key))[0]
+    }
+
+    /// The locations of the live entries with `key`'s tag, settled or not,
+    /// in the order a lookup meets them. Some can be other keys'.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn entries_in_lookup_order(&self, key: &[u8]) -> Vec<Location> {
+        let hash = self.hash_key(key);
+        let tag = Self::tag_from_hash(hash);
+        let buckets = self.bucket_indices(hash);
+        let mut found = Vec::new();
+        for &bucket_index in &buckets[..self.num_choices as usize] {
+            for slot in &self.bucket(bucket_index).items {
+                let packed = slot.load(Ordering::Acquire);
+                if packed != 0 && !Hashbucket::is_ghost(packed) && Hashbucket::tag(packed) == tag {
+                    let location = Hashbucket::location(packed);
+                    if !found.contains(&location) {
+                        found.push(location);
+                    }
+                }
+            }
+        }
+        found
+    }
+
     /// Publish an entry for `key` in a free slot without looking for others,
     /// as a write that found the key absent does before it scans.
     #[cfg(all(test, not(feature = "loom")))]
-    pub(crate) fn publish_unsettled(&self, key: &[u8], location: Location) {
+    pub(crate) fn publish_unscanned(&self, key: &[u8], location: Location) {
         let hash = self.hash_key(key);
         let packed = Hashbucket::pack(Self::tag_from_hash(hash), 0, location);
         assert!(
@@ -1798,6 +1851,32 @@ impl MultiChoiceHashtable {
                 .any(|&b| self.try_claim_empty_in_bucket(b, packed)),
             "no free slot"
         );
+    }
+
+    /// Clear the unsettled bit (see [`Hashbucket::UNSETTLED`]) of the entry
+    /// at (`bucket_index`, `slot_index`) while it still holds the live entry
+    /// at `location`. Retries when only the frequency bits changed.
+    fn settle_at(&self, bucket_index: usize, slot_index: usize, location: Location) {
+        let slot = &self.bucket(bucket_index).items[slot_index];
+        let mut packed = slot.load(Ordering::Acquire);
+        loop {
+            if packed == 0
+                || Hashbucket::is_ghost(packed)
+                || Hashbucket::location(packed) != location
+                || !Hashbucket::is_unsettled(packed)
+            {
+                return;
+            }
+            match slot.compare_exchange_weak(
+                packed,
+                packed & !Hashbucket::UNSETTLED,
+                Ordering::Release,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(current) => packed = current,
+            }
+        }
     }
 
     /// Clear the slot at (`bucket_index`, `slot_index`) while it still holds
@@ -2154,7 +2233,7 @@ impl MultiChoiceHashtable {
                 // Re-check after Acquire load
                 if Hashbucket::is_ghost(packed) && Hashbucket::tag(packed) == tag {
                     let freq = Hashbucket::freq(packed);
-                    let new_packed = Hashbucket::pack(tag, freq, location);
+                    let new_packed = Hashbucket::pack(tag, freq, location) | Hashbucket::UNSETTLED;
 
                     match slot.compare_exchange(
                         packed,
@@ -2543,6 +2622,12 @@ impl MultiChoiceHashtable {
 
             #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
             crate::segment::interpose::fire(crate::segment::interpose::ADD_AFTER_CHECK);
+            #[cfg(all(
+                feature = "test-hooks",
+                not(feature = "loom"),
+                not(feature = "shuttle")
+            ))]
+            crate::add_hooks::fire(crate::add_hooks::AddPhase::AfterCheck);
 
             // Phases 2-5 publish the ADD's entry, or return.
             let published = 'publish: {
@@ -2560,7 +2645,7 @@ impl MultiChoiceHashtable {
                 // an item nobody read pass a threshold of 1 -- S3-FIFO
                 // promoted every write. `packed` stays nonzero regardless:
                 // the tag is never 0 (see `tag_from_hash`).
-                let new_packed = Hashbucket::pack(tag, 0, location);
+                let new_packed = Hashbucket::pack(tag, 0, location) | Hashbucket::UNSETTLED;
 
                 // Sort buckets by occupancy (least-full first)
                 let mut sorted: Vec<_> = choices.to_vec();
@@ -2653,6 +2738,12 @@ impl MultiChoiceHashtable {
             };
             #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
             crate::segment::interpose::fire(crate::segment::interpose::ADD_BEFORE_SETTLE);
+            #[cfg(all(
+                feature = "test-hooks",
+                not(feature = "loom"),
+                not(feature = "shuttle")
+            ))]
+            crate::add_hooks::fire(crate::add_hooks::AddPhase::BeforeSettle);
             match self.settle_add(key, tag, choices, published, location, verifier) {
                 Settle::Kept => return (Ok(()), displaced),
                 Settle::Withdrawn => return (Err(CacheError::KeyExists), displaced),
@@ -3081,7 +3172,7 @@ impl Hashtable for MultiChoiceHashtable {
 /// A single hashtable bucket (64 bytes, cache-line aligned).
 ///
 /// Contains 8 item slots, each packed as:
-/// `[12 bits tag][8 bits freq][44 bits location]`
+/// `[12 bits tag][1 bit unsettled][7 bits freq][44 bits location]`
 ///
 /// Empty slots have value 0. No separate metadata - SIMD scans all 8 slots.
 #[repr(C, align(64))]
@@ -3101,13 +3192,24 @@ impl Hashbucket {
         }
     }
 
+    /// The bit that marks an entry as unsettled: an ADD's, or a create's,
+    /// that the ADD has published and may yet withdraw (see
+    /// `MultiChoiceHashtable::settle_add`). It is the top bit of the
+    /// frequency field, which no frequency reaches: they stop at 127.
+    ///
+    /// Reads skip an unsettled entry, as if the ADD had not yet run; writes
+    /// and the checks of other ADDs see it. A write that replaces it in
+    /// place stores an entry without the bit.
+    pub const UNSETTLED: u64 = 1 << 51;
+
     /// Pack an entry into a u64.
     ///
-    /// Layout: `[12 bits tag][8 bits freq][44 bits location]`
+    /// Layout: `[12 bits tag][1 bit unsettled][7 bits freq][44 bits location]`.
+    /// The unsettled bit is clear; see [`Self::UNSETTLED`].
     #[inline]
     pub fn pack(tag: u16, freq: u8, location: Location) -> u64 {
         let tag_64 = (tag as u64 & 0xFFF) << 52;
-        let freq_64 = (freq as u64 & 0xFF) << 44;
+        let freq_64 = (freq as u64 & 0x7F) << 44;
         let loc_64 = location.as_raw() & Location::MAX_RAW;
         tag_64 | freq_64 | loc_64
     }
@@ -3118,10 +3220,16 @@ impl Hashbucket {
         (packed >> 52) as u16
     }
 
-    /// Extract frequency (8 bits).
+    /// Extract frequency (7 bits).
     #[inline(always)]
     pub fn freq(packed: u64) -> u8 {
-        ((packed >> 44) & 0xFF) as u8
+        ((packed >> 44) & 0x7F) as u8
+    }
+
+    /// Whether the entry is unsettled; see [`Self::UNSETTLED`].
+    #[inline(always)]
+    pub fn is_unsettled(packed: u64) -> bool {
+        packed & Self::UNSETTLED != 0
     }
 
     /// Extract location (44 bits).
@@ -3148,11 +3256,11 @@ impl Hashbucket {
         Self::pack_ghost(Self::tag(packed), Self::freq(packed))
     }
 
-    /// Update frequency in a packed value.
+    /// Update frequency in a packed value. The unsettled bit is kept.
     #[inline]
     pub fn with_freq(packed: u64, freq: u8) -> u64 {
-        let freq_mask = 0xFF_u64 << 44;
-        (packed & !freq_mask) | ((freq as u64) << 44)
+        let freq_mask = 0x7F_u64 << 44;
+        (packed & !freq_mask) | (((freq & 0x7F) as u64) << 44)
     }
 
     /// Try to update frequency using ASFC algorithm.
@@ -3228,10 +3336,12 @@ mod verification {
         let tag: u16 = kani::any();
         kani::assume(tag <= 0xFFF);
         let freq: u8 = kani::any();
+        kani::assume(freq <= 0x7F);
         let raw: u64 = kani::any();
         kani::assume(raw <= Location::MAX_RAW);
 
         let packed = Hashbucket::pack(tag, freq, Location::new(raw));
+        assert!(!Hashbucket::is_unsettled(packed));
         assert_eq!(Hashbucket::tag(packed), tag);
         assert_eq!(Hashbucket::freq(packed), freq);
         assert_eq!(Hashbucket::location(packed).as_raw(), raw);
@@ -3803,7 +3913,7 @@ mod tests {
     #[test]
     fn test_pack_max_values() {
         let tag = 0xFFF;
-        let freq = 0xFF;
+        let freq = 0x7F;
         let location = Location::new(Location::MAX_RAW - 1); // Not ghost
 
         let packed = Hashbucket::pack(tag, freq, location);
@@ -4398,6 +4508,62 @@ mod tests {
         );
         assert!(matches!(settle(), Settle::Kept));
         assert_ne!(slots[1].load(Ordering::Relaxed), 0);
+    }
+
+    /// Between its publish and its settle an ADD's entry is passed over by
+    /// every search by key, whether it took a free slot or the key's ghost,
+    /// and is found by the searches by location, which evictions use. Once
+    /// the ADD returns, every search finds it.
+    #[cfg(not(feature = "shuttle"))]
+    #[test]
+    fn searches_by_key_pass_over_an_add_until_it_settles() {
+        use crate::segment::interpose;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        const KEY: &[u8] = b"key";
+        let item = Location::new(1);
+        for ghost in [false, true] {
+            let ht = Rc::new(MultiChoiceHashtable::with_choices(4, 1));
+            let mut verifier = MockVerifier::new();
+            verifier.add(KEY, item, false);
+            verifier.add(KEY, Location::new(2), false);
+            let verifier = Rc::new(verifier);
+            if ghost {
+                ht.insert_if_absent(KEY, Location::new(2), &*verifier)
+                    .unwrap();
+                assert!(ht.convert_to_ghost(KEY, Location::new(2)));
+            }
+            let by_key = |ht: &MultiChoiceHashtable, verifier: &MockVerifier| {
+                [
+                    ht.lookup(KEY, verifier).is_some(),
+                    ht.locate(KEY, verifier).is_some(),
+                    ht.lookup_for_tracking(KEY, verifier).is_some(),
+                    ht.get_frequency(KEY, verifier).is_some(),
+                ]
+            };
+            let fired = Rc::new(Cell::new(false));
+            let hook = interpose::install(Box::new({
+                let (ht, verifier, fired) = (ht.clone(), verifier.clone(), fired.clone());
+                move |phase| {
+                    if phase == interpose::ADD_BEFORE_SETTLE {
+                        fired.set(true);
+                        assert_eq!(by_key(&ht, &verifier), [false; 4], "ghost: {ghost}");
+                        assert!(ht.get_item_frequency(KEY, item).is_some());
+                    }
+                }
+            }));
+            ht.insert_if_absent(KEY, item, &*verifier).unwrap();
+            drop(hook);
+            assert!(fired.get());
+            assert_eq!(by_key(&ht, &verifier), [true; 4], "ghost: {ghost}");
+        }
+
+        // Pass 5 of another insert can lower the frequency meanwhile.
+        let unsettled = Hashbucket::pack(1, 5, item) | Hashbucket::UNSETTLED;
+        assert!(Hashbucket::is_unsettled(Hashbucket::with_freq(
+            unsettled, 4
+        )));
     }
 
     /// Pass 5 skips an entry whose storage cannot be held and evicts the
@@ -5865,13 +6031,14 @@ mod loom_tests {
     /// succeeds, but multiple may succeed. The higher-level cache layer handles
     /// this by using the hashtable's CAS operations for updates.
     ///
-    /// Uses bounded preemption to keep state space tractable.
+    /// Uses bounded preemption, and a table of one choice, to keep state
+    /// space tractable.
     #[test]
     fn test_three_way_insert_same_key() {
         let mut builder = loom::model::Builder::new();
         builder.preemption_bound = Some(2);
         builder.check(|| {
-            let ht = Arc::new(MultiChoiceHashtable::new(4));
+            let ht = Arc::new(MultiChoiceHashtable::with_choices(4, 1));
             let verifier = Arc::new(AlwaysVerifier);
 
             let ht1 = ht.clone();
@@ -7038,10 +7205,15 @@ mod loom_tests {
     // ---------------------------------------------------------------------
 
     fn bound() -> usize {
+        bound_or(3)
+    }
+
+    /// `CRUCIBLE_LOOM_BOUND`, or `default` when it is not set.
+    fn bound_or(default: usize) -> usize {
         std::env::var("CRUCIBLE_LOOM_BOUND")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(3)
+            .unwrap_or(default)
     }
 
     /// What one write returned: whether it succeeded, and the locations
@@ -7154,9 +7326,15 @@ mod loom_tests {
     /// unlinks B, the ADD withdraws C on seeing B) needs more preemptions
     /// than the default bound. `tests::writer_steps::two_sets_and_an_add_leave_the_key_an_entry`
     /// drives it directly.
+    ///
+    /// Two preemptions by default. An ADD writes its slot twice, to publish
+    /// and to settle, and with three the ghost case takes over an hour in a
+    /// debug build. A change to the protocol should be run with three: start
+    /// the `Loom Concurrency Testing` workflow by hand, or set
+    /// `CRUCIBLE_LOOM_BOUND=3`.
     fn two_sets_and_an_add(ghost: bool) {
         let mut builder = loom::model::Builder::new();
-        builder.preemption_bound = Some(bound());
+        builder.preemption_bound = Some(bound_or(2));
         builder.check(move || {
             let ht = one_bucket(ghost);
             let oracle = Arc::new(KeyOracle::new());

@@ -21,6 +21,7 @@ smallvec = { workspace = true }
 tikv-jemalloc-ctl = { workspace = true, optional = true }
 
 [dev-dependencies]
+cache-core = { workspace = true, features = ["test-hooks"] }
 tempfile = "3"
 criterion = { workspace = true }
 tikv-jemallocator = { workspace = true }

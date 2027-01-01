@@ -56,6 +56,10 @@ jobs:
       - name: Run loom tests
         env:
           LOOM_MAX_PREEMPTIONS: ${{ github.event.inputs.max_preemptions || env.DEFAULT_MAX_PREEMPTIONS }}
+          # The hashtable's models of several writers have bounds of their
+          # own, lower for the slowest. Empty, as on a push or a pull
+          # request, keeps them; a run started by hand sets them all.
+          CRUCIBLE_LOOM_BOUND: ${{ github.event.inputs.max_preemptions }}
         run: |
           echo "Running loom concurrency tests:"
           echo "  Max preemptions: $LOOM_MAX_PREEMPTIONS"

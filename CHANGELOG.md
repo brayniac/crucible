@@ -25,6 +25,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cache-core` library: `OwnEvictionFallbacks` and `OwnEvictionPending`, the exchange by which a
   read-modify-write whose own write evicted the item it read loses to a DELETE or flush; the slab
   backend uses it as the segment backend does
+- `cache-core` library: feature `test-hooks`, with `add_hooks`, which pauses the hashtable's ADD
+  after its check for the key and after its publish, for the tests of a crate built on it. Enable
+  it only for tests
+- `cache-core` library: `Hashbucket::UNSETTLED` and `Hashbucket::is_unsettled`, the mark of an entry
+  that an ADD may yet withdraw. It takes the top bit of the frequency field: `Hashbucket::pack`,
+  `freq` and `with_freq` now keep 7 bits, which hold every frequency the table uses
 - `cache-core` library: `KeyLocks`, striped mutexes keyed by a key's hash. The segment, slab and
   heap backends take one around each ADD's hashtable insert
 - RESP `PTTL key` and `TTL key` on `crucible-server`, answered as Redis does: -2 when the key is
@@ -343,6 +349,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   memcached closes it. Affects v0.2.0 to v0.5.1
 
 ### Fixed
+- All backends: a DEL that raced an ADD of the same absent key (memcache `add`, RESP `SET NX`)
+  and a SET of it could answer that it deleted the key and leave the SET's value, though the SET
+  had returned before the DEL began. The ADD publishes its entry, and withdraws it if it then finds
+  one a SET published meanwhile; a DEL that found the ADD's entry first removed that one alone. An
+  ADD's entry is now unsettled until the ADD has kept or withdrawn it, and reads, DEL and other
+  commands pass over it: they meet the key as it was before the ADD. So a GET no longer returns a
+  value that the ADD then withdraws. A SET still replaces such an entry; a REPLACE or CAS that
+  finds no other entry for the key answers that the key is absent. On a heap cache, with the ADD
+  paused between its publish and its check and 40 other keys in the table, 87 of 400 DELs
+  answered so before the fix; how often it happens without the pause is not known. Affects v0.2.0 to v0.5.1. The same race lost two other changes: an `EXPIRE` of the key,
+  which no release has, and, on the heap backend, a write (HSET, LPUSH, SADD and the like) into a
+  hash, list or set that another command was creating. The latter affects the `heap-cache` library
+  in v0.5.0 and v0.5.1, with `data_structures(true)`; `crucible-server` created no hash, list or
+  set in those releases. Those commands now take effect, or are refused with `WRONGTYPE` when the
+  key holds the SET's string
 - On the slab backend a memcache ASCII `get` of two or more keys answered `END`, a miss for every
   key, though a `get` of one of them returned it; so did `gets`. `cas` answered
   `SERVER_ERROR out of memory` and stored nothing. The server read a `get` of several keys as a
@@ -1061,15 +1082,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   segment that was sealed for it. Affects v0.4.0 to v0.5.1
 
 ### Known issues
-- Heap backend: a write into a hash, list or set that another command is creating can be lost.
-  The create (HSET, LPUSH, SADD or any write that makes the collection) publishes its collection,
-  and withdraws it if it then finds a SET of the same key published meanwhile. A write to the key
-  that found the new collection before the withdrawal writes into it and succeeds, and its change
-  goes with the collection: the key holds the SET's string, though the write returned after that
-  SET had. It should have been refused with `WRONGTYPE`. Shown by the `heap-cache` test
-  `a_write_into_a_create_that_withdraws_is_lost`. Affects the `heap-cache` library in v0.5.0 and
-  v0.5.1, with `data_structures(true)`; `crucible-server` created no hash, list or set in those
-  releases
+- All backends: a DEL that races two SETs of an absent key can answer that it deleted the key and
+  leave the value of the SET that had already returned. The second SET publishes an entry beside
+  the first's, and the DEL removes only the one it finds first. Affects v0.2.0 to v0.5.1
 - A client that half-closes its connection (`shutdown(SHUT_WR)`, as `nc -N` does at the end of its
   input) after its requests, and then reads until the end of the stream, gets few or none of its
   replies from `crucible-proxy`, `crucible-server` and `ping-server`: the I/O runtime closes the

@@ -2191,6 +2191,81 @@ mod tests {
         assert_eq!(class.bytes_used(), 0);
     }
 
+    /// A DEL after a SET of a key returned, while an ADD of the key has
+    /// published an entry it will withdraw, removes the SET's value
+    /// (CRUCIBLE-217): the key is absent, or holds the ADD's value and the
+    /// ADD succeeded, as it does when it runs after the DEL. The ADD's entry
+    /// is unsettled until it settles, and the DEL passes over it. Before, a
+    /// DEL that met the ADD's entry first removed it alone and answered
+    /// `true`, and the SET's value stayed.
+    ///
+    /// Which entry a lookup meets first depends on where the two land, so
+    /// this runs over many keys, in a table with other keys in it, and
+    /// checks that some of them put the ADD's entry first.
+    #[cfg(not(feature = "loom"))]
+    #[test]
+    fn a_del_beside_an_add_that_withdraws_takes_effect() {
+        use cache_core::add_hooks::{self, AddPhase};
+        use std::cell::Cell;
+        use std::rc::Rc;
+        const ROUNDS: u32 = 150;
+        let ttl = Duration::from_secs(3600);
+        let (mut first, mut wrong) = (0, Vec::new());
+        // One cache for every round: building one takes most of a round.
+        let cache = Rc::new(
+            SlabCacheBuilder::new()
+                .heap_size(4 * 1024 * 1024)
+                .slab_size(64 * 1024)
+                .hashtable_power(8)
+                .build()
+                .unwrap(),
+        );
+        for i in 0..200u32 {
+            cache.set_item(&i.to_le_bytes(), b"x", ttl).unwrap();
+        }
+        for n in 0..ROUNDS {
+            let key = [b"key".as_slice(), &n.to_be_bytes()].concat();
+            let set = Rc::new(Cell::new(None));
+            let outcome = Rc::new(Cell::new(None));
+            let _hook = {
+                let (cache, key, set, outcome) =
+                    (cache.clone(), key.clone(), set.clone(), outcome.clone());
+                add_hooks::install(move |phase| match phase {
+                    AddPhase::AfterCheck if set.get().is_none() => {
+                        cache.set_item(&key, b"set", ttl).unwrap();
+                        let verifier = cache.allocator.verifier();
+                        set.set(cache.hashtable.lookup(&key, &verifier).map(|(l, _)| l));
+                    }
+                    AddPhase::BeforeSettle if outcome.get().is_none() => {
+                        let order = cache.hashtable.entries_in_lookup_order(&key);
+                        let add_first = order.first().is_some_and(|&l| Some(l) != set.get())
+                            && order.iter().any(|&l| Some(l) == set.get());
+                        outcome.set(Some((add_first, cache.delete_item(&key))));
+                    }
+                    _ => {}
+                })
+            };
+            let add_ok = cache.add_item(&key, b"add", ttl).is_ok();
+            drop(_hook);
+            let (add_first, deleted) = outcome.get().expect("the DEL did not run");
+            first += add_first as u32;
+            let right = !deleted
+                || match cache.get_item(&key) {
+                    None => true,
+                    Some(v) => add_ok && v == b"add",
+                };
+            if !right {
+                wrong.push(n);
+            }
+        }
+        assert!(first > 0, "no round put the ADD's entry first");
+        assert!(
+            wrong.is_empty(),
+            "{} of {ROUNDS} DELs answered true and left the SET's value ({first} put the ADD's entry first): {wrong:?}",
+            wrong.len()
+        );
+    }
+
     fn create_test_cache() -> SlabCache {
         SlabCacheBuilder::new()
             .heap_size(4 * 1024 * 1024) // 4MB
