@@ -513,7 +513,10 @@ mod tests {
             assert!(matches!(w.as_mut().poll(&mut cx), Poll::Ready(Some(_))));
         }
         assert_eq!(waiting(), 0);
-        assert!(pool.borrow_mut().allocate().is_none(), "none went to the pool");
+        assert!(
+            pool.borrow_mut().allocate().is_none(),
+            "none went to the pool"
+        );
     }
 
     /// A waiter whose task is dropped leaves the list, and a buffer handed
