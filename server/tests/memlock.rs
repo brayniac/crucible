@@ -870,3 +870,51 @@ fn zero_copy_resumes_once_the_allowance_is_free() {
     assert!(got == reply(0));
     assert_eq!(metric(&server, "zero_copy_fallbacks"), fallbacks);
 }
+
+/// A reply of a 2 KB value once the pause has run out: ringline sends a
+/// batch that small by copy, so it must not be the probe. Were it, it would
+/// succeed and end the pause though the allowance is still used up.
+#[test]
+#[serial]
+fn a_small_reply_after_the_pause_does_not_end_it() {
+    if skip() {
+        return;
+    }
+    let server = start_with(
+        None,
+        &[("CRUCIBLE_ZERO_COPY_PAUSE_MS", "200")],
+        SMALL_SEGMENTS,
+    );
+    load(server.addr);
+    let small = format!("{:02048}", 7).into_bytes();
+    let mut s = TcpStream::connect(server.addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s.write_all(&cmd(&[b"SET", b"small", &small])).unwrap();
+    let mut ok = [0u8; 5];
+    s.read_exact(&mut ok).unwrap();
+    assert_eq!(&ok, b"+OK\r\n");
+    set_soft_memlock(&server, Some(SQUEEZED));
+    first_refused_round(&server);
+    assert_eq!(metric(&server, "zero_copy_pauses"), 1);
+    std::thread::sleep(Duration::from_millis(400));
+    let mut want = b"$2048\r\n".to_vec();
+    want.extend_from_slice(&small);
+    want.extend_from_slice(b"\r\n");
+    for _ in 0..3 {
+        s.write_all(&cmd(&[b"GET", b"small"])).unwrap();
+        let mut got = vec![0u8; want.len()];
+        s.read_exact(&mut got).unwrap();
+        assert!(got == want, "wrong reply to the small GET");
+    }
+    assert_eq!(
+        metric(&server, "zero_copy_resumes"),
+        0,
+        "a reply sent by copy ended the pause"
+    );
+    // The probe is still to come: a large reply takes it, is refused, and
+    // the pause begins again.
+    let _ = pipelined_gets(server.addr);
+    assert_eq!(metric(&server, "zero_copy_pauses"), 2);
+    assert_eq!(metric(&server, "zero_copy_resumes"), 0);
+    set_soft_memlock(&server, None);
+}
