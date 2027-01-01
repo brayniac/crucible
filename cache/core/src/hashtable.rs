@@ -251,6 +251,10 @@ pub trait Hashtable: Send + Sync {
     /// This also increments the frequency counter (probabilistically for
     /// values > 16 using the ASFC algorithm).
     ///
+    /// An entry that a running [`Hashtable::insert_if_absent`] has published
+    /// and may yet withdraw is passed over, here and by every other search
+    /// by key.
+    ///
     /// # Returns
     /// `Some((location, frequency))` if found, `None` if not found or ghost.
     fn lookup(&self, key: &[u8], verifier: &impl KeyVerifier) -> Option<(Location, u8)>;
@@ -316,7 +320,8 @@ pub trait Hashtable: Send + Sync {
     ///   own, so a duplicate only that scan saw is left.
     /// - A write that withdraws its entry leaves the key absent until it
     ///   runs again if the entry it withdrew for is removed meanwhile, as an
-    ///   ADD removes its own on seeing another. When the write had replaced
+    ///   ADD removes its own on seeing another, or is an ADD's that has not
+    ///   settled, which lookups pass over. When the write had replaced
     ///   an entry in place, that is a key whose earlier SET has returned.
     /// - Two ADDs can both return `Ok` when a third write replaces one's
     ///   entry in place and unlinks the other's before the first scans. A

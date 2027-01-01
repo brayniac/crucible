@@ -352,7 +352,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one a SET published meanwhile; a DEL that found the ADD's entry first removed that one alone. An
   ADD's entry is now unsettled until the ADD has kept or withdrawn it, and reads, DEL and other
   commands pass over it: they meet the key as it was before the ADD. So a GET no longer returns a
-  value that the ADD then withdraws. Writes (SET, REPLACE, CAS) still replace such an entry. On a
+  value that the ADD then withdraws. A SET still replaces such an entry; a REPLACE or CAS that
+  finds no other entry for the key answers that the key is absent. On a
   heap cache, with the ADD paused between its publish and its check and 40 other keys in the
   table, 87 of 400 DELs answered so before the fix; how often it happens without the pause is not
   known. Affects v0.2.0 to v0.5.1. The same race lost two other changes: an `EXPIRE` of the key,

@@ -1812,7 +1812,7 @@ impl MultiChoiceHashtable {
     }
 
     /// `key`'s first choice of bucket.
-    #[cfg(test)]
+    #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
     pub(crate) fn first_bucket(&self, key: &[u8]) -> usize {
         self.bucket_indices(self.hash_key(key))[0]
     }
@@ -3172,7 +3172,7 @@ impl Hashtable for MultiChoiceHashtable {
 /// A single hashtable bucket (64 bytes, cache-line aligned).
 ///
 /// Contains 8 item slots, each packed as:
-/// `[12 bits tag][8 bits freq][44 bits location]`
+/// `[12 bits tag][1 bit unsettled][7 bits freq][44 bits location]`
 ///
 /// Empty slots have value 0. No separate metadata - SIMD scans all 8 slots.
 #[repr(C, align(64))]
@@ -3194,7 +3194,7 @@ impl Hashbucket {
 
     /// The bit that marks an entry as unsettled: an ADD's, or a create's,
     /// that the ADD has published and may yet withdraw (see
-    /// [`MultiChoiceHashtable::settle_add`]). It is the top bit of the
+    /// `MultiChoiceHashtable::settle_add`). It is the top bit of the
     /// frequency field, which no frequency reaches: they stop at 127.
     ///
     /// Reads skip an unsettled entry, as if the ADD had not yet run; writes
@@ -4508,6 +4508,62 @@ mod tests {
         );
         assert!(matches!(settle(), Settle::Kept));
         assert_ne!(slots[1].load(Ordering::Relaxed), 0);
+    }
+
+    /// Between its publish and its settle an ADD's entry is passed over by
+    /// every search by key, whether it took a free slot or the key's ghost,
+    /// and is found by the searches by location, which evictions use. Once
+    /// the ADD returns, every search finds it.
+    #[cfg(not(feature = "shuttle"))]
+    #[test]
+    fn searches_by_key_pass_over_an_add_until_it_settles() {
+        use crate::segment::interpose;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        const KEY: &[u8] = b"key";
+        let item = Location::new(1);
+        for ghost in [false, true] {
+            let ht = Rc::new(MultiChoiceHashtable::with_choices(4, 1));
+            let mut verifier = MockVerifier::new();
+            verifier.add(KEY, item, false);
+            verifier.add(KEY, Location::new(2), false);
+            let verifier = Rc::new(verifier);
+            if ghost {
+                ht.insert_if_absent(KEY, Location::new(2), &*verifier)
+                    .unwrap();
+                assert!(ht.convert_to_ghost(KEY, Location::new(2)));
+            }
+            let by_key = |ht: &MultiChoiceHashtable, verifier: &MockVerifier| {
+                [
+                    ht.lookup(KEY, verifier).is_some(),
+                    ht.locate(KEY, verifier).is_some(),
+                    ht.lookup_for_tracking(KEY, verifier).is_some(),
+                    ht.get_frequency(KEY, verifier).is_some(),
+                ]
+            };
+            let fired = Rc::new(Cell::new(false));
+            let hook = interpose::install(Box::new({
+                let (ht, verifier, fired) = (ht.clone(), verifier.clone(), fired.clone());
+                move |phase| {
+                    if phase == interpose::ADD_BEFORE_SETTLE {
+                        fired.set(true);
+                        assert_eq!(by_key(&ht, &verifier), [false; 4], "ghost: {ghost}");
+                        assert!(ht.get_item_frequency(KEY, item).is_some());
+                    }
+                }
+            }));
+            ht.insert_if_absent(KEY, item, &*verifier).unwrap();
+            drop(hook);
+            assert!(fired.get());
+            assert_eq!(by_key(&ht, &verifier), [true; 4], "ghost: {ghost}");
+        }
+
+        // Pass 5 of another insert can lower the frequency meanwhile.
+        let unsettled = Hashbucket::pack(1, 5, item) | Hashbucket::UNSETTLED;
+        assert!(Hashbucket::is_unsettled(Hashbucket::with_freq(
+            unsettled, 4
+        )));
     }
 
     /// Pass 5 skips an entry whose storage cannot be held and evicts the
