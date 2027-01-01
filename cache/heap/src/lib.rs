@@ -40,6 +40,13 @@
 //! value. The hashtable, slot arrays and eviction queues are allocated when
 //! the cache is built and are not counted against the limit.
 //!
+//! A hash, list or set is counted as what it allocates: its key, its
+//! container at its capacity, and each field, value, element or member, each
+//! rounded up to what the allocator uses for it (glibc's malloc, or jemalloc
+//! with the `jemalloc` feature; see `alloc_size.rs`). A container keeps its
+//! capacity as elements are removed, and stays counted at it until the
+//! collection is freed.
+//!
 //! # Eviction Policies
 //!
 //! - **S3-FIFO** (default): Uses a small admission filter queue and a main cache.
@@ -72,6 +79,7 @@
 #![warn(missing_docs)]
 #![warn(clippy::all)]
 
+mod alloc_size;
 #[cfg(all(test, not(feature = "loom")))]
 mod collection_empty_tests;
 #[cfg(all(test, not(feature = "loom")))]
@@ -85,6 +93,8 @@ mod generation_wrap_tests;
 mod hash_storage;
 mod list_storage;
 mod location;
+#[cfg(all(test, not(feature = "loom")))]
+mod memory_accounting_tests;
 mod s3fifo_policy;
 mod set_storage;
 mod slot;
@@ -228,8 +238,10 @@ pub struct HeapCache {
     eviction_state: EvictionState,
 
     // Memory tracking
-    /// Tracked bytes allocated for entries (our accounting).
-    bytes_used: AtomicUsize,
+    /// Tracked bytes allocated for entries (our accounting). Shared with the
+    /// hash, list and set storages, which count their containers' growth in
+    /// it under the slot's lock.
+    bytes_used: std::sync::Arc<AtomicUsize>,
     /// Memory limit in bytes.
     bytes_limit: usize,
     /// Fragmentation ratio as percentage (100 = 1.0x, 120 = 1.2x).
@@ -348,16 +360,39 @@ fn apply_bytes_delta(bytes_used: &AtomicUsize, delta: isize) {
     }
 }
 
-/// Bytes `bytes_used` counts for a hash field (`FIELD_OVERHEAD` in
-/// `hash_storage.rs`), at most, for a field of this size.
+/// Bytes `bytes_used` counts for a hash field of this size, apart from the
+/// hash's container (`field_bytes` in `hash_storage.rs`).
 fn hash_field_bytes(field: &[u8], value_len: usize) -> usize {
-    field.len() + value_len + 16
+    hash_storage::field_bytes(field.len(), value_len)
 }
 
-/// Bytes `bytes_used` counts for a list element or a set member: its length
-/// and 8 bytes of overhead, as the list and set storages count them.
+/// Bytes `bytes_used` counts for list elements or set members, apart from
+/// their collection's container, as the list and set storages count them.
 fn element_bytes(values: &[&[u8]]) -> usize {
-    values.iter().map(|v| v.len() + 8).sum()
+    values
+        .iter()
+        .map(|v| list_storage::element_bytes(v.len()))
+        .sum()
+}
+
+/// Bytes `bytes_used` counts for a new, empty collection of `value_type`
+/// under a key of `key_len` bytes: its key and its empty container, as the
+/// storage's `size` counts them.
+fn collection_base_bytes(value_type: ValueType, key_len: usize) -> usize {
+    match value_type {
+        ValueType::Hash => HashStorage::base_bytes(key_len),
+        ValueType::List => ListStorage::base_bytes(key_len),
+        ValueType::Set => SetStorage::base_bytes(key_len),
+        ValueType::String => unreachable!("a string is not a collection"),
+    }
+}
+
+/// The largest of [`collection_base_bytes`] over the collection types: a
+/// hash's or a set's, whose empty containers are allocated; a list's is its
+/// key alone.
+#[inline]
+fn largest_collection_base_bytes(key_len: usize) -> usize {
+    HashStorage::base_bytes(key_len).max(SetStorage::base_bytes(key_len))
 }
 
 /// Random slots tried per eviction sample before the sample gives up.
@@ -1736,11 +1771,10 @@ impl HeapCache {
                 return Err(CacheError::WrongType);
             }
 
-            // Base size: key length + 16 bytes for metadata (expire_at,
-            // cas_token), as each storage's `size` counts it. Room is made
-            // for it as for a string; the caller has reserved the bytes its
-            // write adds.
-            let base_size = key.len() + 16;
+            // Base size: the key and the empty container, as each
+            // storage's `size` counts them. Room is made for it as for a
+            // string; the caller has reserved the bytes its write adds.
+            let base_size = collection_base_bytes(value_type, key.len());
             self.make_room(base_size, Some(key))?;
 
             // Allocate a new slot, evicting one of the type if all are taken.
@@ -1809,8 +1843,9 @@ impl HeapCache {
         // alone calibrates its fragmentation ratio as one of strings does.
         self.maybe_calibrate();
         // With the base bytes of its collection: refused before anything is
-        // evicted if the two cannot fit together.
-        self.check_fits_limit(bytes.saturating_add(key.len() + 16))?;
+        // evicted if the two cannot fit together. The collection's type is
+        // not known here, so the largest type's.
+        self.check_fits_limit(bytes.saturating_add(largest_collection_base_bytes(key.len())))?;
         self.make_room(bytes, Some(key))?;
         self.bytes_used.fetch_add(bytes, Ordering::Relaxed);
         Ok(Reservation {
@@ -1819,12 +1854,28 @@ impl HeapCache {
         })
     }
 
-    /// Settle `reserved` for a write that changed its collection by `delta`
-    /// (see [`Reservation::settle`]).
-    fn settle(&self, reserved: Reservation<'_>, delta: isize) {
+    /// Settle `reserved` for a write to `key` that changed its collection
+    /// by `delta` (see [`Reservation::settle`]), and evict for the growth of
+    /// its container (see [`Self::evict_for_growth`]).
+    fn settle(&self, key: &[u8], reserved: Reservation<'_>, delta: isize) {
         #[cfg(all(test, not(feature = "loom")))]
         self.pause_at(Pause::Settle);
         reserved.settle(delta);
+        self.evict_for_growth(key);
+    }
+
+    /// Evict, as a write makes room, until the estimate is back under the
+    /// limit, after a write to `key`'s collection. A write reserves the
+    /// bytes of its elements before it writes, but the growth of the
+    /// collection's container (a list's buffer, a map's table), which only
+    /// the write sees, is counted under the collection's lock as it
+    /// happens: this evicts for it once the write is done. One load and a
+    /// compare when nothing grew past the limit. If nothing can be evicted
+    /// the write stands, past the limit, as the next write will find it.
+    fn evict_for_growth(&self, key: &[u8]) {
+        if self.estimated_memory() > self.bytes_limit {
+            let _ = self.make_room(0, Some(key));
+        }
     }
 
     /// The holder the S3-FIFO policy acts on queue entries through.
@@ -2449,7 +2500,7 @@ impl HashCache for HeapCache {
             else {
                 continue;
             };
-            self.settle(reserved, bytes_delta);
+            self.settle(key, reserved, bytes_delta);
             return Ok(created);
         }
     }
@@ -2490,6 +2541,7 @@ impl HashCache for HeapCache {
                 reserved.settle_part(hash_field_bytes(field, value.len()), bytes_delta);
                 new_count += created;
             }
+            self.evict_for_growth(key);
             return Ok(new_count);
         }
     }
@@ -2633,7 +2685,7 @@ impl HashCache for HeapCache {
             else {
                 continue;
             };
-            self.settle(reserved, bytes_delta);
+            self.settle(key, reserved, bytes_delta);
             return Ok(set);
         }
     }
@@ -2659,7 +2711,7 @@ impl HashCache for HeapCache {
                 continue;
             };
             let (new_value, bytes_delta) = result?;
-            self.settle(reserved, bytes_delta);
+            self.settle(key, reserved, bytes_delta);
             return Ok(new_value);
         }
     }
@@ -2684,7 +2736,7 @@ impl ListCache for HeapCache {
             else {
                 continue;
             };
-            self.settle(reserved, bytes_added as isize);
+            self.settle(key, reserved, bytes_added as isize);
             return Ok(len);
         }
     }
@@ -2707,7 +2759,7 @@ impl ListCache for HeapCache {
             else {
                 continue;
             };
-            self.settle(reserved, bytes_added as isize);
+            self.settle(key, reserved, bytes_added as isize);
             return Ok(len);
         }
     }
@@ -2844,12 +2896,12 @@ impl ListCache for HeapCache {
         match self.lookup_typed(key, ValueType::List)? {
             Some((idx, generation)) => {
                 // The new value replaces one of at least no bytes: it grows
-                // the list by its length at most. A shorter value is settled
-                // as a negative change.
-                let reserved = self.reserve(key, value.len())?;
+                // the list by its own bytes at most. A shorter value is
+                // settled as a negative change.
+                let reserved = self.reserve(key, element_bytes(&[value]))?;
                 match self.list_storage.lset(idx, generation, key, index, value) {
                     Some(Some(delta)) => {
-                        self.settle(reserved, delta);
+                        self.settle(key, reserved, delta);
                         Ok(())
                     }
                     Some(None) => Err(CacheError::InvalidOffset),
@@ -2889,7 +2941,7 @@ impl ListCache for HeapCache {
                 let reserved = self.reserve(key, element_bytes(values))?;
                 match self.list_storage.lpush(idx, generation, key, values, false) {
                     Some((len, bytes_added)) => {
-                        self.settle(reserved, bytes_added as isize);
+                        self.settle(key, reserved, bytes_added as isize);
                         Ok(len)
                     }
                     None => Ok(0),
@@ -2908,7 +2960,7 @@ impl ListCache for HeapCache {
                 let reserved = self.reserve(key, element_bytes(values))?;
                 match self.list_storage.rpush(idx, generation, key, values, false) {
                     Some((len, bytes_added)) => {
-                        self.settle(reserved, bytes_added as isize);
+                        self.settle(key, reserved, bytes_added as isize);
                         Ok(len)
                     }
                     None => Ok(0),
@@ -2938,7 +2990,7 @@ impl SetCache for HeapCache {
             else {
                 continue;
             };
-            self.settle(reserved, bytes_added as isize);
+            self.settle(key, reserved, bytes_added as isize);
             return Ok(added);
         }
     }
@@ -3255,17 +3307,18 @@ impl HeapCacheBuilder {
             1 // Minimal allocation when disabled
         };
 
+        let bytes_used = std::sync::Arc::new(AtomicUsize::new(0));
         Ok(HeapCache {
             hashtable: Arc::new(MultiChoiceHashtable::new(self.hashtable_power)),
             storage: SlotStorage::new(slot_capacity),
-            hash_storage: HashStorage::new(complex_type_capacity),
-            list_storage: ListStorage::new(complex_type_capacity),
-            set_storage: SetStorage::new(complex_type_capacity),
+            hash_storage: HashStorage::with_counter(complex_type_capacity, bytes_used.clone()),
+            list_storage: ListStorage::with_counter(complex_type_capacity, bytes_used.clone()),
+            set_storage: SetStorage::with_counter(complex_type_capacity, bytes_used.clone()),
             default_ttl: self.default_ttl,
             eviction_counter: AtomicU32::new(0),
             cas_counter: AtomicU64::new(1),
             eviction_state,
-            bytes_used: AtomicUsize::new(0),
+            bytes_used,
             bytes_limit: self.memory_limit,
             fragmentation_ratio: AtomicU32::new(self.initial_fragmentation_ratio),
             ops_counter: AtomicU64::new(0),

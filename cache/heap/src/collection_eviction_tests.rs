@@ -3,6 +3,7 @@
 //! that finds its type's slots all taken evicts one of the type.
 
 use super::*;
+use crate::alloc_size::boxed_bytes;
 
 const POLICIES: [EvictionPolicy; 3] = [
     EvictionPolicy::S3Fifo,
@@ -335,7 +336,7 @@ const GROWING_WRITES: [GrowingWrite; 10] = [
 /// counted what it added (an LSET too).
 #[test]
 fn every_growing_write_makes_room_at_the_limit() {
-    let value = vec![0x5Au8; 10 * 1024];
+    let value = vec![0x5Au8; 10 * 1024 - 64];
     for policy in POLICIES {
         for grow in &GROWING_WRITES {
             let label = format!("{policy:?} {}", grow.name);
@@ -380,7 +381,9 @@ fn an_lset_to_a_shorter_value_counts_what_it_frees() {
         cache.rpush(b"l", &[&value, &value], None).expect("RPUSH");
         let before = cache.bytes_used();
         cache.lset(b"l", 0, b"y").expect("LSET");
-        assert_eq!(cache.bytes_used(), before - (value.len() - 1), "{policy:?}");
+        // Each element is counted as the allocator sizes its box.
+        let freed = boxed_bytes(value.len()) - boxed_bytes(1);
+        assert_eq!(cache.bytes_used(), before - freed, "{policy:?}");
         cache.lset(b"l", 1, &value[..20]).expect("LSET");
         assert!(Cache::delete(&cache, b"l"));
         assert_eq!(cache.bytes_used(), 0, "{policy:?}: bytes counted wrong");
@@ -587,21 +590,38 @@ fn bytes_are_counted_before_the_write() {
 /// longest value that fits with them is stored.
 #[test]
 fn a_write_that_cannot_fit_with_its_base_bytes_evicts_nothing() {
+    const SMALL_LIMIT: usize = 100 * 1024;
     let key = b"key";
-    let base = key.len() + 16;
+    let base = largest_collection_base_bytes(key.len());
     for policy in POLICIES {
         for (name, write) in WRITES {
             let label = format!("{policy:?} {name}");
-            // What a write of `n` bytes counts besides them, base included.
-            let empty = cache(policy, 16, SMALL_LIMIT);
-            write(&empty, key, b"v").expect(name);
-            let overhead = empty.bytes_used() - 1;
-            assert!(overhead >= base, "{label}: base bytes not counted");
-            let fits = SMALL_LIMIT - overhead;
+            // The longest value a write to an empty cache stores. What a
+            // value is counted as is rounded as the allocator rounds it, so
+            // it is searched for rather than worked out.
+            let stores = |n: usize| {
+                // The fit does not depend on the table's size: the smallest.
+                let empty = cache(policy, 4, SMALL_LIMIT);
+                empty.set_fragmentation_ratio(100);
+                match write(&empty, key, &vec![2u8; n]) {
+                    Ok(()) => true,
+                    Err(CacheError::ValueTooLong) => false,
+                    Err(e) => panic!("{label}: {n} bytes: {e}"),
+                }
+            };
+            let (mut fits, mut over) = (0, SMALL_LIMIT);
+            while over - fits > 1 {
+                let mid = (fits + over) / 2;
+                if stores(mid) { fits = mid } else { over = mid }
+            }
+            assert!(
+                fits + base <= SMALL_LIMIT,
+                "{label}: base bytes not counted"
+            );
 
             let cache = cache(policy, 16, SMALL_LIMIT);
             for i in 0..50 {
-                Cache::set(&cache, format!("s{i}").as_bytes(), &[1u8; 10_000], None).expect("SET");
+                Cache::set(&cache, format!("s{i}").as_bytes(), &[1u8; 1_000], None).expect("SET");
             }
             cache.set_fragmentation_ratio(100);
             for over in [1, base / 2, base] {
