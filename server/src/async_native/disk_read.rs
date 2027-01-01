@@ -22,13 +22,20 @@
 //! [`WAITERS`], first in, first out: [`release`] hands a buffer straight to
 //! the read that has waited longest, and wakes it. No waiter polls, and none
 //! holds a timer slot: [`tick`] gives each new waiter its deadline and ends
-//! the waits whose deadline has passed, which are at the front. The wait is
-//! bounded, in time ([`wait_timeout`]) and in the number that wait
+//! the waits whose deadline has passed, which are at the front. A GET's
+//! wait is bounded, in time ([`wait_timeout`]) and in the number that wait
 //! ([`max_waiters`]), so that a stalled disk does not hold every connection
-//! of the worker: a read that finds the list full fails at once.
+//! of the worker: a GET that finds the list full misses at once.
+//!
+//! Key reads, which a command such as SET or DEL needs before it can run,
+//! wait in a list of their own, which no count bounds (a connection waits
+//! for at most one), with a longer timeout ([`key_wait_timeout`]). They are
+//! served before GETs, but for one GET after every [`KEY_READS_PER_GET`]
+//! while GETs wait.
 
 use super::handler::AsyncDiskIo;
 use crate::disk_io::LargeReadBuffer;
+use crate::metrics::DISK_READ_WAITS;
 use cache_core::disk::AlignedBuffer;
 use parking_lot::Mutex;
 use std::cell::{Cell, RefCell};
@@ -97,17 +104,36 @@ pub(super) fn release(disk_io: &Mutex<Option<AsyncDiskIo>>, buffer: ReadBuffer) 
 
 // ── Waiting for a pooled buffer ─────────────────────────────────────────
 
-/// How long a read waits for a pooled buffer before it fails, by default.
-/// The wait ends at the first [`tick`] past it, up to about a tick later
-/// (ringline ticks at least every millisecond).
-/// At 1 s, with 1000 clients reading from disk on one worker, the longest
-/// replies were later than those of missing at once; at 250 ms they were
-/// not, beyond the noise.
+/// How long a GET's read waits for a pooled buffer before it fails, by
+/// default. The wait ends at the first [`tick`] past it, up to about a tick
+/// later (ringline ticks at least every millisecond).
+/// At 250 ms, with 1000 clients reading from disk on one worker, p99 was
+/// about 1.4 times that of missing at once, for about 2.3 times the hits.
 pub(super) const DEFAULT_WAIT_TIMEOUT: Duration = Duration::from_millis(250);
 
-/// How many reads may wait for a pooled buffer on a worker, by default: a
-/// read that finds this many waiting fails at once.
+/// How many GETs' reads may wait for a pooled buffer on a worker, by
+/// default: one that finds this many waiting fails at once. Key reads are
+/// not counted, nor bounded so: a connection waits for at most one.
 pub(super) const DEFAULT_MAX_WAITERS: usize = 256;
+
+/// How long a key read waits for a pooled buffer before it fails, by
+/// default. Longer than a GET's wait: a key read that fails fails its
+/// command (a SET, a DEL, ...), where a GET that fails is a miss.
+pub(super) const DEFAULT_KEY_WAIT_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// While GETs wait, at most this many key reads in a row are handed a
+/// buffer before a GET is: key reads go first, but a stream of them cannot
+/// keep every GET waiting until its deadline.
+const KEY_READS_PER_GET: usize = 3;
+
+/// What a read waiting for a pooled buffer is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReadKind {
+    /// A GET's read of an item: it misses if it fails.
+    Value,
+    /// A read of an entry's key, for a command that needs it to run.
+    Key,
+}
 
 /// A read waiting for a pooled buffer.
 #[derive(Default)]
@@ -122,43 +148,96 @@ struct Waiter {
     expired: bool,
 }
 
+type WaitList = VecDeque<Rc<RefCell<Waiter>>>;
+
+/// This worker's reads waiting for a pooled buffer, each list longest
+/// waiting first. Only reads that found the pool empty are here, and a
+/// buffer goes back to the pool only when none is: while one waits, the
+/// pool is empty.
+#[derive(Default)]
+struct Waiters {
+    values: WaitList,
+    keys: WaitList,
+    /// Key reads handed a buffer in a row while a GET waited.
+    keys_in_a_row: usize,
+}
+
+impl Waiters {
+    fn list(&mut self, kind: ReadKind) -> &mut WaitList {
+        match kind {
+            ReadKind::Value => &mut self.values,
+            ReadKind::Key => &mut self.keys,
+        }
+    }
+
+    /// The waiter the next buffer goes to: a key read, unless GETs wait and
+    /// [`KEY_READS_PER_GET`] key reads in a row were served; then a GET.
+    fn next(&mut self) -> Option<Rc<RefCell<Waiter>>> {
+        if self.values.is_empty() {
+            self.keys_in_a_row = 0;
+            return self.keys.pop_front();
+        }
+        if self.keys_in_a_row < KEY_READS_PER_GET
+            && let Some(key) = self.keys.pop_front()
+        {
+            self.keys_in_a_row += 1;
+            return Some(key);
+        }
+        self.keys_in_a_row = 0;
+        self.values.pop_front()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.values.is_empty() && self.keys.is_empty()
+    }
+}
+
 thread_local! {
-    /// This worker's reads waiting for a pooled buffer, longest waiting
-    /// first. Only reads that found the pool empty are here, and a buffer
-    /// goes back to the pool only when none is: while one waits, the pool
-    /// is empty.
-    static WAITERS: RefCell<VecDeque<Rc<RefCell<Waiter>>>> =
-        const { RefCell::new(VecDeque::new()) };
+    static WAITERS: RefCell<Waiters> = RefCell::new(Waiters::default());
     /// See [`max_waiters`].
     static MAX_WAITERS: Cell<usize> = const { Cell::new(DEFAULT_MAX_WAITERS) };
     /// See [`wait_timeout`].
     static WAIT_TIMEOUT: Cell<Duration> = const { Cell::new(DEFAULT_WAIT_TIMEOUT) };
+    /// See [`key_wait_timeout`].
+    static KEY_WAIT_TIMEOUT: Cell<Duration> = const { Cell::new(DEFAULT_KEY_WAIT_TIMEOUT) };
     /// The reaper's waker, while it waits for orphaned reads.
     static REAPER: RefCell<Option<Waker>> = const { RefCell::new(None) };
 }
 
-/// Set how many reads may wait for a pooled buffer on this worker, and for
-/// how long.
-pub(super) fn configure_worker(max_waiters: usize, wait_timeout: Duration) {
+/// Set how many GETs' reads may wait for a pooled buffer on this worker,
+/// for how long, and how long a key read waits.
+pub(super) fn configure_worker(
+    max_waiters: usize,
+    wait_timeout: Duration,
+    key_wait_timeout: Duration,
+) {
     MAX_WAITERS.with(|m| m.set(max_waiters));
     WAIT_TIMEOUT.with(|t| t.set(wait_timeout));
+    KEY_WAIT_TIMEOUT.with(|t| t.set(key_wait_timeout));
 }
 
-/// How long a read waits for a pooled buffer on this worker before it fails.
+/// How long a GET's read waits for a pooled buffer on this worker before it
+/// fails.
 pub(super) fn wait_timeout() -> Duration {
     WAIT_TIMEOUT.with(Cell::get)
 }
 
-/// How many reads may wait for a pooled buffer on this worker.
+/// How long a key read waits for a pooled buffer on this worker before it
+/// fails.
+pub(super) fn key_wait_timeout() -> Duration {
+    KEY_WAIT_TIMEOUT.with(Cell::get)
+}
+
+/// How many GETs' reads may wait for a pooled buffer on this worker.
 pub(super) fn max_waiters() -> usize {
     MAX_WAITERS.with(Cell::get)
 }
 
-/// Hand `buffer` to the read that has waited longest for one, and wake it.
-/// Gives the buffer back if none waits.
+/// Hand `buffer` to the next waiting read (see [`Waiters::next`]), and wake
+/// it. Gives the buffer back if none waits.
 fn hand_to_waiter(buffer: AlignedBuffer) -> Option<AlignedBuffer> {
     // `try_with`: the thread may be exiting.
-    let Ok(Some(waiter)) = WAITERS.try_with(|w| w.borrow_mut().pop_front()) else {
+    let Ok(Some(waiter)) = WAITERS.try_with(|w| w.borrow_mut().next()) else {
         return Some(buffer);
     };
     let mut waiter = waiter.borrow_mut();
@@ -170,21 +249,27 @@ fn hand_to_waiter(buffer: AlignedBuffer) -> Option<AlignedBuffer> {
 }
 
 /// Wait in turn for a pooled buffer to be given back, for a read that has
-/// just found the pool empty. `None`, at once, if [`max_waiters`] reads
-/// already wait; or if the wait reached its deadline. `give_back` is how a
-/// buffer handed to this read returns if the returned future is dropped
-/// before it takes it: normally [`release`].
-pub(super) async fn wait_for_buffer(give_back: impl FnMut(AlignedBuffer)) -> Option<AlignedBuffer> {
+/// just found the pool empty. `None` if the wait reached its deadline; or,
+/// at once, for a GET's read, if [`max_waiters`] GETs already wait.
+/// `give_back` is how a buffer handed to this read returns if the returned
+/// future is dropped before it takes it: normally [`release`].
+pub(super) async fn wait_for_buffer(
+    kind: ReadKind,
+    give_back: impl FnMut(AlignedBuffer),
+) -> Option<AlignedBuffer> {
     let waiter = WAITERS.with(|w| {
         let mut w = w.borrow_mut();
-        (w.len() < max_waiters()).then(|| {
+        let list = w.list(kind);
+        (kind == ReadKind::Key || list.len() < max_waiters()).then(|| {
             let waiter = Rc::new(RefCell::new(Waiter::default()));
-            w.push_back(Rc::clone(&waiter));
+            list.push_back(Rc::clone(&waiter));
             waiter
         })
     })?;
+    DISK_READ_WAITS.increment();
     let mut wait = Wait {
         waiter: Some(waiter),
+        kind,
         give_back,
     };
     std::future::poll_fn(|cx| wait.poll(cx)).await
@@ -194,6 +279,7 @@ pub(super) async fn wait_for_buffer(give_back: impl FnMut(AlignedBuffer)) -> Opt
 /// buffer, it leaves the list, and a buffer it was handed goes back.
 struct Wait<G: FnMut(AlignedBuffer)> {
     waiter: Option<Rc<RefCell<Waiter>>>,
+    kind: ReadKind,
     give_back: G,
 }
 
@@ -229,46 +315,59 @@ impl<G: FnMut(AlignedBuffer)> Drop for Wait<G> {
         match buffer {
             Some(buffer) => (self.give_back)(buffer),
             None => {
-                let _ = WAITERS.try_with(|w| w.borrow_mut().retain(|x| !Rc::ptr_eq(x, &rc)));
+                let kind = self.kind;
+                let _ =
+                    WAITERS.try_with(|w| w.borrow_mut().list(kind).retain(|x| !Rc::ptr_eq(x, &rc)));
             }
         }
     }
 }
 
-/// Give each waiter [`tick`] has not seen yet its deadline, `now` plus
-/// [`wait_timeout`], and end the waits whose deadline is past `now`. As the
-/// waiters are in the order they came and all wait as long, those are at
-/// the front.
+/// Give each waiter [`tick`] has not seen yet its deadline, `now` plus its
+/// list's timeout ([`wait_timeout`] or [`key_wait_timeout`]), and end the
+/// waits whose deadline is past `now`. As the waiters of a list are in the
+/// order they came and all wait as long, those are at its front.
 fn expire_waiters(now: Instant) {
-    let timeout = wait_timeout();
+    let (timeout, key_timeout) = (wait_timeout(), key_wait_timeout());
     WAITERS.with(|w| {
         let mut w = w.borrow_mut();
-        for waiter in w.iter().rev() {
-            let mut waiter = waiter.borrow_mut();
-            if waiter.deadline.is_some() {
-                break;
-            }
-            waiter.deadline = Some(now + timeout);
-        }
-        while let Some(front) = w.front() {
-            let mut waiter = front.borrow_mut();
-            if waiter.deadline.is_some_and(|d| d > now) {
-                break;
-            }
-            waiter.expired = true;
-            if let Some(waker) = waiter.waker.take() {
-                waker.wake();
-            }
-            drop(waiter);
-            w.pop_front();
-        }
+        expire_list(&mut w.values, now, timeout);
+        expire_list(&mut w.keys, now, key_timeout);
     });
 }
 
-/// How many reads wait for a pooled buffer on this worker.
+fn expire_list(list: &mut WaitList, now: Instant, timeout: Duration) {
+    for waiter in list.iter().rev() {
+        let mut waiter = waiter.borrow_mut();
+        if waiter.deadline.is_some() {
+            break;
+        }
+        waiter.deadline = Some(now + timeout);
+    }
+    while let Some(front) = list.front() {
+        let mut waiter = front.borrow_mut();
+        if waiter.deadline.is_some_and(|d| d > now) {
+            break;
+        }
+        waiter.expired = true;
+        if let Some(waker) = waiter.waker.take() {
+            waker.wake();
+        }
+        drop(waiter);
+        list.pop_front();
+    }
+}
+
+/// How many reads of `kind` wait for a pooled buffer on this worker.
+#[cfg(test)]
+fn waiting_for(kind: ReadKind) -> usize {
+    WAITERS.with(|w| w.borrow_mut().list(kind).len())
+}
+
+/// How many GETs' reads wait for a pooled buffer on this worker.
 #[cfg(test)]
 fn waiting() -> usize {
-    WAITERS.with(|w| w.borrow().len())
+    waiting_for(ReadKind::Value)
 }
 
 /// A read whose task was dropped while it was in flight, and the buffer it
@@ -487,14 +586,24 @@ mod tests {
         }
     }
 
-    /// Start a wait for a buffer of `pool`, polled once.
+    type WaitFuture<'a> = Pin<Box<dyn Future<Output = Option<AlignedBuffer>> + 'a>>;
+
+    /// Start a GET's wait for a buffer of `pool`, polled once.
     fn start_wait<'a>(
         pool: &'a RefCell<AlignedBufferPool>,
         cx: &mut Context<'_>,
-    ) -> Pin<Box<dyn Future<Output = Option<AlignedBuffer>> + 'a>> {
+    ) -> WaitFuture<'a> {
+        start_wait_for(ReadKind::Value, pool, cx)
+    }
+
+    /// Start a wait of `kind` for a buffer of `pool`, polled once.
+    fn start_wait_for<'a>(
+        kind: ReadKind,
+        pool: &'a RefCell<AlignedBufferPool>,
+        cx: &mut Context<'_>,
+    ) -> WaitFuture<'a> {
         assert!(pool.borrow_mut().allocate().is_none(), "the pool is empty");
-        let mut f: Pin<Box<dyn Future<Output = Option<AlignedBuffer>> + 'a>> =
-            Box::pin(wait_for_buffer(|b| give_back(pool, b)));
+        let mut f: WaitFuture<'a> = Box::pin(wait_for_buffer(kind, |b| give_back(pool, b)));
         assert!(f.as_mut().poll(cx).is_pending());
         f
     }
@@ -562,16 +671,114 @@ mod tests {
     /// Past `max_waiters`, a read that finds no buffer fails at once.
     #[test]
     fn past_the_bound_a_read_fails_at_once() {
-        configure_worker(2, DEFAULT_WAIT_TIMEOUT);
+        configure_worker(2, DEFAULT_WAIT_TIMEOUT, DEFAULT_KEY_WAIT_TIMEOUT);
         let pool = RefCell::new(AlignedBufferPool::new(1, 4096, 4096));
         let mut cx = Context::from_waker(Waker::noop());
         let a = pool.borrow_mut().allocate().unwrap();
         let _w0 = start_wait(&pool, &mut cx);
         let _w1 = start_wait(&pool, &mut cx);
-        let mut third = Box::pin(wait_for_buffer(|b| give_back(&pool, b)));
+        let waits = DISK_READ_WAITS.value();
+        let mut third = Box::pin(wait_for_buffer(ReadKind::Value, |b| give_back(&pool, b)));
         assert!(matches!(third.as_mut().poll(&mut cx), Poll::Ready(None)));
         assert_eq!(waiting(), 2);
+        assert_eq!(DISK_READ_WAITS.value(), waits, "it did not wait");
         drop(third);
+        // A key read still waits, past the bound of GETs.
+        let mut key = start_wait_for(ReadKind::Key, &pool, &mut cx);
+        assert_eq!(waiting_for(ReadKind::Key), 1);
+        give_back(&pool, a);
+        let Poll::Ready(Some(a)) = key.as_mut().poll(&mut cx) else {
+            panic!("the key read is served");
+        };
+        pool.borrow_mut().release(a);
+    }
+
+    /// A key read waiting behind GETs is served before them.
+    #[test]
+    fn a_key_read_is_served_before_gets() {
+        let pool = RefCell::new(AlignedBufferPool::new(1, 4096, 4096));
+        let mut cx = Context::from_waker(Waker::noop());
+        let a = pool.borrow_mut().allocate().unwrap();
+        let mut get = start_wait(&pool, &mut cx);
+        let mut key = start_wait_for(ReadKind::Key, &pool, &mut cx);
+        give_back(&pool, a);
+        assert!(get.as_mut().poll(&mut cx).is_pending());
+        let Poll::Ready(Some(a)) = key.as_mut().poll(&mut cx) else {
+            panic!("the key read goes first");
+        };
+        give_back(&pool, a);
+        let Poll::Ready(Some(a)) = get.as_mut().poll(&mut cx) else {
+            panic!("then the GET");
+        };
+        pool.borrow_mut().release(a);
+    }
+
+    /// While GETs wait, a stream of key reads does not take every buffer: a
+    /// GET is served after every `KEY_READS_PER_GET` key reads.
+    #[test]
+    fn key_reads_do_not_starve_gets() {
+        let pool = RefCell::new(AlignedBufferPool::new(1, 4096, 4096));
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut buffer = pool.borrow_mut().allocate().unwrap();
+        let mut get = start_wait(&pool, &mut cx);
+        let mut keys: Vec<_> = (0..KEY_READS_PER_GET + 1)
+            .map(|_| start_wait_for(ReadKind::Key, &pool, &mut cx))
+            .collect();
+        for key in &mut keys[..KEY_READS_PER_GET] {
+            give_back(&pool, buffer);
+            let Poll::Ready(Some(b)) = key.as_mut().poll(&mut cx) else {
+                panic!("a key read goes first");
+            };
+            buffer = b;
+        }
+        give_back(&pool, buffer);
+        assert!(keys[KEY_READS_PER_GET].as_mut().poll(&mut cx).is_pending());
+        let Poll::Ready(Some(b)) = get.as_mut().poll(&mut cx) else {
+            panic!("the GET has its turn");
+        };
+        give_back(&pool, b);
+        let Poll::Ready(Some(b)) = keys[KEY_READS_PER_GET].as_mut().poll(&mut cx) else {
+            panic!("then the last key read");
+        };
+        pool.borrow_mut().release(b);
+    }
+
+    /// `tick` ends the waits past their deadline, GETs' and key reads' each
+    /// at their own timeout.
+    #[test]
+    fn tick_ends_waits_past_their_deadline() {
+        let disk_io = Arc::new(Mutex::new(None));
+        let pool = RefCell::new(AlignedBufferPool::new(1, 4096, 4096));
+        let mut cx = Context::from_waker(Waker::noop());
+        let a = pool.borrow_mut().allocate().unwrap();
+
+        configure_worker(
+            DEFAULT_MAX_WAITERS,
+            Duration::ZERO,
+            Duration::from_secs(3600),
+        );
+        let mut get = start_wait(&pool, &mut cx);
+        let mut key = start_wait_for(ReadKind::Key, &pool, &mut cx);
+        tick(&disk_io);
+        assert!(matches!(get.as_mut().poll(&mut cx), Poll::Ready(None)));
+        assert!(
+            key.as_mut().poll(&mut cx).is_pending(),
+            "a key read waits longer"
+        );
+        drop(key);
+
+        configure_worker(
+            DEFAULT_MAX_WAITERS,
+            Duration::from_secs(3600),
+            Duration::ZERO,
+        );
+        let mut get = start_wait(&pool, &mut cx);
+        let mut key = start_wait_for(ReadKind::Key, &pool, &mut cx);
+        tick(&disk_io);
+        assert!(matches!(key.as_mut().poll(&mut cx), Poll::Ready(None)));
+        assert!(get.as_mut().poll(&mut cx).is_pending());
+        drop(get);
+        assert_eq!(waiting_for(ReadKind::Key) + waiting(), 0);
         pool.borrow_mut().release(a);
     }
 

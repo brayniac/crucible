@@ -45,10 +45,13 @@ pub(crate) struct HandlerConfig<C: Cache> {
     /// Maximum time (in microseconds) to retry a SET that failed due to
     /// eviction pressure. 0 disables retry.
     pub set_retry_timeout_us: u64,
-    /// How many disk reads may wait for a pooled read buffer on a worker.
+    /// How many GETs' disk reads may wait for a pooled read buffer on a
+    /// worker.
     pub max_disk_read_waiters: usize,
-    /// How long a disk read may wait for a pooled read buffer.
+    /// How long a GET's disk read may wait for a pooled read buffer.
     pub disk_read_wait_timeout: std::time::Duration,
+    /// How long a disk read of a key may wait for a pooled read buffer.
+    pub disk_key_read_wait_timeout: std::time::Duration,
     /// Disk I/O configuration. When set, workers open the device/file
     /// lazily on first accept and enable disk read support.
     pub disk_io_config: Option<DiskIoWorkerConfig>,
@@ -167,7 +170,11 @@ impl<C: Cache + 'static> AsyncEventHandler for AsyncServerHandler<C> {
 
         let config = take_config::<C>();
         send_pool::configure_worker(config.send_copy_count, config.send_copy_slot_size);
-        disk_read::configure_worker(config.max_disk_read_waiters, config.disk_read_wait_timeout);
+        disk_read::configure_worker(
+            config.max_disk_read_waiters,
+            config.disk_read_wait_timeout,
+            config.disk_key_read_wait_timeout,
+        );
 
         AsyncServerHandler {
             cache: config.cache,
@@ -688,18 +695,20 @@ thread_local! {
 
 /// Take one of the worker's pooled read buffers, or wait in turn for one to
 /// be given back if all are in use (see `disk_read`). `None` if disk I/O is
-/// not initialized, or if no buffer came: too many reads already wait, or
+/// not initialized, or if no buffer came: too many GETs already wait, or
 /// the wait reached its deadline. The latter are logged, at most once every
 /// [`NO_BUFFER_LOG_EVERY`].
 async fn take_read_buffer(
     disk_io: &Arc<Mutex<Option<AsyncDiskIo>>>,
+    kind: disk_read::ReadKind,
 ) -> Option<cache_core::disk::AlignedBuffer> {
     let allocated = disk_io.lock().as_mut()?.read_buffer_pool.allocate();
     if allocated.is_some() {
         return allocated;
     }
     let taken =
-        disk_read::wait_for_buffer(|b| disk_read::release(disk_io, ReadBuffer::Pooled(b))).await;
+        disk_read::wait_for_buffer(kind, |b| disk_read::release(disk_io, ReadBuffer::Pooled(b)))
+            .await;
     if taken.is_none() {
         log_no_read_buffer(disk_io);
     }
@@ -743,7 +752,7 @@ async fn read_key<'c, C: Cache>(
         segment_id: params.segment_id,
         pool_id: params.pool_id,
     };
-    let Some(buffer) = take_read_buffer(disk_io).await else {
+    let Some(buffer) = take_read_buffer(disk_io, disk_read::ReadKind::Key).await else {
         return KeyRead::Failed;
     };
     DISK_KEY_READS.increment();
@@ -820,7 +829,7 @@ async fn submit_and_await_disk_read<'c, C: Cache>(
 
     // 1. Take a pooled read buffer, waiting in turn for one if all are in
     // use. Past the wait's bounds, the GET is a miss.
-    let Some(buffer) = take_read_buffer(disk_io).await else {
+    let Some(buffer) = take_read_buffer(disk_io, disk_read::ReadKind::Value).await else {
         DISK_READ_ERRORS.increment();
         MISSES.increment();
         connection.key_memo.clear();

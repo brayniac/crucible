@@ -2,8 +2,10 @@
 //!
 //! A worker has a fixed pool of disk read buffers (64). A GET that needs a
 //! disk read while all are in use waits in turn for one, up to a bound on
-//! the time and on the number that wait; past the bound it is a miss at
-//! once, counted in `disk_read_errors`.
+//! the time and on the number that wait; one that finds the list full is a
+//! miss at once, counted in `disk_read_errors`. A read of a key, for a
+//! command such as SET or DEL, waits in a list of its own that no count
+//! bounds.
 
 mod common;
 
@@ -266,17 +268,21 @@ fn more_disk_reads_at_once_than_read_buffers_all_hit() {
 #[test]
 #[serial]
 fn past_the_bound_a_disk_read_misses_at_once() {
+    // A wait longer than the test, so that every miss is one at once, past
+    // the bound on the number that wait, not a wait that expired.
     // SAFETY: the tests of this binary are serial, and the server reads
     // these at its start.
     unsafe {
         std::env::set_var("CRUCIBLE_DISK_READ_BUFFERS", "1");
         std::env::set_var("CRUCIBLE_DISK_READ_WAITERS", "1");
+        std::env::set_var("CRUCIBLE_DISK_READ_WAIT_MS", "600000");
     }
     let disk_file = TempDiskFile::new();
     let server = start_server(&disk_file.0);
     unsafe {
         std::env::remove_var("CRUCIBLE_DISK_READ_BUFFERS");
         std::env::remove_var("CRUCIBLE_DISK_READ_WAITERS");
+        std::env::remove_var("CRUCIBLE_DISK_READ_WAIT_MS");
     }
     let addr = server.addr();
     let mut s = connect(addr);
@@ -301,4 +307,133 @@ fn past_the_bound_a_disk_read_misses_at_once() {
         (n, ())
     };
     assert_eq!(hits, 10);
+}
+
+/// Read one reply line, `\r\n` included.
+fn read_line(s: &mut TcpStream) -> String {
+    let mut line = Vec::new();
+    let mut b = [0u8; 1];
+    while !line.ends_with(b"\r\n") {
+        s.read_exact(&mut b).expect("read a reply");
+        line.push(b[0]);
+    }
+    String::from_utf8(line).unwrap()
+}
+
+/// While many GETs of keys on disk fill the wait list of GETs, SETs and DELs
+/// of other keys on disk, which must read an entry's key before they run,
+/// still wait their turn for the one buffer, and all succeed.
+#[test]
+#[serial]
+fn key_reads_wait_past_the_bound_of_gets() {
+    // A long wait for key reads, so that a slow test machine does not end
+    // one: the test is of the bound on the number of GETs that wait, which
+    // must not apply to key reads.
+    // SAFETY: the tests of this binary are serial, and the server reads
+    // these at its start.
+    unsafe {
+        std::env::set_var("CRUCIBLE_DISK_READ_BUFFERS", "1");
+        std::env::set_var("CRUCIBLE_DISK_READ_WAITERS", "1");
+        std::env::set_var("CRUCIBLE_DISK_KEY_READ_WAIT_MS", "600000");
+    }
+    let disk_file = TempDiskFile::new();
+    let server = start_server(&disk_file.0);
+    unsafe {
+        std::env::remove_var("CRUCIBLE_DISK_READ_BUFFERS");
+        std::env::remove_var("CRUCIBLE_DISK_READ_WAITERS");
+        std::env::remove_var("CRUCIBLE_DISK_KEY_READ_WAIT_MS");
+    }
+    let addr = server.addr();
+    let mut s = connect(addr);
+    let on_disk = keys_on_disk(&mut s);
+    let (get_keys, write_keys) = on_disk.split_at(on_disk.len() / 2);
+    let write_keys = &write_keys[..write_keys.len().min(WRITES)];
+    let get_keys: Arc<Vec<usize>> = Arc::new(get_keys.to_vec());
+
+    const WRITERS: usize = 4;
+    const WRITES: usize = 80;
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let errors = DISK_READ_ERRORS.value();
+    let key_reads = server::metrics::DISK_KEY_READS.value();
+    let getters: Vec<_> = (0..CLIENTS)
+        .map(|c| {
+            let (stop, get_keys) = (Arc::clone(&stop), Arc::clone(&get_keys));
+            thread::spawn(move || {
+                let mut s = connect(addr);
+                let mut n = c;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let keys: Vec<usize> = (0..GETS_PER_CLIENT)
+                        .map(|j| get_keys[(n + j) % get_keys.len()])
+                        .collect();
+                    n += GETS_PER_CLIENT;
+                    let cmds: Vec<u8> = keys.iter().flat_map(|&i| get_cmd(&key(i))).collect();
+                    s.write_all(&cmds).unwrap();
+                    for &i in &keys {
+                        if let Some(v) = read_bulk(&mut s) {
+                            assert_eq!(v, value(i), "key {i} came back wrong");
+                        }
+                    }
+                }
+            })
+        })
+        .collect();
+    // Let the GETs fill the wait list.
+    thread::sleep(Duration::from_millis(200));
+    let writers: Vec<_> = write_keys
+        .chunks(write_keys.len().div_ceil(WRITERS))
+        .map(|keys| {
+            let keys = keys.to_vec();
+            thread::spawn(move || {
+                let mut s = connect(addr);
+                let mut failed = Vec::new();
+                for (n, &i) in keys.iter().enumerate() {
+                    let k = key(i);
+                    if n % 2 == 0 {
+                        let v = value(i);
+                        let mut cmd =
+                            format!("*3\r\n$3\r\nSET\r\n${}\r\n{k}\r\n${}\r\n", k.len(), v.len())
+                                .into_bytes();
+                        cmd.extend_from_slice(&v);
+                        cmd.extend_from_slice(b"\r\n");
+                        s.write_all(&cmd).unwrap();
+                        let reply = read_line(&mut s);
+                        if reply != "+OK\r\n" {
+                            failed.push(format!("SET {k}: {reply:?}"));
+                        }
+                    } else {
+                        s.write_all(
+                            format!("*2\r\n$3\r\nDEL\r\n${}\r\n{k}\r\n", k.len()).as_bytes(),
+                        )
+                        .unwrap();
+                        let reply = read_line(&mut s);
+                        if reply != ":1\r\n" {
+                            failed.push(format!("DEL {k}: {reply:?}"));
+                        }
+                    }
+                }
+                failed
+            })
+        })
+        .collect();
+    let failed: Vec<String> = writers
+        .into_iter()
+        .flat_map(|h| h.join().unwrap())
+        .collect();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for h in getters {
+        h.join().unwrap();
+    }
+    let key_reads = server::metrics::DISK_KEY_READS.value() - key_reads;
+    eprintln!(
+        "{} writes, {key_reads} key reads, {} disk read errors, {} failed",
+        write_keys.len(),
+        DISK_READ_ERRORS.value() - errors,
+        failed.len()
+    );
+    assert!(
+        DISK_READ_ERRORS.value() > errors,
+        "no GET found the wait list full: the test did not load the buffer"
+    );
+    assert!(key_reads > 0, "no command read a key from disk");
+    assert!(failed.is_empty(), "writes failed: {failed:?}");
 }
