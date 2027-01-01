@@ -430,8 +430,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in 1,000 REPLACEs of a present key in our runs, with 10 kB values and 16 slabs. The SET answered
   null (memcache replace answered `NOT_STORED`, and the binary protocol "key not found"), and the
   key was gone, though no other client had touched it. The new value is now stored, as on the
-  segment backend; a DEL or flush of the key by another client in between still wins. Affects
-  v0.2.0 to v0.5.1
+  segment backend; a DEL or flush of the key by another client in between still wins. It is also
+  stored when another write's eviction of the slab holding the key was under way, and then
+  abandoned, just before this write's own eviction of it. Affects v0.2.0 to v0.5.1
 - With the segment backend and a disk tier, a DEL by another client could be undone by an INCR,
   DECR, EXPIRE, APPEND, PREPEND or memcache cas whose own write was evicting the disk segment that
   held the key: the DEL answered that there was no key, and the command then stored it again. The
