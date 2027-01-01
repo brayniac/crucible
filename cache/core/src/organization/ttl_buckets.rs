@@ -521,7 +521,8 @@ impl TtlBuckets {
 /// default), so 64 steps over the runs of 16 such threads at two segments
 /// and of 8 at four. A longer walk finds a run in a chain held further
 /// along, at the cost of reading more segment headers without the chain's
-/// mutex; a thread that finds none evicts one whole segment instead.
+/// mutex; a thread that finds none waits, bounded, for a pass in flight to
+/// end, and only then evicts one whole segment.
 pub(crate) const MERGE_WALK_MAX: usize = 64;
 
 impl Default for TtlBuckets {

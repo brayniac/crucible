@@ -113,11 +113,13 @@ impl Drop for MergeInFlight<'_> {
 /// The budget is the write's, not the wait's: `TieredCache::ensure_space`
 /// makes up to ten eviction rounds, and `evict_sole_segments` ten more, and
 /// `write_layer1_pinned` up to 64 attempts and 4,096 yields, each of which
-/// may reach the wait. Each of those two opens a budget of its own
-/// ([`MergeWaitBudget`]), so one SET waits at most twice this, and
-/// [`MERGE_WAIT_LAST`] more when `ensure_space` would refuse it otherwise,
-/// plus one scheduler time slice per budget when the clock is read after a
-/// `yield_now` that returned late. Once it is spent a pass evicts a segment
+/// may reach the wait, and a write that fails after making space makes it
+/// again up to three times. The write opens one budget
+/// ([`MergeWaitBudget`]), in `write_layer0_pinned` or `begin_segment_set`,
+/// which all of those share: one SET waits at most this, and
+/// [`MERGE_WAIT_LAST`] once more when `ensure_space` would refuse it
+/// otherwise, plus one scheduler time slice for each of the two when the
+/// clock is read after a `yield_now` that returned late. Once it is spent a pass evicts a segment
 /// whole instead of waiting. A call of the layer outside such a budget
 /// waits at most this long.
 ///
@@ -145,9 +147,9 @@ struct WriteWait {
 /// a merge, a whole-segment eviction nor a TTL range's only segment gave it
 /// space, while other threads' passes hold what it could take. Those passes
 /// free a segment when they end; on a loaded host their threads can be off
-/// a core for longer than `MERGE_WAIT`. Such writes were measured at about
-/// 1 in 2,000 with a heap of 16 segments under 8 threads, and none with
-/// more segments.
+/// a core for longer than `MERGE_WAIT`. Measured on a loaded host: 0 or 1
+/// such waits in 1.6M SETs with 8 threads, and 49 to 77 in 3.2M SETs with
+/// 16 threads on 8 MB segments and a 128 MB heap.
 pub(crate) const MERGE_WAIT_LAST: Duration = Duration::from_millis(10);
 
 std::thread_local! {
@@ -2112,9 +2114,9 @@ impl TtlLayer {
         // with ten attempts per write, SETs were refused (CRUCIBLE-179). A
         // thread that loses one takes the next unclaimed run of the bucket,
         // or of another bucket, for `MERGE_CLAIM_ROUNDS` rounds, keeping its
-        // spare. One that finds none, or no spare, evicts one unclaimed
-        // segment whole (`pick_unclaimed`), and only when every segment is
-        // held by other passes waits, bounded, for one of them to end.
+        // spare. One that finds none, or no spare, waits, bounded, for a
+        // pass in flight to end, and only then evicts one unclaimed segment
+        // whole (`pick_unclaimed`).
         let mut spare_id = None;
         // Whether a run was claimed by another pass, or no spare was left:
         // a whole-segment eviction, then the wait, instead of the merge.
@@ -2808,10 +2810,11 @@ impl Layer for TtlLayer {
         // parameters `merge_params` hands over -- see `EvictionStrategy::Clock`
         // on why CLOCK is not a second implementation.
         if let Some(merge_config) = self.config.eviction_strategy.merge_params() {
-            // A wait for another pass counts: the caller checks again.
-            return !matches!(
+            // `true` when a segment was freed: not after a wait for
+            // another pass, which freed none.
+            return matches!(
                 self.try_merge_eviction(&merge_config, hashtable, None::<NoDemoter>),
-                EvictResult::NoCandidate
+                EvictResult::Freed
             );
         }
 
@@ -2834,9 +2837,9 @@ impl Layer for TtlLayer {
         }
 
         if let Some(merge_config) = self.config.eviction_strategy.merge_params() {
-            return !matches!(
+            return matches!(
                 self.try_merge_eviction(&merge_config, hashtable, Some(demoter)),
-                EvictResult::NoCandidate
+                EvictResult::Freed
             );
         }
 
@@ -8691,6 +8694,31 @@ mod contended_merge {
         for id in reserved {
             layer.pool.release(id);
         }
+    }
+
+    /// The layer's `evict` answers `true` only when it freed a segment: not
+    /// after a wait for another thread's pass, which freed none.
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "another thread ends passes while this one waits on the clock: too slow under Miri"
+    )]
+    fn evict_is_false_after_a_wait_that_freed_nothing() {
+        let (layer, hashtable, ids) = chain(6);
+        claim(&layer, &ids[..5]);
+        let before = free(&layer);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let evicted = std::thread::scope(|s| {
+            s.spawn(|| passes_ending(&layer, &stop));
+            while layer.merges_in_flight.load(Relaxed) == 0 {
+                std::thread::yield_now();
+            }
+            let evicted = (0..1_000).filter(|_| layer.evict(&hashtable)).count();
+            stop.store(true, Relaxed);
+            evicted
+        });
+        assert_eq!(evicted, 0);
+        assert_eq!(free(&layer), before);
     }
 
     /// A write that finds other passes holding every run it could merge,
