@@ -78,6 +78,7 @@ mod reservation;
 mod sync;
 mod verifier;
 
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -518,6 +519,11 @@ impl SlabCache {
     }
 
     /// Update an existing item only (REPLACE semantics).
+    ///
+    /// On a full cache the write of the new item makes space first, and
+    /// that eviction can take the slab that holds the key's item. The key is
+    /// then stored as an ADD, and a DELETE or a flush meanwhile still wins;
+    /// see [`Self::replace_at`] and `cache_core::OwnEvictionFallbacks`.
     pub fn replace_item(&self, key: &[u8], value: &[u8], ttl: Duration) -> CacheResult<()> {
         // Validate key length
         if key.len() > 255 {
@@ -527,35 +533,84 @@ impl SlabCache {
             return Err(CacheError::ValueTooLong);
         }
 
+        // Before the lookup: a flush that has not ended by now may clear the
+        // key after the write's own eviction unlinks it.
+        let flushes_seen = self.fallbacks.flushes_finished();
+
         // Check if key exists
         let verifier = self.write_verifier();
         if !self.hashtable.contains(key, &verifier) {
             return Err(CacheError::KeyNotFound);
         }
 
-        // Calculate item size
-        let item_size = HEADER_SIZE + key.len() + value.len();
+        // The fallback's window, opened before the write's own eviction
+        // drains the slab that the key's entry names then, as in
+        // `replace_at`. Once open it stays open, over any later drain of
+        // the write.
+        //
+        // A REPLACE read no value, so unlike `replace_at` it does not tell
+        // the item it found from a newer item of the key: what it takes is
+        // the key's *current* entry, whichever item that names. The eviction
+        // unlinks an item's entry only if the entry still names that slot,
+        // and a slab being drained has none of its slots reused, so an
+        // unlink that succeeds took the entry the key had at that instant.
+        // REPLACE overwrites whatever value the key has, so storing the new
+        // item as an ADD after that unlink is the REPLACE run just before it;
+        // a write that created the key again since keeps its value, as it
+        // ran after the REPLACE.
+        let window: Cell<Option<cache_core::OwnEvictionPending<'_>>> = Cell::new(None);
+        let open = Cell::new(false);
+        let before_drain = |class_id, slab_id| {
+            if open.get() {
+                return;
+            }
+            let names_slab = self
+                .hashtable
+                .lookup(key, &self.tiered_verifier())
+                .is_some_and(|(location, _)| {
+                    SlabLocation::pool_id_from_location(location) == self.ram_pool_id && {
+                        let (class, slab, _) = SlabLocation::from_location(location).unpack();
+                        (class, slab) == (class_id, slab_id)
+                    }
+                });
+            if names_slab {
+                window.set(Some(self.fallbacks.enter(key, flushes_seen)));
+                open.set(true);
+            }
+        };
+        // Whether that eviction unlinked the key's entry.
+        let mut evicted_own = false;
+        let mut disk_demoter = self.disk_demoter();
+        let demote = |item: &crate::class::EvictedItem<'_>| {
+            #[cfg(test)]
+            own_eviction_hook::fire(own_eviction_hook::Point::Evicting, self);
+            if disk_demoter(item) {
+                return true;
+            }
+            if open.get() && item.key == key {
+                let location =
+                    SlabLocation::new(item.class_id, item.slab_id, item.slot_index).to_location();
+                // Removed here, so that a `true` tells this eviction apart
+                // from a DELETE by another client.
+                evicted_own |= self.hashtable.remove(key, location);
+                return true;
+            }
+            false
+        };
+        let slab_loc = self.write_new_item_observed(key, value, ttl, before_drain, demote)?;
+        let (class_id, slab_id, _) = slab_loc.unpack();
 
-        // Select class
-        let class_id = self
-            .allocator
-            .select_class(item_size)
-            .ok_or(CacheError::ValueTooLong)?;
-
-        // Allocate slot (may evict). This acquires a write ref on the slab.
-        let (slab_id, slot_index) = self
-            .allocator
-            .allocate_with_eviction_and_demoter(class_id, &*self.hashtable, self.disk_demoter())
-            .ok_or(CacheError::OutOfMemory)?;
-
-        // Write item
-        unsafe {
-            self.allocator
-                .write_item(class_id, slab_id, slot_index, key, value, ttl);
+        if let Some(pending) = window.take().filter(|_| evicted_own) {
+            return match self.publish_after_own_eviction(key, slab_loc, pending)? {
+                true => Ok(()),
+                // A DELETE or a flush in the window: the REPLACE answers as
+                // one that ran after it.
+                false => Err(CacheError::KeyNotFound),
+            };
         }
 
         // Update in hashtable using update_if_present
-        let location = SlabLocation::new(class_id, slab_id, slot_index).to_location();
+        let location = slab_loc.to_location();
         let verifier = self.write_verifier();
 
         match self.hashtable.update_if_present_pinned(
@@ -576,12 +631,60 @@ impl SlabCache {
             }
             Err(e) => {
                 // The write ref keeps the slab in this class while the slot is freed.
-                self.allocator
-                    .retire_held_item(SlabLocation::new(class_id, slab_id, slot_index));
+                self.allocator.retire_held_item(slab_loc);
                 self.allocator.release_write_ref(class_id, slab_id);
                 Err(e)
             }
         }
+    }
+
+    /// Publish the new item at `slab_loc` as an ADD, after the command's
+    /// own write evicted the key's entry with `pending`'s window open, and
+    /// release the item's write ref. `Ok(false)` if a DELETE or a flush ran
+    /// in the window: the entry is then taken out again, and the command
+    /// answers as one that lost to that removal. `Ok(true)` if the item was
+    /// stored, or if another write created the key since the eviction: that
+    /// write ran after the command, and keeps its value.
+    fn publish_after_own_eviction(
+        &self,
+        key: &[u8],
+        slab_loc: SlabLocation,
+        pending: cache_core::OwnEvictionPending<'_>,
+    ) -> CacheResult<bool> {
+        let (class_id, slab_id, _) = slab_loc.unpack();
+        #[cfg(test)]
+        own_eviction_hook::fire(own_eviction_hook::Point::Evicted, self);
+        // Keeps the new item's slot from being reused, and its slab from
+        // being evicted, until the entry is known to stay: the location then
+        // names this item and no other, so taking its entry out below cannot
+        // remove a later write of the key. The write ref makes any drain of
+        // the slab end without evicting it.
+        let Some(pin) = self.allocator.pin_slot_after_drain(slab_loc) else {
+            debug_assert!(false, "a slab was evicted under a write ref");
+            self.allocator.retire_held_item(slab_loc);
+            self.allocator.release_write_ref(class_id, slab_id);
+            return Ok(false);
+        };
+        // Without this, the update would fail as if the key had been
+        // deleted.
+        match self.index_if_absent(key, slab_loc) {
+            Ok(()) => {}
+            Err(CacheError::KeyExists) => return Ok(true),
+            Err(e) => return Err(e),
+        }
+        #[cfg(test)]
+        own_eviction_hook::fire(own_eviction_hook::Point::Published, self);
+        // From the start of the eviction to the ADD, a DELETE or a flush
+        // could find nothing to remove, or remove a SET made meanwhile. It
+        // wins: take the entry out again, unless another write has.
+        // `pending` counts the window's end when dropped, after this.
+        if pending.removed_meanwhile() {
+            if self.hashtable.remove(key, slab_loc.to_location()) {
+                self.retire_superseded(Superseded::Ram(slab_loc, pin));
+            }
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     /// Allocate a slot for `key` (which can evict) and write the item into
@@ -809,44 +912,10 @@ impl SlabCache {
         let location = slab_loc.to_location();
 
         if let Some(pending) = window.filter(|_| evicted_read) {
-            #[cfg(test)]
-            own_eviction_hook::fire(own_eviction_hook::Point::Evicted, self);
-            // Keeps the new item's slot from being reused, and its slab from
-            // being evicted, until the entry is known to stay: `location`
-            // then names this item and no other, so taking its entry out
-            // below cannot remove a later write of the key. The write ref
-            // makes any drain of the slab end without evicting it.
-            let Some(pin) = self.allocator.pin_slot_after_drain(slab_loc) else {
-                debug_assert!(false, "a slab was evicted under a write ref");
-                self.allocator.retire_held_item(slab_loc);
-                self.allocator.release_write_ref(class_id, slab_id);
-                return Ok(false);
-            };
             // Making room for the new item evicted the item read, and the
-            // eviction freed it. Without this, the update would fail as if
-            // the key had been deleted. Store the new item as an ADD: if
-            // another write created the key since the eviction, it ran after
-            // this update, and keeps its value.
-            match self.index_if_absent(key, slab_loc) {
-                Ok(()) => {}
-                Err(CacheError::KeyExists) => return Ok(true),
-                Err(e) => return Err(e),
-            }
-            #[cfg(test)]
-            own_eviction_hook::fire(own_eviction_hook::Point::Published, self);
-            // From the start of the eviction to the ADD, a DELETE or a flush
-            // could find nothing to remove, or remove a SET made meanwhile.
-            // It wins: take the entry out again, unless another write has,
-            // and answer as a swap that lost to it, so that the caller's
-            // retry finds the key absent. `pending` counts the window's end
-            // when dropped, after this.
-            if pending.removed_meanwhile() {
-                if self.hashtable.remove(key, location) {
-                    self.retire_superseded(Superseded::Ram(slab_loc, pin));
-                }
-                return Ok(false);
-            }
-            return Ok(true);
+            // eviction freed it. A `false` makes the caller's retry find the
+            // key absent.
+            return self.publish_after_own_eviction(key, slab_loc, pending);
         }
 
         let superseded = match read {
@@ -3420,7 +3489,7 @@ mod own_eviction_races {
 
     /// The commands, each with what it must do once a removal took `KEY`
     /// before its publish: run as on an absent key.
-    fn after_a_removal() -> [(&'static str, Step, Step); 3] {
+    fn after_a_removal() -> [(&'static str, Step, Step); 4] {
         [
             (
                 "INCR",
@@ -3435,6 +3504,16 @@ mod own_eviction_races {
             (
                 "APPEND",
                 |cache| assert_eq!(cache.append(KEY, b"x"), Err(CacheError::KeyNotFound)),
+                |cache| assert_eq!(cache.get_item(KEY), None),
+            ),
+            (
+                "REPLACE",
+                |cache| {
+                    assert_eq!(
+                        cache.replace_item(KEY, b"42", TTL),
+                        Err(CacheError::KeyNotFound)
+                    )
+                },
                 |cache| assert_eq!(cache.get_item(KEY), None),
             ),
         ]
@@ -3455,16 +3534,19 @@ mod own_eviction_races {
 
     #[test]
     fn a_removal_between_the_own_eviction_and_the_publish_wins() {
-        for (removal, remove) in removals() {
-            for (name, command, check) in after_a_removal() {
-                let cache = full_cache();
-                own_eviction_hook::set(Point::Evicted, remove);
-                command(&cache);
-                assert!(
-                    !own_eviction_hook::take_unfired(),
-                    "{name} after {removal}: the write did not evict the key"
-                );
-                check(&cache);
+        let capacity = slab_capacity();
+        for slot in [0, capacity - 1] {
+            for (removal, remove) in removals() {
+                for (name, command, check) in after_a_removal() {
+                    let cache = fill(cache(), capacity, slot);
+                    own_eviction_hook::set(Point::Evicted, remove);
+                    command(&cache);
+                    assert!(
+                        !own_eviction_hook::take_unfired(),
+                        "{name} after {removal}, slot {slot}: the write did not evict the key"
+                    );
+                    check(&cache);
+                }
             }
         }
     }
@@ -3480,6 +3562,95 @@ mod own_eviction_races {
         assert_eq!(cache.increment(KEY, 1, Some(0), Some(TTL)), Ok(42));
         assert!(!own_eviction_hook::take_unfired());
         assert_eq!(cache.get_item(KEY).as_deref(), Some(&b"100"[..]));
+    }
+
+    /// A REPLACE of a present key whose own write evicts the slab holding
+    /// it stores its value (CRUCIBLE-182), with the key in the slab's first
+    /// or last slot.
+    #[test]
+    fn a_replace_whose_write_evicts_the_key_stores_it() {
+        let capacity = slab_capacity();
+        for slot in [0, capacity - 1] {
+            let cache = fill(cache(), capacity, slot);
+            own_eviction_hook::set(Point::Evicted, |_| {});
+            assert_eq!(cache.replace_item(KEY, b"42", TTL), Ok(()), "slot {slot}");
+            assert!(
+                !own_eviction_hook::take_unfired(),
+                "slot {slot}: the write did not evict the key"
+            );
+            assert_eq!(
+                cache.get_item(KEY).as_deref(),
+                Some(&b"42"[..]),
+                "slot {slot}"
+            );
+        }
+    }
+
+    /// A SET of the key after a REPLACE's own eviction keeps its value: the
+    /// REPLACE is ordered before it, and answers that it stored.
+    #[test]
+    fn a_set_after_a_replaces_own_eviction_is_kept() {
+        let cache = full_cache();
+        own_eviction_hook::set(Point::Evicted, |cache| {
+            cache.set_item(KEY, b"100", TTL).unwrap()
+        });
+        assert_eq!(cache.replace_item(KEY, b"42", TTL), Ok(()));
+        assert!(!own_eviction_hook::take_unfired());
+        assert_eq!(cache.get_item(KEY).as_deref(), Some(&b"100"[..]));
+    }
+
+    /// Random REPLACEs of present keys on a full cache of 64 KiB slabs all
+    /// store (the measurement of CRUCIBLE-182, which found up to 586 in
+    /// 100,000 storing nothing). 100,000 per row in release, 10,000 in debug.
+    #[test]
+    fn replaces_of_present_keys_on_a_full_cache_all_store() {
+        let per_row: u32 = if cfg!(debug_assertions) {
+            10_000
+        } else {
+            100_000
+        };
+        let mut lost_rows = Vec::new();
+        for (vlen, slabs) in [(2usize, 16usize), (1000, 16), (10_000, 16), (10_000, 128)] {
+            let cache = SlabCacheBuilder::new()
+                .heap_size(slabs * SLAB)
+                .slab_size(SLAB)
+                .hashtable_power(16)
+                .build()
+                .unwrap();
+            let v = vec![b'1'; vlen];
+            let n = slabs * SLAB / (vlen + 64);
+            for i in 0..2 * n {
+                cache.set_item(&filler(i), &v, TTL).unwrap();
+            }
+            let (mut x, mut present, mut lost) = (12345u64, 0u32, 0u32);
+            while present < per_row {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let k = filler((x >> 33) as usize % (2 * n));
+                if !cache.contains_key(&k) {
+                    cache.set_item(&k, &v, TTL).unwrap();
+                    continue;
+                }
+                present += 1;
+                match cache.replace_item(&k, &v, TTL) {
+                    Ok(()) => {}
+                    Err(CacheError::KeyNotFound) => lost += 1,
+                    Err(e) => panic!("REPLACE failed: {e:?}"),
+                }
+            }
+            println!(
+                "value {vlen}, {slabs} slabs of 64 KiB: {lost} of {present} REPLACEs \
+                 of a present key stored nothing"
+            );
+            if lost > 0 {
+                lost_rows.push((vlen, slabs, lost));
+            }
+        }
+        assert!(
+            lost_rows.is_empty(),
+            "REPLACEs that stored nothing: {lost_rows:?}"
+        );
     }
 
     /// One command against one DELETE of the same key on another thread, on
@@ -3570,13 +3741,20 @@ mod own_eviction_races {
             },
             |cache| Cache::flush(cache),
         ];
-        for remove in removals {
-            for (name, command, check) in after_a_removal() {
-                let cache = fill(cache(), capacity, capacity - 1);
-                own_eviction_hook::set(Point::Evicting, remove);
-                command(&cache);
-                assert!(!own_eviction_hook::take_unfired(), "{name}: no eviction");
-                check(&cache);
+        // The eviction locks the slab before it unlinks the item in its
+        // first slot too: the hook runs before each item's unlink.
+        for slot in [0, capacity - 1] {
+            for remove in removals {
+                for (name, command, check) in after_a_removal() {
+                    let cache = fill(cache(), capacity, slot);
+                    own_eviction_hook::set(Point::Evicting, remove);
+                    command(&cache);
+                    assert!(
+                        !own_eviction_hook::take_unfired(),
+                        "{name}, slot {slot}: no eviction"
+                    );
+                    check(&cache);
+                }
             }
         }
     }
