@@ -8,6 +8,9 @@ mod handler;
 mod send_pool;
 mod timer;
 
+/// How long a connection the server closes waits for the client to close
+/// its side, reading what it sends: see `handler::linger`.
+pub const LINGER: std::time::Duration = handler::LINGER;
 pub use server::{run, run_shared};
 
 /// Pooled disk read buffers per worker. Each disk read of a GET or of a key

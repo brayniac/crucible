@@ -345,7 +345,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - On the slab backend a memcache ASCII `get` of two or more keys answered `END`, a miss for every
   key, though a `get` of one of them returned it; so did `gets`. `cas` answered
-  `SERVER_ERROR out of memory` and stored nothing. The server reads a `get` of several keys as a
+  `SERVER_ERROR out of memory` and stored nothing. The server read a `get` of several keys as a
   `gets`, and `slab-cache` had no CAS token. A slab item's token is now a hash of its key and
   value, keyed at random per cache, so an item is no larger, and a SET, a `get` of one key and a
   binary GET do no more work; `gets` and `cas` hash each value they read.
@@ -382,6 +382,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   running and closed every connection without a reply, and its log said at most `Invalid argument`.
   `crucible-server` and `ping-server` now refuse the option when they load the config, and say why.
   `sqpoll = false` still loads. Affects v0.2.18 to v0.5.1
+- Proxy and server: a client could lose the end of its replies, and the error that said why it was
+  disconnected, when it sent more after a request that closes the connection (memcache `quit`,
+  RESP `QUIT` on `crucible-proxy`, a protocol error, a request too large) and that input arrived
+  after the close: Linux answers data that reaches a closed socket with a reset, which discards
+  what the socket has not yet sent. A reply that did not fit in the socket buffers was cut short
+  in every run (a 4 MB GET then `QUIT` on the proxy, four 900 KB GETs then `quit` on the server,
+  with the client writing again once it had read 3 MB). Once they have queued the replies and the
+  FIN, both now read and drop what the client sends until it closes its side, for 5 seconds at
+  most, and then close. A client that takes longer than that to read what is left in the socket,
+  and then sends more, can still lose the end. A client that never closes holds the connection for
+  those 5 seconds; on `crucible-server` at most 128 connections per worker wait so, and past that
+  one is closed at once, as before. Affects `crucible-server` v0.2.0 to v0.5.1 and
+  `crucible-proxy` v0.2.10 to v0.5.1
 - Proxy and server: a connection they closed could stay open for the client. It got the last reply,
   but no end of stream until it sent something more, so a client waiting for the close hung. In
   v0.5.0 and v0.5.1 this happened when the worker's receive buffers (`[uring] buffer_count` ×

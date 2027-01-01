@@ -2735,3 +2735,164 @@ fn a_reply_that_waits_too_long_for_the_send_pool_disconnects() {
         "disconnected after {waited:?}"
     );
 }
+
+/// How a read to the end of the stream ended: what arrived, and whether the
+/// end was a reset.
+fn read_to_end_or_reset(stream: &mut TcpStream) -> (Vec<u8>, bool) {
+    let mut got = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => return (got, false),
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => return (got, true),
+            Err(e) => panic!("read failed after {got:?}: {e}"),
+        }
+    }
+}
+
+/// CRUCIBLE-209 probe: rates of resets and lost replies when the client's
+/// second write races the proxy's close. `PROBE_RUNS` runs per delay.
+#[test]
+#[ignore]
+fn probe_close_with_unread_input() {
+    let runs: usize = std::env::var("PROBE_RUNS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(200);
+    let setup = Setup::new(false, 1);
+    for delay_us in [None, Some(0u64), Some(200), Some(2_000), Some(20_000)] {
+        let (mut resets, mut lost) = (0, 0);
+        for _ in 0..runs {
+            let mut stream = setup.connect();
+            let mut bytes = b"*1\r\n:1\r\n".to_vec();
+            if delay_us.is_none() {
+                bytes.extend(request(&[b"PING"]));
+            }
+            stream.write_all(&bytes).unwrap();
+            if let Some(us) = delay_us {
+                std::thread::sleep(Duration::from_micros(us));
+                // The proxy may have closed already: a failed write is fine.
+                let _ = stream.write_all(&request(&[b"PING"]));
+            }
+            let (got, reset) = read_to_end_or_reset(&mut stream);
+            resets += reset as usize;
+            if got != b"-ERR protocol error\r\n" {
+                lost += 1;
+                eprintln!("got {:?} reset {reset}", String::from_utf8_lossy(&got));
+            }
+        }
+        eprintln!("PROBE proxy delay_us={delay_us:?} runs={runs} resets={resets} lost={lost}");
+    }
+}
+
+/// A value whose GET reply is longer than the proxy's socket holds.
+const BIG_VALUE_LEN: usize = 4 << 20;
+
+/// Send a GET of `big` and QUIT, then read slowly, and send more once `after`
+/// bytes have been read, when the proxy may have closed with much of the reply
+/// still in its socket. Returns the bytes read and whether the end was a
+/// reset.
+fn write_late_after_quit(setup: &Setup, after: usize) -> (usize, bool) {
+    let mut stream = setup.connect();
+    let mut bytes = request(&[b"GET", b"big"]);
+    bytes.extend(request(&[b"QUIT"]));
+    stream.write_all(&bytes).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    let mut got = 0;
+    let mut written = false;
+    let mut buf = vec![0u8; 16 << 10];
+    loop {
+        if !written && got >= after {
+            // The proxy may have closed already: a failed write is fine.
+            let _ = stream.write_all(&request(&[b"PING"]));
+            written = true;
+        }
+        match stream.read(&mut buf) {
+            Ok(0) => return (got, false),
+            Ok(n) => got += n,
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => return (got, true),
+            Err(e) => panic!("read failed after {got} bytes: {e}"),
+        }
+        if got < 2 << 20 {
+            std::thread::sleep(Duration::from_micros(200));
+        }
+    }
+}
+
+/// The GET and QUIT replies of [`write_late_after_quit`].
+fn late_write_expected(setup: &mut Setup) -> usize {
+    let value = vec![b'v'; BIG_VALUE_LEN];
+    assert_eq!(setup.send(&[b"SET", b"big", &value]), "+OK\r\n");
+    bulk(&value).len() + b"+OK\r\n".len()
+}
+
+/// A reply still in the proxy's socket when it closes after QUIT reaches a
+/// client that sends more once the proxy has closed: the proxy reads what the
+/// client sends until it closes its side (CRUCIBLE-209). Before, the kernel
+/// answered the late input with a reset, which discarded the rest of the
+/// reply, in every run.
+#[test]
+fn a_reply_reaches_a_client_that_writes_after_the_close() {
+    let mut setup = Setup::new(false, 1);
+    let expected = late_write_expected(&mut setup);
+    for run in 0..3 {
+        let (got, reset) = write_late_after_quit(&setup, 3 << 20);
+        assert_eq!((got, reset), (expected, false), "run {run}");
+    }
+}
+
+/// A client that reads its replies to the end of the stream and never closes
+/// holds the connection for [`proxy::async_worker::LINGER`], and no longer.
+#[test]
+fn a_client_that_never_closes_is_disconnected_after_the_linger() {
+    let linger = proxy::async_worker::LINGER;
+    let setup = Setup::new(false, 1);
+    let mut stream = setup.connect();
+    stream.write_all(b"*1\r\n:1\r\n").unwrap();
+    assert_eq!(read_until_closed(&mut stream), "-ERR protocol error\r\n");
+    let start = Instant::now();
+    // What the client sends is read while the connection lingers, and once it
+    // is closed the kernel answers it with a reset, which fails a later write.
+    let closed_after = loop {
+        if stream.write_all(&request(&[b"PING"])).is_err() {
+            break start.elapsed();
+        }
+        assert!(
+            start.elapsed() < linger + Duration::from_secs(10),
+            "the connection is still open after {:?}",
+            start.elapsed()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(
+        closed_after >= linger - Duration::from_millis(500),
+        "closed after {closed_after:?}, before the linger of {linger:?}"
+    );
+}
+
+/// CRUCIBLE-209 probe: how often the reply is lost, and the stream ends in a
+/// reset, when the client writes after reading `after` bytes. `PROBE_RUNS`
+/// runs per case.
+#[test]
+#[ignore]
+fn probe_close_with_a_long_reply_unsent() {
+    let runs: usize = std::env::var("PROBE_RUNS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(50);
+    let mut setup = Setup::new(false, 1);
+    let expected = late_write_expected(&mut setup);
+    for after in [0usize, 64 << 10, 1 << 20, 3 << 20] {
+        let (mut resets, mut lost) = (0, 0);
+        for _ in 0..runs {
+            let (got, reset) = write_late_after_quit(&setup, after);
+            resets += reset as usize;
+            if got != expected {
+                lost += 1;
+                eprintln!("got {got} of {expected}, reset {reset}");
+            }
+        }
+        eprintln!("PROBE proxy long reply after={after} runs={runs} resets={resets} lost={lost}");
+    }
+}
