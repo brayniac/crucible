@@ -2961,7 +2961,17 @@ impl<H: Hashtable> TieredCache<H> {
                 wait_budget.stop_deferring();
                 self.evict_until(self.eviction_threshold)
             })
-            || self.evict_sole_segments();
+            || self.evict_sole_segments()
+            // Nothing this write could do gave it space, and its budget for
+            // waiting is spent, while other threads' merge passes hold what
+            // it could take: wait once more for one of them, bounded by
+            // `MERGE_WAIT_LAST`, rather than refuse the SET.
+            || (layer.merges_in_flight() > 0 && {
+                wait_budget.extend_for_last_wait();
+                layer.await_merge_pass()
+                    && (self.evict_until(self.eviction_threshold)
+                        || fits.is_some_and(|fits| fits()))
+            });
         drop(wait_budget);
 
         // Timed whether or not it succeeded: a pass that ran the full attempt

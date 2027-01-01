@@ -114,8 +114,9 @@ impl Drop for MergeInFlight<'_> {
 /// makes up to ten eviction rounds, and `evict_sole_segments` ten more, and
 /// `write_layer1_pinned` up to 64 attempts and 4,096 yields, each of which
 /// may reach the wait. Each of those two opens a budget of its own
-/// ([`MergeWaitBudget`]), so one SET waits at most twice this, plus one
-/// scheduler time slice per budget when the clock is read after a
+/// ([`MergeWaitBudget`]), so one SET waits at most twice this, and
+/// [`MERGE_WAIT_LAST`] more when `ensure_space` would refuse it otherwise,
+/// plus one scheduler time slice per budget when the clock is read after a
 /// `yield_now` that returned late. Once it is spent a pass evicts a segment
 /// whole instead of waiting. A call of the layer outside such a budget
 /// waits at most this long.
@@ -136,6 +137,16 @@ struct WriteWait {
     /// Whether it gave up so since deferring was set.
     contended: bool,
 }
+
+/// How much more a write waits for a merge pass in flight to end when it
+/// would be refused otherwise: when it has spent [`MERGE_WAIT`], and neither
+/// a merge, a whole-segment eviction nor a TTL range's only segment gave it
+/// space, while other threads' passes hold what it could take. Those passes
+/// free a segment when they end; on a loaded host their threads can be off
+/// a core for longer than `MERGE_WAIT`. Such writes were measured at about
+/// 1 in 2,000 with a heap of 16 segments under 8 threads, and none with
+/// more segments.
+pub(crate) const MERGE_WAIT_LAST: Duration = Duration::from_millis(10);
 
 std::thread_local! {
     /// `None` outside a [`MergeWaitBudget`].
@@ -183,6 +194,21 @@ impl MergeWaitBudget {
     /// it could take.
     pub(crate) fn contended(&self) -> bool {
         WRITE_WAIT.with(|wait| wait.get().is_some_and(|w| w.contended))
+    }
+
+    /// Give the write [`MERGE_WAIT_LAST`] more to wait, from now, and stop
+    /// deferring: for a write that would be refused otherwise.
+    pub(crate) fn extend_for_last_wait(&self) {
+        let deadline = std::time::Instant::now() + MERGE_WAIT_LAST;
+        WRITE_WAIT.with(|wait| {
+            if let Some(w) = wait.get() {
+                wait.set(Some(WriteWait {
+                    deadline: Some(deadline),
+                    deferring: false,
+                    contended: false,
+                }));
+            }
+        });
     }
 
     /// From now on the write waits, and evicts a segment whole, as a write
