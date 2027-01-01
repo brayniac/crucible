@@ -369,16 +369,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - With the segment backend and `policy = "merge"` (the default), SETs were refused when several
   workers needed space at once, although segments could be evicted: all chose the same two segments
   to merge, and all but one gave up. The server answered `+OK` or `STORED` and counted them in
-  `SET_ERRORS`, so a client saw a later miss. With 16 workers up to 0.16% of SETs were lost; on the
-  cache library with 8 threads up to 3%, and up to 17% with a heap of few segments per TTL range. A
-  worker that finds the segments it could merge held by others now stores a SET that fits the
-  segment being written; one that needs a new segment merges other segments, or waits for a merge
-  in progress, and only then evicts a segment whole. One SET waits at most 1 ms for that, 1 ms more
-  when an `s3fifo` SET falls back to the main cache, and 10 ms more when it would be refused
-  otherwise. Fewer items are evicted than before: with 4 to 16 threads the miss ratio fell by up to
-  2.7 points, and CPU per SET fell too. The main cache of `s3fifo` evicts the same way. Affects
-  v0.4.1, v0.5.0 and v0.5.1; in v0.4.1 `merge` had to be set, but `s3fifo`, then the default,
-  merged in its main cache
+  `SET_ERRORS`, so a client saw a later miss: up to 0.16% of SETs with 16 workers, and up to 17% on
+  the cache library with few segments per TTL range. A worker now merges other segments, or waits
+  briefly for a merge in progress, before it evicts a segment whole. The wait blocks that worker: at
+  most 11 ms per SET when its CPU is free (1 ms, and 10 ms more when the SET would be refused
+  otherwise), longer on an overloaded host. With 8 threads the miss ratio fell by 1.5 to 3 points. A
+  heap of 16 segments written by 16 threads can still refuse a few SETs per million. The main cache
+  of `s3fifo` evicts the same way. Affects v0.4.1 (with `merge` set, or `s3fifo`, then the default),
+  v0.5.0 and v0.5.1
 - With the segment backend, the cache could keep almost nothing once its items used more TTL
   ranges than it had segments, or after a few SETs whose TTLs no other item shared. Each TTL range
   in use holds a segment of its own, and eviction took a range's only segment only when no range
