@@ -461,6 +461,15 @@ pub fn zc_completed(mode: ZcMode, r: &std::io::Result<u32>) {
     zc_completed_slow(mode, r);
 }
 
+/// A send that would have carried zero-copy parts in `mode` was not sent.
+/// A probe that was not sent decides nothing: the next send probes.
+#[cold]
+pub fn zc_not_sent(mode: ZcMode) {
+    if mode == ZcMode::Probe {
+        pause().completed(mode, false, false, now_ms());
+    }
+}
+
 #[cold]
 fn zc_completed_slow(mode: ZcMode, r: &std::io::Result<u32>) {
     let errno = r.as_ref().err().and_then(|e| e.raw_os_error());

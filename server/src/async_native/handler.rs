@@ -1123,9 +1123,9 @@ impl SendGuard for BytesGuard {
 /// ends the connection: ringline does not say how many of its bytes went
 /// out, so it cannot be sent again. A zero-copy send refused for want of
 /// memory also pauses zero copy for the process (see [`memlock::zc_mode`]),
-/// so that the replies after it go by copy. (On a TLS connection ringline may split one send
-/// into several chunks of its own; it closes such a connection itself when
-/// one of them fails.)
+/// so that the replies after it go by copy. (On a TLS connection ringline
+/// may split one send into several chunks of its own; it closes such a
+/// connection itself when one of them fails.)
 ///
 /// The await is lazy: the future of the last send is kept here and awaited
 /// before the next send, or when the connection drains, so a reply does not
@@ -1260,7 +1260,7 @@ fn submitted(
         }
         Err(e) if zc == Some(ZcMode::Probe) => {
             // The probe was not sent: the next zero-copy send probes.
-            memlock::zc_completed(ZcMode::Probe, &Err(io::Error::from(io::ErrorKind::Other)));
+            memlock::zc_not_sent(ZcMode::Probe);
             if e.kind() == io::ErrorKind::Other {
                 Submit::Full
             } else {
@@ -1473,6 +1473,10 @@ async fn drain_pending(
             }
 
             if sender.settle().await.is_err() {
+                if zc == Some(ZcMode::Probe) {
+                    // Not sent: the next zero-copy send probes.
+                    memlock::zc_not_sent(ZcMode::Probe);
+                }
                 return Err(());
             }
             let r = conn.send_parts().submit_batch_await(batch).map(|(_, f)| f);
