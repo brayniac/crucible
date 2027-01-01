@@ -34,28 +34,32 @@ mod cache {
 pub static CLIENT_CONNECTIONS: Gauge = Gauge::new();
 
 /// Commands received from clients, including ones refused as malformed
-/// but well framed. A request whose framing is broken, which closes the
-/// connection, is counted in [`PARSE_ERRORS`] alone.
+/// but well framed, and QUIT. A request whose framing is broken, or that is
+/// over the size limit, which closes the connection, is counted in
+/// [`PARSE_ERRORS`] alone.
 #[metric(name = "proxy_client_commands")]
 pub static CLIENT_COMMANDS: Counter = Counter::new(&CLIENT, client::COMMANDS);
 
-/// Client requests the parser refused, and answered with an error: broken
-/// framing, a command it does not know, or wrong arguments. A request over
-/// the size limit is not counted.
+/// Client requests the proxy refused, and answered with an error: broken
+/// framing, a command the parser does not know, wrong arguments, or a
+/// request over the size limit.
 #[metric(name = "proxy_parse_errors")]
 pub static PARSE_ERRORS: Counter = Counter::new(&CLIENT, client::PARSE_ERRORS);
 
-/// Attempts to run a client's command on a backend, counted when the attempt
-/// ends; one whose client leaves before then is not counted. An attempt on a
-/// connection that had closed counts although nothing was sent, and so does
-/// the attempt that follows it. A GET sent with its PTTL counts once, also if
-/// the GET is then sent again alone. AUTH and the proxy's own PTTL probes are
-/// not counted. PING and commands the proxy does not support are answered
-/// without a backend.
+/// Commands sent to a backend for a client, counted when they are sent,
+/// before the reply is waited for: one whose client leaves, or whose backend
+/// never answers, is counted. A send on a connection that had closed counts
+/// although nothing reached the backend, and so does the send that follows
+/// it. A GET sent with its PTTL counts once; if the GET is then sent again
+/// alone, that counts again. An MGET counts once for each node it is sent
+/// to, and a command sent to every node once for each node. AUTH and the
+/// proxy's own PTTL probes are not counted. PING, and commands the proxy does
+/// not support, are not sent to a backend and not counted.
 #[metric(name = "proxy_backend_requests")]
 pub static BACKEND_REQUESTS: Counter = Counter::new(&BACKEND, backend::REQUESTS);
 
-/// Replies received from a backend, values and errors it sent alike.
+/// Replies received from a backend, values and errors it sent alike. Never
+/// more than [`BACKEND_REQUESTS`].
 #[metric(name = "proxy_backend_responses")]
 pub static BACKEND_RESPONSES: Counter = Counter::new(&BACKEND, backend::RESPONSES);
 
