@@ -692,19 +692,13 @@ thread_local! {
 async fn take_read_buffer(
     disk_io: &Arc<Mutex<Option<AsyncDiskIo>>>,
 ) -> Option<cache_core::disk::AlignedBuffer> {
-    let mut initialized = true;
-    let allocate = || match disk_io.lock().as_mut() {
-        Some(dio) => dio.read_buffer_pool.allocate(),
-        None => {
-            initialized = false;
-            None
-        }
-    };
-    let taken = disk_read::take_buffer(allocate, |b| {
-        disk_read::release(disk_io, ReadBuffer::Pooled(b))
-    })
-    .await;
-    if taken.is_none() && initialized {
+    let allocated = disk_io.lock().as_mut()?.read_buffer_pool.allocate();
+    if allocated.is_some() {
+        return allocated;
+    }
+    let taken =
+        disk_read::wait_for_buffer(|b| disk_read::release(disk_io, ReadBuffer::Pooled(b))).await;
+    if taken.is_none() {
         log_no_read_buffer(disk_io);
     }
     taken

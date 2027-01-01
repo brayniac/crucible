@@ -157,18 +157,12 @@ fn hand_to_waiter(buffer: AlignedBuffer) -> Option<AlignedBuffer> {
     None
 }
 
-/// Take a pooled buffer from `allocate`, or else wait, in turn, for one to
-/// be given back. `None`, at once, if [`max_waiters`] reads already wait;
-/// or if the wait reached its deadline. `give_back` is
-/// how a buffer handed to this read returns if the returned future is
-/// dropped before it takes it: normally [`release`].
-pub(super) async fn take_buffer(
-    allocate: impl FnOnce() -> Option<AlignedBuffer>,
-    give_back: impl FnMut(AlignedBuffer),
-) -> Option<AlignedBuffer> {
-    if let Some(buffer) = allocate() {
-        return Some(buffer);
-    }
+/// Wait in turn for a pooled buffer to be given back, for a read that has
+/// just found the pool empty. `None`, at once, if [`max_waiters`] reads
+/// already wait; or if the wait reached its deadline. `give_back` is how a
+/// buffer handed to this read returns if the returned future is dropped
+/// before it takes it: normally [`release`].
+pub(super) async fn wait_for_buffer(give_back: impl FnMut(AlignedBuffer)) -> Option<AlignedBuffer> {
     let waiter = WAITERS.with(|w| {
         let mut w = w.borrow_mut();
         (w.len() < max_waiters()).then(|| {
@@ -485,12 +479,10 @@ mod tests {
         pool: &'a RefCell<AlignedBufferPool>,
         cx: &mut Context<'_>,
     ) -> Pin<Box<dyn Future<Output = Option<AlignedBuffer>> + 'a>> {
+        assert!(pool.borrow_mut().allocate().is_none(), "the pool is empty");
         let mut f: Pin<Box<dyn Future<Output = Option<AlignedBuffer>> + 'a>> =
-            Box::pin(take_buffer(
-                || pool.borrow_mut().allocate(),
-                |b| give_back(pool, b),
-            ));
-        assert!(f.as_mut().poll(cx).is_pending(), "the pool is empty");
+            Box::pin(wait_for_buffer(|b| give_back(pool, b)));
+        assert!(f.as_mut().poll(cx).is_pending());
         f
     }
 
@@ -560,10 +552,7 @@ mod tests {
         let a = pool.borrow_mut().allocate().unwrap();
         let _w0 = start_wait(&pool, &mut cx);
         let _w1 = start_wait(&pool, &mut cx);
-        let mut third = Box::pin(take_buffer(
-            || pool.borrow_mut().allocate(),
-            |b| give_back(&pool, b),
-        ));
+        let mut third = Box::pin(wait_for_buffer(|b| give_back(&pool, b)));
         assert!(matches!(third.as_mut().poll(&mut cx), Poll::Ready(None)));
         assert_eq!(waiting(), 2);
         drop(third);
