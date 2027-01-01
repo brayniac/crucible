@@ -324,6 +324,29 @@ mod tests {
         config
     }
 
+    /// The shipped example, with `sqpoll = true`, is refused when it is
+    /// loaded, naming the flag the kernel refuses, not left to fail at
+    /// `io_uring_setup` with a bare EINVAL.
+    #[test]
+    fn example_config_with_sqpoll_is_refused_at_load() {
+        let toml = EXAMPLE_CONFIG.replace("sqpoll = false", "sqpoll = true");
+        assert_ne!(toml, EXAMPLE_CONFIG);
+        let dir = std::env::temp_dir().join(format!("crucible-sqpoll-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sqpoll.toml");
+        std::fs::write(&path, &toml).unwrap();
+        let err = Config::load(&path).unwrap_err().to_string();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(err.contains("sqpoll = true is not supported"), "{err}");
+        assert!(err.contains("COOP_TASKRUN"), "{err}");
+
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, EXAMPLE_CONFIG).unwrap();
+        let loaded = Config::load(&path);
+        std::fs::remove_dir_all(&dir).unwrap();
+        loaded.expect("the shipped example loads");
+    }
+
     #[test]
     fn heap_builder_enables_data_structures_when_configured() {
         for (cache_toml, enabled) in [

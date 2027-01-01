@@ -325,6 +325,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   memcached closes it. Affects v0.2.0 to v0.5.1
 
 ### Fixed
+- `[uring] sqpoll = true` left the server with no worker: the io_uring runtime combines it with a
+  ring flag that the kernel refuses (`IORING_SETUP_COOP_TASKRUN`). In v0.5.0 and v0.5.1 the server
+  exited with an error that blamed an old kernel. In v0.2.18 to v0.4.1 `crucible-server` kept
+  running and closed every connection without a reply, and its log said at most `Invalid argument`.
+  `crucible-server` and `ping-server` now refuse the option when they load the config, and say why.
+  `sqpoll = false` still loads. Affects v0.2.18 to v0.5.1
 - Proxy and server: a connection they closed could stay open for the client. It got the last reply,
   but no end of stream until it sent something more, so a client waiting for the close hung. In
   v0.5.0 and v0.5.1 this happened when the worker's receive buffers (`[uring] buffer_count` ×
