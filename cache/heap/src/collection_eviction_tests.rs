@@ -427,7 +427,7 @@ fn a_full_table_eviction_passes_over_the_key_being_created() {
             (ValueType::Set, b"k3"),
         ] {
             assert!(
-                !cache.evict_collection(value_type, key),
+                matches!(cache.evict_collection(value_type, key), Evicted::Nothing),
                 "{policy:?} {value_type:?}: evicted the key being created"
             );
             assert_eq!(cache.collection_type(key), Some(value_type), "{policy:?}");
@@ -643,31 +643,111 @@ fn rewriting_a_field_does_not_grow_the_count() {
     }
 }
 
-/// A create that finds no slot evicts `FULL_TABLE_EVICTIONS` times and no
-/// more: an eviction after its last try would lose an item for nothing.
-#[test]
-fn a_refused_create_does_not_evict_after_its_last_try() {
-    let cache = cache(EvictionPolicy::Lfu, 8, 64 * 1024 * 1024);
+/// The policies that fill a table's hash slots: S3-FIFO's queues evict
+/// before they are all taken.
+const FILLING_POLICIES: [EvictionPolicy; 2] = [EvictionPolicy::Lfu, EvictionPolicy::Random];
+
+/// A table of `2^8` hashtable buckets, its hash slots all taken by `c{i}`.
+fn full_table(policy: EvictionPolicy) -> (HeapCache, usize) {
+    let cache = cache(policy, 8, 64 * 1024 * 1024);
     let slots = (1 << 8) * 8 / 4;
     for i in 0..slots {
         cache
             .hset(format!("c{i}").as_bytes(), b"f", b"v", None)
             .unwrap();
     }
-    assert_eq!(cache.hash_count(), slots, "the table is not full");
-    // Every slot freed is taken at once, as by other writers' creates.
-    fn take(cache: &HeapCache) {
-        cache.hash_storage.allocate().expect("the slot freed");
+    assert_eq!(
+        cache.hash_count(),
+        slots,
+        "{policy:?}: the table is not full"
+    );
+    (cache, slots)
+}
+
+/// Run `f` on a thread of its own, and fail if it has not returned within
+/// a minute: a create that cannot find a slot must not spin.
+fn bounded<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(f()).unwrap());
+    rx.recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the create did not return")
+}
+
+/// A create in a full table takes the slot its eviction freed: no other
+/// create can take it between the eviction and the create's use of it.
+#[test]
+fn a_create_takes_the_slot_its_eviction_freed() {
+    for policy in FILLING_POLICIES {
+        let (cache, slots) = full_table(policy);
+        // Another writer's create, between the eviction and the take.
+        fn take(cache: &HeapCache) {
+            assert!(
+                cache.hash_storage.allocate().is_none(),
+                "the slot freed is free for any create"
+            );
+        }
         PAUSE.set(Some((Pause::SlotFreed, take)));
+        cache.hset(b"new", b"f", b"v", None).expect("HSET");
+        PAUSE.set(None);
+        assert_eq!(cache.hash_count(), slots, "{policy:?}");
+        assert!(
+            cache.hexists(b"new", b"f").unwrap(),
+            "{policy:?}: the create lost"
+        );
+        let left = (0..slots)
+            .filter(|i| cache.collection_type(format!("c{i}").as_bytes()).is_some())
+            .count();
+        assert_eq!(left, slots - 1, "{policy:?}: more than one evicted");
     }
-    PAUSE.set(Some((Pause::SlotFreed, take)));
-    let refused = cache.hset(b"new", b"f", b"v", None);
-    PAUSE.set(None);
-    assert_eq!(refused.map(|_| ()), Err(CacheError::OutOfMemory));
-    let left = (0..slots)
-        .filter(|i| cache.collection_type(format!("c{i}").as_bytes()).is_some())
-        .count();
-    assert_eq!(left, slots - FULL_TABLE_EVICTIONS);
+}
+
+thread_local! {
+    static EVICTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A table whose slots hold items no eviction can unlink (their entries
+/// gone from the hashtable, as when another write unlinks each victim
+/// first) refuses a create after `FULL_TABLE_EVICTIONS + 1` lost evictions,
+/// and does not spin.
+#[test]
+fn a_create_whose_evictions_are_all_lost_is_refused() {
+    for policy in FILLING_POLICIES {
+        let (cache, _) = full_table(policy);
+        let cache = Arc::new(cache);
+        let (evictions, refused) = bounded({
+            let cache = Arc::clone(&cache);
+            move || {
+                fn lose(cache: &HeapCache) {
+                    if EVICTIONS.get() == 0 {
+                        cache.hashtable.clear();
+                    }
+                    EVICTIONS.set(EVICTIONS.get() + 1);
+                    PAUSE.set(Some((Pause::Evict, lose)));
+                }
+                PAUSE.set(Some((Pause::Evict, lose)));
+                let refused = cache.hset(b"new", b"f", b"v", None).map(|_| ());
+                PAUSE.set(None);
+                (EVICTIONS.get(), refused)
+            }
+        });
+        assert_eq!(refused, Err(CacheError::OutOfMemory), "{policy:?}");
+        assert_eq!(evictions, FULL_TABLE_EVICTIONS + 1, "{policy:?}");
+    }
+}
+
+/// A table whose slots are all taken by creates that have not written
+/// their collections has nothing to evict: a create is refused at once.
+#[test]
+fn a_table_with_nothing_to_evict_refuses_a_create() {
+    for policy in POLICIES {
+        let cache = Arc::new(cache(policy, 8, 64 * 1024 * 1024));
+        while cache.hash_storage.allocate().is_some() {}
+        let refused = bounded({
+            let cache = Arc::clone(&cache);
+            move || cache.hset(b"new", b"f", b"v", None).map(|_| ())
+        });
+        assert_eq!(refused, Err(CacheError::OutOfMemory), "{policy:?}");
+    }
 }
 
 /// Collection writes count towards the next calibration of the
@@ -681,6 +761,59 @@ fn collection_writes_count_towards_calibration() {
         assert!(
             cache.ops_counter.load(Ordering::Relaxed) > before,
             "{name}: not counted"
+        );
+    }
+}
+
+/// DIAG (temporary): the concurrent-create test with its shape from the
+/// environment, counting each refusal path per thread.
+#[test]
+#[ignore]
+fn diag_stress() {
+    let env = |k: &str, d: u32| {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(d)
+    };
+    let threads = env("DIAG_THREADS", 16);
+    let per = env("DIAG_PER", 2000);
+    let power = env("DIAG_POWER", 8) as u8;
+    DIAG_OLD.store(env("DIAG_OLD", 0) == 1, Ordering::Relaxed);
+    for policy in POLICIES {
+        let cache = Arc::new(cache(policy, power, 64 * 1024 * 1024));
+        let start = Arc::new(std::sync::Barrier::new(threads as usize));
+        let handles: Vec<_> = (0..threads)
+            .map(|t| {
+                let (cache, start) = (Arc::clone(&cache), Arc::clone(&start));
+                std::thread::spawn(move || {
+                    start.wait();
+                    let mut refused = 0usize;
+                    for i in 0..per {
+                        let key = format!("t{t}-{i}");
+                        if cache.hset(key.as_bytes(), b"f", b"v", None).is_err() {
+                            refused += 1;
+                        }
+                    }
+                    let d = DIAG.get();
+                    [refused, d[0], d[1], d[2], d[3]]
+                })
+            })
+            .collect();
+        let mut sum = [0usize; 5];
+        for h in handles {
+            for (s, v) in sum.iter_mut().zip(h.join().unwrap()) {
+                *s += v;
+            }
+        }
+        eprintln!(
+            "DIAG old={} {policy:?} refused={} old_rounds={} old_novictim={} new_lost={} new_nothing={}",
+            DIAG_OLD.load(Ordering::Relaxed) as u8,
+            sum[0],
+            sum[1],
+            sum[2],
+            sum[3],
+            sum[4]
         );
     }
 }

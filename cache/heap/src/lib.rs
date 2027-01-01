@@ -119,6 +119,9 @@ enum Pause {
     /// After a create of a hash, list or set evicted one of its type for its
     /// slot, before it takes the slot (`HeapCache::allocate_typed`).
     SlotFreed,
+    /// After an eviction for a create's slot has chosen its victim, before
+    /// it unlinks it (`HeapCache::evict_collection`).
+    Evict,
 }
 
 #[cfg(all(test, not(feature = "loom")))]
@@ -238,10 +241,44 @@ pub struct HeapCache {
     add_locks: cache_core::KeyLocks,
 }
 
-/// Times a create of a hash, list or set evicts one of its type when that
-/// type's slots are all taken, before it gives up with `OutOfMemory`. More
-/// than one: other creates can take each slot freed.
+/// Evictions in a row a create of a hash, list or set may lose, when that
+/// type's slots are all taken, before it gives up with `OutOfMemory`. An
+/// eviction is lost when another write unlinks its victim first; one that
+/// unlinks it keeps the freed slot for its create and ends the search.
 const FULL_TABLE_EVICTIONS: usize = 8;
+
+/// What [`HeapCache::evict_collection`] did.
+enum Evicted {
+    /// Evicted the item in this slot, which is now the caller's, empty and
+    /// under a new generation, as if just allocated. It is not put on the
+    /// free list, so no other create can take it before the caller.
+    Slot(u32),
+    /// The item sampled was unlinked by another write (a DEL, an overwrite,
+    /// another eviction) before this one could: that write frees its slot.
+    Lost,
+    /// No slot of the type holds an item to evict: each is being created,
+    /// freed, or holds the key being created.
+    Nothing,
+}
+#[cfg(test)]
+thread_local! {
+    /// DIAG (temporary): per-thread counts of refusal paths:
+    /// 0 old rounds exhausted, 1 old no victim, 2 new lost limit, 3 new nothing.
+    pub(crate) static DIAG: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
+}
+#[cfg(test)]
+pub(crate) static DIAG_OLD: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+fn diag(i: usize) {
+    DIAG.with(|d| {
+        let mut v = d.get();
+        v[i] += 1;
+        d.set(v);
+    });
+}
+#[cfg(not(test))]
+fn diag(_: usize) {}
 
 /// Holds an item of any type for the S3-FIFO policy (see [`ItemHolder`]): a
 /// string as a read of its slot, a hash, list or set under its slot's lock.
@@ -1844,11 +1881,141 @@ impl HeapCache {
 
     /// Allocate a slot of `value_type` (a hash, list or set) and return its
     /// index, its generation and its stamp (see [`Slot::stamp`]). When
-    /// every slot of the type is taken, evict one item of the type and try
-    /// again, up to [`FULL_TABLE_EVICTIONS`] times, then `OutOfMemory`.
+    /// every slot of the type is taken, evict one item of the type and take
+    /// the slot it freed, which no other create can take first.
+    ///
+    /// `OutOfMemory` when no slot of the type holds an item to evict, or
+    /// when more than [`FULL_TABLE_EVICTIONS`] evictions in a row find
+    /// their victim already unlinked by another write. Each other outcome
+    /// returns, so the loop runs at most `FULL_TABLE_EVICTIONS + 1` rounds.
     ///
     /// [`Slot::stamp`]: slot::Slot::stamp
     fn allocate_typed(&self, key: &[u8], value_type: ValueType) -> CacheResult<(u32, u16, u32)> {
+        #[cfg(test)]
+        if DIAG_OLD.load(Ordering::Relaxed) {
+            return self.allocate_typed_old(key, value_type);
+        }
+        if value_type == ValueType::String {
+            return Err(CacheError::WrongType);
+        }
+        let mut lost = 0;
+        loop {
+            let allocated = match value_type {
+                ValueType::Hash => self.hash_storage.allocate(),
+                ValueType::List => self.list_storage.allocate(),
+                ValueType::Set => self.set_storage.allocate(),
+                ValueType::String => unreachable!(),
+            };
+            if let Some((idx, _)) = allocated {
+                return Ok(self.typed_slot_ids(value_type, idx));
+            }
+            match self.evict_collection(value_type, key) {
+                Evicted::Slot(idx) => {
+                    #[cfg(all(test, not(feature = "loom")))]
+                    self.pause_at(Pause::SlotFreed);
+                    return Ok(self.typed_slot_ids(value_type, idx));
+                }
+                Evicted::Lost if lost < FULL_TABLE_EVICTIONS => {
+                    lost += 1;
+                }
+                Evicted::Lost => {
+                    diag(2);
+                    return Err(CacheError::OutOfMemory);
+                }
+                Evicted::Nothing => {
+                    diag(3);
+                    return Err(CacheError::OutOfMemory);
+                }
+            }
+        }
+    }
+
+    /// The index, generation and stamp of the hash, list or set slot `idx`,
+    /// which the caller holds and has not published. The slot is the
+    /// caller's until it publishes, so the stamp read now is the generation
+    /// it will publish under.
+    fn typed_slot_ids(&self, value_type: ValueType, idx: u32) -> (u32, u16, u32) {
+        let ids = match value_type {
+            ValueType::Hash => self
+                .hash_storage
+                .get(idx)
+                .map(|s| (s.generation(), s.stamp())),
+            ValueType::List => self
+                .list_storage
+                .get(idx)
+                .map(|s| (s.generation(), s.stamp())),
+            ValueType::Set => self
+                .set_storage
+                .get(idx)
+                .map(|s| (s.generation(), s.stamp())),
+            ValueType::String => None,
+        };
+        let (generation, stamp) = ids.expect("a slot the storage gave");
+        (idx, generation, stamp)
+    }
+
+    /// Evict one hash, list or set of `value_type`, not `keep`'s, and keep
+    /// its slot for the caller (see [`Evicted`]). Of [`EVICTION_SAMPLES`]
+    /// sampled, the least frequently read is evicted under LFU and S3-FIFO,
+    /// and the first under random eviction. S3-FIFO's queues cannot pick an
+    /// item of one type, so it samples as LFU does here; the evicted item's
+    /// queue entry is then stale, and dropped when it reaches the head of
+    /// its queue.
+    fn evict_collection(&self, value_type: ValueType, keep: &[u8]) -> Evicted {
+        let start = self.eviction_counter.fetch_add(1, Ordering::Relaxed);
+        let random = matches!(self.eviction_state, EvictionState::Random);
+        let mut victim: Option<(Vec<u8>, TypedLocation, u8)> = None;
+        for i in 0..EVICTION_SAMPLES as u32 {
+            let sampled = match value_type {
+                ValueType::Hash => self.sample_hash_slot(start, i, Some(keep)),
+                ValueType::List => self.sample_list_slot(start, i, Some(keep)),
+                ValueType::Set => self.sample_set_slot(start, i, Some(keep)),
+                ValueType::String => return Evicted::Nothing,
+            };
+            let Some((key, idx, generation)) = sampled else {
+                continue;
+            };
+            let loc = TypedLocation::with_type(value_type, idx, generation);
+            // Read without counting an access, as LFU eviction does.
+            let freq = self
+                .hashtable
+                .get_item_frequency(&key, loc.to_location())
+                .unwrap_or(0);
+            if victim.as_ref().is_none_or(|v| freq < v.2) {
+                victim = Some((key, loc, freq));
+            }
+            if random {
+                break;
+            }
+        }
+        let Some((key, loc, _)) = victim else {
+            return Evicted::Nothing;
+        };
+        #[cfg(all(test, not(feature = "loom")))]
+        self.pause_at(Pause::Evict);
+        // Unlinked by its exact location: a key moved to another slot, or
+        // replaced by another type, since the sample is left alone. Only the
+        // caller whose remove succeeds frees the slot.
+        if !self.hashtable.remove(&key, loc.to_location()) {
+            return Evicted::Lost;
+        }
+        let idx = loc.slot_index();
+        let (freed, _) = match value_type {
+            ValueType::Hash => self.hash_storage.reclaim(idx),
+            ValueType::List => self.list_storage.reclaim(idx),
+            ValueType::Set => self.set_storage.reclaim(idx),
+            ValueType::String => unreachable!(),
+        };
+        self.bytes_used.fetch_sub(freed, Ordering::Relaxed);
+        Evicted::Slot(idx)
+    }
+
+    #[cfg(test)]
+    fn allocate_typed_old(
+        &self,
+        key: &[u8],
+        value_type: ValueType,
+    ) -> CacheResult<(u32, u16, u32)> {
         for attempt in 0..=FULL_TABLE_EVICTIONS {
             // The slot is this create's until it publishes, so the stamp
             // read now is the generation it allocated.
@@ -1880,11 +2047,14 @@ impl HeapCache {
                 return Ok((idx, generation, stamp.unwrap_or(u32::from(generation))));
             }
             // No eviction after the last try: its slot would go unused.
-            if attempt == FULL_TABLE_EVICTIONS || !self.evict_collection(value_type, key) {
+            if attempt == FULL_TABLE_EVICTIONS {
+                diag(0);
                 break;
             }
-            #[cfg(all(test, not(feature = "loom")))]
-            self.pause_at(Pause::SlotFreed);
+            if !self.evict_collection_old(value_type, key) {
+                diag(1);
+                break;
+            }
         }
         Err(CacheError::OutOfMemory)
     }
@@ -1895,7 +2065,8 @@ impl HeapCache {
     /// random eviction. S3-FIFO's queues cannot pick an item of one type, so
     /// it samples as LFU does here; the evicted item's queue entry is then
     /// stale, and dropped when it reaches the head of its queue.
-    fn evict_collection(&self, value_type: ValueType, keep: &[u8]) -> bool {
+    #[cfg(test)]
+    fn evict_collection_old(&self, value_type: ValueType, keep: &[u8]) -> bool {
         let start = self.eviction_counter.fetch_add(1, Ordering::Relaxed);
         let random = matches!(self.eviction_state, EvictionState::Random);
         let mut victim: Option<(Vec<u8>, TypedLocation, u8)> = None;
