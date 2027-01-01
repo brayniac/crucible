@@ -457,3 +457,96 @@ fn http_request_line_that_parses_runs_nothing_and_closes() {
         out.escape_ascii()
     );
 }
+
+/// Send `input` on `stream` and read until what was read ends with `end`.
+fn ask(stream: &mut TcpStream, input: &[u8], end: &[u8]) -> Vec<u8> {
+    stream.write_all(input).unwrap();
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while !out.ends_with(end) {
+        let n = stream.read(&mut chunk).expect("a reply");
+        assert_ne!(n, 0, "closed before the reply to {input:?}");
+        out.extend_from_slice(&chunk[..n]);
+    }
+    out
+}
+
+/// The status of the memcache binary reply to a SET of `key` to `value`
+/// with `cas` in its CAS field.
+fn binary_set_cas(server: &TestServer, key: &[u8], value: &[u8], cas: u64) -> u16 {
+    let mut request = binary_set(key, value);
+    request[16..24].copy_from_slice(&cas.to_be_bytes());
+    let mut stream = server.connect();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream.write_all(&request).unwrap();
+    let mut header = [0u8; 24];
+    stream.read_exact(&mut header).expect("a reply to SET");
+    assert_eq!(header[0], 0x81);
+    u16::from_be_bytes([header[6], header[7]])
+}
+
+/// On a running server, `gets` answers a present key with its value and a
+/// token, `cas` stores with that token and refuses a stale one, and a binary
+/// SET with a CAS value does the same. On the slab backend `gets` answered
+/// `END` and `cas` a `CLIENT_ERROR`; on every backend a binary SET ignored
+/// its CAS value.
+fn run_gets_and_cas(server: &TestServer) {
+    let mut stream = server.connect();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    assert_eq!(
+        ask(&mut stream, b"set k 0 0 1\r\na\r\n", b"\r\n"),
+        b"STORED\r\n"
+    );
+    let out = ask(&mut stream, b"gets k\r\n", b"END\r\n");
+    let text = String::from_utf8(out).unwrap();
+    let token: u64 = text
+        .strip_prefix("VALUE k 0 1 ")
+        .and_then(|rest| rest.strip_suffix("\r\na\r\nEND\r\n"))
+        .unwrap_or_else(|| panic!("gets answered {text:?}"))
+        .parse()
+        .unwrap();
+    let cas = |value: &str, token: u64| format!("cas k 0 0 1 {token}\r\n{value}\r\n").into_bytes();
+    assert_eq!(
+        ask(&mut stream, &cas("b", token ^ 1), b"\r\n"),
+        b"EXISTS\r\n"
+    );
+    assert_eq!(ask(&mut stream, &cas("b", token), b"\r\n"), b"STORED\r\n");
+    assert_eq!(ask(&mut stream, &cas("c", token), b"\r\n"), b"EXISTS\r\n");
+    assert_eq!(get_reply(server, b"k"), b"VALUE k 0 1\r\nb\r\nEND\r\n");
+
+    // `token` is stale now; the binary SET with it is refused.
+    assert_eq!(binary_set_cas(server, b"k", b"x", token), 0x0002);
+    assert_eq!(get_reply(server, b"k"), b"VALUE k 0 1\r\nb\r\nEND\r\n");
+    let out = ask(&mut stream, b"gets k\r\n", b"END\r\n");
+    let text = String::from_utf8(out).unwrap();
+    let token: u64 = text
+        .strip_prefix("VALUE k 0 1 ")
+        .and_then(|rest| rest.strip_suffix("\r\nb\r\nEND\r\n"))
+        .unwrap_or_else(|| panic!("gets answered {text:?}"))
+        .parse()
+        .unwrap();
+    assert_eq!(binary_set_cas(server, b"k", b"d", token), 0);
+    assert_eq!(get_reply(server, b"k"), b"VALUE k 0 1\r\nd\r\nEND\r\n");
+}
+
+#[test]
+#[serial]
+fn gets_and_cas_with_the_segment_backend() {
+    run_gets_and_cas(&start(segment_cache));
+}
+
+#[test]
+#[serial]
+fn gets_and_cas_with_the_slab_backend() {
+    run_gets_and_cas(&start(slab_cache));
+}
+
+#[test]
+#[serial]
+fn gets_and_cas_with_the_heap_backend() {
+    run_gets_and_cas(&start(heap_cache));
+}
