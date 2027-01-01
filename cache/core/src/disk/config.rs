@@ -14,8 +14,9 @@ pub struct DiskConfig {
     /// Total size of disk storage in bytes.
     pub size: usize,
 
-    /// Frequency threshold for promoting items from disk to RAM.
-    /// Items with frequency > threshold are promoted on read.
+    /// Frequency threshold for promoting items from disk to RAM. Has no
+    /// effect: it is passed to the disk layer's config, which does not read
+    /// it, and a disk hit is served from disk without promotion.
     /// Default: 2
     pub promotion_threshold: u8,
 
@@ -70,9 +71,7 @@ impl DiskConfig {
         self
     }
 
-    /// Set the promotion threshold.
-    ///
-    /// Items with frequency > threshold are promoted to RAM on disk hit.
+    /// Set the promotion threshold. Has no effect; see the field.
     pub fn promotion_threshold(mut self, threshold: u8) -> Self {
         self.promotion_threshold = threshold;
         self

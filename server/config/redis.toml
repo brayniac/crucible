@@ -73,7 +73,7 @@ hashtable_power = 22
 # enabled = true
 # path = "/var/cache/crucible/disk.dat"
 # size = "100GB"
-# promotion_threshold = 2    # Promote items accessed > N times to RAM
+# promotion_threshold = 2    # No effect: disk hits are not promoted to RAM
 # sync_mode = "async"        # "sync", "async", or "none"
 
 # RESP listener on standard Redis port

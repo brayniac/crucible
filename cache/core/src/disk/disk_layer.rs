@@ -31,7 +31,7 @@ use std::time::Duration;
 ///
 /// Layer 2 or lower in a tiered cache hierarchy:
 /// - Receives items demoted from RAM layers (Layer 0/1)
-/// - Items can be promoted back to RAM on read based on frequency
+/// - A read is served from disk; items are not promoted back to RAM
 /// - Provides larger but slower storage tier
 ///
 /// # File Layout
