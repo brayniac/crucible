@@ -1031,10 +1031,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   releases
 - A client that half-closes its connection (`shutdown(SHUT_WR)`, as `nc -N` does at the end of its
   input) after its requests, and then reads until the end of the stream, gets few or none of its
-  replies from `crucible-proxy` and `crucible-server`: the I/O runtime (ringline since v0.4.0)
-  closes the connection when the client's FIN arrives. A client that keeps its connection open
-  until it has read its replies is not affected. The fix has to come from ringline. Affects v0.2.0
-  to v0.5.1
+  replies from `crucible-proxy`, `crucible-server` and `ping-server`: the I/O runtime closes the
+  connection when the client's FIN arrives, before the server has sent the replies to the requests
+  that came with it. This holds for one request as for a pipeline. A write sent this way is usually
+  stored, though not answered; one late in a long pipeline can be lost too, for example after
+  requests whose replies come to more than 256 KiB. A client that keeps its connection open until it
+  has read its replies is not affected. Redis and memcached answer such a client, though Redis too
+  can cut off a pipeline of large replies. ringline, the I/O runtime since v0.4.0, has a fix that is
+  not in a release yet (as of 0.6.12). `crucible-server`: affects v0.2.0 to v0.5.1. In v0.3.0 to
+  v0.3.8 a short exchange is answered in full, and a longer pipeline can lose the end of its replies
+  (measured at v0.3.0, v0.3.5 and v0.3.8 with 10 GETs of 10,000 bytes). `crucible-proxy`: affects
+  v0.2.0 to v0.5.1; before v0.4.0 only the replies it forwards from the backend are lost (measured
+  at v0.2.18 and v0.3.8). `ping-server`: affected at v0.2.0, v0.4.0 and v0.5.1
 
 ## [0.5.1] - 2026-12-22
 

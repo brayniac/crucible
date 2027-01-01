@@ -204,45 +204,62 @@ fn the_segment_backend_has_no_key_without_expiry() {
 }
 
 /// Set `k` with `EX 1`, then send `GET k` and `PTTL k` in one read, as the
-/// proxy does, until the GET misses. Every PTTL taken while the GET hit
-/// must end no later than the first miss, and once it misses PTTL answers
-/// -2.
+/// proxy does, until the key is gone: the GET misses, or it hits and the
+/// PTTL after it answers -2 because the key expired between the two. Every
+/// PTTL taken while the GET hit must end no later than that, and once the
+/// GET misses PTTL answers -2.
 fn assert_pttl_ends_before_the_key_does<C: Cache>(name: &str, cache: &C) {
-    assert_eq!(
-        run(cache, &req(&[b"SET", b"k", b"v", b"EX", b"1"])),
-        "+OK\r\n",
-        "{name}"
-    );
     let mut pipeline = req(&[b"GET", b"k"]);
     pipeline.extend_from_slice(&req(&[b"PTTL", b"k"]));
-    let mut deadlines = Vec::new();
-    let start = Instant::now();
-    let missed_at = loop {
-        assert!(
-            start.elapsed() < Duration::from_secs(5),
-            "{name}: never expired"
+    // The cache's clock counts whole seconds, so a key set just before one
+    // ticks over can be gone before any PTTL sees it; set it again then.
+    for _ in 0..10 {
+        assert_eq!(
+            run(cache, &req(&[b"SET", b"k", b"v", b"EX", b"1"])),
+            "+OK\r\n",
+            "{name}"
         );
-        let before = Instant::now();
-        let replies = run(cache, &pipeline);
-        if let Some(pttl) = replies.strip_prefix("$1\r\nv\r\n") {
-            let pttl = int(pttl);
-            assert!((0..=1000).contains(&pttl), "{name}: {pttl}");
-            deadlines.push(before + Duration::from_millis(pttl as u64));
-        } else {
-            assert_eq!(replies, "$-1\r\n:-2\r\n", "{name}");
-            break Instant::now();
+        let mut deadlines = Vec::new();
+        let start = Instant::now();
+        let gone_at = loop {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "{name}: never expired"
+            );
+            let before = Instant::now();
+            let replies = run(cache, &pipeline);
+            if let Some(pttl) = replies.strip_prefix("$1\r\nv\r\n") {
+                let pttl = int(pttl);
+                if pttl == -2 {
+                    // The key expired between the GET and the PTTL: each
+                    // reads the clock, and the PTTL read it at or past the
+                    // deadline. That is the end of the key, as a miss is.
+                    break Instant::now();
+                }
+                assert!((0..=1000).contains(&pttl), "{name}: {pttl}");
+                deadlines.push(before + Duration::from_millis(pttl as u64));
+            } else {
+                assert_eq!(replies, "$-1\r\n:-2\r\n", "{name}");
+                break Instant::now();
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        // A -2 must not come before the key's end: from then on GET misses.
+        assert_eq!(run(cache, &pipeline), "$-1\r\n:-2\r\n", "{name}");
+        assert_eq!(run(cache, &req(&[b"TTL", b"k"])), ":-2\r\n", "{name}");
+        if deadlines.is_empty() {
+            continue;
         }
-        std::thread::sleep(Duration::from_millis(5));
-    };
-    assert!(!deadlines.is_empty(), "{name}: the key was never read");
-    for deadline in deadlines {
-        assert!(
-            deadline <= missed_at,
-            "{name}: PTTL ran {:?} past the key",
-            deadline - missed_at
-        );
+        for deadline in deadlines {
+            assert!(
+                deadline <= gone_at,
+                "{name}: PTTL ran {:?} past the key",
+                deadline - gone_at
+            );
+        }
+        return;
     }
-    assert_eq!(run(cache, &req(&[b"TTL", b"k"])), ":-2\r\n", "{name}");
+    panic!("{name}: no PTTL saw the key before it expired");
 }
 
 #[test]
