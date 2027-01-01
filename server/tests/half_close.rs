@@ -6,10 +6,10 @@
 //! The tests are ignored: on ringline 0.6.12 they fail, mostly with no reply
 //! at all. At the client's FIN, ringline closes the connection once no send
 //! is queued, before the task has answered what came with the FIN; the
-//! task's sends are then refused and the task is dropped. A write is still
-//! stored, but not answered. ringline's release/0.6.x has the fix, off by
-//! default: `ConfigBuilder::keep_open_after_peer_fin` (7a695cc3, RINGLINE-215,
-//! not in 0.6.12). Once crucible is on a release with it and turns it on,
+//! task's sends are then refused and the task is dropped. The writes these
+//! tests send are still stored, but not answered. ringline's release/0.6.x
+//! has the fix, off by default: `ConfigBuilder::keep_open_after_peer_fin`
+//! (7a695cc3, RINGLINE-215, not in 0.6.12). Once crucible is on a release with it and turns it on,
 //! remove the `#[ignore]`s. Run them with
 //! `cargo test -p server --test half_close -- --include-ignored`.
 
