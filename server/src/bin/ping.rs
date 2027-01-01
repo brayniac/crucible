@@ -72,6 +72,7 @@ struct UringConfig {
     buffer_count: u16,
     #[serde(default = "default_sq_depth")]
     sq_depth: u32,
+    /// Refused at load while `true`: see `server::config::check_sqpoll`.
     #[serde(default)]
     sqpoll: bool,
 }
@@ -106,7 +107,12 @@ fn default_sq_depth() -> u32 {
 impl Config {
     fn load(path: &Path) -> Result<Self, Box<dyn std::error::Error>> {
         let contents = std::fs::read_to_string(path)?;
-        let config: Config = toml::from_str(&contents)?;
+        Self::parse(&contents)
+    }
+
+    fn parse(contents: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        let config: Config = toml::from_str(contents)?;
+        server::config::check_sqpoll(config.uring.sqpoll)?;
         Ok(config)
     }
 }
@@ -173,7 +179,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Load config file if provided
     let config = if let Some(ref path) = args.config {
-        Config::load(Path::new(path))?
+        // As crucible-server reports a config it refuses.
+        match Config::load(Path::new(path)) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("Failed to load config: {}", e);
+                std::process::exit(1);
+            }
+        }
     } else {
         Config::default()
     };
@@ -220,4 +233,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PING_CONFIG: &str = include_str!("../../config/ping.toml");
+
+    #[test]
+    fn shipped_config_loads() {
+        let config = Config::parse(PING_CONFIG).expect("ping.toml loads");
+        assert!(!config.uring.sqpoll);
+    }
+
+    #[test]
+    fn sqpoll_is_refused_with_the_reason() {
+        let toml = PING_CONFIG.replace("sqpoll = false", "sqpoll = true");
+        assert_ne!(toml, PING_CONFIG);
+        let err = Config::parse(&toml).unwrap_err().to_string();
+        assert!(err.contains("sqpoll = true is not supported"), "{err}");
+        assert!(err.contains("COOP_TASKRUN"), "{err}");
+    }
 }

@@ -708,11 +708,11 @@ fn default_log_format() -> LogFormat {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UringConfig {
-    /// Enable SQPOLL mode (requires CAP_SYS_NICE or root)
+    /// SQPOLL mode. Refused at load while `true`: see [`check_sqpoll`].
     #[serde(default)]
     pub sqpoll: bool,
 
-    /// SQPOLL idle timeout in milliseconds
+    /// SQPOLL idle timeout in milliseconds. Unused while `sqpoll` is refused.
     #[serde(default = "default_sqpoll_idle_ms")]
     pub sqpoll_idle_ms: u32,
 
@@ -739,6 +739,28 @@ impl Default for UringConfig {
             sq_depth: default_sq_depth(),
         }
     }
+}
+
+/// Refuse `[uring] sqpoll = true`, with the reason.
+///
+/// ringline 0.6 (0.6.12 in `Cargo.lock`) sets every ring up with
+/// `IORING_SETUP_COOP_TASKRUN`, and with `sqpoll` adds
+/// `IORING_SETUP_SQPOLL`. The kernel refuses that pair: `io_uring_setup(2)`
+/// fails with `EINVAL`, and no worker starts. ringline's main branch sets
+/// COOP_TASKRUN only without SQPOLL (ringline #630), in no release yet.
+/// `crucible-server` and `ping-server` both call this when they load a config.
+pub fn check_sqpoll(sqpoll: bool) -> Result<(), String> {
+    if sqpoll {
+        return Err(
+            "[uring] sqpoll = true is not supported: the io_uring runtime \
+                    (ringline 0.6) sets up each worker's ring with \
+                    IORING_SETUP_COOP_TASKRUN, which the kernel refuses together \
+                    with IORING_SETUP_SQPOLL (io_uring_setup fails with EINVAL), so \
+                    no worker could start. Set sqpoll = false or remove it"
+                .to_string(),
+        );
+    }
+    Ok(())
 }
 
 // Default value functions
@@ -985,6 +1007,8 @@ impl Config {
         }
 
         self.validate_numa_overrides()?;
+
+        check_sqpoll(self.uring.sqpoll)?;
 
         if self.cache.heap_size < self.cache.segment_size {
             return Err(format!(
@@ -1500,6 +1524,18 @@ mod tests {
         config.cache.max_value_size = slab_cache::MAX_VALUE_LEN + 1;
         assert!(config.validate().is_err());
         config.cache.max_value_size = slab_cache::MAX_VALUE_LEN - 300;
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn test_validate_sqpoll_refused() {
+        let mut config = minimal_config();
+        config.uring.sqpoll = true;
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("sqpoll = true is not supported"), "{err}");
+        assert!(err.contains("COOP_TASKRUN"), "{err}");
+        assert!(err.contains("EINVAL"), "{err}");
+        config.uring.sqpoll = false;
         assert!(config.validate().is_ok());
     }
 

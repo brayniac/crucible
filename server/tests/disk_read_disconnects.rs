@@ -10,9 +10,11 @@
 //! The test counts the reads abandoned this way from the server's counters:
 //! a read counted in `disk_reads` whose GET was never answered, as a hit or a
 //! miss, was abandoned by its dropped task. Values fit in one block, so each
-//! GET reads once. A GET that finds all buffers in use is a miss counted in
-//! `disk_read_errors` and submits no read, so it is not in `disk_reads`. That
-//! may happen here for a moment, but must pass.
+//! GET reads once. A GET that finds all buffers in use waits in turn for
+//! one, and a client that leaves then drops its place in the wait. Past the
+//! wait's bounds the GET is a miss counted in `disk_read_errors` and submits
+//! no read, so it is not in `disk_reads`. That may happen here for a moment,
+//! but must pass.
 
 mod common;
 
