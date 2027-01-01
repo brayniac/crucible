@@ -2,7 +2,12 @@
 #
 # This configuration enables disk tiering to extend cache capacity
 # beyond available RAM. Items evicted from RAM are demoted to disk
-# storage instead of being discarded.
+# storage instead of being discarded -- with policy = "s3fifo" (below), only
+# items that were read while in the small (admission) queue. S3-FIFO moves
+# those to its main cache, and only the main cache demotes to disk; an item
+# written and never read is dropped from the small queue as S3-FIFO always
+# drops it, and is not on disk. To demote unread items too, use
+# policy = "merge" or "fifo". See "RAM → Disk Tiering" in docs/design.md.
 #
 # Three I/O backends are available:
 #   "directio" (default) — io_uring with O_DIRECT on a regular file.
@@ -21,6 +26,7 @@
 [cache]
 # RAM tier configuration
 backend = "segment"
+# s3fifo: only items read at least once reach the disk tier (see above)
 policy = "s3fifo"
 heap_size = "4GB"
 segment_size = "1MB"

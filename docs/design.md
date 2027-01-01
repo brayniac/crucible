@@ -241,7 +241,16 @@ The segment backend supports optional disk tiering for extended capacity beyond 
 ```
 
 When enabled:
-- Items evicted from RAM are **demoted** to disk instead of discarded
+- Items evicted from RAM are **demoted** to disk instead of discarded, with one exception:
+  with `policy = "s3fifo"`, an item never read while in the small (admission) queue is not
+  demoted. The small queue passes on to the main cache only items read while in it, and turns
+  the rest into ghosts (their keys are remembered, their values dropped); only the main cache
+  demotes to disk. That is S3-FIFO's admission filter working as designed: a key written and
+  never read is taken for a one-hit wonder, kept out of the main cache and so off the disk tier. With
+  `merge` and `fifo` RAM is a single layer, and what it evicts goes to disk whether or not it
+  was read (tests `merge_with_a_disk_tier_demotes_and_the_items_are_readable`,
+  `fifo_with_a_disk_tier_demotes_unread_items`, `s3fifo_with_a_disk_tier_does_not_demote_unread_items`
+  and `s3fifo_with_a_disk_tier_demotes_items_read_once` in `cache/segcache/src/lib.rs`)
 - A disk hit is served from disk. The item is not promoted back to RAM; only a later write of
   the key stores it in RAM again. `[cache.disk] promotion_threshold` is accepted and has no effect
 - Effectively gives you a much larger cache; items served from disk are slower than RAM hits
