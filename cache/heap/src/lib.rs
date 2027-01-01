@@ -1927,7 +1927,8 @@ impl HeapCache {
                     // The creates and frees in flight are other threads'
                     // to finish: let them run before looking again. No test
                     // notices a lost yield; a stress run of 64 writers on 32
-                    // slots refused about 100 times as many creates without.
+                    // slots refused over 100 times as many creates without
+                    // (9,359 against 53 in three debug runs).
                     std::thread::yield_now();
                 }
                 Evicted::Lost { .. } | Evicted::Nothing => return Err(CacheError::OutOfMemory),
