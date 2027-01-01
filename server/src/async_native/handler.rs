@@ -11,7 +11,7 @@ use super::timer;
 use crate::connection::{Connection, PendingDiskReadInfo, SliceRecvBuf, Suspended};
 use crate::disk_io::DiskBackend;
 use crate::disk_io::DiskIoWorkerConfig;
-use crate::memlock::ZcCharge;
+use crate::memlock::{self, ZcCharge, ZcMode};
 use crate::metrics::{
     CONNECTIONS_ACCEPTED, CONNECTIONS_ACTIVE, DISK_FLUSH_ERRORS, DISK_FLUSHES, DISK_KEY_READS,
     DISK_READ_ERRORS, DISK_READ_HITS, DISK_READ_MISSES, DISK_READS, HITS, MISSES, SEND_FAILURES,
@@ -1120,7 +1120,10 @@ impl SendGuard for BytesGuard {
 /// open. With several sends in flight a failure can go unseen, and the
 /// replies after it then answer the wrong requests. So every send this
 /// handler submits is awaited before it submits the next, and a failed one
-/// ends the connection. (On a TLS connection ringline may split one send
+/// ends the connection: ringline does not say how many of its bytes went
+/// out, so it cannot be sent again. A zero-copy send refused for want of
+/// memory also pauses zero copy for the process (see [`memlock::zc_mode`]),
+/// so that the replies after it go by copy. (On a TLS connection ringline may split one send
 /// into several chunks of its own; it closes such a connection itself when
 /// one of them fails.)
 ///
@@ -1132,12 +1135,19 @@ impl SendGuard for BytesGuard {
 /// send buffer holds, plus about two sends.
 pub(crate) struct ReplySender {
     slot_size: usize,
-    /// The send in flight, and its share of the worker's cap on large
-    /// copies when it is one.
-    last: Option<(SendFuture, Option<LargeCopy>)>,
+    /// The send in flight, its share of the worker's cap on large copies
+    /// when it is one, and the zero-copy mode it was sent in when it has
+    /// zero-copy parts.
+    last: Option<InFlight>,
     /// The connection's place in the queue for the cap on large copies,
     /// while its reply waits for room there.
     ticket: Option<send_pool::CapTicket>,
+}
+
+struct InFlight {
+    fut: SendFuture,
+    _large: Option<LargeCopy>,
+    zc: Option<ZcMode>,
 }
 
 impl ReplySender {
@@ -1152,7 +1162,9 @@ impl ReplySender {
     /// The send in flight has completed: its pool slots are free, so the
     /// worker's parked connections may now be able to send.
     fn completed(&mut self, r: &io::Result<u32>) -> Result<(), ()> {
-        self.last = None;
+        if let Some(InFlight { zc: Some(mode), .. }) = self.last.take() {
+            memlock::zc_completed(mode, r);
+        }
         send_pool::wake_parked();
         match r {
             Ok(_) => Ok(()),
@@ -1168,7 +1180,7 @@ impl ReplySender {
     /// Wait for the send in flight, if any. `Err` when it failed: the
     /// stream has a hole, so nothing more may be sent on the connection.
     async fn settle(&mut self) -> Result<(), ()> {
-        if let Some((fut, _)) = self.last.as_mut() {
+        if let Some(InFlight { fut, .. }) = self.last.as_mut() {
             let r = fut.await;
             return self.completed(&r);
         }
@@ -1180,7 +1192,7 @@ impl ReplySender {
     async fn while_waiting<F: Future>(&mut self, fut: F) -> Result<F::Output, ()> {
         let mut fut = std::pin::pin!(fut);
         std::future::poll_fn(|cx| {
-            if let Some((send, _)) = self.last.as_mut()
+            if let Some(InFlight { fut: send, .. }) = self.last.as_mut()
                 && let Poll::Ready(r) = Pin::new(send).poll(cx)
                 && self.completed(&r).is_err()
             {
@@ -1191,9 +1203,13 @@ impl ReplySender {
         .await
     }
 
-    fn in_flight(&mut self, fut: SendFuture, large: Option<LargeCopy>) {
+    fn in_flight(&mut self, fut: SendFuture, large: Option<LargeCopy>, zc: Option<ZcMode>) {
         debug_assert!(self.last.is_none(), "two sends in flight");
-        self.last = Some((fut, large));
+        self.last = Some(InFlight {
+            fut,
+            _large: large,
+            zc,
+        });
         // A reply that went out without the cap's room (a part of it that
         // fits in a slot, or by zero copy) must not hold up its queue.
         self.ticket = None;
@@ -1235,11 +1251,21 @@ fn submitted(
     r: io::Result<SendFuture>,
     sender: &mut ReplySender,
     large: Option<LargeCopy>,
+    zc: Option<ZcMode>,
 ) -> Submit {
     match r {
         Ok(fut) => {
-            sender.in_flight(fut, large);
+            sender.in_flight(fut, large, zc);
             Submit::Sent
+        }
+        Err(e) if zc == Some(ZcMode::Probe) => {
+            // The probe was not sent: the next zero-copy send probes.
+            memlock::zc_completed(ZcMode::Probe, &Err(io::Error::from(io::ErrorKind::Other)));
+            if e.kind() == io::ErrorKind::Other {
+                Submit::Full
+            } else {
+                Submit::Failed
+            }
         }
         Err(e) if e.kind() == io::ErrorKind::Other => Submit::Full,
         Err(_) => Submit::Failed,
@@ -1291,7 +1317,7 @@ async fn send_copy(
             whole = false;
             continue;
         }
-        match submitted(r, sender, large) {
+        match submitted(r, sender, large, None) {
             Submit::Sent => offset = end,
             other => return (offset, Ok(other)),
         }
@@ -1390,14 +1416,22 @@ async fn drain_pending(
 
             // Scatter-gather path: batch mixed copy + guard parts into one SQE.
             // Within the memlock budget, as many guards as fit; else one;
-            // else this reply goes by copy.
+            // else this reply goes by copy. So it does while zero copy is
+            // paused after a failure.
             let mut plan = plan_batch(&parts[part_idx..], slot_size, MAX_GUARDS);
             let mut charge = None;
+            let mut mode = ZcMode::No;
             if plan.1 > 0 {
                 charge = ZcCharge::try_take(plan.2);
                 if charge.is_none() && plan.1 > 1 {
                     plan = plan_batch(&parts[part_idx..], slot_size, 1);
                     charge = ZcCharge::try_take(plan.2);
+                }
+                if charge.is_some() {
+                    mode = memlock::zc_mode();
+                    if mode == ZcMode::No {
+                        charge = None;
+                    }
                 }
                 if charge.is_none() {
                     ZC_COPY_FALLBACKS.increment();
@@ -1405,6 +1439,7 @@ async fn drain_pending(
                 }
             }
             let (batch_count, guard_count, batch_bytes) = plan;
+            let zc = (guard_count > 0).then_some(mode);
 
             if batch_count == 0 {
                 // Can't fit anything in a batch (a large part with no room
@@ -1441,7 +1476,7 @@ async fn drain_pending(
                 return Err(());
             }
             let r = conn.send_parts().submit_batch_await(batch).map(|(_, f)| f);
-            match submitted(r, sender, None) {
+            match submitted(r, sender, None, zc) {
                 Submit::Sent => {}
                 Submit::Full => {
                     connection.advance_write(advanced);

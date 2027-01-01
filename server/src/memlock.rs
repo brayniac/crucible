@@ -16,12 +16,20 @@
 //! kernel has released the pages.
 //!
 //! All processes of the user share the allowance, so another process can
-//! still use it up; a zero-copy send that fails then closes its connection
-//! (see `drain_pending` in the async handler). A process with
-//! `CAP_IPC_LOCK`, or an infinite limit, is not charged and has no budget.
+//! still use it up: two servers of one user on one machine, say, in a
+//! rolling restart or one per NUMA node. A zero-copy send that fails then
+//! closes its connection (see `drain_pending` in the async handler): ringline
+//! does not say how many bytes of a failed send went out, so the reply
+//! cannot be sent again. The first such failure pauses zero copy for the
+//! whole process ([`zc_mode`]), so that the replies after it go by copy and
+//! only the sends already in flight are lost. When the pause ends one batch
+//! probes with zero copy: its success ends the pause, its failure doubles
+//! it. A process with `CAP_IPC_LOCK`, or an infinite limit, is not charged
+//! and has no budget.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::Instant;
 
 /// Page size the kernel accounts in, read from the system: 4 KiB on
 /// x86_64, and 4, 16 or 64 KiB on ARM64, depending on the kernel.
@@ -294,6 +302,183 @@ impl Drop for ZcCharge {
     }
 }
 
+/// Whether a reply may be sent by zero copy, given the pause after a failed
+/// zero-copy send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZcMode {
+    /// Zero copy is not paused.
+    Yes,
+    /// The pause is over and this send is the one that tries zero copy
+    /// again: report how it went with [`zc_completed`].
+    Probe,
+    /// Zero copy is paused: send by copy.
+    No,
+}
+
+/// The pause of zero copy after a send the kernel refused for want of
+/// memory. Times are milliseconds since [`clock_base`], plus one, so that 0
+/// can mean "not paused".
+struct Pause {
+    /// When the pause ends; 0 when zero copy is not paused.
+    until: AtomicU64,
+    /// Length of the next pause.
+    next_ms: AtomicU64,
+    /// Length of the first pause (see [`MAX_DOUBLINGS`] for the longest).
+    base_ms: u64,
+}
+
+/// The pause doubles after each failed probe, up to `2^MAX_DOUBLINGS` times
+/// the first.
+const MAX_DOUBLINGS: u32 = 6;
+
+/// `CRUCIBLE_ZERO_COPY_PAUSE_MS`: the first pause in milliseconds, 1000 by
+/// default. For tests.
+const PAUSE_ENV: &str = "CRUCIBLE_ZERO_COPY_PAUSE_MS";
+const DEFAULT_PAUSE_MS: u64 = 1000;
+
+impl Pause {
+    const fn new(base_ms: u64) -> Self {
+        Self {
+            until: AtomicU64::new(0),
+            next_ms: AtomicU64::new(base_ms),
+            base_ms,
+        }
+    }
+
+    /// The mode for a send at `now`. The common case, no pause, is one
+    /// relaxed load.
+    #[inline]
+    fn mode(&self, now: impl FnOnce() -> u64) -> ZcMode {
+        let until = self.until.load(Ordering::Relaxed);
+        if until == 0 {
+            return ZcMode::Yes;
+        }
+        self.mode_paused(until, now())
+    }
+
+    #[cold]
+    fn mode_paused(&self, until: u64, now: u64) -> ZcMode {
+        if now < until {
+            return ZcMode::No;
+        }
+        // Over: one send probes, and until it reports, the others keep
+        // sending by copy.
+        let rearm = now + self.next_ms.load(Ordering::Relaxed);
+        match self
+            .until
+            .compare_exchange(until, rearm, Ordering::Relaxed, Ordering::Relaxed)
+        {
+            Ok(_) => ZcMode::Probe,
+            Err(_) => ZcMode::No,
+        }
+    }
+
+    /// A zero-copy send sent in `mode` completed; `refused` when the kernel
+    /// refused it for want of memory. Returns what changed.
+    fn completed(&self, mode: ZcMode, refused: bool, ok: bool, now: u64) -> PauseChange {
+        match (mode, refused) {
+            (ZcMode::No, _) => PauseChange::None,
+            // A send from before the pause began fails: the first one
+            // starts the pause; the others were in flight with it.
+            (ZcMode::Yes, true) => {
+                let next = self.next_ms.load(Ordering::Relaxed);
+                match self.until.compare_exchange(
+                    0,
+                    now + next,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => PauseChange::Paused(next),
+                    Err(_) => PauseChange::None,
+                }
+            }
+            (ZcMode::Yes, false) => PauseChange::None,
+            (ZcMode::Probe, true) => {
+                let cur = self.next_ms.load(Ordering::Relaxed);
+                let next = (cur * 2).min(self.base_ms << MAX_DOUBLINGS);
+                self.next_ms.store(next, Ordering::Relaxed);
+                self.until.store(now + next, Ordering::Relaxed);
+                PauseChange::Paused(next)
+            }
+            (ZcMode::Probe, false) if ok => {
+                self.next_ms.store(self.base_ms, Ordering::Relaxed);
+                if self.until.swap(0, Ordering::Relaxed) != 0 {
+                    PauseChange::Resumed
+                } else {
+                    PauseChange::None
+                }
+            }
+            // The probe failed for another reason (the client went away):
+            // it says nothing of the memory, so the next send probes.
+            (ZcMode::Probe, false) => {
+                self.until.store(now.max(1), Ordering::Relaxed);
+                PauseChange::None
+            }
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PauseChange {
+    None,
+    /// Zero copy is paused for this many milliseconds.
+    Paused(u64),
+    Resumed,
+}
+
+fn pause() -> &'static Pause {
+    static PAUSE: OnceLock<Pause> = OnceLock::new();
+    PAUSE.get_or_init(|| {
+        let base = std::env::var(PAUSE_ENV)
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&ms| ms > 0)
+            .unwrap_or(DEFAULT_PAUSE_MS);
+        Pause::new(base)
+    })
+}
+
+fn now_ms() -> u64 {
+    static BASE: OnceLock<Instant> = OnceLock::new();
+    BASE.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+/// Whether the next reply may go by zero copy (see [`ZcMode`]). Replies
+/// that take no [`ZcCharge`] need not ask.
+#[inline]
+pub fn zc_mode() -> ZcMode {
+    pause().mode(now_ms)
+}
+
+/// A send that carried zero-copy parts, sent in `mode`, completed with `r`.
+/// A failure for want of memory (`ENOMEM`, `ENOBUFS`) pauses zero copy; the
+/// success of a probe ends the pause.
+pub fn zc_completed(mode: ZcMode, r: &std::io::Result<u32>) {
+    if mode == ZcMode::Yes && r.is_ok() {
+        return;
+    }
+    let errno = r.as_ref().err().and_then(|e| e.raw_os_error());
+    let refused = matches!(errno, Some(libc::ENOMEM | libc::ENOBUFS));
+    match pause().completed(mode, refused, r.is_ok(), now_ms()) {
+        PauseChange::None => {}
+        PauseChange::Paused(ms) => {
+            crate::metrics::ZC_PAUSES.increment();
+            tracing::warn!(
+                errno = errno.unwrap_or(0),
+                pause_ms = ms,
+                in_flight = in_flight(),
+                "a zero-copy send was refused for want of locked memory \
+                 (RLIMIT_MEMLOCK is shared by every process of this user); \
+                 replies go by copy for a while"
+            );
+        }
+        PauseChange::Resumed => {
+            crate::metrics::ZC_RESUMES.increment();
+            tracing::info!("zero-copy sends resumed");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -343,5 +528,67 @@ mod tests {
         let c = ZcCharge::try_take_within(1 << 30, usize::MAX).unwrap();
         assert_eq!(in_flight(), 0);
         drop(c);
+    }
+
+    #[test]
+    fn a_refused_send_pauses_zero_copy_and_one_probe_ends_it() {
+        let p = Pause::new(100);
+        assert_eq!(
+            p.mode(|| unreachable!("no clock read without a pause")),
+            ZcMode::Yes
+        );
+        // Successes change nothing.
+        assert_eq!(p.completed(ZcMode::Yes, false, true, 10), PauseChange::None);
+        // The first refusal pauses; those in flight with it do not extend it.
+        assert_eq!(
+            p.completed(ZcMode::Yes, true, false, 10),
+            PauseChange::Paused(100)
+        );
+        assert_eq!(p.completed(ZcMode::Yes, true, false, 11), PauseChange::None);
+        assert_eq!(p.mode(|| 50), ZcMode::No);
+        assert_eq!(p.mode(|| 109), ZcMode::No);
+        // Over: one probe, the rest by copy until it reports.
+        assert_eq!(p.mode(|| 110), ZcMode::Probe);
+        assert_eq!(p.mode(|| 111), ZcMode::No);
+        // It is refused: the pause doubles.
+        assert_eq!(
+            p.completed(ZcMode::Probe, true, false, 120),
+            PauseChange::Paused(200)
+        );
+        assert_eq!(p.mode(|| 319), ZcMode::No);
+        assert_eq!(p.mode(|| 320), ZcMode::Probe);
+        // A probe whose client went away decides nothing: the next send probes.
+        assert_eq!(
+            p.completed(ZcMode::Probe, false, false, 330),
+            PauseChange::None
+        );
+        assert_eq!(p.mode(|| 331), ZcMode::Probe);
+        // It succeeds: zero copy resumes, and the next pause is the first again.
+        assert_eq!(
+            p.completed(ZcMode::Probe, false, true, 340),
+            PauseChange::Resumed
+        );
+        assert_eq!(p.mode(|| unreachable!()), ZcMode::Yes);
+        assert_eq!(
+            p.completed(ZcMode::Yes, true, false, 400),
+            PauseChange::Paused(100)
+        );
+    }
+
+    #[test]
+    fn the_pause_stops_doubling() {
+        let p = Pause::new(10);
+        p.completed(ZcMode::Yes, true, false, 1);
+        let mut now = 1;
+        let mut last = 0;
+        for _ in 0..20 {
+            now += 10 << MAX_DOUBLINGS;
+            assert_eq!(p.mode(|| now), ZcMode::Probe);
+            match p.completed(ZcMode::Probe, true, false, now) {
+                PauseChange::Paused(ms) => last = ms,
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(last, 10 << MAX_DOUBLINGS);
     }
 }
