@@ -497,7 +497,11 @@ impl SlabAllocator {
                 // a slab, so up to one slab per writer is evicted before it
                 // is needed; serializing evictions would cap SET
                 // throughput at one thread's eviction rate.
-                let _ = self.try_slab_eviction(hashtable, &mut before_drain, &mut demote);
+                let _evicted = self.try_slab_eviction(hashtable, &mut before_drain, &mut demote);
+                #[cfg(test)]
+                if _evicted {
+                    eviction_hook::fire();
+                }
 
                 // Always try allocation - another thread's eviction may have succeeded
                 if let Some(slot) = self.allocate(class_id) {
@@ -1055,6 +1059,38 @@ pub struct ClassStats {
     pub item_count: u64,
     /// Bytes used by items.
     pub bytes_used: u64,
+}
+
+/// A hook a test sets to run its own commands after an eviction of
+/// [`SlabAllocator::allocate_with_eviction_observed`] succeeds, and before
+/// the allocation that follows it: there another client can take the slab
+/// that the eviction freed.
+#[cfg(test)]
+pub(crate) mod eviction_hook {
+    use std::cell::RefCell;
+
+    type Hook = Box<dyn FnOnce()>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    /// Run `hook` after this thread's next eviction that succeeds.
+    pub(crate) fn set(hook: impl FnOnce() + 'static) {
+        HOOK.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    /// Whether the hook set has not yet run; clears it.
+    pub(crate) fn take_unfired() -> bool {
+        HOOK.with(|h| h.borrow_mut().take().is_some())
+    }
+
+    pub(super) fn fire() {
+        // Taken before it runs, so that its commands do not run it again.
+        if let Some(hook) = HOOK.with(|h| h.borrow_mut().take()) {
+            hook();
+        }
+    }
 }
 
 #[cfg(test)]

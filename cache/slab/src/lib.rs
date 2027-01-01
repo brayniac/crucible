@@ -564,15 +564,35 @@ impl SlabCache {
             if open.get() {
                 return;
             }
+            #[cfg(test)]
+            own_eviction_hook::fire(own_eviction_hook::Point::BeforeLookup, self);
+            // Waits out another thread's drain of the key's slab. Without
+            // the wait the lookup misses the entry while that drain runs; if
+            // the drain is then abandoned and this write's drain of the same
+            // slab starts, the key is evicted with no window open, and the
+            // REPLACE answers that it is absent.
+            //
+            // The wait cannot deadlock. This write's drain of `slab_id` has
+            // not begun, and it holds no slab `Draining` or `Locked` (its
+            // earlier drains have ended) and no slab reference (the
+            // `contains` above dropped its pin, and the write ref comes with
+            // the allocation after the eviction). The lookup waits only
+            // while a slab is `Draining`, and a slab is `Draining` only while
+            // another thread's drain waits for its references: that thread
+            // then locks the slab or abandons the drain within `DRAIN_WAIT`
+            // (about 20 us) by its own clock, whatever other threads hold.
+            // A `Locked` slab is not waited on.
             let names_slab = self
                 .hashtable
-                .lookup(key, &self.tiered_verifier())
+                .lookup(key, &self.write_verifier())
                 .is_some_and(|(location, _)| {
                     SlabLocation::pool_id_from_location(location) == self.ram_pool_id && {
                         let (class, slab, _) = SlabLocation::from_location(location).unpack();
                         (class, slab) == (class_id, slab_id)
                     }
                 });
+            #[cfg(test)]
+            own_eviction_hook::fire(own_eviction_hook::Point::LookedUp, self);
             if names_slab {
                 window.set(Some(self.fallbacks.enter(key, flushes_seen)));
                 open.set(true);
@@ -3379,6 +3399,11 @@ mod own_eviction_hook {
         /// A DELETE made its first removal and has not looked for a
         /// fallback yet.
         Deleted,
+        /// A REPLACE's write is about to drain a slab, and has not looked
+        /// the key up to see whether its entry is in that slab.
+        BeforeLookup,
+        /// That lookup is done, and the fallback's window not yet opened.
+        LookedUp,
     }
 
     type Hook = Box<dyn FnOnce(&SlabCache)>;
@@ -3597,6 +3622,127 @@ mod own_eviction_races {
         assert_eq!(cache.replace_item(KEY, b"42", TTL), Ok(()));
         assert!(!own_eviction_hook::take_unfired());
         assert_eq!(cache.get_item(KEY).as_deref(), Some(&b"100"[..]));
+    }
+
+    /// The class and slab of `KEY`'s entry.
+    fn key_slab(cache: &SlabCache) -> (u8, u32) {
+        let (location, _) = cache
+            .hashtable
+            .lookup(KEY, &cache.tiered_verifier())
+            .unwrap();
+        let (class_id, slab_id, _) = SlabLocation::from_location(location).unpack();
+        (class_id, slab_id)
+    }
+
+    fn state_word(cache: &SlabCache, (class_id, slab_id): (u8, u32)) -> &crate::sync::AtomicU32 {
+        cache.allocator.class(class_id).unwrap().state_word(slab_id)
+    }
+
+    /// Another thread's drain of the key's slab runs while a REPLACE's
+    /// write looks the key up before draining that slab itself, and is
+    /// abandoned before that write's drain starts (CRUCIBLE-197). The lookup
+    /// waits the drain out and finds the entry, so the write's own eviction
+    /// takes the key with the window open, and the REPLACE stores. A lookup
+    /// that did not wait would miss the entry, and the key would be evicted
+    /// and the REPLACE answer `KeyNotFound`.
+    #[test]
+    fn a_replace_that_looks_up_the_key_during_an_abandoned_drain_stores() {
+        use crate::class::packed_state;
+        use std::sync::mpsc::channel;
+
+        let cache = full_cache();
+        let slab = key_slab(&cache);
+        let (started, drain_started) = channel();
+        let (abandoned, drain_abandoned) = channel::<()>();
+        let (answer, unfired) = std::thread::scope(|s| {
+            let state = state_word(&cache, slab);
+            s.spawn(move || {
+                if drain_started.recv().is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+                assert!(packed_state::abort_drain(state));
+                abandoned.send(()).unwrap();
+            });
+            own_eviction_hook::set(Point::BeforeLookup, move |cache| {
+                assert!(packed_state::try_start_drain(state_word(cache, slab)));
+                started.send(()).unwrap();
+                // Past the lookup, the other drain has been abandoned.
+                own_eviction_hook::set(Point::LookedUp, move |_| drain_abandoned.recv().unwrap());
+            });
+            let answer = cache.replace_item(KEY, b"42", TTL);
+            // Drops an unfired hook, and the sender the other thread waits on.
+            (answer, own_eviction_hook::take_unfired())
+        });
+        assert!(!unfired, "the REPLACE's write drained no slab");
+        assert_eq!(answer, Ok(()));
+        assert_eq!(cache.get_item(KEY).as_deref(), Some(&b"42"[..]));
+    }
+
+    /// The REPLACE's own eviction takes the key, then another client takes
+    /// the slab it freed, for a value of another class, and the write drains
+    /// a slab again: the window stays open over that drain, and the REPLACE
+    /// stores. A window closed and reset at each drain would be gone, and the
+    /// REPLACE would answer `KeyNotFound` with the key lost.
+    #[test]
+    fn a_replace_whose_freed_slab_is_taken_keeps_its_window_over_the_next_drain() {
+        let cache = Arc::new(full_cache());
+        let other = cache.clone();
+        crate::allocator::eviction_hook::set(move || {
+            other.set_item(b"other", &[b'x'; 30_000], TTL).unwrap();
+        });
+        own_eviction_hook::set(Point::Evicted, |_| {});
+        let answer = cache.replace_item(KEY, b"42", TTL);
+        assert!(
+            !crate::allocator::eviction_hook::take_unfired(),
+            "the REPLACE's write evicted nothing"
+        );
+        assert_eq!(cache.get_item(b"other"), None, "the write drained once");
+        assert_eq!(answer, Ok(()));
+        assert!(
+            !own_eviction_hook::take_unfired(),
+            "the REPLACE did not store as after its own eviction"
+        );
+        assert_eq!(cache.get_item(KEY).as_deref(), Some(&b"42"[..]));
+    }
+
+    /// A DEL between a REPLACE's lookup of the key, before its write drains
+    /// the key's slab, and the opening of the window. The DEL unlinks the
+    /// entry; its pin of the item fell in another thread's drain of the
+    /// slab, since abandoned, so it left the item unretired, for an eviction
+    /// to count out. (A DEL whose pin holds the item delete-marks it, and the
+    /// eviction skips it.) The write's own eviction then takes an item of the
+    /// key that no entry names, which is not the key's: the REPLACE runs
+    /// after the DEL and finds the key absent. Taking that item for the key's
+    /// would store the key again.
+    #[test]
+    fn a_delete_before_the_window_opens_is_not_undone() {
+        use crate::class::packed_state;
+
+        let cache = full_cache();
+        own_eviction_hook::set(Point::LookedUp, |cache| {
+            // `delete_item`, with the pin of `remove_entry` made during a
+            // drain.
+            let begun = cache.fallbacks.delete_begin();
+            let (location, _) = cache
+                .hashtable
+                .lookup(KEY, &cache.write_verifier())
+                .unwrap();
+            let state = state_word(cache, key_slab(cache));
+            assert!(packed_state::try_start_drain(state));
+            let superseded = cache.pin_superseded(KEY, location);
+            assert!(matches!(superseded, Superseded::Unpinned));
+            assert!(packed_state::abort_drain(state));
+            assert!(cache.hashtable.remove(KEY, location));
+            cache.retire_superseded(superseded);
+            assert!(!cache.fallbacks.delete_must_look_again(begun, KEY));
+        });
+        assert_eq!(
+            cache.replace_item(KEY, b"42", TTL),
+            Err(CacheError::KeyNotFound)
+        );
+        assert!(!own_eviction_hook::take_unfired());
+        assert_eq!(cache.get_item(KEY), None);
     }
 
     /// Random REPLACEs of present keys on a full cache of 64 KiB slabs all
