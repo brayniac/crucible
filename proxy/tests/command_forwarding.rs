@@ -2735,3 +2735,103 @@ fn a_reply_that_waits_too_long_for_the_send_pool_disconnects() {
         "disconnected after {waited:?}"
     );
 }
+
+/// How a read to the end of the stream ended: what arrived, and whether the
+/// end was a reset.
+fn read_to_end_or_reset(stream: &mut TcpStream) -> (Vec<u8>, bool) {
+    let mut got = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => return (got, false),
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => return (got, true),
+            Err(e) => panic!("read failed after {got:?}: {e}"),
+        }
+    }
+}
+
+/// CRUCIBLE-209 probe: rates of resets and lost replies when the client's
+/// second write races the proxy's close. `PROBE_RUNS` runs per delay.
+#[test]
+#[ignore]
+fn probe_close_with_unread_input() {
+    let runs: usize = std::env::var("PROBE_RUNS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(200);
+    let setup = Setup::new(false, 1);
+    for delay_us in [None, Some(0u64), Some(200), Some(2_000), Some(20_000)] {
+        let (mut resets, mut lost) = (0, 0);
+        for _ in 0..runs {
+            let mut stream = setup.connect();
+            let mut bytes = b"*1\r\n:1\r\n".to_vec();
+            if delay_us.is_none() {
+                bytes.extend(request(&[b"PING"]));
+            }
+            stream.write_all(&bytes).unwrap();
+            if let Some(us) = delay_us {
+                std::thread::sleep(Duration::from_micros(us));
+                // The proxy may have closed already: a failed write is fine.
+                let _ = stream.write_all(&request(&[b"PING"]));
+            }
+            let (got, reset) = read_to_end_or_reset(&mut stream);
+            resets += reset as usize;
+            if got != b"-ERR protocol error\r\n" {
+                lost += 1;
+                eprintln!("got {:?} reset {reset}", String::from_utf8_lossy(&got));
+            }
+        }
+        eprintln!("PROBE proxy delay_us={delay_us:?} runs={runs} resets={resets} lost={lost}");
+    }
+}
+
+/// CRUCIBLE-209 probe: a long reply, then QUIT; the client writes more once
+/// it has read `after` bytes, when the proxy may have closed with much of the
+/// reply still in its socket.
+#[test]
+#[ignore]
+fn probe_close_with_a_long_reply_unsent() {
+    let runs: usize = std::env::var("PROBE_RUNS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(50);
+    let mut setup = Setup::new(false, 1);
+    let value = vec![b'v'; 4 << 20];
+    assert_eq!(setup.send(&[b"SET", b"big", &value]), "+OK\r\n");
+    let expected = bulk(&value).len() + b"+OK\r\n".len();
+    for after in [0usize, 64 << 10, 1 << 20, 3 << 20] {
+        let (mut resets, mut lost) = (0, 0);
+        for _ in 0..runs {
+            let mut stream = setup.connect();
+            let mut bytes = request(&[b"GET", b"big"]);
+            bytes.extend(request(&[b"QUIT"]));
+            stream.write_all(&bytes).unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+            let mut got = 0;
+            let mut written = false;
+            let mut buf = vec![0u8; 16 << 10];
+            let reset = loop {
+                if !written && got >= after {
+                    let _ = stream.write_all(&request(&[b"PING"]));
+                    written = true;
+                }
+                match stream.read(&mut buf) {
+                    Ok(0) => break false,
+                    Ok(n) => got += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => break true,
+                    Err(e) => panic!("read failed after {got}: {e}"),
+                }
+                if got < 2 << 20 {
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+            };
+            resets += reset as usize;
+            if got != expected {
+                lost += 1;
+                eprintln!("got {got} of {expected}, reset {reset}");
+            }
+        }
+        eprintln!("PROBE proxy long reply after={after} runs={runs} resets={resets} lost={lost}");
+    }
+}
