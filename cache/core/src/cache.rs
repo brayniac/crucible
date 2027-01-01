@@ -10958,6 +10958,7 @@ mod tests {
     /// written: another writer may have opened one while it waited. Refused,
     /// the server receives the value into a buffer; a SET writes its item
     /// whatever `ensure_space` answers.
+    #[cfg(not(feature = "shuttle"))]
     #[test]
     #[cfg_attr(
         miri,
