@@ -78,11 +78,11 @@ fn a_prepend_that_evicts_its_own_slab_stores() {
 /// `OutOfMemory`, and counts once they are released.
 ///
 /// An eviction does not wait for a slab's references: a drain is abandoned
-/// if one taken before it is still held after a few microseconds, and a
-/// write that finds every eviction abandoned gives up after a few tries. A
-/// thread descheduled between taking a slab reference and releasing it --
-/// a writer filling a slot, a reader copying a value -- holds it for a
-/// whole time slice, as the `ValueRef`s here do. So no write in a full
+/// if one taken before it is still held after about 20 microseconds
+/// (`DRAIN_WAIT`), and a write that finds every eviction abandoned gives up
+/// after a few tries. A thread descheduled between taking a slab reference
+/// and releasing it -- a writer filling a slot, a reader copying a value --
+/// holds it for a whole time slice, as the `ValueRef`s here do. So no write in a full
 /// cache is guaranteed to succeed under arbitrary scheduling; see
 /// `increments_in_an_evicting_cache_count`.
 #[test]
@@ -182,10 +182,12 @@ fn increments_in_an_evicting_cache_count(slabs: usize, max_oom: Option<usize>) {
     }
 }
 
-/// A few INCRs a run answer `OutOfMemory` on a loaded machine (1 to 3 in
-/// the runs that did, CRUCIBLE-81), never a wrong value. At most 1 in
-/// 10,000 may: writers that stop finding slabs to evict fail far more
-/// often than that (944 of 1,000 streamed SETs before CRUCIBLE-46).
+/// On a loaded machine a run occasionally has a burst of SETs and INCRs
+/// that answer `OutOfMemory`, while threads holding slab references are off
+/// the CPU (up to 15 of each seen, CRUCIBLE-81), never a wrong value. At
+/// most 1 in 10,000 of each may. That is about a tenth of the ~1,500 writes
+/// a run that evict, so this catches evictions that stop working, not a
+/// small rise in abandoned ones.
 #[test]
 fn increments_in_an_evicting_cache_count_with_eight_slabs() {
     increments_in_an_evicting_cache_count(8, Some(10_000));
