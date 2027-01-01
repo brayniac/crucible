@@ -294,7 +294,7 @@ impl SetSlot {
 impl SetStorage {
     /// Create a new set storage with the given capacity, counting its sets'
     /// bytes in a counter of its own.
-    #[cfg(test)]
+    #[cfg(all(test, not(feature = "loom")))]
     pub fn new(capacity: usize) -> Self {
         Self::with_counter(capacity, Arc::default())
     }
@@ -305,13 +305,6 @@ impl SetStorage {
     pub fn base_bytes(key_len: usize) -> usize {
         // What `SetMembers::new()` allocates: see `container_bytes`.
         boxed_bytes(key_len) + alloc_bytes(std::mem::size_of::<SetMemberVec>())
-    }
-
-    /// The bytes this storage's sets are counted as holding, with whatever
-    /// else shares the counter.
-    #[cfg(test)]
-    pub fn bytes_used(&self) -> usize {
-        self.bytes_used.load(Ordering::Relaxed)
     }
 
     /// Create a new set storage with the given capacity, whose adds count

@@ -152,7 +152,7 @@ impl ListSlot {
 impl ListStorage {
     /// Create a new list storage with the given capacity, counting its
     /// lists' bytes in a counter of its own.
-    #[cfg(test)]
+    #[cfg(all(test, not(feature = "loom")))]
     pub fn new(capacity: usize) -> Self {
         Self::with_counter(capacity, Arc::default())
     }
@@ -162,13 +162,6 @@ impl ListStorage {
     #[inline]
     pub fn base_bytes(key_len: usize) -> usize {
         boxed_bytes(key_len)
-    }
-
-    /// The bytes this storage's lists are counted as holding, with
-    /// whatever else shares the counter.
-    #[cfg(test)]
-    pub fn bytes_used(&self) -> usize {
-        self.bytes_used.load(Ordering::Relaxed)
     }
 
     /// Add the growth of a list's buffer from `before` bytes to `after` to

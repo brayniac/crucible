@@ -107,6 +107,9 @@ impl HashSlotData {
     }
 }
 
+/// Type alias for a large hash's fields (field -> value).
+type HashFieldMap = HashMap<Box<[u8]>, Box<[u8]>>;
+
 /// Type alias for hash field storage (field -> value).
 type HashFieldVec = SmallVec<[(Box<[u8]>, Box<[u8]>); SMALL_HASH_THRESHOLD]>;
 
@@ -115,7 +118,7 @@ enum HashFields {
     /// Small hash with up to 8 fields inline.
     Small(Box<HashFieldVec>),
     /// Large hash using HashMap for O(1) lookup.
-    Large(Table<HashMap<Box<[u8]>, Box<[u8]>>>),
+    Large(Table<HashFieldMap>),
 }
 
 impl HashFields {
@@ -163,7 +166,7 @@ impl HashFields {
                     true
                 } else {
                     // Upgrade to large
-                    let mut map: HashMap<Box<[u8]>, Box<[u8]>> = vec.drain(..).collect();
+                    let mut map: HashFieldMap = vec.drain(..).collect();
                     map.insert(field.into(), value.into());
                     *self = HashFields::Large(Table::new(map));
                     true
@@ -292,7 +295,7 @@ impl HashSlot {
 impl HashStorage {
     /// Create a new hash storage with the given capacity, counting its
     /// hashes' bytes in a counter of its own.
-    #[cfg(test)]
+    #[cfg(all(test, not(feature = "loom")))]
     pub fn new(capacity: usize) -> Self {
         Self::with_counter(capacity, Arc::default())
     }
@@ -303,13 +306,6 @@ impl HashStorage {
     pub fn base_bytes(key_len: usize) -> usize {
         // What `HashFields::new()` allocates: see `container_bytes`.
         boxed_bytes(key_len) + alloc_bytes(std::mem::size_of::<HashFieldVec>())
-    }
-
-    /// The bytes this storage's hashes are counted as holding, with
-    /// whatever else shares the counter.
-    #[cfg(test)]
-    pub fn bytes_used(&self) -> usize {
-        self.bytes_used.load(Ordering::Relaxed)
     }
 
     /// Apply the change of a hash's container from `before` bytes to
