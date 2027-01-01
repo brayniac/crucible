@@ -174,6 +174,9 @@ pub struct SlabCache {
     /// meets a DELETE or a flush before its publish; see
     /// [`Self::replace_at`].
     fallbacks: cache_core::OwnEvictionFallbacks,
+    /// Keys the hash that makes an item's CAS token; see
+    /// [`Self::cas_token`].
+    cas_hasher: ahash::RandomState,
 }
 
 impl SlabCache {
@@ -1120,6 +1123,85 @@ impl SlabCache {
         None
     }
 
+    /// The CAS token of `key`'s item holding `value`: a hash of the key and
+    /// the value, keyed per cache, and never 0 (memcache's "no CAS").
+    ///
+    /// A slab item has no version field, and a slab location names a slot,
+    /// not a version: once an item is retired its slot can hold a newer item
+    /// of the same key. So the token is made from what the item holds. It is
+    /// computed only by GETS (a memcache `get` of several keys is one) and
+    /// CAS, so SET and a GET of one key pay nothing for it, and
+    /// an item is no larger.
+    ///
+    /// A CAS then stores if the key's value is the value the GETS read, even
+    /// if another client wrote that same value in between. That is a CAS run
+    /// after that write, whose GETS read the value it would have read then,
+    /// so no update is lost. Two different values of a key match by chance
+    /// about once in 2^64.
+    fn cas_token(&self, key: &[u8], value: &[u8]) -> u64 {
+        use std::hash::{BuildHasher, Hasher};
+        let mut hasher = self.cas_hasher.build_hasher();
+        hasher.write_usize(key.len());
+        hasher.write(key);
+        hasher.write(value);
+        hasher.finish().max(1)
+    }
+
+    /// Access an item, as [`Self::with_item`] does for one in RAM and
+    /// [`Self::get_item`] for one in the disk tier, with its CAS token (see
+    /// `cas_token`).
+    pub fn with_item_cas<F, R>(&self, key: &[u8], f: F) -> Option<(R, u64)>
+    where
+        F: FnOnce(&[u8]) -> R,
+    {
+        if let Some((slab_loc, pin)) = self.pin_ram_item(key) {
+            self.allocator.touch_slab(slab_loc);
+            // SAFETY: the pin holds a live item.
+            let value = unsafe { pin.header().value() };
+            return Some((f(value), self.cas_token(key, value)));
+        }
+        if self.disk_layer.is_some() {
+            let value = self.get_item(key)?;
+            let token = self.cas_token(key, &value);
+            return Some((f(&value), token));
+        }
+        self.cleanup_expired(key);
+        None
+    }
+
+    /// Store `value` for `key` only if the key's item has the CAS token
+    /// `expected` (see `cas_token`): `Ok(true)` if stored,
+    /// `Ok(false)` if the key holds another value, and
+    /// `Err(CacheError::KeyNotFound)` if it is absent or expired.
+    ///
+    /// The token is compared with the item read as a read-modify-write
+    /// reads it, and the new item is stored only over that item, so a write
+    /// that lands in between makes the CAS look again.
+    pub fn cas_item(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        ttl: Duration,
+        expected: u64,
+    ) -> CacheResult<bool> {
+        loop {
+            // Before the read: a flush that has not ended by now may clear
+            // the key after the write's own eviction unlinks it.
+            let flushes_seen = self.fallbacks.flushes_finished();
+            let Some((location, matches, read)) =
+                self.read_for_update(key, |current| self.cas_token(key, current) == expected)
+            else {
+                return Err(CacheError::KeyNotFound);
+            };
+            if !matches {
+                return Ok(false);
+            }
+            if self.replace_at(key, location, read, value, ttl, flushes_seen)? {
+                return Ok(true);
+            }
+        }
+    }
+
     /// Delete an item from the cache.
     pub fn delete_item(&self, key: &[u8]) -> bool {
         // A read-modify-write whose own write evicted the item it read can be
@@ -1411,6 +1493,28 @@ impl Cache for SlabCache {
     fn add(&self, key: &[u8], value: &[u8], ttl: Option<Duration>) -> Result<(), CacheError> {
         let ttl = ttl.unwrap_or(self.default_ttl);
         self.add_item(key, value, ttl)
+    }
+
+    fn get_with_cas(&self, key: &[u8]) -> Option<(Vec<u8>, u64)> {
+        self.with_item_cas(key, <[u8]>::to_vec)
+    }
+
+    fn with_value_cas<F, R>(&self, key: &[u8], f: F) -> Option<(R, u64)>
+    where
+        F: FnOnce(&[u8]) -> R,
+    {
+        self.with_item_cas(key, f)
+    }
+
+    fn cas(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        ttl: Option<Duration>,
+        cas: u64,
+    ) -> Result<bool, CacheError> {
+        let ttl = ttl.unwrap_or(self.default_ttl);
+        self.cas_item(key, value, ttl, cas)
     }
 
     fn replace(&self, key: &[u8], value: &[u8], ttl: Option<Duration>) -> Result<(), CacheError> {
@@ -1748,6 +1852,7 @@ impl SlabCacheBuilder {
             promotion_threshold,
             add_locks: cache_core::KeyLocks::new(),
             fallbacks: cache_core::OwnEvictionFallbacks::new(),
+            cas_hasher: ahash::RandomState::new(),
         })
     }
 }
@@ -1780,6 +1885,119 @@ mod tests {
         (0..n)
             .filter(|i| cache.get_item(format!("{prefix}:{i}").as_bytes()).is_some())
             .count()
+    }
+
+    /// GETS answers a present key's value with a nonzero token, the same
+    /// until the value changes; CAS stores only with the token of the value
+    /// the key holds, and answers `KeyNotFound` for an absent key.
+    #[test]
+    fn gets_and_cas() {
+        let cache = create_test_cache();
+        assert_eq!(Cache::get_with_cas(&cache, b"k"), None);
+        assert_eq!(
+            Cache::cas(&cache, b"k", b"x", None, 1),
+            Err(CacheError::KeyNotFound)
+        );
+        Cache::set(&cache, b"k", b"a", None).unwrap();
+        let (value, a) = Cache::get_with_cas(&cache, b"k").unwrap();
+        assert_eq!(value, b"a");
+        assert_ne!(a, 0);
+        assert_eq!(
+            Cache::with_value_cas(&cache, b"k", |v| v.len()),
+            Some((1, a))
+        );
+        assert_eq!(Cache::cas(&cache, b"k", b"b", None, a ^ 1), Ok(false));
+        assert_eq!(cache.get_item(b"k").unwrap(), b"a");
+        assert_eq!(Cache::cas(&cache, b"k", b"b", None, a), Ok(true));
+        assert_eq!(cache.get_item(b"k").unwrap(), b"b");
+        assert_eq!(Cache::cas(&cache, b"k", b"c", None, a), Ok(false));
+        let (_, b) = Cache::get_with_cas(&cache, b"k").unwrap();
+        assert_ne!(a, b);
+
+        // The token names the key as well: another key with the value
+        // does not take it.
+        Cache::set(&cache, b"other", b"b", None).unwrap();
+        assert_eq!(Cache::cas(&cache, b"other", b"z", None, b), Ok(false));
+        assert_eq!(cache.get_item(b"other").unwrap(), b"b");
+    }
+
+    /// A CAS with a token taken while the item was live answers
+    /// `KeyNotFound` once the item has expired, and does not bring it back.
+    #[test]
+    fn a_cas_of_an_expired_item_is_not_found() {
+        let cache = create_test_cache();
+        cache.set_item(b"k", b"a", Duration::from_secs(1)).unwrap();
+        let (_, a) = Cache::get_with_cas(&cache, b"k").unwrap();
+        std::thread::sleep(Duration::from_millis(2500));
+        assert_eq!(
+            Cache::cas(&cache, b"k", b"b", None, a),
+            Err(CacheError::KeyNotFound)
+        );
+        assert_eq!(cache.get_item(b"k"), None);
+    }
+
+    /// GETS answers an item in the disk tier, as GET does, and CAS stores
+    /// over it with its token.
+    #[test]
+    fn gets_and_cas_of_an_item_on_disk() {
+        use cache_core::{Hashbucket, Hashtable};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = disk_cache(&dir.path().join("slab.disk"), 8 * 1024 * 1024);
+        for i in 0..50 {
+            cache
+                .set_item(format!("c{i}").as_bytes(), b"7", Duration::from_secs(3600))
+                .unwrap();
+        }
+        write_run(&cache, "fill", 400);
+        let on_disk = |key: &[u8]| {
+            cache
+                .hashtable
+                .lookup_for_tracking(key, &cache.tiered_verifier())
+                .is_some_and(|(_, packed)| {
+                    SlabLocation::pool_id_from_location(Hashbucket::location(packed))
+                        == cache.disk_pool_id
+                })
+        };
+        let key = (0..50)
+            .map(|i| format!("c{i}").into_bytes())
+            .find(|k| on_disk(k))
+            .expect("some item was demoted to disk");
+        let (value, token) = Cache::get_with_cas(&cache, &key).expect("gets of a disk item");
+        assert_eq!(value, b"7");
+        assert_eq!(Cache::cas(&cache, &key, b"8", None, token), Ok(true));
+        assert_eq!(cache.get_item(&key).unwrap(), b"8");
+    }
+
+    /// Threads that each add 1 to a counter by GETS and CAS, retrying when
+    /// the CAS is refused, lose no update.
+    #[test]
+    fn concurrent_cas_increments_lose_no_update() {
+        let cache = std::sync::Arc::new(create_test_cache());
+        Cache::set(&*cache, b"n", b"0", None).unwrap();
+        let (threads, each) = (4, 500);
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                let cache = std::sync::Arc::clone(&cache);
+                std::thread::spawn(move || {
+                    for _ in 0..each {
+                        loop {
+                            let (value, token) = Cache::get_with_cas(&*cache, b"n").unwrap();
+                            let n: u64 = std::str::from_utf8(&value).unwrap().parse().unwrap();
+                            let next = (n + 1).to_string();
+                            if Cache::cas(&*cache, b"n", next.as_bytes(), None, token).unwrap() {
+                                break;
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        for w in workers {
+            w.join().unwrap();
+        }
+        let total = (threads * each).to_string();
+        assert_eq!(cache.get_item(b"n").unwrap(), total.as_bytes());
     }
 
     /// An existing mmap disk file starts with every segment free: a second
@@ -4027,6 +4245,47 @@ mod own_eviction_races {
             done.send(()).unwrap();
         });
         assert_eq!(cache.get_item(KEY), None);
+    }
+
+    /// A CAS whose own write evicts the item it compared stores, answers
+    /// `KeyNotFound` if a DELETE or a flush ran in that window, and is
+    /// ordered before a SET that did.
+    #[test]
+    fn a_cas_whose_write_evicts_the_key_stores_unless_a_removal_won() {
+        let capacity = slab_capacity();
+        for slot in [0, capacity - 1] {
+            let full = || {
+                let cache = fill(cache(), capacity, slot);
+                let (_, token) = Cache::get_with_cas(&cache, KEY).unwrap();
+                (cache, token)
+            };
+
+            let (cache, token) = full();
+            own_eviction_hook::set(Point::Evicted, |_| {});
+            assert_eq!(cache.cas_item(KEY, b"42", TTL, token), Ok(true));
+            assert!(!own_eviction_hook::take_unfired(), "slot {slot}");
+            assert_eq!(cache.get_item(KEY).as_deref(), Some(&b"42"[..]));
+
+            for (removal, remove) in removals() {
+                let (cache, token) = full();
+                own_eviction_hook::set(Point::Evicted, remove);
+                assert_eq!(
+                    cache.cas_item(KEY, b"42", TTL, token),
+                    Err(CacheError::KeyNotFound),
+                    "{removal}, slot {slot}"
+                );
+                assert!(!own_eviction_hook::take_unfired(), "{removal}, slot {slot}");
+                assert_eq!(cache.get_item(KEY), None, "{removal}, slot {slot}");
+            }
+
+            let (cache, token) = full();
+            own_eviction_hook::set(Point::Evicted, |cache| {
+                cache.set_item(KEY, b"100", TTL).unwrap()
+            });
+            assert_eq!(cache.cas_item(KEY, b"42", TTL, token), Ok(true));
+            assert!(!own_eviction_hook::take_unfired(), "slot {slot}");
+            assert_eq!(cache.get_item(KEY).as_deref(), Some(&b"100"[..]));
+        }
     }
 
     /// Without a race the command keeps its value, after a flush too.

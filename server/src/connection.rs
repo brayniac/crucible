@@ -178,6 +178,9 @@ enum StreamingState {
         opaque: u32,
         /// The request's expiration field, as the client sent it
         expiration: u32,
+        /// The request's CAS field. A SET with one runs as a CAS, so it is
+        /// received here rather than into a reservation.
+        cas: u64,
     },
 }
 
@@ -766,13 +769,14 @@ fn binary_body_is_too_long(data: &[u8]) -> bool {
     !storage && body > MAX_BINARY_EXTRAS_AND_KEY
 }
 
-/// The request bytes of an ADD, REPLACE, APPEND or PREPEND whose value was
-/// received into `request`.
+/// The request bytes of an ADD, REPLACE, APPEND, PREPEND, or SET with a CAS
+/// value, whose value was received into `request`.
 fn binary_value_request(
     request: &SetReservation,
     opcode: memcache_proto::binary::Opcode,
     opaque: u32,
     expiration: u32,
+    cas: u64,
 ) -> Vec<u8> {
     use memcache_proto::binary::Opcode;
     let extras: &[u8] = if matches!(
@@ -794,7 +798,7 @@ fn binary_value_request(
     bytes.extend_from_slice(&[0, 0, 0]);
     bytes.extend_from_slice(&(body as u32).to_be_bytes());
     bytes.extend_from_slice(&opaque.to_be_bytes());
-    bytes.extend_from_slice(&[0; 8]);
+    bytes.extend_from_slice(&cas.to_be_bytes());
     if !extras.is_empty() {
         bytes.extend_from_slice(&[0; 4]);
         bytes.extend_from_slice(&expiration.to_be_bytes());
@@ -2765,6 +2769,7 @@ impl Connection {
                     let opcode = header.opcode;
                     let opaque = header.opaque;
                     let expiration = header.expiration;
+                    let cas = header.cas;
                     let ttl = crate::execute::memcache_ttl(header.expiration);
 
                     // Calculate how much of the header we've consumed
@@ -2788,9 +2793,10 @@ impl Connection {
                     }
 
                     use memcache_proto::binary::Opcode;
-                    // Only SET stores through a reservation. The others read the
-                    // stored value, so they run once the value has arrived.
-                    if !matches!(opcode, Opcode::Set | Opcode::SetQ) {
+                    // Only SET stores through a reservation. The others, and a
+                    // SET with a CAS value, read the stored value, so they run
+                    // once the value has arrived.
+                    if !matches!(opcode, Opcode::Set | Opcode::SetQ) || cas != 0 {
                         let mut reservation = SetReservation::new(
                             &key,
                             value_len,
@@ -2805,6 +2811,7 @@ impl Connection {
                             opcode,
                             opaque,
                             expiration,
+                            cas,
                         };
                         continue;
                     }
@@ -2844,6 +2851,7 @@ impl Connection {
                                 opcode,
                                 opaque,
                                 expiration,
+                                cas,
                             };
                         }
                         Err(e) => {
@@ -2932,9 +2940,9 @@ impl Connection {
         }
     }
 
-    /// Run a memcache binary ADD, REPLACE, APPEND or PREPEND whose value has
-    /// all arrived, as the parser would run it had the request been complete
-    /// in the receive buffer.
+    /// Run a memcache binary ADD, REPLACE, APPEND, PREPEND, or SET with a
+    /// CAS value, whose value has all arrived, as the parser would run it
+    /// had the request been complete in the receive buffer.
     fn run_binary_value_command<C: Cache>(
         &mut self,
         cache: &C,
@@ -2942,13 +2950,14 @@ impl Connection {
         opcode: memcache_proto::binary::Opcode,
         opaque: u32,
         expiration: u32,
+        cas: u64,
     ) {
         use memcache_proto::binary::{BinarySetHeader, complete_binary_set};
         let header = BinarySetHeader {
             key: request.key(),
             flags: 0,
             expiration,
-            cas: 0,
+            cas,
             opaque,
             opcode,
         };
@@ -2962,7 +2971,7 @@ impl Connection {
             // The request, whole, runs again once the key is read.
             self.write_buf.truncate(checkpoint.write_len);
             self.suspended = Some(Suspended::Command(binary_value_request(
-                request, opcode, opaque, expiration,
+                request, opcode, opaque, expiration, cas,
             )));
         } else {
             self.drop_quiet_success(checkpoint.write_len, opcode);
@@ -3025,6 +3034,7 @@ impl Connection {
                 opcode,
                 opaque,
                 expiration,
+                cas,
             } => {
                 let value_len = reservation.value_len();
                 let remaining = value_len - *received;
@@ -3045,12 +3055,16 @@ impl Connection {
                 let opcode_val = *opcode;
                 let opaque_val = *opaque;
                 let expiration_val = *expiration;
+                let cas_val = *cas;
                 let state = std::mem::replace(&mut self.streaming_state, StreamingState::None);
                 if let StreamingState::MemcacheBinaryVec { reservation, .. } = state {
-                    if matches!(
-                        opcode_val,
-                        memcache_proto::binary::Opcode::Set | memcache_proto::binary::Opcode::SetQ
-                    ) {
+                    if cas_val == 0
+                        && matches!(
+                            opcode_val,
+                            memcache_proto::binary::Opcode::Set
+                                | memcache_proto::binary::Opcode::SetQ
+                        )
+                    {
                         self.commit_buffered(
                             cache,
                             reservation,
@@ -3066,6 +3080,7 @@ impl Connection {
                             opcode_val,
                             opaque_val,
                             expiration_val,
+                            cas_val,
                         );
                     }
                 }
@@ -4200,6 +4215,8 @@ mod tests {
         sets: std::sync::atomic::AtomicUsize,
         /// Every key, value and TTL stored, in order.
         stored: std::sync::Mutex<Vec<StoredItem>>,
+        /// The CAS value of every `cas`, in order.
+        cas_values: std::sync::Mutex<Vec<u64>>,
     }
 
     fn unknown() -> cache_core::Location {
@@ -4247,6 +4264,17 @@ mod tests {
             ttl: Option<std::time::Duration>,
         ) -> Result<(), cache_core::CacheError> {
             self.set(key, value, ttl)
+        }
+
+        fn cas(
+            &self,
+            key: &[u8],
+            value: &[u8],
+            ttl: Option<std::time::Duration>,
+            cas: u64,
+        ) -> Result<bool, cache_core::CacheError> {
+            self.cas_values.lock().unwrap().push(cas);
+            self.set(key, value, ttl).map(|()| true)
         }
 
         fn delete(&self, _key: &[u8]) -> bool {
@@ -5437,6 +5465,61 @@ mod tests {
         let reply = conn.pending_write_data();
         assert_eq!(binary_statuses(reply), [0]);
         assert_eq!(reply[12..16], 7u32.to_be_bytes(), "opaque");
+    }
+
+    /// An ASCII `cas` and a binary SET or SETQ with a CAS value that wait on
+    /// a disk key run again as the request that arrived, with the same CAS
+    /// value. The 70,000-byte binary values are streamed.
+    #[test]
+    fn a_cas_waiting_on_a_disk_key_runs_again_with_its_cas_value() {
+        const CAS: u64 = 0x0102_0304_0506_0708;
+        let extras = [0, 0, 0, 0, 0, 0, 0, 60];
+        for len in [1, 70_000] {
+            let value = vec![b'v'; len];
+            let mut ascii = format!("cas k 0 60 {len} {CAS}\r\n").into_bytes();
+            ascii.extend_from_slice(&value);
+            ascii.extend_from_slice(b"\r\n");
+            for (name, request) in [
+                ("ascii", ascii),
+                (
+                    "SET",
+                    binary_request_cas(OP_SET, &extras, b"k", &value, CAS),
+                ),
+                (
+                    "SETQ",
+                    binary_request_cas(OP_SETQ, &extras, b"k", &value, CAS),
+                ),
+            ] {
+                let what = format!("{name}, {len} bytes");
+                let cache = UnknownOnceCache::default();
+                let mut conn = Connection::new(1024 * 1024);
+                process_with_memo(&mut conn, &mut TestRecvBuf::new(&request), &cache);
+                match &conn.suspended {
+                    Some(Suspended::Command(command)) => {
+                        assert!(command[..] == request[..], "{what}: another request")
+                    }
+                    _ => panic!("{what}: the command did not suspend"),
+                }
+                assert!(conn.pending_write_data().is_empty(), "{what}");
+
+                conn.key_memo.record(unknown(), Some(b"another".to_vec()));
+                let memo = conn.key_memo.clone();
+                cache_core::with_key_memo(&memo, || conn.resume(&cache));
+                assert!(conn.suspended.is_none(), "{what}");
+                assert_eq!(*cache.cas_values.lock().unwrap(), [CAS, CAS], "{what}");
+                assert_eq!(
+                    *cache.stored.lock().unwrap(),
+                    [(b"k".to_vec(), value.clone(), Some(LARGE_SET_TTL))],
+                    "{what}"
+                );
+                let reply = conn.pending_write_data();
+                match name {
+                    "ascii" => assert_eq!(reply, b"STORED\r\n", "{what}"),
+                    "SET" => assert_eq!(binary_statuses(reply), [0], "{what}"),
+                    _ => assert!(reply.is_empty(), "{what}: a quiet success answered"),
+                }
+            }
+        }
     }
 
     /// A `noreply` SET that waits for memory stays silent however it ends.
@@ -7146,5 +7229,158 @@ mod tests {
             Some(b"1".to_vec())
         );
         assert!(!cache.contains(b"absent"));
+    }
+
+    // ── gets and cas on each backend ───────────────────────────────────
+
+    /// A memcache binary request as [`binary_request`] makes it, with `cas`
+    /// in its CAS field.
+    fn binary_request_cas(
+        opcode: u8,
+        extras: &[u8],
+        key: &[u8],
+        value: &[u8],
+        cas: u64,
+    ) -> Vec<u8> {
+        let mut req = binary_request(opcode, extras, key, value);
+        req[16..24].copy_from_slice(&cas.to_be_bytes());
+        req
+    }
+
+    /// The CAS token ASCII `gets` answers for `key`, checking that it
+    /// answers `value` with it.
+    fn ascii_gets<C: Cache>(cache: &C, key: &str, value: &[u8], what: &str) -> u64 {
+        let input = format!("gets {key}\r\n").into_bytes();
+        let out = replies_in_chunks(cache, &input, input.len());
+        let head = format!("VALUE {key} 0 {} ", value.len()).into_bytes();
+        assert!(
+            out.starts_with(&head),
+            "{what}: gets {key} answered {:?}",
+            String::from_utf8_lossy(&out[..out.len().min(80)])
+        );
+        let rest = &out[head.len()..];
+        let eol = rest.windows(2).position(|w| w == b"\r\n").unwrap();
+        let cas: u64 = std::str::from_utf8(&rest[..eol]).unwrap().parse().unwrap();
+        let mut tail = value.to_vec();
+        tail.extend_from_slice(b"\r\nEND\r\n");
+        assert_eq!(&rest[eol + 2..], &tail[..], "{what}: gets {key} value");
+        assert_ne!(cas, 0, "{what}: 0 is memcache's no-CAS value");
+        cas
+    }
+
+    /// The reply to one ASCII `cas` of `key` to `value` with `cas`.
+    fn ascii_cas<C: Cache>(cache: &C, key: &str, value: &[u8], cas: u64) -> String {
+        let mut input = format!("cas {key} 0 0 {} {cas}\r\n", value.len()).into_bytes();
+        input.extend_from_slice(value);
+        input.extend_from_slice(b"\r\n");
+        let out = replies_in_chunks(cache, &input, input.len());
+        String::from_utf8(out).unwrap()
+    }
+
+    /// `gets` and `cas` over memcache ASCII, and a SET with a CAS value over
+    /// memcache binary, each answer alike on every backend: `gets` answers
+    /// a present key with its value and a nonzero token, `cas` stores only
+    /// with the token of the value the key holds, and a binary GET answers
+    /// the value with CAS 0. Before this, on slab `gets` answered a miss and
+    /// `cas` CLIENT_ERROR, and on every backend a binary SET ignored its CAS
+    /// value and stored. The 70,000-byte values are streamed.
+    fn check_gets_and_cas<C: Cache>(cache: &C, what: &str) {
+        let stale_of = |cas: u64| if cas == u64::MAX { cas - 1 } else { cas + 1 };
+        for len in [2, 70_000] {
+            let what = format!("{what}, {len}-byte values");
+            let v = |c: u8| vec![c; len];
+            let key = format!("k{len}");
+            let kb = key.as_bytes();
+            cache.set(kb, &v(b'a'), None).unwrap();
+
+            // ASCII: get and gets agree; cas with another token is refused,
+            // with the token stores, and the old token no longer matches.
+            let input = format!("get {key}\r\n").into_bytes();
+            let mut expected = format!("VALUE {key} 0 {len}\r\n").into_bytes();
+            expected.extend(v(b'a'));
+            expected.extend_from_slice(b"\r\nEND\r\n");
+            assert_eq!(
+                replies_in_chunks(cache, &input, input.len()),
+                expected,
+                "{what}"
+            );
+            // The parser reads a `get` of several keys as a `gets`.
+            let input = format!("get absent {key}\r\n").into_bytes();
+            let out = replies_in_chunks(cache, &input, input.len());
+            assert!(
+                out.starts_with(format!("VALUE {key} 0 {len}").as_bytes()),
+                "{what}: a get of two keys missed the present one"
+            );
+            let a = ascii_gets(cache, &key, &v(b'a'), &what);
+            assert_eq!(
+                ascii_gets(cache, &key, &v(b'a'), &what),
+                a,
+                "{what}: token is stable"
+            );
+            assert_eq!(
+                ascii_cas(cache, &key, &v(b'b'), stale_of(a)),
+                "EXISTS\r\n",
+                "{what}"
+            );
+            assert_eq!(cache.get(kb).unwrap().value(), &v(b'a')[..], "{what}");
+            assert_eq!(ascii_cas(cache, &key, &v(b'b'), a), "STORED\r\n", "{what}");
+            let b = ascii_gets(cache, &key, &v(b'b'), &what);
+            assert_ne!(a, b, "{what}: a new value has a new token");
+            assert_eq!(ascii_cas(cache, &key, &v(b'c'), a), "EXISTS\r\n", "{what}");
+            assert_eq!(
+                ascii_cas(cache, "absent", b"x", a),
+                "NOT_FOUND\r\n",
+                "{what}"
+            );
+
+            // Binary GET answers the value, with CAS 0.
+            let get = binary_request(0x00, &[], kb, b"");
+            let out = replies_in_chunks(cache, &get, get.len());
+            assert_eq!(binary_statuses(&out), [0], "{what}: binary GET");
+            assert_eq!(out[16..24], [0; 8], "{what}: binary GET answers CAS 0");
+            assert_eq!(&out[24 + 4..], &v(b'b')[..], "{what}: binary GET value");
+
+            // Binary SET and SETQ with a CAS value store only with the
+            // key's token; with 0 they store whatever the key holds.
+            for (opcode, quiet) in [(OP_SET, false), (OP_SETQ, true)] {
+                let what = format!("{what}, opcode {opcode:#x}");
+                let cur = ascii_gets(cache, &key, &v(b'b'), &what);
+                let req = binary_request_cas(opcode, &STORE_EXTRAS, kb, &v(b'x'), stale_of(cur));
+                let out = replies_in_chunks(cache, &req, 1000);
+                assert_eq!(binary_statuses(&out), [0x0002], "{what}: stale CAS");
+                assert_eq!(cache.get(kb).unwrap().value(), &v(b'b')[..], "{what}");
+
+                let req = binary_request_cas(opcode, &STORE_EXTRAS, kb, &v(b'd'), cur);
+                let out = replies_in_chunks(cache, &req, 1000);
+                let stored: &[u16] = if quiet { &[] } else { &[0] };
+                assert_eq!(binary_statuses(&out), stored, "{what}: current CAS");
+                assert_eq!(cache.get(kb).unwrap().value(), &v(b'd')[..], "{what}");
+
+                let req = binary_request_cas(opcode, &STORE_EXTRAS, b"absent", b"x", cur);
+                let out = replies_in_chunks(cache, &req, 1000);
+                assert_eq!(binary_statuses(&out), [0x0001], "{what}: absent key");
+                assert!(!cache.contains(b"absent"), "{what}");
+
+                let req = binary_request(opcode, &STORE_EXTRAS, kb, &v(b'b'));
+                let out = replies_in_chunks(cache, &req, 1000);
+                assert_eq!(binary_statuses(&out), stored, "{what}: CAS 0");
+                assert_eq!(cache.get(kb).unwrap().value(), &v(b'b')[..], "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn gets_and_cas_on_slab() {
+        check_gets_and_cas(&slab_cache_1mb(), "slab");
+    }
+
+    #[test]
+    fn gets_and_cas_on_segment() {
+        check_gets_and_cas(&segment_cache(), "segment");
+    }
+
+    #[test]
+    fn gets_and_cas_on_heap() {
+        check_gets_and_cas(&heap_cache(), "heap");
     }
 }

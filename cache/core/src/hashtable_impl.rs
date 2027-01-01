@@ -1842,7 +1842,7 @@ impl MultiChoiceHashtable {
     /// Publish an entry for `key` in a free slot without looking for others,
     /// as a write that found the key absent does before it scans.
     #[cfg(all(test, not(feature = "loom")))]
-    pub(crate) fn publish_unsettled(&self, key: &[u8], location: Location) {
+    pub(crate) fn publish_unscanned(&self, key: &[u8], location: Location) {
         let hash = self.hash_key(key);
         let packed = Hashbucket::pack(Self::tag_from_hash(hash), 0, location);
         assert!(

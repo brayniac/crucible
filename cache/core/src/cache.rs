@@ -5112,7 +5112,7 @@ mod tests {
             .unwrap();
         cache
             .hashtable()
-            .publish_unsettled(b"key", duplicate.to_location());
+            .publish_unscanned(b"key", duplicate.to_location());
         drop(pin);
 
         let (_, token) = cache.get_with_cas(b"key").unwrap();
@@ -7698,7 +7698,7 @@ mod tests {
                 .write_item_with_buffers(b"other", b"o", b"", TTL)
                 .expect("write");
             // Under `KEY`'s tag, as a key that shares it would be.
-            cache.hashtable.publish_unsettled(KEY, unread.to_location());
+            cache.hashtable.publish_unscanned(KEY, unread.to_location());
             let segment_id = unread.segment_id(disk.pool().layout());
             disk.seal_and_queue_flush(segment_id);
             assert_eq!(disk.take_flush_queue().len(), 1);

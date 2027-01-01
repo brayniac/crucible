@@ -1,5 +1,12 @@
-# Eviction test configuration
+# cachecannon workload (not a crucible-server configuration)
 #
+# For the cachecannon benchmark (https://github.com/cachecannon/cachecannon),
+# run against a crucible-server started with one of the other files here.
+# crucible-server refuses this file.
+#
+#   cachecannon server/config/smoketest/benchmark-eviction-test.toml
+#
+# Eviction test:
 # Designed to fill the cache quickly and trigger multiple eviction cycles.
 # Uses high write rate and small items to maximize eviction activity.
 
