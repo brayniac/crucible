@@ -382,7 +382,7 @@ fn check_no_update_is_lost<C: Cache>(cache: &C, what: &str) {
 
     cache.set(b"s", b"", None).unwrap();
     std::thread::scope(|s| {
-        for byte in [b'a', b'b'] {
+        for byte in *b"ab" {
             s.spawn(move || {
                 for _ in 0..ROUNDS {
                     until_current(cache, b"s", |cas| {
@@ -391,7 +391,7 @@ fn check_no_update_is_lost<C: Cache>(cache: &C, what: &str) {
                 }
             });
         }
-        for byte in [b'c', b'd'] {
+        for byte in *b"cd" {
             s.spawn(move || {
                 for _ in 0..ROUNDS {
                     let (status, _) =
@@ -402,7 +402,7 @@ fn check_no_update_is_lost<C: Cache>(cache: &C, what: &str) {
         }
     });
     let appended = value(cache, b"s").unwrap();
-    for byte in [b'a', b'b', b'c', b'd'] {
+    for byte in *b"abcd" {
         let n = appended.iter().filter(|&&b| b == byte).count() as u64;
         assert_eq!(n, ROUNDS, "{what}: APPEND lost an update of {byte}");
     }
