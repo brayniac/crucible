@@ -116,15 +116,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Server: a GET that needs a disk read while all 64 of its worker's disk read buffers are in use
   waits its turn for one, rather than being answered as a miss at once (counted in
   `disk_read_errors`) although its value is on disk. Waiting reads are served first in, first out,
-  as buffers come back, without polling or a timer each. A read waits at most 250 ms, then is a
-  miss; one that finds 256 already waiting is a miss at once. With one worker and 200 clients
+  as buffers come back, without polling or a timer each. A GET waits at most 250 ms, then is a
+  miss; one that finds 256 GETs already waiting is a miss at once. With one worker and 200 clients
   reading from disk, at most 8 GETs in 6 s missed for want of a buffer (3.8k to 30k before), and
   CPU time per hit fell from 71-84 µs to 35-49 µs. With 1000 clients, hits about doubled and p99
   rose by about 40%. A key read, which a command such as SET, DEL or INCR makes when it meets an
   entry whose key is only on disk, polled for a buffer every 50 µs; it now waits in a list of its
   own, served before GETs (but for one GET after every three key reads while GETs wait), which no
   count bounds, for at most one second as before. A new counter, `disk_read_waits`, counts the
-  reads that waited for a buffer: often nonzero, it means the pool is too small for the load
+  reads that waited for a buffer: if it keeps rising, the pool is too small for the load
 - Server: the buffer of a disk read whose client left mid-read goes back once that read completes;
   it could wait for another, slower one abandoned earlier
 - The I/O runtime is ringline 0.6.12 (was 0.6.8), and metrics use metriken 0.11 (was 0.9). Metric

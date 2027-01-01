@@ -17,7 +17,7 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use server::metrics::{DISK_READ_ERRORS, DISK_READ_HITS};
+use server::metrics::{DISK_READ_ERRORS, DISK_READ_HITS, DISK_READ_WAITS};
 
 /// Clients that GET keys on disk at once: well over a worker's 64 buffers.
 const CLIENTS: usize = 200;
@@ -253,6 +253,7 @@ fn more_disk_reads_at_once_than_read_buffers_all_hit() {
 
     let errors = DISK_READ_ERRORS.value();
     let disk_hits = DISK_READ_HITS.value();
+    let waits = DISK_READ_WAITS.value();
     let (hits, longest) = get_at_once(addr, &on_disk);
     eprintln!(
         "{hits} of {} hit, {} from disk, longest {longest:?}",
@@ -260,6 +261,7 @@ fn more_disk_reads_at_once_than_read_buffers_all_hit() {
         DISK_READ_HITS.value() - disk_hits
     );
     assert_eq!(DISK_READ_ERRORS.value() - errors, 0, "a disk read failed");
+    assert!(DISK_READ_WAITS.value() > waits, "no wait was counted");
     assert_eq!(hits, CLIENTS * GETS_PER_CLIENT);
 }
 

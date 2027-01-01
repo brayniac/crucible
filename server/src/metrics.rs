@@ -126,7 +126,7 @@ pub static DISK_KEY_READS: Counter = Counter::new(&CACHE, cache::DISK_KEY_READS)
 
 #[metric(
     name = "disk_read_waits",
-    description = "Disk reads that found every read buffer of their worker in use and waited for one; often nonzero means the pool is too small for the load"
+    description = "Disk reads that found every read buffer of their worker in use and waited for one; if it keeps rising, the pool is too small for the load"
 )]
 pub static DISK_READ_WAITS: Counter = Counter::new(&CACHE, cache::DISK_READ_WAITS);
 

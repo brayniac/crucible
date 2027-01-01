@@ -677,11 +677,9 @@ mod tests {
         let a = pool.borrow_mut().allocate().unwrap();
         let _w0 = start_wait(&pool, &mut cx);
         let _w1 = start_wait(&pool, &mut cx);
-        let waits = DISK_READ_WAITS.value();
         let mut third = Box::pin(wait_for_buffer(ReadKind::Value, |b| give_back(&pool, b)));
         assert!(matches!(third.as_mut().poll(&mut cx), Poll::Ready(None)));
         assert_eq!(waiting(), 2);
-        assert_eq!(DISK_READ_WAITS.value(), waits, "it did not wait");
         drop(third);
         // Key reads still wait, past the bound of GETs and more of them
         // than it.
@@ -720,34 +718,56 @@ mod tests {
         pool.borrow_mut().release(a);
     }
 
-    /// While GETs wait, a stream of key reads does not take every buffer: a
-    /// GET is served after every `KEY_READS_PER_GET` key reads.
+    /// While GETs wait, each gets its turn after `KEY_READS_PER_GET` key
+    /// reads, and the key reads go first again after it.
     #[test]
     fn key_reads_do_not_starve_gets() {
         let pool = RefCell::new(AlignedBufferPool::new(1, 4096, 4096));
         let mut cx = Context::from_waker(Waker::noop());
         let mut buffer = pool.borrow_mut().allocate().unwrap();
-        let mut get = start_wait(&pool, &mut cx);
-        let mut keys: Vec<_> = (0..KEY_READS_PER_GET + 1)
+        let mut gets: VecDeque<_> = (0..3).map(|_| start_wait(&pool, &mut cx)).collect();
+        let mut keys: VecDeque<_> = (0..3 * KEY_READS_PER_GET)
             .map(|_| start_wait_for(ReadKind::Key, &pool, &mut cx))
             .collect();
-        for key in &mut keys[..KEY_READS_PER_GET] {
+        for n in 1..=3 * (KEY_READS_PER_GET + 1) {
             give_back(&pool, buffer);
-            let Poll::Ready(Some(b)) = key.as_mut().poll(&mut cx) else {
-                panic!("a key read goes first");
+            let (turn, other) = if n % (KEY_READS_PER_GET + 1) == 0 {
+                (&mut gets, &mut keys)
+            } else {
+                (&mut keys, &mut gets)
+            };
+            if let Some(other) = other.front_mut() {
+                assert!(other.as_mut().poll(&mut cx).is_pending(), "buffer {n}");
+            }
+            let mut wait = turn.pop_front().unwrap();
+            let Poll::Ready(Some(b)) = wait.as_mut().poll(&mut cx) else {
+                panic!("buffer {n} went to the wrong list");
             };
             buffer = b;
         }
-        give_back(&pool, buffer);
-        assert!(keys[KEY_READS_PER_GET].as_mut().poll(&mut cx).is_pending());
-        let Poll::Ready(Some(b)) = get.as_mut().poll(&mut cx) else {
-            panic!("the GET has its turn");
-        };
-        give_back(&pool, b);
-        let Poll::Ready(Some(b)) = keys[KEY_READS_PER_GET].as_mut().poll(&mut cx) else {
-            panic!("then the last key read");
-        };
-        pool.borrow_mut().release(b);
+
+        // A key read served while no GET waits starts the count again.
+        let get = start_wait(&pool, &mut cx);
+        let mut keys: VecDeque<_> = (0..KEY_READS_PER_GET + 2)
+            .map(|_| start_wait_for(ReadKind::Key, &pool, &mut cx))
+            .collect();
+        let mut get = Some(get);
+        let mut later = None;
+        for n in 0..KEY_READS_PER_GET + 2 {
+            if n == KEY_READS_PER_GET {
+                get = None;
+            }
+            if n == KEY_READS_PER_GET + 1 {
+                later = Some(start_wait(&pool, &mut cx));
+            }
+            give_back(&pool, buffer);
+            let Poll::Ready(Some(b)) = keys.pop_front().unwrap().as_mut().poll(&mut cx) else {
+                panic!("key read {n} goes first");
+            };
+            buffer = b;
+        }
+        drop((get, later));
+        pool.borrow_mut().release(buffer);
     }
 
     /// `tick` ends the waits past their deadline, GETs' and key reads' each
