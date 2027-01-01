@@ -146,7 +146,17 @@ mod server {
             .send_pool(send_copy_count, send_copy_slot_size)
             // The handler plans its batches by this threshold.
             .send_zc_threshold(super::handler::SEND_ZC_THRESHOLD as u32)
-            .send_slab_slots(4096);
+            .send_slab_slots(4096)
+            // No blocking pool: the server never calls `spawn_blocking`, and
+            // ringline runs the pool's threads at `SCHED_IDLE`. On a machine
+            // with no idle CPU such a thread can wait many seconds for a CPU
+            // to run its exit, and the process does not end before it has. In
+            // a process that runs another server afterwards, as the tests do,
+            // a pool thread that is exiting can also hold the memory map lock
+            // (it unmaps its stack) while it waits, and every page fault, mmap
+            // and munmap of the process waits with it. The disk tier's I/O
+            // threads are not this pool. See `tests/sched_idle.rs`.
+            .blocking_threads(0);
 
         // Enable ringline's disk I/O subsystem based on backend
         match disk_io_backend {
