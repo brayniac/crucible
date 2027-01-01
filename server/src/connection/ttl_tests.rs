@@ -204,9 +204,10 @@ fn the_segment_backend_has_no_key_without_expiry() {
 }
 
 /// Set `k` with `EX 1`, then send `GET k` and `PTTL k` in one read, as the
-/// proxy does, until the GET misses. Every PTTL taken while the GET hit
-/// must end no later than the first miss, and once it misses PTTL answers
-/// -2.
+/// proxy does, until the key is gone: the GET misses, or it hits and the
+/// PTTL after it answers -2 because the key expired between the two. Every
+/// PTTL taken while the GET hit must end no later than that, and once the
+/// GET misses PTTL answers -2.
 fn assert_pttl_ends_before_the_key_does<C: Cache>(name: &str, cache: &C) {
     assert_eq!(
         run(cache, &req(&[b"SET", b"k", b"v", b"EX", b"1"])),
@@ -226,6 +227,12 @@ fn assert_pttl_ends_before_the_key_does<C: Cache>(name: &str, cache: &C) {
         let replies = run(cache, &pipeline);
         if let Some(pttl) = replies.strip_prefix("$1\r\nv\r\n") {
             let pttl = int(pttl);
+            if pttl == -2 {
+                // The key expired between the GET and the PTTL: each reads
+                // the clock, and the PTTL read it at or past the deadline.
+                // That is the end of the key, as a miss would be.
+                break Instant::now();
+            }
             assert!((0..=1000).contains(&pttl), "{name}: {pttl}");
             deadlines.push(before + Duration::from_millis(pttl as u64));
         } else {
