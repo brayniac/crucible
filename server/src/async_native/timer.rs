@@ -12,9 +12,9 @@
 //!   a slot for the life of the process.
 //!
 //! [`pause`] handles both, and [`within`] the second. `pause` takes a slot
-//! with `ringline::try_sleep`; when none is free, it waits in [`WAITING`], which `on_tick` wakes at most once
-//! every [`WAKE_EVERY`], and returns once the wait's time has passed. No
-//! task spins, and none panics. A wait whose task is dropped hands its timer
+//! with `ringline::try_sleep`; when none is free, it waits in [`WAITING`],
+//! which `on_tick` wakes at most once every [`WAKE_EVERY`], and returns once
+//! the wait's time has passed. No task spins, and none panics. A wait whose task is dropped hands its timer
 //! to [`ORPHANED`], and `on_tick`, where the driver state is installed,
 //! drops it there, which gives the slot back.
 
@@ -101,7 +101,7 @@ fn woken() -> impl Future<Output = ()> {
     })
 }
 
-/// The timer of a [`pause`]. Dropped while the wait is pending, it hands the
+/// The timer of a [`pause`] or a [`within`]. Dropped while the wait is pending, it hands the
 /// timer to [`ORPHANED`]: see the module's doc.
 struct HeldTimer(Option<ringline::SleepFuture>);
 

@@ -27,7 +27,9 @@ mod cache {
     pub const SET_ERRORS: usize = 2;
 }
 
-/// Client connections open now.
+/// Client connections being served now. A connection the proxy has answered
+/// for the last time and keeps open for up to 5 seconds, until the client
+/// closes it, is not counted.
 #[metric(name = "proxy_client_connections")]
 pub static CLIENT_CONNECTIONS: Gauge = Gauge::new();
 
