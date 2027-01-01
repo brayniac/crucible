@@ -119,13 +119,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of one field uses and an eighth for a set: 524,288 collections of one 8-byte element with 12-byte
   keys were counted as 22 to 30 MiB while resident memory grew by 192 MiB for hashes, 176 MiB for
   sets and 72 MiB for lists, and are now counted as those 192, 176 and 72 MiB. With 10 or 100
-  elements each the count was a third of the growth and is now within 3% of it (measured with
-  glibc by the new `collection_memory` example). What a write adds a removal or free takes back,
+  elements each the count was a third to a half of the growth and is now within 3% of it under
+  glibc and 12% under jemalloc (measured by the new `collection_memory` example). What a write adds a removal or free takes back,
   so the count is 0 once every key is deleted. A table or buffer keeps its capacity as elements
   are removed, and its bytes stay counted until the collection is freed. The growth of a container
-  is counted as it happens, under the collection's lock, without first making room for it: a write
-  that doubles a large list's buffer can take the cache past `memory_limit` by that buffer until
-  the next write evicts
+  is counted as it happens, under the collection's lock, and the write evicts for it once it is
+  done, so a write that doubles a large list's buffer is past `memory_limit` by that buffer only
+  until it returns
 - The I/O runtime is ringline 0.6.12 (was 0.6.8), and metrics use metriken 0.11 (was 0.9). Metric
   names and the admin output are unchanged but for a new counter, `ringline_ring_shutdown_stale`,
   which is expected to stay 0
