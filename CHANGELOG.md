@@ -339,6 +339,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   memcached closes it. Affects v0.2.0 to v0.5.1
 
 ### Fixed
+- Heap backend: with `policy = "s3fifo"`, the default, a SET that raced an ADD of the same absent
+  key (memcache `add`, RESP `SET NX`) could leave its item in no eviction queue, so it was never
+  evicted until the key was written again, and a cache filled with such items refused writes. The
+  ADD publishes its entry and then withdraws it on finding the SET's; a SET that looked its key up
+  in between found the ADD's entry and queued that one, which the ADD then removed, instead of its
+  own. A SET now queues the entry that names its own item, as a create of a hash, list or set
+  already did. Racing SET, ADD and SET on an absent key and then evicting everything
+  left 34 items that could not be evicted in 411,984 rounds. Affects v0.2.0 to v0.5.1
 - `[uring] sqpoll = true` left the server with no worker: the io_uring runtime combines it with a
   ring flag that the kernel refuses (`IORING_SETUP_COOP_TASKRUN`). In v0.5.0 and v0.5.1 the server
   exited with an error that blamed an old kernel. In v0.2.18 to v0.4.1 `crucible-server` kept
@@ -997,6 +1005,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   segment that was sealed for it. Affects v0.4.0 to v0.5.1
 
 ### Known issues
+- Heap backend: a write into a hash, list or set that another command is creating can be lost.
+  The create (HSET, LPUSH, SADD or any write that makes the collection) publishes its collection,
+  and withdraws it if it then finds a SET of the same key published meanwhile. A write to the key
+  that found the new collection before the withdrawal writes into it and succeeds, and its change
+  goes with the collection: the key holds the SET's string, though the write returned after that
+  SET had. It should have been refused with `WRONGTYPE`. Shown by the `heap-cache` test
+  `a_write_into_a_create_that_withdraws_is_lost`. Affects the `heap-cache` library in v0.5.0 and
+  v0.5.1, with `data_structures(true)`; `crucible-server` created no hash, list or set in those
+  releases
 - A client that half-closes its connection (`shutdown(SHUT_WR)`, as `nc -N` does at the end of its
   input) after its requests, and then reads until the end of the stream, gets few or none of its
   replies from `crucible-proxy` and `crucible-server`: the I/O runtime (ringline since v0.4.0)
