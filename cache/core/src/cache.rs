@@ -3127,7 +3127,13 @@ impl<H: Hashtable> TieredCache<H> {
                 && layer1.free_segment_count() == 0
             {
                 let contended = crate::layer::deferred_contended();
-                if !self.await_passes_in_flight(1, 0) && !self.evict_from_layer(1) {
+                // Deferring, the wait gives up at once and records it: then
+                // those passes free layer 1's segment, and this one merges
+                // no other run.
+                if !self.await_passes_in_flight(1, 0)
+                    && !crate::layer::deferred_contended()
+                    && !self.evict_from_layer(1)
+                {
                     self.evict_from_layer_by(1, true);
                 }
                 if !contended {
@@ -10770,5 +10776,84 @@ mod tests {
 
     fn tests_evict_layer0(cache: &TieredCache<MultiChoiceHashtable>) -> bool {
         cache.evict_from_layer(0)
+    }
+
+    /// An `s3fifo`-shaped cache for the contended-merge tests: a FIFO small
+    /// queue of 4 segments and a `merge` main cache of 8 (2 of them spares), both filled, no
+    /// item indexed.
+    fn contended_two_layers() -> TieredCache<MultiChoiceHashtable> {
+        const SEGMENT: usize = 64 * 1024;
+        let fifo = FifoLayerBuilder::new()
+            .layer_id(0)
+            .pool_id(0)
+            .segment_size(SEGMENT)
+            .heap_size(4 * SEGMENT)
+            .config(LayerConfig::new().with_next_layer(1))
+            .build()
+            .expect("fifo layer");
+        let main = TtlLayerBuilder::new()
+            .layer_id(1)
+            .pool_id(1)
+            .segment_size(SEGMENT)
+            .heap_size(8 * SEGMENT)
+            .spare_capacity(2)
+            .config(
+                LayerConfig::new()
+                    .with_eviction_strategy(EvictionStrategy::Merge(MergeConfig::default())),
+            )
+            .build()
+            .expect("ttl layer");
+        let cache = TieredCacheBuilder::new(Arc::new(MultiChoiceHashtable::new(8)))
+            .with_fifo_layer(fifo)
+            .with_ttl_layer(main)
+            .build();
+        let value = vec![b'v'; 30_000];
+        for (l, layer) in cache.layers.iter().enumerate() {
+            for i in 0.. {
+                if layer.free_segment_count() == usize::from(l == 0) {
+                    break;
+                }
+                layer
+                    .write_item(format!("l{l}-{i}").as_bytes(), &value, b"", CONTENDED_TTL)
+                    .expect("write");
+            }
+        }
+        cache
+    }
+
+    const CONTENDED_TTL: Duration = Duration::from_secs(3600);
+
+    fn main_cache(cache: &TieredCache<MultiChoiceHashtable>) -> &crate::layer::TtlLayer {
+        let CacheLayer::Ttl(layer) = &cache.layers[1] else {
+            panic!("a TTL main cache");
+        };
+        layer
+    }
+
+    /// A deferring write that finds layer 1 full while another thread's
+    /// merge pass there will free a segment gives up on layer 1 at once,
+    /// and merges no other run of it: that pass frees the segment layer 0's
+    /// demotions need. Merging another run too evicted more of the main
+    /// cache than was needed (CRUCIBLE-179: the miss ratio of `s3fifo` was
+    /// 0.5 points worse than main's with 16 threads).
+    #[test]
+    fn a_deferring_write_merges_no_more_of_layer_1_round_a_pass_in_flight() {
+        let cache = contended_two_layers();
+        let main = main_cache(&cache);
+        assert_eq!(main.free_segment_count(), 0, "layer 1 full");
+        main.claim_head_for_test(CONTENDED_TTL, 2);
+        let _pass = crate::layer::MergeInFlight::enter(main);
+        let before = main.chain_states_for_test(CONTENDED_TTL);
+        assert!(before.len() >= 5, "{before:?}");
+        let free = cache.layers[0].free_segment_count();
+        {
+            let _budget = crate::layer::MergeWaitBudget::begin_deferring();
+            cache.evict_until(free);
+        }
+        assert_eq!(
+            main.chain_states_for_test(CONTENDED_TTL),
+            before,
+            "layer 1 merged another run"
+        );
     }
 }

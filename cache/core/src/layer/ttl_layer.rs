@@ -1889,6 +1889,29 @@ impl TtlLayer {
         }
     }
 
+    /// The segments of the chain of TTL `ttl`, head first, with their states.
+    #[cfg(all(test, not(feature = "loom")))]
+    pub(crate) fn chain_states_for_test(&self, ttl: Duration) -> Vec<(u32, State)> {
+        let mut chain = Vec::new();
+        let mut current = self.buckets.get_bucket(ttl).head();
+        while let Some(id) = current {
+            let segment = self.pool.get(id).expect("segment");
+            chain.push((id, segment.state()));
+            current = segment.next();
+        }
+        chain
+    }
+
+    /// Claim the first `n` segments of the chain of TTL `ttl`, as a merge
+    /// pass of another thread would.
+    #[cfg(all(test, not(feature = "loom")))]
+    pub(crate) fn claim_head_for_test(&self, ttl: Duration, n: usize) {
+        for (id, _) in self.chain_states_for_test(ttl).into_iter().take(n) {
+            let segment = self.pool.get(id).expect("segment");
+            assert!(segment.cas_metadata(State::Sealed, State::Relinking, None, None));
+        }
+    }
+
     /// Claim every segment of the chain of TTL `ttl` but its tail, as merge
     /// passes of other threads would.
     #[cfg(all(test, not(feature = "loom")))]
