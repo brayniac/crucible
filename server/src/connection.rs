@@ -7434,7 +7434,8 @@ mod tests {
     /// four fields per line, and `gets a b` adds the token, five. Before,
     /// `get a b` answered tokens too: memcache-proto parses a `get` of
     /// several keys as `Command::Gets`. Each is also sent a byte at a
-    /// time, and in upper case.
+    /// time, and in upper case, which crucible accepts and memcached does
+    /// not.
     fn check_get_and_gets_of_several_keys<C: Cache>(cache: &C, what: &str) {
         cache.set(b"a", b"1", None).unwrap();
         cache.set(b"b", b"22", None).unwrap();
