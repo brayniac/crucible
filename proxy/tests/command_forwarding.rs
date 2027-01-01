@@ -18,6 +18,10 @@ use std::time::{Duration, Instant};
 
 use proxy::async_worker::{Tuning, run_async_tuned};
 
+mod common;
+
+use common::PortReservation;
+
 static TEST_MUTEX: Mutex<()> = Mutex::new(());
 
 // ── Fake backend node ───────────────────────────────────────────────
@@ -486,54 +490,6 @@ fn start_node() -> (SocketAddr, Arc<NodeState>) {
 
 // ── Harness ─────────────────────────────────────────────────────────
 
-/// A port free now, below the kernel's ephemeral range (32768 and up by
-/// default). A port from that range, as binding port 0 gives, can be taken
-/// as the source port of an outgoing connection before the server binds it;
-/// and a connect to it while nothing listens can pick it as its own source
-/// port and connect to itself, so a wait for the server ends early and the
-/// server's bind then fails.
-fn free_port() -> u16 {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    const LOW: u32 = 10_000;
-    const SPAN: u32 = 22_000;
-    let seed = std::process::id().wrapping_mul(2_654_435_761)
-        ^ std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .subsec_nanos();
-    for _ in 0..SPAN {
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let port = (LOW + seed.wrapping_add(n.wrapping_mul(7_919)) % SPAN) as u16;
-        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
-        }
-    }
-    panic!("no free port below the ephemeral range");
-}
-
-/// Wait until the proxy started in `proxy` listens on `addr`.
-///
-/// A debug build of the proxy can take several seconds to start on a loaded
-/// machine, so there is no fixed window for it: the wait ends when the proxy
-/// listens, or fails when its thread has exited, as one that could not bind
-/// its port does. The limit only keeps a proxy that hangs from hanging the
-/// test.
-fn wait_for_proxy(addr: &str, proxy: &std::thread::JoinHandle<()>) {
-    let start = Instant::now();
-    while TcpStream::connect(addr).is_err() {
-        assert!(
-            !proxy.is_finished(),
-            "the proxy exited before it listened on {addr}"
-        );
-        assert!(
-            start.elapsed() < Duration::from_secs(60),
-            "the proxy did not listen on {addr} within 60 s"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
 /// Fake backend nodes and a proxy in front of them, stopped on drop.
 struct Setup {
     stream: TcpStream,
@@ -542,6 +498,8 @@ struct Setup {
     nodes: Vec<Arc<NodeState>>,
     proxy_shutdown: Arc<AtomicBool>,
     proxy: Option<std::thread::JoinHandle<()>>,
+    // Dropped after the proxy has stopped.
+    _port: PortReservation,
     _lock: MutexGuard<'static, ()>,
 }
 
@@ -565,7 +523,8 @@ impl Setup {
             .collect::<Vec<_>>()
             .join(", ");
 
-        let proxy_port = free_port();
+        let reservation = PortReservation::new();
+        let proxy_port = reservation.port();
         let proxy_config: proxy::Config = toml::from_str(&format!(
             r#"
 [proxy]
@@ -601,7 +560,7 @@ level = "warn"
             run_async_tuned(&proxy_config, flag, tuning).unwrap();
         });
         let proxy_addr = format!("127.0.0.1:{proxy_port}");
-        wait_for_proxy(&proxy_addr, &proxy);
+        common::wait_for_proxy(&proxy_addr, || proxy.is_finished());
 
         let stream = connect(&proxy_addr);
         Setup {
@@ -611,6 +570,7 @@ level = "warn"
             nodes,
             proxy_shutdown,
             proxy: Some(proxy),
+            _port: reservation,
             _lock: lock,
         }
     }

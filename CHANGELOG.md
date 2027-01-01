@@ -314,6 +314,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and the release workflow fails if a `.deb` or `.rpm` does not depend on the newest glibc its
   binary needs, or if that glibc is newer than the one docs/INSTALL.md gives. The `.rpm` packages
   already required glibc 2.34 on both architectures. Affects the arm64 `.deb` of v0.5.0 and v0.5.1
+- Proxy: on a host with no idle CPU, the proxy's process could take many seconds to exit after its
+  shutdown was complete (68 s was seen). ringline started a pool of 4 threads for blocking work,
+  which the proxy never uses, at `SCHED_IDLE`, a priority that gets almost no CPU time while other
+  threads want it, and a process ends only when each of its threads has run its exit. The proxy now
+  starts no such pool. Affects v0.5.0 and v0.5.1
 - Proxy: `[metrics] address` was read and ignored: no admin server was started, so the proxy
   served no metrics, and gave no warning. With it set, the proxy now serves `/health`, `/ready` and
   `/metrics` there, in the format of `crucible-server`'s admin server (shared with it), with the
