@@ -39,9 +39,12 @@ fn table(power: u8, choices: u8, rng: &mut u64) -> MultiChoiceHashtable {
     MultiChoiceHashtable::with_seeds(power, choices, seeds)
 }
 
+/// `insert_if_absent`, because `insert` evicts the least-read entry instead
+/// of refusing when every candidate bucket is full (since PR #76), so it
+/// would count no refusals and lose live keys.
 fn insert(table: &MultiChoiceHashtable, id: u64) -> bool {
     table
-        .insert(&id.to_le_bytes(), Location::new(id), &IdVerifier)
+        .insert_if_absent(&id.to_le_bytes(), Location::new(id), &IdVerifier)
         .is_ok()
 }
 

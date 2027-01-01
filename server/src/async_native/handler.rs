@@ -11,7 +11,7 @@ use super::timer;
 use crate::connection::{Connection, PendingDiskReadInfo, SliceRecvBuf, Suspended};
 use crate::disk_io::DiskBackend;
 use crate::disk_io::DiskIoWorkerConfig;
-use crate::memlock::ZcCharge;
+use crate::memlock::{self, ZcCharge, ZcMode};
 use crate::metrics::{
     CONNECTIONS_ACCEPTED, CONNECTIONS_ACTIVE, DISK_FLUSH_ERRORS, DISK_FLUSHES, DISK_KEY_READS,
     DISK_READ_ERRORS, DISK_READ_HITS, DISK_READ_MISSES, DISK_READS, HITS, MISSES, SEND_FAILURES,
@@ -1092,6 +1092,12 @@ const MAX_IOVECS: usize = 32;
 /// Mirrors ringline's internal `MAX_GUARDS` (unexported since 0.3.0).
 const MAX_GUARDS: usize = 8;
 
+/// ringline sends a batch of fewer bytes than this by copy, its guards too
+/// (its `send_zc_threshold`, set to this in `async_native::mod`). Such a
+/// batch takes no memlock charge and no zero-copy mode: a probe sent by
+/// copy would always succeed and end the pause of zero copy falsely.
+pub(crate) const SEND_ZC_THRESHOLD: usize = 4096;
+
 /// Zero-copy send guard backed by a `Bytes` handle.
 ///
 /// The first guard of a batch carries the batch's share of the memlock
@@ -1120,9 +1126,12 @@ impl SendGuard for BytesGuard {
 /// open. With several sends in flight a failure can go unseen, and the
 /// replies after it then answer the wrong requests. So every send this
 /// handler submits is awaited before it submits the next, and a failed one
-/// ends the connection. (On a TLS connection ringline may split one send
-/// into several chunks of its own; it closes such a connection itself when
-/// one of them fails.)
+/// ends the connection: ringline does not say how many of its bytes went
+/// out, so it cannot be sent again. A zero-copy send refused for want of
+/// memory also pauses zero copy for the process (see [`memlock::zc_mode`]),
+/// so that the replies after it go by copy. (On a TLS connection ringline
+/// may split one send into several chunks of its own; it closes such a
+/// connection itself when one of them fails.)
 ///
 /// The await is lazy: the future of the last send is kept here and awaited
 /// before the next send, or when the connection drains, so a reply does not
@@ -1132,16 +1141,25 @@ impl SendGuard for BytesGuard {
 /// send buffer holds, plus about two sends.
 pub(crate) struct ReplySender {
     slot_size: usize,
-    /// The send in flight, and its share of the worker's cap on large
-    /// copies when it is one.
-    last: Option<(SendFuture, Option<LargeCopy>)>,
+    /// The send in flight, its share of the worker's cap on large copies
+    /// when it is one, and the zero-copy mode it was sent in when it has
+    /// zero-copy parts.
+    last: Option<InFlight>,
     /// The connection's place in the queue for the cap on large copies,
     /// while its reply waits for room there.
     ticket: Option<send_pool::CapTicket>,
 }
 
+struct InFlight {
+    fut: SendFuture,
+    _large: Option<LargeCopy>,
+    zc: Option<ZcMode>,
+}
+
 impl ReplySender {
     pub(crate) fn new(slot_size: usize) -> Self {
+        // A batch under the threshold goes by copy in one slot.
+        debug_assert!(slot_size >= SEND_ZC_THRESHOLD);
         Self {
             slot_size,
             last: None,
@@ -1152,12 +1170,14 @@ impl ReplySender {
     /// The send in flight has completed: its pool slots are free, so the
     /// worker's parked connections may now be able to send.
     fn completed(&mut self, r: &io::Result<u32>) -> Result<(), ()> {
-        self.last = None;
+        if let Some(InFlight { zc: Some(mode), .. }) = self.last.take() {
+            memlock::zc_completed(mode, r);
+        }
         send_pool::wake_parked();
         match r {
             Ok(_) => Ok(()),
             Err(e) => {
-                if counts_as_send_failure(e) {
+                if memlock::refused(e) {
                     SEND_FAILURES.increment();
                 }
                 Err(())
@@ -1168,7 +1188,7 @@ impl ReplySender {
     /// Wait for the send in flight, if any. `Err` when it failed: the
     /// stream has a hole, so nothing more may be sent on the connection.
     async fn settle(&mut self) -> Result<(), ()> {
-        if let Some((fut, _)) = self.last.as_mut() {
+        if let Some(InFlight { fut, .. }) = self.last.as_mut() {
             let r = fut.await;
             return self.completed(&r);
         }
@@ -1180,7 +1200,7 @@ impl ReplySender {
     async fn while_waiting<F: Future>(&mut self, fut: F) -> Result<F::Output, ()> {
         let mut fut = std::pin::pin!(fut);
         std::future::poll_fn(|cx| {
-            if let Some((send, _)) = self.last.as_mut()
+            if let Some(InFlight { fut: send, .. }) = self.last.as_mut()
                 && let Poll::Ready(r) = Pin::new(send).poll(cx)
                 && self.completed(&r).is_err()
             {
@@ -1191,9 +1211,13 @@ impl ReplySender {
         .await
     }
 
-    fn in_flight(&mut self, fut: SendFuture, large: Option<LargeCopy>) {
+    fn in_flight(&mut self, fut: SendFuture, large: Option<LargeCopy>, zc: Option<ZcMode>) {
         debug_assert!(self.last.is_none(), "two sends in flight");
-        self.last = Some((fut, large));
+        self.last = Some(InFlight {
+            fut,
+            _large: large,
+            zc,
+        });
         // A reply that went out without the cap's room (a part of it that
         // fits in a slot, or by zero copy) must not hold up its queue.
         self.ticket = None;
@@ -1213,15 +1237,10 @@ impl ReplySender {
     }
 }
 
-/// Whether a failed send is one the operator should hear of: the kernel
-/// refused it for want of memory (`ENOMEM`, `ENOBUFS`), as at
-/// `RLIMIT_MEMLOCK`. A client that goes away in mid-reply also fails the
-/// send, with `EPIPE` or `ECONNRESET`, and is not counted.
-fn counts_as_send_failure(e: &io::Error) -> bool {
-    matches!(e.raw_os_error(), Some(libc::ENOMEM | libc::ENOBUFS))
-}
-
-/// How a send submission went.
+/// How a send submission went. `SEND_FAILURES` counts only the sends the
+/// kernel refused for want of memory ([`memlock::refused`]); a client that
+/// goes away in mid-reply also fails the send, with `EPIPE` or
+/// `ECONNRESET`, and is not counted.
 enum Submit {
     /// Submitted; its future is in the sender.
     Sent,
@@ -1231,18 +1250,31 @@ enum Submit {
     Failed,
 }
 
+/// `r` is the submission of a send with zero-copy parts sent in `zc`, if it
+/// has any; `Err` also when it could not be made.
 fn submitted(
     r: io::Result<SendFuture>,
     sender: &mut ReplySender,
     large: Option<LargeCopy>,
+    zc: Option<ZcMode>,
 ) -> Submit {
     match r {
         Ok(fut) => {
-            sender.in_flight(fut, large);
+            sender.in_flight(fut, large, zc);
             Submit::Sent
         }
-        Err(e) if e.kind() == io::ErrorKind::Other => Submit::Full,
-        Err(_) => Submit::Failed,
+        Err(e) => {
+            // Not sent: a probe decides nothing, and the next zero-copy
+            // send probes.
+            if let Some(mode) = zc {
+                memlock::zc_not_sent(mode);
+            }
+            if e.kind() == io::ErrorKind::Other {
+                Submit::Full
+            } else {
+                Submit::Failed
+            }
+        }
     }
 }
 
@@ -1291,7 +1323,7 @@ async fn send_copy(
             whole = false;
             continue;
         }
-        match submitted(r, sender, large) {
+        match submitted(r, sender, large, None) {
             Submit::Sent => offset = end,
             other => return (offset, Ok(other)),
         }
@@ -1300,6 +1332,18 @@ async fn send_copy(
         }
     }
     (offset, Ok(Submit::Sent))
+}
+
+/// [`plan_batch`] for a batch that may go by zero copy: one that ringline
+/// would send by copy anyway (under [`SEND_ZC_THRESHOLD`]) is planned with
+/// no guards.
+fn plan_zc_batch(parts: &[Bytes], slot_size: usize, max_guards: usize) -> (usize, usize, usize) {
+    let plan = plan_batch(parts, slot_size, max_guards);
+    if plan.1 > 0 && plan.2 < SEND_ZC_THRESHOLD {
+        plan_batch(parts, slot_size, 0)
+    } else {
+        plan
+    }
 }
 
 /// Plan the next scatter-gather batch from `parts`: how many parts it takes,
@@ -1390,14 +1434,28 @@ async fn drain_pending(
 
             // Scatter-gather path: batch mixed copy + guard parts into one SQE.
             // Within the memlock budget, as many guards as fit; else one;
-            // else this reply goes by copy.
-            let mut plan = plan_batch(&parts[part_idx..], slot_size, MAX_GUARDS);
+            // else this reply goes by copy. So it does while zero copy is
+            // paused after a failure, and when ringline would send the
+            // batch by copy anyway.
+            let mut plan = plan_zc_batch(&parts[part_idx..], slot_size, MAX_GUARDS);
             let mut charge = None;
+            let mut mode = ZcMode::No;
             if plan.1 > 0 {
                 charge = ZcCharge::try_take(plan.2);
                 if charge.is_none() && plan.1 > 1 {
-                    plan = plan_batch(&parts[part_idx..], slot_size, 1);
-                    charge = ZcCharge::try_take(plan.2);
+                    plan = plan_zc_batch(&parts[part_idx..], slot_size, 1);
+                    // With one guard it may be under the threshold: by copy.
+                    if plan.1 > 0 {
+                        charge = ZcCharge::try_take(plan.2);
+                    }
+                }
+            }
+            if plan.1 > 0 {
+                if charge.is_some() {
+                    mode = memlock::zc_mode();
+                    if mode == ZcMode::No {
+                        charge = None;
+                    }
                 }
                 if charge.is_none() {
                     ZC_COPY_FALLBACKS.increment();
@@ -1405,6 +1463,7 @@ async fn drain_pending(
                 }
             }
             let (batch_count, guard_count, batch_bytes) = plan;
+            let zc = (guard_count > 0).then_some(mode);
 
             if batch_count == 0 {
                 // Can't fit anything in a batch (a large part with no room
@@ -1437,11 +1496,12 @@ async fn drain_pending(
                 }
             }
 
-            if sender.settle().await.is_err() {
-                return Err(());
-            }
-            let r = conn.send_parts().submit_batch_await(batch).map(|(_, f)| f);
-            match submitted(r, sender, None) {
+            let r = match sender.settle().await {
+                Ok(()) => conn.send_parts().submit_batch_await(batch).map(|(_, f)| f),
+                // The send before it failed: this one is not sent.
+                Err(()) => Err(io::ErrorKind::BrokenPipe.into()),
+            };
+            match submitted(r, sender, None, zc) {
                 Submit::Sent => {}
                 Submit::Full => {
                     connection.advance_write(advanced);
@@ -1488,7 +1548,68 @@ async fn drain_all_pending(conn: &ConnCtx, connection: &mut Connection, sender: 
 
 #[cfg(test)]
 mod tests {
-    use super::full_write;
+    use super::*;
+
+    fn parts(lens: &[usize]) -> Vec<Bytes> {
+        lens.iter().map(|&n| Bytes::from(vec![b'x'; n])).collect()
+    }
+
+    /// ringline sends a batch under its threshold by copy: such a batch is
+    /// planned with no guards, so that it takes no zero-copy mode, and no
+    /// probe goes by copy.
+    #[test]
+    fn a_batch_under_the_zero_copy_threshold_has_no_guards() {
+        const SLOT: usize = 16384;
+        // A 2 KB reply, alone or with its header.
+        assert_eq!(
+            plan_zc_batch(&parts(&[2048]), SLOT, MAX_GUARDS),
+            (1, 0, 2048)
+        );
+        assert_eq!(
+            plan_zc_batch(&parts(&[8, 2048, 2]), SLOT, MAX_GUARDS),
+            (3, 0, 2058)
+        );
+        // At the threshold it goes by zero copy.
+        assert_eq!(
+            plan_zc_batch(&parts(&[2048, 2048]), SLOT, MAX_GUARDS),
+            (2, 2, 4096)
+        );
+        assert_eq!(
+            plan_zc_batch(&parts(&[8, 100_000, 2]), SLOT, MAX_GUARDS),
+            (3, 1, 100_010)
+        );
+        // With one guard the batch ends before the second large part, which
+        // is too large to copy, and is under the threshold.
+        assert_eq!(
+            plan_zc_batch(&parts(&[2000, 20_000]), SLOT, MAX_GUARDS),
+            (2, 2, 22_000)
+        );
+        assert_eq!(
+            plan_zc_batch(&parts(&[2000, 20_000]), SLOT, 1),
+            (1, 0, 2000)
+        );
+    }
+
+    /// A probe that is not sent, because its submission failed or the send
+    /// before it did, lets the next send probe. One test alone touches the
+    /// process's pause.
+    #[test]
+    fn a_probe_that_is_not_sent_lets_the_next_send_probe() {
+        let mut sender = ReplySender::new(16384);
+        for e in [
+            io::Error::other("send pool full"),
+            io::ErrorKind::BrokenPipe.into(),
+        ] {
+            let probe = memlock::force_probe();
+            assert!(matches!(probe, ZcMode::Probe(_)), "{probe:?}");
+            assert!(matches!(memlock::zc_mode(), ZcMode::No));
+            submitted(Err(e), &mut sender, None, Some(probe));
+            assert!(
+                matches!(memlock::zc_mode(), ZcMode::Probe(_)),
+                "the next send does not probe"
+            );
+        }
+    }
 
     /// A flush counts as done only when the write covered the whole buffer.
     #[test]

@@ -490,6 +490,7 @@ async fn handle_client(
     cache: Arc<SharedCache>,
     max_request: usize,
 ) {
+    let _connection = ClientConnection::open();
     let client = Downstream::new(client);
     let mut conns = BackendConns::default();
     let mut buf = BytesMut::with_capacity(4096);
@@ -561,6 +562,31 @@ async fn handle_client(
             conns.close_all();
             return;
         }
+    }
+}
+
+/// Counts a client connection in `proxy_client_connections` while it lives.
+struct ClientConnection;
+
+impl ClientConnection {
+    fn open() -> Self {
+        crate::metrics::CLIENT_CONNECTIONS.increment();
+        ClientConnection
+    }
+}
+
+impl Drop for ClientConnection {
+    fn drop(&mut self) {
+        crate::metrics::CLIENT_CONNECTIONS.decrement();
+    }
+}
+
+/// Whether `result` is a reply from the backend, counted in
+/// `proxy_backend_responses`: a value, or an error the backend sent.
+fn replied<T>(result: &Result<T, ringline_redis::Error>) -> bool {
+    match result {
+        Ok(_) => true,
+        Err(e) => leaves_connection_usable(e),
     }
 }
 
@@ -648,13 +674,18 @@ async fn next_request(
         Command::parse_with_options(data, &PARSE_OPTIONS)
     }) {
         Head::Run(Command::FlushAll | Command::FlushDb, end) if !flush_args_valid(&buf[..end]) => {
+            crate::metrics::CLIENT_COMMANDS.increment();
             client.send(FLUSH_SYNTAX_ERROR);
             Step::Done(end)
         }
-        Head::Run(cmd, end) => run_request(&cmd, end, client, conns, backends, ring, cache).await,
+        Head::Run(cmd, end) => {
+            crate::metrics::CLIENT_COMMANDS.increment();
+            run_request(&cmd, end, client, conns, backends, ring, cache).await
+        }
         Head::Refused { end, count, error } => refused(&buf[..end], count, &error, client),
         Head::Incomplete => Step::Incomplete,
         Head::Malformed => {
+            crate::metrics::PARSE_ERRORS.increment();
             warn!("Client parse error: malformed request");
             client.send(b"-ERR protocol error\r\n");
             Step::Close
@@ -671,8 +702,13 @@ fn refused(request: &[u8], count: usize, e: &ParseError, client: &Downstream) ->
         .next()
         .is_some_and(|name| name.eq_ignore_ascii_case(b"QUIT"))
     {
+        crate::metrics::CLIENT_COMMANDS.increment();
         client.send(Value::OK);
         return Step::Close;
+    }
+    if count > 0 {
+        crate::metrics::CLIENT_COMMANDS.increment();
+        crate::metrics::PARSE_ERRORS.increment();
     }
     // A well-framed request is answered with an error, and the requests
     // pipelined after it are run, as Redis does. An empty array holds no
@@ -702,10 +738,14 @@ async fn run_request(
     }
     // A GET the local cache answers does not reach a backend.
     if let Command::Get { key } = cmd
-        && let Some(data) = cache.with_value(key, Bytes::copy_from_slice)
+        && cache.is_enabled()
     {
-        send_bulk_string(client, &data);
-        return Step::Done(consumed);
+        if let Some(data) = cache.with_value(key, Bytes::copy_from_slice) {
+            crate::metrics::CACHE_HITS.increment();
+            send_bulk_string(client, &data);
+            return Step::Done(consumed);
+        }
+        crate::metrics::CACHE_MISSES.increment();
     }
     // The replies before this request are sent before it waits for a
     // backend.
@@ -774,6 +814,7 @@ async fn run_command(
             process_command(cmd, client, backend, node, cache),
         )
         .await;
+        count_backend_command(timed.as_ref());
         let Some(result) = timed else {
             abandon(conns, idx, cmd, cache);
             client.send(b"-ERR backend timed out\r\n");
@@ -803,6 +844,10 @@ async fn run_command(
                     return true;
                 };
                 let timed = bounded(read_timeout(node.backends), backend.get(*key)).await;
+                crate::metrics::BACKEND_REQUESTS.increment();
+                if timed.as_ref().is_some_and(replied) {
+                    crate::metrics::BACKEND_RESPONSES.increment();
+                }
                 let Some(result) = timed else {
                     conns.discard(idx);
                     client.send(b"-ERR backend timed out\r\n");
@@ -819,6 +864,19 @@ async fn run_command(
             }
         }
         return true;
+    }
+}
+
+/// Count one attempt of [`run_command`] in the backend metrics: `None` if it
+/// timed out. PING and unsupported commands are answered without a backend.
+fn count_backend_command(result: Option<&CommandResult>) {
+    match result {
+        Some(CommandResult::Responded) => {}
+        Some(CommandResult::ForwardedAndResponded) => {
+            crate::metrics::BACKEND_REQUESTS.increment();
+            crate::metrics::BACKEND_RESPONSES.increment();
+        }
+        _ => crate::metrics::BACKEND_REQUESTS.increment(),
     }
 }
 
@@ -856,6 +914,10 @@ async fn run_mget(
                 return false;
             };
             let timed = bounded(read_timeout(backends), backend.cmd(&req)).await;
+            crate::metrics::BACKEND_REQUESTS.increment();
+            if timed.as_ref().is_some_and(replied) {
+                crate::metrics::BACKEND_RESPONSES.increment();
+            }
             let Some(result) = timed else {
                 conns.discard(idx);
                 client.send(b"-ERR backend timed out\r\n");
@@ -998,6 +1060,10 @@ async fn run_on_node(
             return Err("backend unavailable".into());
         };
         let timed = bounded(read_timeout(backends), forward_raw_value(backend, cmd)).await;
+        crate::metrics::BACKEND_REQUESTS.increment();
+        if timed.as_ref().is_some_and(replied) {
+            crate::metrics::BACKEND_RESPONSES.increment();
+        }
         let Some(result) = timed else {
             abandon(conns, idx, cmd, cache);
             return Err("backend timed out".into());
@@ -2487,10 +2553,30 @@ pub fn run_async_tuned(
     }
     let krio_config = krio_config.build()?;
 
+    // The admin server, if configured, is bound before the workers start, so
+    // that an address that cannot be bound fails the start.
+    let admin = match config.metrics.address {
+        Some(address) => Some(::metrics::admin::start(::metrics::admin::AdminConfig {
+            address,
+            shutdown: Arc::clone(&shutdown),
+            extra: None,
+        })?),
+        None => None,
+    };
+
     // Launch ringline with async event handler.
-    let (shutdown_handle, handles) = RinglineBuilder::new(krio_config)
+    let launched = RinglineBuilder::new(krio_config)
         .bind(listen_addr)
-        .launch::<AsyncProxyHandler>()?;
+        .launch::<AsyncProxyHandler>();
+    let (shutdown_handle, handles) = match launched {
+        Ok(launched) => launched,
+        Err(e) => {
+            if let Some(admin) = admin {
+                admin.shutdown();
+            }
+            return Err(e.into());
+        }
+    };
 
     // Wait for shutdown signal.
     while !shutdown.load(Ordering::Relaxed) {
@@ -2510,6 +2596,10 @@ pub fn run_async_tuned(
             break;
         }
         let _ = handle.join();
+    }
+
+    if let Some(admin) = admin {
+        admin.shutdown();
     }
 
     info!("Async proxy shutdown complete");

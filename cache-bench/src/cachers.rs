@@ -212,7 +212,7 @@ mod adapter {
     /// `SEGMENT_EVICT`) cannot be named by path. The `#[metric]` attribute
     /// registers them with metriken's global registry instead, so they are
     /// read by name -- the same pattern crucible's admin endpoint uses at
-    /// `server/src/admin/mod.rs:179`.
+    /// `metrics/src/admin.rs`.
     ///
     /// Returns `None` when the counter is absent. It is always absent while
     /// cache-rs's `metrics` feature is off, as it is here (see

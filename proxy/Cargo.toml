@@ -40,17 +40,13 @@ num_cpus = { workspace = true }
 # CLI
 clap = { workspace = true, features = ["derive"] }
 
-# Metrics
-metrics = { workspace = true }
+# Metrics, and the admin server (health + metrics endpoints)
+metrics = { workspace = true, features = ["admin"] }
 metriken = { workspace = true }
 
 # Structured logging
 tracing = { workspace = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-
-# Admin server (health + metrics endpoints)
-axum = "0.8"
-tokio = { workspace = true, features = ["rt", "net", "sync", "time", "macros"] }
 
 # Jemalloc allocator (optional)
 tikv-jemallocator = { workspace = true, optional = true }

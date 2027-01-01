@@ -314,6 +314,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and the release workflow fails if a `.deb` or `.rpm` does not depend on the newest glibc its
   binary needs, or if that glibc is newer than the one docs/INSTALL.md gives. The `.rpm` packages
   already required glibc 2.34 on both architectures. Affects the arm64 `.deb` of v0.5.0 and v0.5.1
+- Proxy: `[metrics] address` was read and ignored: no admin server was started, so the proxy
+  served no metrics, and gave no warning. With it set, the proxy now serves `/health`, `/ready` and
+  `/metrics` there, in the format of `crucible-server`'s admin server (shared with it), with the
+  proxy's metrics and ringline's; an address that cannot be bound stops the proxy at start. Without
+  it, nothing listens: the option now has no default (it was `0.0.0.0:9090`, where nothing
+  listened either). The metrics `proxy_client_connections`, `proxy_client_commands`,
+  `proxy_parse_errors`, `proxy_backend_requests`, `proxy_backend_responses`, `proxy_cache_hits` and
+  `proxy_cache_misses` had also stopped counting in v0.4.0 (and, with the async worker, stayed at 0
+  in v0.3.5 to v0.3.8); they count again. A configuration that already sets the option, such as
+  one made from `--print-config` (`0.0.0.0:9090`), opens that port after the upgrade, and the
+  proxy does not start if another process, such as a `crucible-server` on the same host, has it.
+  The ignored address affects v0.2.10 to v0.5.1, the counters v0.4.0 to v0.5.1
 - Proxy: a request with a value longer than 1 MiB, such as a SET, was refused as a protocol error
   and the client's connection closed. A client's values may now be up to 512 MiB, Redis's default
   `proto-max-bulk-len`. A command longer than 64 KB is now sent to the backend in pieces, so that
@@ -399,8 +411,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `CacheError::ValueTooLong` when that is more than the limit, without evicting; `S3Fifo` queues a
   collection from its create and evicts it as a string; a create that finds its type's slots all
   taken evicts one of that type, the least read of 5 sampled (the first sampled under `Random`),
-  evicting up to 8 times before it returns `OutOfMemory`; and LSET counts its change, smaller or
-  larger. `Lfu` and `Random` never evict the collection being written, so a write that would need to
+  and takes its slot; if after several tries it finds none it can evict, as when creates in
+  progress hold them all, it returns `OutOfMemory`; and LSET counts its change, smaller or larger.
+  `Lfu` and `Random` never evict the collection being written, so a write that would need to
   returns `OutOfMemory`; `S3Fifo` can: a write that creates its collection then creates it again
   with only what it writes, and LPUSHX, RPUSHX and LSET find no key. Affects v0.3.0 to v0.5.1
 - Server: a memcache ASCII command that does not parse, such as an unknown command or `get` with no
@@ -553,6 +566,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `SegmentGuard::get_item_verified` is replaced by `SegmentGuard::get_item_at`, which takes the
   incarnation of the item's location, and `SliceSegment::get_value_ref_raw` and
   `FileSegment::get_value_ref_raw` take it as a third argument
+- **While another process of the same user holds the locked-memory allowance, large GETs are
+  answered by copy.** All processes of a user share `RLIMIT_MEMLOCK`, so two servers of one user
+  on one machine (a rolling restart, one instance per NUMA node) can use it up between them, and
+  the server's zero-copy sends then fail with `ENOMEM`. In v0.3.0 to v0.3.3 each such GET closed
+  its connection; in v0.3.4 to v0.5.1 its reply was lost and the connection stayed open (see the
+  next entry). Now a failed send closes its connection and pauses zero copy for the whole
+  process, and replies go by copy. After 1 second one send tries zero copy again; if it fails,
+  its connection is closed and the pause doubles, up to 64 seconds. When a send is refused again
+  sooner after zero copy resumed than the last pause lasted, the pause doubles too; after zero
+  copy has lasted longer, it is 1 second again. New metrics `zero_copy_pauses` and
+  `zero_copy_resumes`; `zero_copy_fallbacks` also counts the replies sent by copy during a pause.
+  To avoid the pauses, raise the limit: see `docs/operations.md`, "Locked Memory"
 - **A reply lost at the locked-memory limit no longer makes later replies answer the wrong
   requests.** The kernel charges a zero-copy send to `RLIMIT_MEMLOCK` until the client has
   acknowledged the bytes, and at the limit the send fails with `ENOMEM`. The limit is often 8 MiB,
