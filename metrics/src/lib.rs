@@ -57,3 +57,6 @@ pub use counter::{Counter, CounterGroup, set_thread_shard};
 
 // Re-export metriken for convenience
 pub use metriken;
+
+#[cfg(feature = "admin")]
+pub mod admin;

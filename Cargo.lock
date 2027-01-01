@@ -1037,7 +1037,11 @@ dependencies = [
 name = "metrics"
 version = "0.5.2-alpha.0"
 dependencies = [
+ "axum",
  "metriken",
+ "ringline",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -1391,7 +1395,6 @@ name = "proxy"
 version = "0.5.2-alpha.0"
 dependencies = [
  "ahash",
- "axum",
  "bytes",
  "clap",
  "crossbeam-channel",
@@ -1407,7 +1410,6 @@ dependencies = [
  "serde",
  "slab",
  "tikv-jemallocator",
- "tokio",
  "toml",
  "tracing",
  "tracing-subscriber",
@@ -1887,7 +1889,6 @@ dependencies = [
 name = "server"
 version = "0.5.2-alpha.0"
 dependencies = [
- "axum",
  "bytes",
  "cache-core",
  "clap",
@@ -1909,7 +1910,6 @@ dependencies = [
  "serial_test",
  "slab-cache",
  "tikv-jemallocator",
- "tokio",
  "toml",
  "tracing",
  "tracing-subscriber",
