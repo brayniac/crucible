@@ -2550,11 +2550,12 @@ pub fn run_async_tuned(
         .standalone_task_capacity(task_slots(config.backend.nodes.len()))
         // No blocking pool: the proxy never calls `spawn_blocking`, and
         // ringline runs the pool's threads at `SCHED_IDLE`. On a machine
-        // with no idle CPU such a thread can wait seconds for a CPU while it
-        // holds the process's memory map lock, as it does when it starts and
-        // exits (allocating its arena, unmapping its stack); every worker's
-        // page fault, mmap and munmap then waits with it, and the proxy
-        // answers nothing. See `tests/sched_idle.rs`.
+        // with no idle CPU such a thread can wait many seconds for a CPU to
+        // run its exit, and the process does not end before it has. In a
+        // process that runs another proxy afterwards, as the tests do, a
+        // pool thread that is exiting can also hold the memory map lock (it
+        // unmaps its stack) while it waits, and every page fault, mmap and
+        // munmap of the process waits with it. See `tests/sched_idle.rs`.
         .blocking_threads(0);
     if let Some((count, slot_size)) = tuning.send_pool {
         krio_config = krio_config.send_pool(count, slot_size);

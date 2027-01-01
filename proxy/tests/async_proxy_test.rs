@@ -20,11 +20,11 @@ use std::time::Duration;
 use proxy::async_worker::run_async;
 use ringline::{AsyncEventHandler, Config, ConnCtx, RinglineBuilder};
 
-/// Serialize all async proxy tests to prevent global config channel races.
 mod common;
 
 use common::PortReservation;
 
+/// Serialize all async proxy tests to prevent global config channel races.
 static TEST_MUTEX: Mutex<()> = Mutex::new(());
 
 // ── RESP backend handler ────────────────────────────────────────────

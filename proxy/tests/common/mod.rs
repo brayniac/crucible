@@ -14,8 +14,8 @@
 //! Fake backends built on ringline are given no blocking pool
 //! ([`ringline_config`]): ringline runs that pool at `SCHED_IDLE`, and on a
 //! loaded machine such a thread can hold the memory map lock of the whole
-//! test process for seconds, stalling every proxy and backend in it. The
-//! proxy starts no blocking pool for the same reason.
+//! test process for seconds while it exits, stalling every proxy and backend
+//! in it. The proxy starts no blocking pool either.
 
 // Each test file compiles its own copy and uses part of it.
 #![allow(dead_code)]
@@ -105,9 +105,8 @@ pub fn ringline_config() -> ringline::ConfigBuilder {
 /// Wait until the proxy at `addr` answers a `PING`, which it answers itself.
 ///
 /// A connect alone is not enough: it succeeds as soon as the listener
-/// exists, before the acceptor thread and the worker have run, and on a
-/// loaded machine the first command could then wait for them within its own
-/// read timeout. `finished` says whether the proxy's thread has ended, as
+/// exists, before the acceptor thread has run, and on a loaded machine the
+/// first command could then wait for it within its own read timeout. `finished` says whether the proxy's thread has ended, as
 /// one that could not bind its port does; the wait then fails at once. The
 /// limit only keeps a proxy that hangs from hanging the test.
 pub fn wait_for_proxy(addr: &str, finished: impl Fn() -> bool) {

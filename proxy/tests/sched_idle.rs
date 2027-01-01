@@ -1,10 +1,11 @@
 //! The proxy runs no thread at `SCHED_IDLE`.
 //!
 //! ringline's blocking pool runs its threads at `SCHED_IDLE`. On a machine
-//! with no idle CPU such a thread can wait seconds for a CPU while it holds
-//! the process's memory map lock, which it takes when it starts and when it
-//! exits; every worker's page fault, mmap and munmap waits for it, and the
-//! proxy answers nothing meanwhile. On a loaded test machine replies took
+//! with no idle CPU such a thread can wait many seconds for a CPU to run its
+//! exit, and the proxy's process does not end before it has. In a process
+//! that runs another proxy afterwards, as these tests do, a pool thread that
+//! is exiting can also hold the memory map lock while it waits, and every
+//! page fault, mmap and munmap of the process waits with it: replies took
 //! 28 s this way. The proxy does not use the pool, so it starts none.
 //!
 //! One test in its own file: the test process must hold no other runtime.
@@ -66,6 +67,10 @@ level = "warn"
         node.addr()
     ))
     .unwrap();
+    // Threads inherit the policy. If the tests themselves run at
+    // `SCHED_IDLE`, only the names tell the pool's threads.
+    // SAFETY: asks for the calling thread's own policy.
+    let inherited = unsafe { libc::sched_getscheduler(0) } == libc::SCHED_IDLE;
     let shutdown = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&shutdown);
     let proxy = std::thread::spawn(move || proxy::run_async(&config, flag).unwrap());
@@ -82,7 +87,8 @@ level = "warn"
         idle = threads
             .iter()
             .filter(|(name, policy)| {
-                *policy == libc::SCHED_IDLE as u32 || name.starts_with("ringline-blocki")
+                (!inherited && *policy == libc::SCHED_IDLE as u32)
+                    || name.starts_with("ringline-blocki")
             })
             .cloned()
             .collect();
