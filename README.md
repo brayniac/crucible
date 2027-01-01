@@ -186,6 +186,7 @@ Not supported: persistence, pub/sub, Lua scripting, streams, sorted sets.
 ASCII protocol:
 - **Retrieval**: `get`, `gets` (multi-get)
 - **Storage**: `set`, `add`, `replace`, `cas`, `append`, `prepend`
+- **CAS**: `gets` and `cas` work on every backend. On slab the token is a hash of the key and value (an item has no version field), so a `cas` also stores when another client wrote the same value after the `gets`
 - **Deletion**: `delete`
 - **Counters**: `incr`, `decr`
 - **Admin**: `version`, `quit`, `flush_all` (removes every item when `allow_flush` is enabled, and returns an error otherwise)
@@ -193,6 +194,7 @@ ASCII protocol:
 Binary protocol:
 - **Retrieval**: `Get`, `GetK`, `GetQ`, `GetKQ`
 - **Storage**: `Set`, `SetQ`, `Add`, `Replace`
+- **CAS**: a `Set` or `SetQ` with a nonzero CAS value stores only if the key's token, as ASCII `gets` answers it, is that value. The retrieval commands answer CAS 0, as memcached run with `-C` does, so a binary client's CAS needs a token from ASCII `gets`
 - **Deletion**: `Delete`, `DeleteQ`
 - **Counters**: `Increment`, `Decrement`
 - **Admin**: `Noop`, `Version`, `Quit`, `Stat`, `Flush`
