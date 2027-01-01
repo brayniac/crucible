@@ -27,31 +27,41 @@ mod cache {
     pub const SET_ERRORS: usize = 2;
 }
 
-/// Total client connections (gauge, not high-frequency).
+/// Client connections open now.
 #[metric(name = "proxy_client_connections")]
 pub static CLIENT_CONNECTIONS: Gauge = Gauge::new();
 
-/// Total commands received from clients.
+/// Commands received from clients, including ones refused as malformed
+/// but well framed. A request whose framing is broken, which closes the
+/// connection, is counted in [`PARSE_ERRORS`] alone.
 #[metric(name = "proxy_client_commands")]
 pub static CLIENT_COMMANDS: Counter = Counter::new(&CLIENT, client::COMMANDS);
 
-/// Parse errors.
+/// Client requests the parser refused, and answered with an error: broken
+/// framing, a command it does not know, or wrong arguments. A request over
+/// the size limit is not counted.
 #[metric(name = "proxy_parse_errors")]
 pub static PARSE_ERRORS: Counter = Counter::new(&CLIENT, client::PARSE_ERRORS);
 
-/// Total requests sent to backend.
+/// Attempts to run a client's command on a backend, counted when the attempt
+/// ends; one whose client leaves before then is not counted. An attempt on a
+/// connection that had closed counts although nothing was sent, and so does
+/// the attempt that follows it. A GET sent with its PTTL counts once, also if
+/// the GET is then sent again alone. AUTH and the proxy's own PTTL probes are
+/// not counted. PING and commands the proxy does not support are answered
+/// without a backend.
 #[metric(name = "proxy_backend_requests")]
 pub static BACKEND_REQUESTS: Counter = Counter::new(&BACKEND, backend::REQUESTS);
 
-/// Total responses received from backend.
+/// Replies received from a backend, values and errors it sent alike.
 #[metric(name = "proxy_backend_responses")]
 pub static BACKEND_RESPONSES: Counter = Counter::new(&BACKEND, backend::RESPONSES);
 
-/// Cache hits (when caching is enabled).
+/// GETs answered from the local cache (only when it is enabled).
 #[metric(name = "proxy_cache_hits")]
 pub static CACHE_HITS: Counter = Counter::new(&CACHE, cache::HITS);
 
-/// Cache misses (when caching is enabled).
+/// GETs the local cache did not answer (only when it is enabled).
 #[metric(name = "proxy_cache_misses")]
 pub static CACHE_MISSES: Counter = Counter::new(&CACHE, cache::MISSES);
 

@@ -113,8 +113,10 @@ sq_depth = 1024
 sqpoll = false
 
 [metrics]
-# Admin server with health checks and Prometheus metrics
-address = "0.0.0.0:9090"
+# Admin server: /health, /ready and Prometheus metrics at /metrics. Without
+# an address, none is started. An address that cannot be bound stops the
+# proxy at start.
+address = "127.0.0.1:9091"
 
 [logging]
 # Log level: "error", "warn", "info", "debug", "trace"

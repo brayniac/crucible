@@ -144,6 +144,8 @@ mod server {
             .core_offset(cpu_affinity.as_ref().map(|c| c[0]).unwrap_or(0))
             .tcp_nodelay(true)
             .send_pool(send_copy_count, send_copy_slot_size)
+            // The handler plans its batches by this threshold.
+            .send_zc_threshold(super::handler::SEND_ZC_THRESHOLD as u32)
             .send_slab_slots(4096);
 
         // Enable ringline's disk I/O subsystem based on backend
