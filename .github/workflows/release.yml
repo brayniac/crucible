@@ -9,6 +9,8 @@ on:
     branches: [main]
     paths:
       - .github/workflows/release.yml
+      - .github/scripts/check-glibc-dependency.sh
+      - docs/INSTALL.md
       - Cargo.toml
       - server/Cargo.toml
       - server/config/example.toml
@@ -50,6 +52,9 @@ jobs:
           echo "DEB_FILE=$DEB_FILE" >> $GITHUB_ENV
           echo "Built: $DEB_FILE"
 
+      - name: Check the glibc dependency
+        run: .github/scripts/check-glibc-dependency.sh "$DEB_FILE"
+
       - name: Upload .deb artifact
         uses: actions/upload-artifact@v4
         with:
@@ -57,9 +62,11 @@ jobs:
           path: ${{ env.DEB_FILE }}
           retention-days: 7
 
+  # The arm64 packages are built natively. Cross-built on an amd64 runner, the
+  # arm64 .deb of v0.5.0 and v0.5.1 had an empty Depends.
   build-deb-arm64:
     name: Build .deb (${{ matrix.package }}, arm64)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     strategy:
       matrix:
         package: [crucible-server]
@@ -71,28 +78,26 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-unknown-linux-gnu
 
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: release-arm64
 
-      - name: Install cross
-        run: cargo install cross --git https://github.com/cross-rs/cross
-
       - name: Install cargo-deb
         run: cargo install cargo-deb
 
-      - name: Build release binary with cross
-        run: cross build --release -p ${{ matrix.crate }} --target aarch64-unknown-linux-gnu
+      - name: Build release binary
+        run: cargo build --release -p ${{ matrix.crate }}
 
       - name: Build .deb package
         run: |
-          cargo deb --no-build --no-strip -p ${{ matrix.crate }} --target aarch64-unknown-linux-gnu
-          DEB_FILE=$(find target/aarch64-unknown-linux-gnu/debian -name '${{ matrix.package }}*.deb' | head -1)
+          cargo deb --no-build -p ${{ matrix.crate }}
+          DEB_FILE=$(find target/debian -name '${{ matrix.package }}*.deb' | head -1)
           echo "DEB_FILE=$DEB_FILE" >> $GITHUB_ENV
           echo "Built: $DEB_FILE"
+
+      - name: Check the glibc dependency
+        run: .github/scripts/check-glibc-dependency.sh "$DEB_FILE"
 
       - name: Upload .deb artifact
         uses: actions/upload-artifact@v4
@@ -136,6 +141,12 @@ jobs:
           echo "RPM_FILE=$RPM_FILE" >> $GITHUB_ENV
           echo "Built: $RPM_FILE"
 
+      - name: Check the glibc dependency
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends rpm rpm2cpio cpio
+          .github/scripts/check-glibc-dependency.sh "$RPM_FILE"
+
       - name: Upload .rpm artifact
         uses: actions/upload-artifact@v4
         with:
@@ -145,7 +156,7 @@ jobs:
 
   build-rpm-arm64:
     name: Build .rpm (${{ matrix.package }}, arm64)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     strategy:
       matrix:
         package: [crucible-server]
@@ -157,31 +168,32 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-unknown-linux-gnu
 
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: release-rpm-arm64
 
-      - name: Install cross
-        run: cargo install cross --git https://github.com/cross-rs/cross
-
       - name: Install cargo-generate-rpm
         run: cargo install cargo-generate-rpm
 
-      - name: Build release binary with cross
-        run: cross build --release -p ${{ matrix.crate }} --target aarch64-unknown-linux-gnu
+      - name: Build release binary
+        run: cargo build --release -p ${{ matrix.crate }}
 
       - name: Build .rpm package
         run: |
           # An rpm version cannot contain "-"; "~" sorts before the release.
           VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' server/Cargo.toml | head -1 | tr - '~')
-          cargo generate-rpm -p ${{ matrix.crate }} --target aarch64-unknown-linux-gnu \
+          cargo generate-rpm -p ${{ matrix.crate }} \
             --set-metadata "version = \"$VERSION\""
-          RPM_FILE=$(find target/aarch64-unknown-linux-gnu/generate-rpm -name '${{ matrix.package }}*.rpm' | head -1)
+          RPM_FILE=$(find target/generate-rpm -name '${{ matrix.package }}*.rpm' | head -1)
           echo "RPM_FILE=$RPM_FILE" >> $GITHUB_ENV
           echo "Built: $RPM_FILE"
+
+      - name: Check the glibc dependency
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends rpm rpm2cpio cpio
+          .github/scripts/check-glibc-dependency.sh "$RPM_FILE"
 
       - name: Upload .rpm artifact
         uses: actions/upload-artifact@v4

@@ -308,21 +308,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   memcached closes it. Affects v0.2.0 to v0.5.1
 
 ### Fixed
-- **While another process of the same user held the locked-memory allowance, every large GET cost
-  its client the connection.** The kernel charges zero-copy sends to `RLIMIT_MEMLOCK`, which all
-  processes of a user share, so the server's own budget cannot keep them within it: two servers of
-  one user on one machine (a rolling restart, one instance per NUMA node) can use it up between
-  them. Each zero-copy send then failed with `ENOMEM`, the server closed that connection, and it
-  tried zero copy again for the next reply. Now the first such failure pauses zero copy for the
-  whole process: the replies after it go by copy, and only the sends already in flight are lost.
-  After a second one send tries zero copy again; its success ends the pause (metric
-  `zero_copy_resumes`), and its failure, which closes that one connection, doubles the pause, up to
-  64 seconds. The metric `zero_copy_pauses` counts the pauses and `zero_copy_fallbacks` now also
-  counts the replies sent by copy during one. A reply whose send failed is still not sent again by
-  copy: ringline does not say whether any of its bytes went out. Affected: v0.3.0 through v0.5.1,
-  the releases that send by zero copy (checked at the tags: v0.2.18 sends by copy, v0.3.0 and
-  v0.5.1 by zero copy, with no fallback after a failure); on v0.3.4 through v0.5.1 the failed reply
-  was lost with the connection left open instead (see the locked-memory entry below)
+- Packages: the arm64 `.deb` declared no dependencies, so apt installed it on a system with a glibc
+  older than 2.34, where `crucible-server` does not start. It now depends on `libc6 (>= 2.34)`, as
+  the amd64 `.deb` does. The arm64 packages are now built on an arm64 runner instead of cross-built,
+  and the release workflow fails if a `.deb` or `.rpm` does not depend on the newest glibc its
+  binary needs, or if that glibc is newer than the one docs/INSTALL.md gives. The `.rpm` packages
+  already required glibc 2.34 on both architectures. Affects the arm64 `.deb` of v0.5.0 and v0.5.1
 - Proxy: a request with a value longer than 1 MiB, such as a SET, was refused as a protocol error
   and the client's connection closed. A client's values may now be up to 512 MiB, Redis's default
   `proto-max-bulk-len`. A command longer than 64 KB is now sent to the backend in pieces, so that
@@ -543,6 +534,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `SegmentGuard::get_item_verified` is replaced by `SegmentGuard::get_item_at`, which takes the
   incarnation of the item's location, and `SliceSegment::get_value_ref_raw` and
   `FileSegment::get_value_ref_raw` take it as a third argument
+- **While another process of the same user held the locked-memory allowance, every large GET cost
+  its client the connection.** The kernel charges zero-copy sends to `RLIMIT_MEMLOCK`, which all
+  processes of a user share, so the server's own budget cannot keep them within it: two servers of
+  one user on one machine (a rolling restart, one instance per NUMA node) can use it up between
+  them. Each zero-copy send then failed with `ENOMEM`, the server closed that connection, and it
+  tried zero copy again for the next reply. Now the first such failure pauses zero copy for the
+  whole process: the replies after it go by copy, and only the sends already in flight are lost.
+  After a second one send tries zero copy again; its success ends the pause (metric
+  `zero_copy_resumes`), and its failure, which closes that one connection, doubles the pause, up to
+  64 seconds. The metric `zero_copy_pauses` counts the pauses and `zero_copy_fallbacks` now also
+  counts the replies sent by copy during one. A reply whose send failed is still not sent again by
+  copy: ringline does not say whether any of its bytes went out. Affected: v0.3.0 through v0.5.1,
+  the releases that send by zero copy (checked at the tags: v0.2.18 sends by copy, v0.3.0 and
+  v0.5.1 by zero copy, with no fallback after a failure); on v0.3.4 through v0.5.1 the failed reply
+  was lost with the connection left open instead (see the locked-memory entry below)
 - **A reply lost at the locked-memory limit no longer makes later replies answer the wrong
   requests.** The kernel charges a zero-copy send to `RLIMIT_MEMLOCK` until the client has
   acknowledged the bytes, and at the limit the send fails with `ENOMEM`. The limit is often 8 MiB,
