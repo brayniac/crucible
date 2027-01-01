@@ -8,9 +8,10 @@
 //! so other load on the host waiting for a CPU does not count (what it does
 //! to the caches still does). Each case runs `runs` times (default 9) and
 //! prints the least and the median, in ns per write, and the spread (most
-//! less least) over the median. On a loaded host the least is the steadier. Compare two builds by running each more than once, alternately:
-//! the difference of one build's runs with each other is the floor below
-//! which a difference between the builds is not measured.
+//! less least) over the median. On a loaded host the least is the steadier.
+//! Compare two builds by running each more than once, alternately: the
+//! difference of one build's runs with each other is the floor below which a
+//! difference between the builds is not measured.
 //!
 //! Cases, on 1,000 keys of 12 bytes with 8-byte elements:
 //! - `*_new`: each key gets 10 new elements, one write each, then is

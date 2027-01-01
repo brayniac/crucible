@@ -336,7 +336,7 @@ const GROWING_WRITES: [GrowingWrite; 10] = [
 /// counted what it added (an LSET too).
 #[test]
 fn every_growing_write_makes_room_at_the_limit() {
-    let value = vec![0x5Au8; 10 * 1024];
+    let value = vec![0x5Au8; 10 * 1024 - 64];
     for policy in POLICIES {
         for grow in &GROWING_WRITES {
             let label = format!("{policy:?} {}", grow.name);
@@ -590,6 +590,7 @@ fn bytes_are_counted_before_the_write() {
 /// longest value that fits with them is stored.
 #[test]
 fn a_write_that_cannot_fit_with_its_base_bytes_evicts_nothing() {
+    const SMALL_LIMIT: usize = 100 * 1024;
     let key = b"key";
     let base = largest_collection_base_bytes(key.len());
     for policy in POLICIES {
@@ -620,7 +621,7 @@ fn a_write_that_cannot_fit_with_its_base_bytes_evicts_nothing() {
 
             let cache = cache(policy, 16, SMALL_LIMIT);
             for i in 0..50 {
-                Cache::set(&cache, format!("s{i}").as_bytes(), &[1u8; 10_000], None).expect("SET");
+                Cache::set(&cache, format!("s{i}").as_bytes(), &[1u8; 1_000], None).expect("SET");
             }
             cache.set_fragmentation_ratio(100);
             for over in [1, base / 2, base] {

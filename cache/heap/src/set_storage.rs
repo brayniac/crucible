@@ -60,7 +60,7 @@ pub struct SetStorage {
     /// last `reset_all`. Every occupied slot is below it, so eviction samples
     /// only this prefix of the array.
     high_water: AtomicU32,
-    /// The cache's `bytes_used`. An add that grows or shrinks a set's
+    /// The cache's `bytes_used`. An add that grows a set's
     /// container changes it by as much, under the slot's lock: a free of the
     /// set, which subtracts the container with the rest of its size, then
     /// cannot subtract the growth before it is added.
@@ -1201,7 +1201,7 @@ mod tests {
     fn test_set_members_small() {
         let mut members = SetMembers::new();
 
-        // Add members - returns bytes_added (> 0 for new, 0 for existing)
+        // Add members: the bytes added for a new one, `None` for one there
         assert!(members.add(b"b").is_some());
         assert!(members.add(b"a").is_some());
         assert!(members.add(b"c").is_some());
@@ -1213,7 +1213,7 @@ mod tests {
         assert!(members.contains(b"c"));
         assert!(!members.contains(b"d"));
 
-        // Remove - returns bytes_freed (> 0 for removed, 0 for not found)
+        // Remove: the bytes freed, `None` if it is not found
         assert!(members.remove(b"b").is_some());
         assert_eq!(members.remove(b"b"), None); // Already removed
         assert_eq!(members.len(), 2);

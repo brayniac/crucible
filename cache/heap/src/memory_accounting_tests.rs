@@ -346,3 +346,57 @@ fn concurrent_writes_and_deletes_leave_nothing_counted() {
     }
     assert_eq!(cache.bytes_used(), 0);
 }
+
+/// An empty member is counted as no bytes, and is a member all the same.
+#[test]
+fn an_empty_member_is_added_and_removed() {
+    let cache = cache();
+    assert_eq!(cache.sadd(b"s", &[b"", b"a"], None), Ok(2));
+    assert_eq!(cache.sadd(b"s", &[b""], None), Ok(0));
+    assert_eq!(cache.srem(b"s", &[b""]), Ok(1));
+    assert_eq!(cache.srem(b"s", &[b""]), Ok(0));
+}
+
+/// A free never takes back a container's growth before it is counted: the
+/// count does not wrap below zero while writers and a DEL race.
+#[test]
+fn a_racing_free_never_wraps_the_count() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let cache = cache();
+    let many: Vec<Vec<u8>> = (0..40).map(|i| element(i, 2)).collect();
+    let many: Vec<&[u8]> = many.iter().map(Vec::as_slice).collect();
+    let pair: Vec<(&[u8], &[u8])> = many.iter().map(|m| (*m, *m)).collect();
+    type Write<'a> = &'a (dyn Fn(&HeapCache) + Sync);
+    let writes: [(&str, Write); 3] = [
+        ("rpush", &|c| drop(c.rpush(b"k", &many, None).unwrap())),
+        ("sadd", &|c| drop(c.sadd(b"k", &many, None).unwrap())),
+        ("hmset", &|c| drop(c.hmset(b"k", &pair, None).unwrap())),
+    ];
+    for (name, write) in writes {
+        let stop = AtomicBool::new(false);
+        let wrapped = std::thread::scope(|s| {
+            s.spawn(|| {
+                for _ in 0..20_000 {
+                    write(&cache);
+                }
+                stop.store(true, Ordering::Relaxed);
+            });
+            s.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    cache.delete(b"k");
+                }
+            });
+            let mut wrapped = None;
+            while !stop.load(Ordering::Relaxed) {
+                let used = cache.bytes_used();
+                if used > 1 << 40 {
+                    wrapped = Some(used);
+                }
+            }
+            wrapped
+        });
+        assert_eq!(wrapped, None, "{name}: the count wrapped");
+        cache.delete(b"k");
+        assert_eq!(cache.bytes_used(), 0, "{name}");
+    }
+}

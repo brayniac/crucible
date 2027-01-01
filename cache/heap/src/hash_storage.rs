@@ -60,7 +60,7 @@ pub struct HashStorage {
     /// last `reset_all`. Every occupied slot is below it, so eviction samples
     /// only this prefix of the array.
     high_water: AtomicU32,
-    /// The cache's `bytes_used`. A write that grows or shrinks a hash's
+    /// The cache's `bytes_used`. A write that grows a hash's
     /// container changes it by as much, under the slot's lock: a free of the
     /// hash, which subtracts the container with the rest of its size, then
     /// cannot subtract the growth before it is added.
