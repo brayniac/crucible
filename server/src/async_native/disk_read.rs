@@ -2,7 +2,7 @@
 //!
 //! ringline drops the task of a connection whose client leaves while the
 //! task waits for a disk read, in the middle of the read. Dropping the read's
-//! `DiskIoFuture` does not cancel the read (ringline 0.6.8): the kernel goes
+//! `DiskIoFuture` does not cancel the read (ringline 0.6.12): the kernel goes
 //! on writing into the buffer until the read completes. So the buffer cannot
 //! go back to the worker's pool when the task is dropped, or another read
 //! could be given it while the first still writes into it. Nor can it be

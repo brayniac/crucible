@@ -19,7 +19,7 @@ use crate::worker::{Phase, SharedState};
 
 use cache_core::Cache;
 use clap::Parser;
-use metriken::{AtomicHistogram, histogram::Histogram};
+use metriken::{AtomicCounterHistogram, histogram::Histogram};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -385,6 +385,11 @@ fn run_trace_replay<C: Cache>(
     print_replay_report(&outcome, internal.clone(), elapsed);
     if let Some(note) = replay::no_eviction_note(&outcome.measured, internal.as_ref()) {
         println!("note: {note}");
+    }
+    if internal.is_none() {
+        println!(
+            "note: this backend reports no internal stats, so whether the cache filled was not checked"
+        );
     }
 
     // The envelope check is a hard gate, not a warning: a point that served
@@ -796,7 +801,7 @@ fn print_summary(config: &Config) {
     }
 }
 
-fn print_latency_summary(label: &str, kind: &str, hist: &AtomicHistogram) {
+fn print_latency_summary(label: &str, kind: &str, hist: &AtomicCounterHistogram) {
     let p50 = percentile(hist, 50.0) / 1000.0;
     let p90 = percentile(hist, 90.0) / 1000.0;
     let p99 = percentile(hist, 99.0) / 1000.0;
@@ -1087,7 +1092,7 @@ fn create_heap(config: &Config) -> Result<impl Cache, Box<dyn std::error::Error>
 
 // --- Histogram helpers ---
 
-fn percentile(hist: &AtomicHistogram, p: f64) -> f64 {
+fn percentile(hist: &AtomicCounterHistogram, p: f64) -> f64 {
     if let Some(snapshot) = hist.load() {
         percentile_from_histogram(&snapshot, p)
     } else {
@@ -1104,7 +1109,7 @@ fn percentile_from_histogram(hist: &Histogram, p: f64) -> f64 {
     0.0
 }
 
-fn max_percentile(hist: &AtomicHistogram) -> f64 {
+fn max_percentile(hist: &AtomicCounterHistogram) -> f64 {
     if let Some(snapshot) = hist.load() {
         max_from_histogram(&snapshot)
     } else {

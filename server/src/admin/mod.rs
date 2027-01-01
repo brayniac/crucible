@@ -418,7 +418,9 @@ fn generate_prometheus_output(cache_stats_fn: &CacheStatsFn) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use metriken::{AtomicHistogram, GaugeGroup, HistogramGroup, ShardedCounterGroup, metric};
+    use metriken::{
+        AtomicCounterHistogram, CounterHistogramGroup, GaugeGroup, ShardedCounterGroup, metric,
+    };
 
     #[test]
     fn test_prometheus_name_sanitization() {
@@ -432,7 +434,7 @@ mod tests {
     static TEST_RING: ShardedCounterGroup = ShardedCounterGroup::new(1);
 
     #[metric(name = "crucibletest/hist")]
-    static TEST_HIST: AtomicHistogram = AtomicHistogram::new(4, 16);
+    static TEST_HIST: AtomicCounterHistogram = AtomicCounterHistogram::new(4, 16);
 
     #[test]
     fn counter_group_entries_are_exposed() {
@@ -525,7 +527,7 @@ mod tests {
     }
 
     #[metric(name = "crucibletest/wide")]
-    static TEST_WIDE: AtomicHistogram = AtomicHistogram::new(4, 64);
+    static TEST_WIDE: AtomicCounterHistogram = AtomicCounterHistogram::new(4, 64);
 
     #[test]
     fn histogram_sum_does_not_overflow() {
@@ -557,7 +559,7 @@ mod tests {
     static TEST_GAUGES: GaugeGroup = GaugeGroup::new(2);
 
     #[metric(name = "crucibletest/hists")]
-    static TEST_HISTS: HistogramGroup = HistogramGroup::new(1, 4, 16);
+    static TEST_HISTS: CounterHistogramGroup = CounterHistogramGroup::new(1, 4, 16);
 
     #[test]
     fn group_entries_share_a_type_line_and_escape_labels() {

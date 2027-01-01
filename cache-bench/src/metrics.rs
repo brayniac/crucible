@@ -2,7 +2,7 @@
 
 pub use metrics::set_thread_shard;
 use metrics::{Counter, CounterGroup};
-use metriken::{AtomicHistogram, metric};
+use metriken::{AtomicCounterHistogram, metric};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 // Counter groups
@@ -61,49 +61,49 @@ pub static CACHE_MISSES: Counter = Counter::new(&CACHE, cache::MISSES);
     name = "all_service_latency",
     description = "Service time, all operations: operation start to end (nanoseconds)"
 )]
-pub static ALL_SERVICE_LATENCY: AtomicHistogram = AtomicHistogram::new(7, 64);
+pub static ALL_SERVICE_LATENCY: AtomicCounterHistogram = AtomicCounterHistogram::new(7, 64);
 
 #[metric(
     name = "get_service_latency",
     description = "GET service time: operation start to end (nanoseconds)"
 )]
-pub static GET_SERVICE_LATENCY: AtomicHistogram = AtomicHistogram::new(7, 64);
+pub static GET_SERVICE_LATENCY: AtomicCounterHistogram = AtomicCounterHistogram::new(7, 64);
 
 #[metric(
     name = "set_service_latency",
     description = "SET service time: operation start to end (nanoseconds)"
 )]
-pub static SET_SERVICE_LATENCY: AtomicHistogram = AtomicHistogram::new(7, 64);
+pub static SET_SERVICE_LATENCY: AtomicCounterHistogram = AtomicCounterHistogram::new(7, 64);
 
 #[metric(
     name = "delete_service_latency",
     description = "DELETE service time: operation start to end (nanoseconds)"
 )]
-pub static DELETE_SERVICE_LATENCY: AtomicHistogram = AtomicHistogram::new(7, 64);
+pub static DELETE_SERVICE_LATENCY: AtomicCounterHistogram = AtomicCounterHistogram::new(7, 64);
 
 #[metric(
     name = "all_response_latency",
     description = "Response time, all operations: scheduled start to end (nanoseconds)"
 )]
-pub static ALL_RESPONSE_LATENCY: AtomicHistogram = AtomicHistogram::new(7, 64);
+pub static ALL_RESPONSE_LATENCY: AtomicCounterHistogram = AtomicCounterHistogram::new(7, 64);
 
 #[metric(
     name = "get_response_latency",
     description = "GET response time: scheduled start to end (nanoseconds)"
 )]
-pub static GET_RESPONSE_LATENCY: AtomicHistogram = AtomicHistogram::new(7, 64);
+pub static GET_RESPONSE_LATENCY: AtomicCounterHistogram = AtomicCounterHistogram::new(7, 64);
 
 #[metric(
     name = "set_response_latency",
     description = "SET response time: scheduled start to end (nanoseconds)"
 )]
-pub static SET_RESPONSE_LATENCY: AtomicHistogram = AtomicHistogram::new(7, 64);
+pub static SET_RESPONSE_LATENCY: AtomicCounterHistogram = AtomicCounterHistogram::new(7, 64);
 
 #[metric(
     name = "delete_response_latency",
     description = "DELETE response time: scheduled start to end (nanoseconds)"
 )]
-pub static DELETE_RESPONSE_LATENCY: AtomicHistogram = AtomicHistogram::new(7, 64);
+pub static DELETE_RESPONSE_LATENCY: AtomicCounterHistogram = AtomicCounterHistogram::new(7, 64);
 
 /// Largest lag of any request in the measured phase, in nanoseconds: how long
 /// after its scheduled start a request was issued. Non-zero only with a rate.
@@ -115,8 +115,8 @@ pub static NOT_ISSUED: AtomicU64 = AtomicU64::new(0);
 
 /// Service and response histograms for one operation type.
 pub struct OpLatency<'a> {
-    pub service: &'a AtomicHistogram,
-    pub response: &'a AtomicHistogram,
+    pub service: &'a AtomicCounterHistogram,
+    pub response: &'a AtomicCounterHistogram,
 }
 
 /// Where a worker records latency. The binary uses [`Recorder::global`]; tests
