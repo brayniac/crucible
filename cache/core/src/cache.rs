@@ -413,6 +413,25 @@ impl CacheLayer {
         dispatch!(self, free_segment_count())
     }
 
+    /// Merge passes of this layer in flight on other threads that each free
+    /// a segment when they end. Zero for a layer that does not merge, or
+    /// whose passes may free none (`MergeConfig::CLOCK`).
+    pub(crate) fn merges_in_flight(&self) -> usize {
+        match self {
+            CacheLayer::Ttl(layer) => layer.freeing_merges_in_flight(),
+            _ => 0,
+        }
+    }
+
+    /// Wait for one of this layer's merge passes in flight to end, within
+    /// the write's budget; see [`TtlLayer::await_merge_pass`].
+    pub(crate) fn await_merge_pass(&self) -> bool {
+        match self {
+            CacheLayer::Ttl(layer) => layer.await_merge_pass(),
+            _ => false,
+        }
+    }
+
     /// Get the total number of segments.
     pub fn total_segment_count(&self) -> usize {
         dispatch!(self, total_segment_count())
@@ -1332,6 +1351,9 @@ impl<H: Hashtable> TieredCache<H> {
         let mut attempts = 0;
         let mut waits: usize = 0;
         let mut expired = false;
+        // Each attempt may wait for another thread's merge pass: bounded in
+        // all for the write, or 64 attempts and 4,096 yields could each wait.
+        let _wait_budget = crate::layer::MergeWaitBudget::begin();
         loop {
             match layer.write_item_pinned(key, value, optional, ttl) {
                 Err(CacheError::OutOfMemory) if attempts < LAYER1_WRITE_ATTEMPTS => {}
@@ -1357,7 +1379,8 @@ impl<H: Hashtable> TieredCache<H> {
             {
                 self.evict_from_layer(disk_idx);
             }
-            if self.evict_from_layer(1)
+            if self.await_passes_in_flight(1, 0)
+                || self.evict_from_layer(1)
                 || layer.free_segment_count() > 0
                 || self.evict_from_layer_by(1, true)
             {
@@ -2923,10 +2946,38 @@ impl<H: Hashtable> TieredCache<H> {
             return Ok(());
         }
 
-        // Try to evict until we have enough space.
+        // Try to evict until we have enough space. When other threads' merge
+        // passes hold what this one could take, or will free enough, it
+        // gives up at once, as `evict_until` did when it lost a claim: the
+        // write may fit the segment being written, and those passes free a
+        // segment for the next one. Only a write that does not fit waits
+        // for them, within its budget, or evicts a segment whole. Waiting
+        // or evicting whole first, every writer that found the layer short
+        // did so, and the cache evicted more than one pass's worth, hot
+        // items included (CRUCIBLE-179).
+        let wait_budget = crate::layer::MergeWaitBudget::begin_deferring();
         let made_space = self.evict_until(self.eviction_threshold)
             || fits.is_some_and(|fits| fits())
-            || self.evict_sole_segments();
+            || (wait_budget.contended() && {
+                wait_budget.stop_deferring();
+                self.evict_until(self.eviction_threshold)
+            })
+            || self.evict_sole_segments()
+            // Nothing this write could do gave it space, and its budget for
+            // waiting is spent, while other threads' merge passes hold what
+            // it could take: wait once more for one of them, bounded by
+            // `MERGE_WAIT_LAST`, rather than refuse the SET. Each call does,
+            // so a write that retries is given it again: given once per
+            // write, more SETs were refused (CRUCIBLE-179).
+            || (layer.merges_in_flight() > 0 && {
+                wait_budget.extend_for_last_wait();
+                #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
+                crate::segment::interpose::fire(crate::segment::interpose::ENSURE_SPACE_LAST_WAIT);
+                layer.await_merge_pass()
+                    && (self.evict_until(self.eviction_threshold)
+                        || fits.is_some_and(|fits| fits()))
+            });
+        drop(wait_budget);
 
         // Timed whether or not it succeeded: a pass that ran the full attempt
         // budget and failed is the longest stall a `set` can absorb, and
@@ -2939,6 +2990,26 @@ impl<H: Hashtable> TieredCache<H> {
         } else {
             Err(CacheError::OutOfMemory)
         }
+    }
+
+    /// When the merge passes in flight on layer `layer_idx` will free enough
+    /// for it to hold more than `target` free segments, wait for one of them
+    /// to end rather than start another, and return `true`: the caller
+    /// checks again. `false` at once when they will not, or when the write's
+    /// budget for waiting is spent.
+    ///
+    /// Every writer that finds the layer short of free segments evicts.
+    /// With several at once each used to start a pass of its own, though
+    /// one pass frees the segment they all need: the rest evicted more than
+    /// was needed, the hot items of the segments they took included, and
+    /// the miss ratio rose with the number of threads (CRUCIBLE-179). When
+    /// all but one lost their claim, as before, their SETs were refused.
+    fn await_passes_in_flight(&self, layer_idx: usize, target: usize) -> bool {
+        let Some(layer) = self.layers.get(layer_idx) else {
+            return false;
+        };
+        let in_flight = layer.merges_in_flight();
+        in_flight > 0 && layer.free_segment_count() + in_flight > target && layer.await_merge_pass()
     }
 
     /// Evict layer 0's sole bucket segments until it has more than
@@ -2999,6 +3070,17 @@ impl<H: Hashtable> TieredCache<H> {
                 continue;
             }
 
+            // Passes of other writers that will free enough: wait for one.
+            if self.await_passes_in_flight(0, target) {
+                if layer.free_segment_count() > target {
+                    return true;
+                }
+                continue;
+            }
+            if crate::layer::deferred_contended() {
+                return false;
+            }
+
             // Cascading: ensure downstream layers have space (bottom-up)
             // 1. Evict from disk if full (frees disk segments)
             if let Some(disk_idx) = disk_layer_idx
@@ -3035,15 +3117,35 @@ impl<H: Hashtable> TieredCache<H> {
             //    range's one segment can still have room, and evicting
             //    one every pass loses hot items of a cache that is not
             //    stuck.
+            //
+            //    A write that defers gives up on layer 1 at once when other
+            //    threads' passes hold what it could take there, and goes on
+            //    to layer 0, as it did when it lost a claim: layer 0's
+            //    demotions then find no room and are dropped. Ending the
+            //    round there instead left layer 0 full, and every such write
+            //    waited in the second round.
             if self.layers.len() > 1
                 && let Some(layer1) = self.layers.get(1)
                 && layer1.free_segment_count() == 0
-                && !self.evict_from_layer(1)
             {
-                self.evict_from_layer_by(1, true);
+                let contended = crate::layer::deferred_contended();
+                // Deferring, the wait gives up at once and records it: then
+                // those passes free layer 1's segment, and this one merges
+                // no other run.
+                if !self.await_passes_in_flight(1, 0)
+                    && !crate::layer::deferred_contended()
+                    && !self.evict_from_layer(1)
+                {
+                    self.evict_from_layer_by(1, true);
+                }
+                if !contended {
+                    crate::layer::clear_deferred_contended();
+                }
             }
 
-            // 3. Evict from Layer 0 (demotes to Layer 1)
+            // 3. Evict from Layer 0 (demotes to Layer 1). A deferring write
+            //    that gave up here for other passes ends at the next round's
+            //    check above.
             self.evict_from_layer(0);
 
             if layer.free_segment_count() > target {
@@ -3138,7 +3240,7 @@ impl<H: Hashtable> TieredCache<H> {
                 return layer.evict_sole_segment_with_demoter(hashtable, demoter);
             }
             return match layer.evict_nonblocking_with_demoter(hashtable, demoter) {
-                EvictResult::Freed => true,
+                EvictResult::Freed | EvictResult::Waited => true,
                 EvictResult::Deferred => {
                     // Segment was pinned by readers — try emergency evict of a different segment
                     layer.emergency_evict(hashtable)
@@ -3162,6 +3264,9 @@ impl<H: Hashtable> TieredCache<H> {
                 layer.emergency_evict(self.hashtable.as_ref())
             }
             EvictResult::NoCandidate => false,
+            // Another thread's merge pass ended, which may have freed
+            // space: the caller checks again. This one evicted nothing.
+            EvictResult::Waited => return true,
         };
         if result {
             self.stats.evictions.fetch_add(1, Ordering::Relaxed);
@@ -10482,5 +10587,413 @@ mod tests {
             assert_eq!(readable, 29, "only the deleted key is gone");
             assert_eq!(cache.resident_items(), readable);
         }
+    }
+
+    /// Several threads that need space at once under `merge` are all given
+    /// it while segments can be evicted (CRUCIBLE-179).
+    ///
+    /// They all chose the same bucket's two oldest segments. The first
+    /// claimed them and merged; each other one lost the claim and gave up
+    /// its eviction attempt at once, and used up its ten while the first
+    /// pass ran: the SET failed with `OutOfMemory`, with every segment but
+    /// the two in the pass evictable. On 48e512e this test failed ten runs
+    /// of ten, debug build, with 6 to 53 of the 12,000 SETs refused. Sixteen
+    /// segments and eight writers, so all of a chain can be held by passes
+    /// at once and a write may have to wait for one to end.
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "eight threads contending for eviction: too slow under Miri to contend"
+    )]
+    fn concurrent_merge_evictions_do_not_refuse_sets() {
+        const SEGMENT: usize = 64 * 1024;
+        const THREADS: usize = 8;
+        const SETS: usize = 1500;
+        let ttl = TtlLayerBuilder::new()
+            .layer_id(0)
+            .pool_id(0)
+            .segment_size(SEGMENT)
+            .heap_size(16 * SEGMENT)
+            .config(
+                LayerConfig::new()
+                    .with_ghosts(true)
+                    .with_eviction_strategy(EvictionStrategy::Merge(MergeConfig::default())),
+            )
+            .build()
+            .expect("ttl layer");
+        let cache = TieredCacheBuilder::new(Arc::new(MultiChoiceHashtable::new(12)))
+            .with_ttl_layer(ttl)
+            .build();
+        let value = vec![b'v'; 2048];
+        let ttl = Duration::from_secs(3600);
+        let start = std::sync::Barrier::new(THREADS);
+        let refused: usize = std::thread::scope(|s| {
+            let writers: Vec<_> = (0..THREADS)
+                .map(|t| {
+                    let (cache, value, start) = (&cache, &value, &start);
+                    s.spawn(move || {
+                        start.wait();
+                        (0..SETS)
+                            .filter(|i| {
+                                let key = format!("t{t}-{i:05}");
+                                cache.set(key.as_bytes(), value, b"", ttl).is_err()
+                            })
+                            .count()
+                    })
+                })
+                .collect();
+            writers.into_iter().map(|w| w.join().expect("writer")).sum()
+        });
+        assert_eq!(refused, 0, "{refused} of {} SETs refused", THREADS * SETS);
+    }
+
+    /// A writer that finds the layer short of space while other writers'
+    /// merge passes will free enough waits for one of them, and evicts
+    /// nothing of its own (CRUCIBLE-179): each starting a pass of its own
+    /// evicted more than was needed, hot items included.
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "waits on another thread for up to a millisecond per try"
+    )]
+    fn a_writer_waits_for_passes_in_flight_that_will_free_enough() {
+        const SEGMENT: usize = 64 * 1024;
+        let build = || {
+            let ttl = TtlLayerBuilder::new()
+                .layer_id(0)
+                .pool_id(0)
+                .segment_size(SEGMENT)
+                .heap_size(8 * SEGMENT)
+                .config(
+                    LayerConfig::new()
+                        .with_eviction_strategy(EvictionStrategy::Merge(MergeConfig::default())),
+                )
+                .build()
+                .expect("ttl layer");
+            let cache = TieredCacheBuilder::new(Arc::new(MultiChoiceHashtable::new(8)))
+                .with_ttl_layer(ttl)
+                .build();
+            let value = vec![b'v'; 16 * 1024];
+            for i in 0..4 * 8 {
+                cache
+                    .set(
+                        format!("k{i}").as_bytes(),
+                        &value,
+                        b"",
+                        Duration::from_secs(3600),
+                    )
+                    .expect("set");
+            }
+            cache
+        };
+        // The thread that ends passes may not run within a wait's
+        // millisecond on a loaded machine: then the writer evicts, and the
+        // next try is on a new cache.
+        let waited = (0..20).any(|_| {
+            let cache = build();
+            let CacheLayer::Ttl(layer) = &cache.layers[0] else {
+                panic!("a TTL layer");
+            };
+            let free = layer.free_segment_count();
+            let evicted = cache.stats().evictions.load(Ordering::Relaxed);
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            let made_space = std::thread::scope(|s| {
+                s.spawn(|| {
+                    let _held = crate::layer::MergeInFlight::enter(layer);
+                    while !stop.load(Ordering::Relaxed) {
+                        drop(crate::layer::MergeInFlight::enter(layer));
+                        std::thread::yield_now();
+                    }
+                });
+                while layer.merges_in_flight() == 0 {
+                    std::thread::yield_now();
+                }
+                // Short of one segment, with one pass in flight to free it.
+                let made_space = cache.evict_until(free);
+                stop.store(true, Ordering::Relaxed);
+                made_space
+            });
+            !made_space
+                && cache.stats().evictions.load(Ordering::Relaxed) == evicted
+                && layer.free_segment_count() == free
+        });
+        assert!(waited, "the writer evicted in each of 20 tries");
+    }
+
+    /// An eviction that waited for another thread's merge pass to end
+    /// evicted nothing itself, and is not counted as an eviction.
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "waits on another thread for up to a millisecond per try"
+    )]
+    fn a_wait_for_another_pass_is_not_counted_as_an_eviction() {
+        const SEGMENT: usize = 64 * 1024;
+        const TTL: Duration = Duration::from_secs(3600);
+        let ttl = TtlLayerBuilder::new()
+            .layer_id(0)
+            .pool_id(0)
+            .segment_size(SEGMENT)
+            .heap_size(8 * SEGMENT)
+            .config(
+                LayerConfig::new()
+                    .with_eviction_strategy(EvictionStrategy::Merge(MergeConfig::default())),
+            )
+            .build()
+            .expect("ttl layer");
+        let cache = TieredCacheBuilder::new(Arc::new(MultiChoiceHashtable::new(8)))
+            .with_ttl_layer(ttl)
+            .build();
+        let CacheLayer::Ttl(layer) = &cache.layers[0] else {
+            panic!("a TTL layer");
+        };
+        let value = vec![b'v'; 30_000];
+        for i in 0..6 {
+            cache
+                .set(format!("k{i}").as_bytes(), &value, b"", TTL)
+                .expect("set");
+        }
+        layer.claim_all_but_tail_for_test(TTL);
+        let evicted = cache.stats().evictions.load(Ordering::Relaxed);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let waited = std::thread::scope(|s| {
+            s.spawn(|| {
+                let _held = crate::layer::MergeInFlight::enter(layer);
+                while !stop.load(Ordering::Relaxed) {
+                    drop(crate::layer::MergeInFlight::enter(layer));
+                    std::thread::yield_now();
+                }
+            });
+            while layer.merges_in_flight() == 0 {
+                std::thread::yield_now();
+            }
+            let waited = (0..100).any(|_| self::tests_evict_layer0(&cache));
+            stop.store(true, Ordering::Relaxed);
+            waited
+        });
+        assert!(waited, "no eviction waited");
+        assert_eq!(cache.stats().evictions.load(Ordering::Relaxed), evicted);
+    }
+
+    fn tests_evict_layer0(cache: &TieredCache<MultiChoiceHashtable>) -> bool {
+        cache.evict_from_layer(0)
+    }
+
+    /// An `s3fifo`-shaped cache for the contended-merge tests: a FIFO small
+    /// queue of 4 segments and a `merge` main cache of 8 (2 of them
+    /// spares), both filled, no item indexed.
+    fn contended_two_layers() -> TieredCache<MultiChoiceHashtable> {
+        const SEGMENT: usize = 64 * 1024;
+        let fifo = FifoLayerBuilder::new()
+            .layer_id(0)
+            .pool_id(0)
+            .segment_size(SEGMENT)
+            .heap_size(4 * SEGMENT)
+            .config(LayerConfig::new().with_next_layer(1))
+            .build()
+            .expect("fifo layer");
+        let main = TtlLayerBuilder::new()
+            .layer_id(1)
+            .pool_id(1)
+            .segment_size(SEGMENT)
+            .heap_size(8 * SEGMENT)
+            .spare_capacity(2)
+            .config(
+                LayerConfig::new()
+                    .with_eviction_strategy(EvictionStrategy::Merge(MergeConfig::default())),
+            )
+            .build()
+            .expect("ttl layer");
+        let cache = TieredCacheBuilder::new(Arc::new(MultiChoiceHashtable::new(8)))
+            .with_fifo_layer(fifo)
+            .with_ttl_layer(main)
+            .build();
+        let value = vec![b'v'; 30_000];
+        for (l, layer) in cache.layers.iter().enumerate() {
+            for i in 0.. {
+                if layer.free_segment_count() == usize::from(l == 0) {
+                    break;
+                }
+                layer
+                    .write_item(format!("l{l}-{i}").as_bytes(), &value, b"", CONTENDED_TTL)
+                    .expect("write");
+            }
+        }
+        cache
+    }
+
+    const CONTENDED_TTL: Duration = Duration::from_secs(3600);
+
+    fn main_cache(cache: &TieredCache<MultiChoiceHashtable>) -> &crate::layer::TtlLayer {
+        let CacheLayer::Ttl(layer) = &cache.layers[1] else {
+            panic!("a TTL main cache");
+        };
+        layer
+    }
+
+    /// A deferring write that finds layer 1 full while another thread's
+    /// merge pass there will free a segment gives up on layer 1 at once,
+    /// and merges no other run of it: that pass frees the segment layer 0's
+    /// demotions need. Merging another run too evicted more of the main
+    /// cache than was needed (CRUCIBLE-179: the miss ratio of `s3fifo` was
+    /// 0.5 points worse than main's with 16 threads).
+    #[test]
+    fn a_deferring_write_merges_no_more_of_layer_1_round_a_pass_in_flight() {
+        let cache = contended_two_layers();
+        let main = main_cache(&cache);
+        assert_eq!(main.free_segment_count(), 0, "layer 1 full");
+        main.claim_head_for_test(CONTENDED_TTL, 2);
+        let _pass = crate::layer::MergeInFlight::enter(main);
+        let before = main.chain_states_for_test(CONTENDED_TTL);
+        assert!(before.len() >= 5, "{before:?}");
+        let free = cache.layers[0].free_segment_count();
+        {
+            let _budget = crate::layer::MergeWaitBudget::begin_deferring();
+            cache.evict_until(free);
+        }
+        assert_eq!(
+            main.chain_states_for_test(CONTENDED_TTL),
+            before,
+            "layer 1 merged another run"
+        );
+    }
+
+    /// A single layer of 16 segments merging by `merge`, filled with one TTL
+    /// range's items, none indexed, until `free` segments are left.
+    fn filled_layer0(merge: MergeConfig, free: usize) -> TieredCache<MultiChoiceHashtable> {
+        const SEGMENT: usize = 64 * 1024;
+        let ttl = TtlLayerBuilder::new()
+            .layer_id(0)
+            .pool_id(0)
+            .segment_size(SEGMENT)
+            .heap_size(16 * SEGMENT)
+            .config(LayerConfig::new().with_eviction_strategy(EvictionStrategy::Merge(merge)))
+            .build()
+            .expect("ttl layer");
+        let cache = TieredCacheBuilder::new(Arc::new(MultiChoiceHashtable::new(8)))
+            .with_ttl_layer(ttl)
+            .build();
+        let value = vec![b'v'; 30_000];
+        for i in 0.. {
+            if cache.layers[0].free_segment_count() == free {
+                break;
+            }
+            cache.layers[0]
+                .write_item(format!("k{i}").as_bytes(), &value, b"", CONTENDED_TTL)
+                .expect("write");
+        }
+        cache
+    }
+
+    fn ttl_layer0(cache: &TieredCache<MultiChoiceHashtable>) -> &crate::layer::TtlLayer {
+        let CacheLayer::Ttl(layer) = &cache.layers[0] else {
+            panic!("a TTL layer");
+        };
+        layer
+    }
+
+    /// A deferring write that finds passes in flight on layer 0 that will
+    /// free enough gives up at once, evicting nothing: those passes free
+    /// the segment the next write needs. Going on to merge another run, or
+    /// to evict layer 1, evicted more than was needed (CRUCIBLE-179).
+    #[test]
+    fn a_deferring_write_evicts_nothing_round_passes_that_will_free_enough() {
+        // One free segment: a spare for a pass of its own.
+        let cache = filled_layer0(MergeConfig::default(), 1);
+        let layer = ttl_layer0(&cache);
+        layer.claim_head_for_test(CONTENDED_TTL, 2);
+        let _pass = crate::layer::MergeInFlight::enter(layer);
+        let before = layer.chain_states_for_test(CONTENDED_TTL);
+        let free = layer.free_segment_count();
+        let made_space = {
+            let _budget = crate::layer::MergeWaitBudget::begin_deferring();
+            cache.evict_until(free)
+        };
+        assert!(!made_space);
+        assert_eq!(layer.chain_states_for_test(CONTENDED_TTL), before);
+        assert_eq!(layer.free_segment_count(), free);
+    }
+
+    /// 6b26c76: a `MergeConfig::CLOCK` pass in flight, which may free no
+    /// segment, is neither waited on nor given up for: a deferring write
+    /// evicts at once. Taken for one that frees a segment, it left the
+    /// write with nothing freed.
+    #[test]
+    fn a_deferring_write_does_not_give_up_for_a_clock_pass() {
+        let cache = filled_layer0(MergeConfig::CLOCK, 0);
+        let layer = ttl_layer0(&cache);
+        let _pass = crate::layer::MergeInFlight::enter(layer);
+        assert_eq!(cache.layers[0].merges_in_flight(), 0);
+        let free = layer.free_segment_count();
+        let made_space = {
+            let _budget = crate::layer::MergeWaitBudget::begin_deferring();
+            cache.evict_until(free)
+        };
+        assert!(made_space, "nothing evicted");
+        assert!(layer.free_segment_count() > free);
+    }
+
+    /// dce6707: contention in layer 1 does not end a deferring write's
+    /// round: layer 0 is evicted, and the next round runs. Ended there,
+    /// layer 0 stayed short and every such write waited in its second
+    /// round.
+    #[test]
+    fn contention_in_layer_1_does_not_end_a_deferring_round() {
+        let cache = contended_two_layers();
+        let main = main_cache(&cache);
+        main.claim_head_for_test(CONTENDED_TTL, 2);
+        let _pass = crate::layer::MergeInFlight::enter(main);
+        // Two rounds' worth: one layer-0 eviction is not enough.
+        let target = cache.layers[0].free_segment_count() + 1;
+        let made_space = {
+            let _budget = crate::layer::MergeWaitBudget::begin_deferring();
+            cache.evict_until(target)
+        };
+        assert!(made_space, "the round ended at layer 1's contention");
+        assert!(cache.layers[0].free_segment_count() > target);
+    }
+
+    /// After its last wait for a pass in flight, a reservation that no
+    /// eviction gave space is made if its item now fits the segment being
+    /// written: another writer may have opened one while it waited. Refused,
+    /// the server receives the value into a buffer; a SET writes its item
+    /// whatever `ensure_space` answers.
+    #[cfg(not(feature = "shuttle"))]
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "a wait runs on the clock to its deadline: too slow under Miri"
+    )]
+    fn a_reservation_that_fits_after_its_last_wait_is_made() {
+        use crate::segment::interpose;
+        const OTHER_TTL: Duration = Duration::from_secs(60);
+        let cache = filled_layer0(MergeConfig::default(), 1);
+        let layer = ttl_layer0(&cache);
+        layer.claim_all_but_tail_for_test(CONTENDED_TTL);
+        let pass = crate::layer::MergeInFlight::enter(layer);
+        let cache_ptr: *const TieredCache<MultiChoiceHashtable> = &cache;
+        let (mut last, mut opened) = (false, false);
+        let hook = interpose::install(Box::new(move |phase| {
+            // SAFETY: `cache` outlives `hook`, which uninstalls this.
+            let cache = unsafe { &*cache_ptr };
+            match phase {
+                interpose::ENSURE_SPACE_LAST_WAIT => last = true,
+                interpose::MERGE_WAIT_YIELD if last => {
+                    // Another writer opens a segment of the write's TTL
+                    // range with the layer's last free one.
+                    if !std::mem::replace(&mut opened, true) {
+                        cache.layers[0]
+                            .write_item(b"other", b"v", b"", OTHER_TTL)
+                            .expect("write");
+                    }
+                    drop(crate::layer::MergeInFlight::enter(ttl_layer0(cache)));
+                }
+                _ => {}
+            }
+        }));
+        let result = cache.begin_segment_set(b"key", 5, OTHER_TTL);
+        drop(hook);
+        drop(pass);
+        assert!(result.is_ok(), "{:?}", result.err());
     }
 }
