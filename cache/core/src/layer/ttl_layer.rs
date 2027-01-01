@@ -201,7 +201,7 @@ impl MergeWaitBudget {
     pub(crate) fn extend_for_last_wait(&self) {
         let deadline = std::time::Instant::now() + MERGE_WAIT_LAST;
         WRITE_WAIT.with(|wait| {
-            if let Some(w) = wait.get() {
+            if wait.get().is_some() {
                 wait.set(Some(WriteWait {
                     deadline: Some(deadline),
                     deferring: false,
