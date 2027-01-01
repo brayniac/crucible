@@ -116,7 +116,7 @@ sqpoll = false
 # Admin server: /health, /ready and Prometheus metrics at /metrics. Without
 # an address, none is started. An address that cannot be bound stops the
 # proxy at start.
-address = "0.0.0.0:9090"
+address = "127.0.0.1:9091"
 
 [logging]
 # Log level: "error", "warn", "info", "debug", "trace"

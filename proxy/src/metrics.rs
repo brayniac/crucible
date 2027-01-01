@@ -37,13 +37,19 @@ pub static CLIENT_CONNECTIONS: Gauge = Gauge::new();
 #[metric(name = "proxy_client_commands")]
 pub static CLIENT_COMMANDS: Counter = Counter::new(&CLIENT, client::COMMANDS);
 
-/// Client requests the proxy could not parse, and answered with an error.
+/// Client requests the parser refused, and answered with an error: broken
+/// framing, a command it does not know, or wrong arguments. A request over
+/// the size limit is not counted.
 #[metric(name = "proxy_parse_errors")]
 pub static PARSE_ERRORS: Counter = Counter::new(&CLIENT, client::PARSE_ERRORS);
 
-/// Commands sent to a backend, each attempt counted: a command sent again
-/// over a new connection counts twice, and a GET sent with its PTTL once.
-/// PING and commands the proxy does not support are answered without one.
+/// Attempts to run a client's command on a backend, counted when the attempt
+/// ends; one whose client leaves before then is not counted. An attempt on a
+/// connection that had closed counts although nothing was sent, and so does
+/// the attempt that follows it. A GET sent with its PTTL counts once, also if
+/// the GET is then sent again alone. AUTH and the proxy's own PTTL probes are
+/// not counted. PING and commands the proxy does not support are answered
+/// without a backend.
 #[metric(name = "proxy_backend_requests")]
 pub static BACKEND_REQUESTS: Counter = Counter::new(&BACKEND, backend::REQUESTS);
 

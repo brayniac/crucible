@@ -319,12 +319,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `/metrics` there, in the format of `crucible-server`'s admin server (shared with it), with the
   proxy's metrics and ringline's; an address that cannot be bound stops the proxy at start. Without
   it, nothing listens: the option now has no default (it was `0.0.0.0:9090`, where nothing
-  listened either). Of the proxy's metrics, all but `proxy_cache_set_errors` were never updated;
-  `proxy_client_connections`, `proxy_client_commands`, `proxy_parse_errors`,
-  `proxy_backend_requests`, `proxy_backend_responses`, `proxy_cache_hits` and `proxy_cache_misses`
-  now count. A configuration that already sets the option, such as one made from `--print-config`
-  (`0.0.0.0:9090`), opens that port after the upgrade, and the proxy does not start if another
-  process, such as a `crucible-server` on the same host, has it. Affects v0.2.10 to v0.5.1
+  listened either). The metrics `proxy_client_connections`, `proxy_client_commands`,
+  `proxy_parse_errors`, `proxy_backend_requests`, `proxy_backend_responses`, `proxy_cache_hits` and
+  `proxy_cache_misses` had also stopped counting in v0.4.0 (and, with the async worker, stayed at 0
+  in v0.3.5 to v0.3.8); they count again. A configuration that already sets the option, such as
+  one made from `--print-config` (`0.0.0.0:9090`), opens that port after the upgrade, and the
+  proxy does not start if another process, such as a `crucible-server` on the same host, has it.
+  The ignored address affects v0.2.10 to v0.5.1, the counters v0.4.0 to v0.5.1
 - Proxy: a request with a value longer than 1 MiB, such as a SET, was refused as a protocol error
   and the client's connection closed. A client's values may now be up to 512 MiB, Redis's default
   `proto-max-bulk-len`. A command longer than 64 KB is now sent to the backend in pieces, so that
