@@ -14,6 +14,8 @@ static ERROR: CounterGroup = CounterGroup::new();
 pub mod connection {
     pub const ACCEPTED: usize = 0;
     pub const ZC_COPY_FALLBACKS: usize = 1;
+    pub const ZC_PAUSES: usize = 2;
+    pub const ZC_RESUMES: usize = 3;
 }
 
 /// Counter slot indices for request metrics.
@@ -145,9 +147,21 @@ pub static SEND_FAILURES: Counter = Counter::new(&ERROR, error::SEND_FAILURES);
 
 #[metric(
     name = "zero_copy_fallbacks",
-    description = "Replies sent by copy because the zero-copy memlock budget was spent"
+    description = "Replies sent by copy because the zero-copy memlock budget was spent, or because zero copy was paused after the kernel refused a zero-copy send for want of memory"
 )]
 pub static ZC_COPY_FALLBACKS: Counter = Counter::new(&CONNECTION, connection::ZC_COPY_FALLBACKS);
+
+#[metric(
+    name = "zero_copy_pauses",
+    description = "Times zero-copy sends were paused, or the pause was lengthened, because the kernel refused one for want of locked memory (RLIMIT_MEMLOCK, shared by every process of the user); replies go by copy meanwhile"
+)]
+pub static ZC_PAUSES: Counter = Counter::new(&CONNECTION, connection::ZC_PAUSES);
+
+#[metric(
+    name = "zero_copy_resumes",
+    description = "Times zero-copy sends resumed after a pause, when a zero-copy send succeeded again"
+)]
+pub static ZC_RESUMES: Counter = Counter::new(&CONNECTION, connection::ZC_RESUMES);
 
 /// Reason for closing a connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

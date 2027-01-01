@@ -384,20 +384,8 @@ impl HashStorage {
             return (0, false);
         }
 
+        let cleared = self.clear(idx);
         let slot = &self.slots[idx as usize];
-
-        // Clear the data
-        let (freed, live) = {
-            let mut guard = slot.data.write();
-            guard.take().map_or((0, false), |data| {
-                let live =
-                    !data.fields.is_empty() && !(data.expire_at != 0 && is_expired(data.expire_at));
-                (data.size(), live)
-            })
-        };
-
-        // Increment generation for ABA protection
-        slot.increment_generation();
 
         // Decrement occupied count
         self.occupied_count.fetch_sub(1, Ordering::Relaxed);
@@ -419,6 +407,37 @@ impl HashStorage {
                 Err(_) => spin_loop(),
             }
         }
+        cleared
+    }
+
+    /// Free the hash in slot `idx`, as [`Self::deallocate`] does, but keep
+    /// the slot allocated to the caller rather than put it on the free list:
+    /// a create that evicted for a slot takes the one it freed, and no other
+    /// create can take it first. Its generation is bumped, so the caller
+    /// reads the new one from the slot. Returns what `deallocate` returns.
+    pub fn reclaim(&self, idx: u32) -> (usize, bool) {
+        if idx as usize >= self.slots.len() {
+            return (0, false);
+        }
+        self.clear(idx)
+    }
+
+    /// Take the data out of slot `idx`, in bounds, and bump its generation.
+    fn clear(&self, idx: u32) -> (usize, bool) {
+        let slot = &self.slots[idx as usize];
+
+        // Clear the data
+        let (freed, live) = {
+            let mut guard = slot.data.write();
+            guard.take().map_or((0, false), |data| {
+                let live =
+                    !data.fields.is_empty() && !(data.expire_at != 0 && is_expired(data.expire_at));
+                (data.size(), live)
+            })
+        };
+
+        // Increment generation for ABA protection
+        slot.increment_generation();
         (freed, live)
     }
 
@@ -1106,6 +1125,26 @@ mod tests {
             assert_eq!(setter.join().unwrap(), None);
         });
         assert_eq!(storage.expire_at(idx, slot.generation(), b"k"), Some(0));
+    }
+
+    /// `reclaim` frees a slot's hash as `deallocate` does but keeps the slot
+    /// off the free list: a table with one slot stays full, and the slot
+    /// is empty under a new generation.
+    #[test]
+    fn reclaim_keeps_the_slot_for_the_caller() {
+        let storage = HashStorage::new(1);
+        let (idx, _) = storage.allocate().unwrap();
+        let generation = storage.init_slot(idx, b"k", None, 1).unwrap();
+        let (freed, live) = storage.reclaim(idx);
+        assert_eq!((freed, live), (b"k".len() + 16, false));
+        assert!(
+            storage.allocate().is_none(),
+            "the slot was freed for anyone"
+        );
+        assert!(!storage.is_slot_occupied(idx));
+        assert_ne!(storage.get(idx).unwrap().generation(), generation);
+        assert_eq!(storage.get_key(idx, generation), None);
+        assert_eq!(storage.occupied(), 1);
     }
 
     #[test]

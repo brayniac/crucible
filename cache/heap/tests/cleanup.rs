@@ -57,10 +57,16 @@ fn run(policy: EvictionPolicy) {
                             let _ = cache.prepend(&key, b"p");
                         }
                         5 | 12 | 13 => {
-                            if let Some((_, token)) = cache.get_with_cas(&key)
-                                && cache.cas(&key, b"2", TTL, token) == Ok(false)
-                            {
-                                lost_cas.fetch_add(1, Ordering::Relaxed);
+                            if let Some((_, token)) = cache.get_with_cas(&key) {
+                                // Now and then let another thread write in
+                                // between, so that CASs lose races also where
+                                // the threads share few CPUs.
+                                if (rng >> 40).is_multiple_of(64) {
+                                    std::thread::yield_now();
+                                }
+                                if cache.cas(&key, b"2", TTL, token) == Ok(false) {
+                                    lost_cas.fetch_add(1, Ordering::Relaxed);
+                                }
                             }
                         }
                         6 => {

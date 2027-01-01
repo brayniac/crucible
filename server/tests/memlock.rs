@@ -178,6 +178,7 @@ address = "127.0.0.1:{metrics}"
     let (stdout, stderr) = common::child_output(&output_path);
     cmd.arg(&config).stdout(stdout).stderr(stderr);
     cmd.env_remove("CRUCIBLE_ZERO_COPY_BUDGET")
+        .env_remove("CRUCIBLE_ZERO_COPY_PAUSE_MS")
         .env_remove("CRUCIBLE_SEND_POOL_SLOTS");
     for (k, v) in env {
         cmd.env(k, v);
@@ -593,15 +594,21 @@ fn clients_that_never_read_leave_room_for_small_replies() {
 
 /// The `connections_active` gauge.
 fn connections_active(server: &Server) -> i64 {
+    metric(server, "connections_active")
+}
+
+/// A metric of the server, as its metrics endpoint gives it.
+fn metric(server: &Server, name: &str) -> i64 {
     let mut s = TcpStream::connect(server.metrics).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     s.write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         .unwrap();
     let mut body = String::new();
     s.read_to_string(&mut body).unwrap();
+    let prefix = format!("{name} ");
     body.lines()
-        .find_map(|l| l.strip_prefix("connections_active "))
-        .unwrap_or_else(|| panic!("no connections_active in {body}"))
+        .find_map(|l| l.strip_prefix(prefix.as_str()))
+        .unwrap_or_else(|| panic!("no {name} in {body}"))
         .trim()
         .parse()
         .unwrap()
@@ -724,4 +731,190 @@ fn the_soft_limit_is_raised_to_the_hard_limit() {
     // "Max locked memory <soft> <hard> bytes"
     let (now_soft, now_hard) = (fields[3], fields[4]);
     assert_eq!(now_soft, now_hard, "{line}");
+}
+
+// ── Another process holds the allowance ─────────────────────────────────
+//
+// Every process of the user shares the allowance, so the server's budget
+// cannot keep its sends within it. These tests lower the soft limit of the
+// server alone, after it has started, below what its rings are already
+// charged: every zero-copy send then fails, as when other processes of the
+// user hold the allowance, and the allowance itself is not touched.
+
+/// Set the server's soft `RLIMIT_MEMLOCK` to `soft` bytes, or back to its
+/// hard limit.
+fn set_soft_memlock(server: &Server, soft: Option<u64>) {
+    let pid = server.child.id() as libc::pid_t;
+    let mut rl = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: valid pointers; a process may lower the soft limit of another
+    // process of its user, and raise it back up to the hard limit.
+    unsafe {
+        assert_eq!(
+            libc::prlimit(pid, libc::RLIMIT_MEMLOCK, std::ptr::null(), &mut rl),
+            0
+        );
+        rl.rlim_cur = soft.map_or(rl.rlim_max, |s| s as libc::rlim_t);
+        assert_eq!(
+            libc::prlimit(pid, libc::RLIMIT_MEMLOCK, &rl, std::ptr::null_mut()),
+            0,
+            "prlimit: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+}
+
+/// One page: less than the server's rings alone are charged.
+const SQUEEZED: u64 = 4096;
+
+/// The first round of GETs after the allowance is gone: its zero-copy sends
+/// fail, and its connection is closed after a prefix of the right replies.
+fn first_refused_round(server: &Server) {
+    let failures = metric(server, "send_failures");
+    let (_s, got, want, end) = pipelined_gets(server.addr);
+    assert!(
+        got == want[..got.len().min(want.len())],
+        "a reply came out of place after {} bytes",
+        got.iter().zip(&want).take_while(|(a, b)| a == b).count()
+    );
+    assert_ne!(
+        end,
+        End::Stalled,
+        "the replies stalled after {} bytes",
+        got.len()
+    );
+    assert!(
+        metric(server, "send_failures") > failures,
+        "no send was refused: the limit did not bite, so the test tested nothing"
+    );
+}
+
+/// Once a zero-copy send has been refused for want of memory, the large
+/// replies after it go by copy: every one arrives in full and in order, and
+/// no more sends fail.
+#[test]
+#[serial]
+fn large_replies_arrive_in_full_after_a_zero_copy_send_is_refused() {
+    if skip() {
+        return;
+    }
+    // No probe during the test.
+    let server = start_with(
+        None,
+        &[("CRUCIBLE_ZERO_COPY_PAUSE_MS", "600000")],
+        SMALL_SEGMENTS,
+    );
+    load(server.addr);
+    set_soft_memlock(&server, Some(SQUEEZED));
+    first_refused_round(&server);
+    let failures = metric(&server, "send_failures");
+    for round in 1..4 {
+        let (_s, got, want, end) = pipelined_gets(server.addr);
+        assert!(
+            got == want[..got.len().min(want.len())],
+            "round {round}: a reply came out of place after {} bytes",
+            got.iter().zip(&want).take_while(|(a, b)| a == b).count()
+        );
+        assert_eq!(
+            end,
+            End::Full,
+            "round {round}: {} of {KEYS} replies arrived",
+            got.len() as f64 / reply(0).len() as f64
+        );
+    }
+    assert_eq!(metric(&server, "send_failures"), failures);
+    assert_eq!(metric(&server, "zero_copy_pauses"), 1);
+    assert_eq!(metric(&server, "zero_copy_resumes"), 0);
+    set_soft_memlock(&server, None);
+}
+
+/// When the allowance is free again, zero copy resumes: the first send after
+/// the pause probes, and `zero_copy_resumes` counts its success.
+#[test]
+#[serial]
+fn zero_copy_resumes_once_the_allowance_is_free() {
+    if skip() {
+        return;
+    }
+    let server = start_with(
+        None,
+        &[("CRUCIBLE_ZERO_COPY_PAUSE_MS", "200")],
+        SMALL_SEGMENTS,
+    );
+    load(server.addr);
+    set_soft_memlock(&server, Some(SQUEEZED));
+    first_refused_round(&server);
+    set_soft_memlock(&server, None);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while metric(&server, "zero_copy_resumes") == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "zero copy did not resume (if this machine runs other io_uring \
+             programs as this user, they share the allowance)"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+        let (_s, got, want, end) = pipelined_gets(server.addr);
+        assert!(got == want[..got.len()], "a reply came out of place");
+        assert_eq!(end, End::Full, "a send failed with the allowance free");
+    }
+    // Zero copy is in use again: a reply within the budget is not sent by
+    // copy.
+    let fallbacks = metric(&server, "zero_copy_fallbacks");
+    let mut s = TcpStream::connect(server.addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s.write_all(&cmd(&[b"GET", b"k0"])).unwrap();
+    let mut got = vec![0u8; reply(0).len()];
+    s.read_exact(&mut got).unwrap();
+    assert!(got == reply(0));
+    assert_eq!(metric(&server, "zero_copy_fallbacks"), fallbacks);
+}
+
+/// A reply of a 2 KB value once the pause has run out: ringline sends a
+/// batch that small by copy, so it must not be the probe. Were it, it would
+/// succeed and end the pause though the allowance is still used up.
+#[test]
+#[serial]
+fn a_small_reply_after_the_pause_does_not_end_it() {
+    if skip() {
+        return;
+    }
+    let server = start_with(
+        None,
+        &[("CRUCIBLE_ZERO_COPY_PAUSE_MS", "200")],
+        SMALL_SEGMENTS,
+    );
+    load(server.addr);
+    let small = format!("{:02048}", 7).into_bytes();
+    let mut s = TcpStream::connect(server.addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s.write_all(&cmd(&[b"SET", b"small", &small])).unwrap();
+    let mut ok = [0u8; 5];
+    s.read_exact(&mut ok).unwrap();
+    assert_eq!(&ok, b"+OK\r\n");
+    set_soft_memlock(&server, Some(SQUEEZED));
+    first_refused_round(&server);
+    assert_eq!(metric(&server, "zero_copy_pauses"), 1);
+    std::thread::sleep(Duration::from_millis(400));
+    let mut want = b"$2048\r\n".to_vec();
+    want.extend_from_slice(&small);
+    want.extend_from_slice(b"\r\n");
+    for _ in 0..3 {
+        s.write_all(&cmd(&[b"GET", b"small"])).unwrap();
+        let mut got = vec![0u8; want.len()];
+        s.read_exact(&mut got).unwrap();
+        assert!(got == want, "wrong reply to the small GET");
+    }
+    assert_eq!(
+        metric(&server, "zero_copy_resumes"),
+        0,
+        "a reply sent by copy ended the pause"
+    );
+    // The probe is still to come: a large reply takes it, is refused, and
+    // the pause begins again.
+    let _ = pipelined_gets(server.addr);
+    assert_eq!(metric(&server, "zero_copy_pauses"), 2);
+    assert_eq!(metric(&server, "zero_copy_resumes"), 0);
+    set_soft_memlock(&server, None);
 }
