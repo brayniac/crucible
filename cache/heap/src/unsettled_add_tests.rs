@@ -192,7 +192,7 @@ fn an_sadd_beside_a_create_takes_effect_or_is_refused() {
 fn expires_soon(cache: &HeapCache, key: &[u8]) -> bool {
     matches!(
         cache.expiry(key),
-        cache_core::KeyExpiry::At(t) if t < (entry::current_time_secs() + 60).into()
+        cache_core::KeyExpiry::At(t) if t < entry::current_time_secs() + 60
     )
 }
 
