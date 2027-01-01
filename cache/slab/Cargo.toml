@@ -5,7 +5,7 @@ authors.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Memcached-style slab allocator cache with per-object LRU eviction"
+description = "Memcached-style slab allocator cache with slab-level eviction (LRA, LRC or random)"
 
 [features]
 default = []

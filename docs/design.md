@@ -238,14 +238,13 @@ The segment backend supports optional disk tiering for extended capacity beyond 
 │   Disk Layer    │  ← Warm data, slower but larger
 │  (mmap'd file)  │
 └─────────────────┘
-         │ promote (on access if freq > threshold)
-         ▲
 ```
 
 When enabled:
 - Items evicted from RAM are **demoted** to disk instead of discarded
-- On disk hit, items with frequency above threshold are **promoted** back to RAM
-- Effectively gives you a much larger cache with RAM-speed access for hot data
+- A disk hit is served from disk. The item is not promoted back to RAM; only a later write of
+  the key stores it in RAM again. `[cache.disk] promotion_threshold` is accepted and has no effect
+- Effectively gives you a much larger cache; items served from disk are slower than RAM hits
 
 The slab and heap backends do not support disk tiering; a configuration that enables it is refused at startup.
 

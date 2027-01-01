@@ -36,6 +36,7 @@ hugepage = "none"
 
 # SET eviction retry timeout in microseconds (async server only).
 # 0 = disable, default: 1000 (1ms).
+# A SET of 64 KiB or more is not retried; see example.toml.
 # set_retry_timeout_us = 1000
 
 # Disk tier configuration — Direct I/O (default)
@@ -47,8 +48,8 @@ io_backend = "directio"
 path = "/var/cache/crucible/disk.dat"
 # Total size of disk storage
 size = "100GB"
-# Frequency threshold for promotion from disk to RAM
-# Items accessed more than this many times while on disk will be promoted
+# No effect: accepted but unused. A disk hit is served from disk and the item
+# is not promoted back to RAM; a later write of the key stores it in RAM.
 promotion_threshold = 2
 # Synchronization mode (mmap backend only):
 #   "sync"  - fsync after each write (safest, slowest)
@@ -68,7 +69,7 @@ recover_on_startup = false
 # nvme_device = "/dev/ng0n1"    # NVMe generic character device
 # nvme_nsid = 1                 # NVMe namespace ID
 # size = "100GB"
-# promotion_threshold = 2
+# promotion_threshold = 2     # No effect (see above)
 
 # Protocol listener (only one listener is supported)
 [[listener]]

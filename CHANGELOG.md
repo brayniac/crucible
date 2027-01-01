@@ -312,16 +312,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   memcached closes it. Affects v0.2.0 to v0.5.1
 
 ### Fixed
-- `[uring] sqpoll = true` is refused when the config is loaded, by `crucible-server` and
-  `ping-server` alike, with a message that says why, and the process exits with status 1. The
-  io_uring runtime (ringline 0.6.8, and 0.6.12 now) sets every worker's ring up with
-  `IORING_SETUP_COOP_TASKRUN` and adds `IORING_SETUP_SQPOLL` for the option; the kernel refuses
-  that pair, so `io_uring_setup(2)` failed with `EINVAL` and the server did not start, with a
-  message blaming the kernel's age. Every released version from 0.2.18 to 0.5.1 fails that way
-  (0.2.18 unless `io_engine = "mio"`, the option then gone); 0.2.17 and earlier set SQPOLL without
-  COOP_TASKRUN. The option is kept, so configs that set it to `false` still load, and is to be
-  allowed again once ringline sets an SQPOLL ring up without `COOP_TASKRUN`. The shipped configs
-  keep `sqpoll = false`, now commented as required
+- `[uring] sqpoll = true` did not start the server: the io_uring runtime, ringline, combines it with
+  a ring flag that the kernel refuses (`IORING_SETUP_COOP_TASKRUN`), and the error blamed an old
+  kernel. `crucible-server` and `ping-server` now refuse the option when they load the config, and
+  say why. `sqpoll = false` still loads. Affects v0.2.18 to v0.5.1
+- Proxy and server: a connection they closed could stay open for the client. It got the last reply,
+  but no end of stream until it sent something more, so a client waiting for the close hung. In
+  v0.5.0 and v0.5.1 this happened when the worker's receive buffers (`[uring] buffer_count` ×
+  `buffer_size`: 4 MB by default on the proxy, 32 MB on the server) ran out while the client's last
+  requests arrived; in v0.4.0 and v0.4.1, after requests of any length. Affects v0.4.0 to v0.5.1
 - Packages: the arm64 `.deb` declared no dependencies, so apt installed it on a system with a glibc
   older than 2.34, where `crucible-server` does not start. It now depends on `libc6 (>= 2.34)`, as
   the amd64 `.deb` does. The arm64 packages are now built on an arm64 runner instead of cross-built,

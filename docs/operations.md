@@ -322,17 +322,18 @@ Metrics are exposed at the configured endpoint:
 curl http://localhost:9090/metrics
 ```
 
-Key metrics:
+Key metrics. Counters have no `_total` suffix; the byte counters come from
+the ringline I/O runtime, whose other counters are named `ringline_*`:
 
 | Metric | Description |
 |--------|-------------|
-| `cache_hits_total` | Total cache hits |
-| `cache_misses_total` | Total cache misses |
-| `cache_sets_total` | Total SET operations |
-| `cache_deletes_total` | Total DELETE operations |
+| `cache_hits` | Total cache hits |
+| `cache_misses` | Total cache misses |
+| `cache_sets` | Total SET operations |
+| `cache_deletes` | Total DELETE operations |
 | `connections_active` | Current active connections |
-| `bytes_received_total` | Total bytes received |
-| `bytes_sent_total` | Total bytes sent |
+| `ringline_bytes_received` | Total bytes received |
+| `ringline_bytes_sent` | Total bytes sent |
 | `send_failures` | Connections closed because the kernel refused a reply send for want of memory, `ENOMEM` or `ENOBUFS` (see [Locked Memory](#locked-memory-rlimit_memlock)) |
 | `zero_copy_fallbacks` | Replies sent by copy because the zero-copy memlock budget was spent, or while zero copy was paused after a failure |
 | `zero_copy_pauses` | Times zero copy was paused, or the pause doubled, because the kernel refused a zero-copy send for want of locked memory |
@@ -345,13 +346,13 @@ Example Prometheus queries:
 
 ```promql
 # Hit rate
-rate(cache_hits_total[1m]) / (rate(cache_hits_total[1m]) + rate(cache_misses_total[1m]))
+rate(cache_hits[1m]) / (rate(cache_hits[1m]) + rate(cache_misses[1m]))
 
 # Request rate
-rate(cache_hits_total[1m]) + rate(cache_misses_total[1m]) + rate(cache_sets_total[1m])
+rate(cache_hits[1m]) + rate(cache_misses[1m]) + rate(cache_sets[1m])
 
 # Throughput (bytes/sec)
-rate(bytes_received_total[1m]) + rate(bytes_sent_total[1m])
+rate(ringline_bytes_received[1m]) + rate(ringline_bytes_sent[1m])
 ```
 
 ## Troubleshooting

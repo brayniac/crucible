@@ -86,6 +86,21 @@ numa_node = 0
 # layer0_numa_node = 0     # segment backend: the RAM pool, or the S3-FIFO
 #                          # admission queue
 # layer1_numa_node = 1     # segment backend with policy = "s3fifo": main cache
+
+# Maximum time (microseconds) to retry a SET that failed for lack of space
+# (out of memory, or hashtable full), waiting ~50us between attempts. At the
+# timeout the server answers as if it had stored the item (OK, or STORED in
+# memcache) but drops it; a value the key already had can still be served.
+# 0 does the same without retrying.
+# A SET whose value is 64 KiB (65,536 bytes) or more is not retried, whatever
+# this is set to, except a RESP SET with EX, PX, NX or XX. It is tried once;
+# if the cache has no space for it, the client gets an error
+# ("-ERR Failed to store value" in RESP, NOT_STORED in memcache ASCII, status
+# "Item not stored" in memcache binary).
+# Memcache add, replace, cas, append and prepend are never retried, and
+# answer an error when there is no space.
+# Default: 1000 (1ms)
+set_retry_timeout_us = 1000
 ```
 
 **Backend comparison:**
