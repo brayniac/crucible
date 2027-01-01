@@ -2306,6 +2306,52 @@ impl<H: Hashtable> TieredCache<H> {
         removed
     }
 
+    /// Delete `key` only if its CAS token is still `cas_token`, as a
+    /// memcache binary DELETE with a CAS value does.
+    ///
+    /// Returns `Ok(true)` if the item was removed, `Ok(false)` if the key
+    /// holds another item, and `Err(CacheError::KeyNotFound)` if it is
+    /// absent. The entry is removed only if it still names the location
+    /// the token was compared with, so a write that lands in between keeps
+    /// its value; the lookup then runs again against it.
+    ///
+    /// Unlike [`Self::delete`], this does not make a read-modify-write that
+    /// is publishing the key again after its own eviction stand down: that
+    /// write is of a newer item, whose token differs. Seen in that window
+    /// the key is absent, and this answers so, removing nothing.
+    pub fn delete_cas(&self, key: &[u8], cas_token: CasToken) -> CacheResult<bool> {
+        if let Some(e) = crate::key_memo::refusal() {
+            return Err(e);
+        }
+        // An expired item's token still matches, as in `cas`.
+        if self.remove_if_expired(key) {
+            return Err(CacheError::KeyNotFound);
+        }
+        let verifier = self.create_key_verifier();
+        loop {
+            let Some((location, _freq)) = self.hashtable.lookup(key, &verifier) else {
+                return Err(self
+                    .unresolved(&verifier)
+                    .unwrap_or(CacheError::KeyNotFound));
+            };
+            let item_loc = ItemLocation::from_location(location);
+            let layer_idx = self
+                .layer_for_pool(item_loc.pool_id())
+                .ok_or(CacheError::KeyNotFound)?;
+            let layer = self.layers.get(layer_idx).ok_or(CacheError::KeyNotFound)?;
+            let generation = layer
+                .segment_generation(item_loc.segment_id(layer.layout()))
+                .ok_or(CacheError::KeyNotFound)?;
+            if CasToken::new(location, generation) != cas_token {
+                return Ok(false);
+            }
+            if self.hashtable.remove(key, location) {
+                self.mark_deleted_at_with_compact(location);
+                return Ok(true);
+            }
+        }
+    }
+
     /// Unlink `key`'s entry and mark its item deleted, returning whether
     /// there was one.
     fn remove_entry(&self, key: &[u8], verifier: &impl KeyVerifier) -> bool {

@@ -1801,8 +1801,269 @@ fn binary_cas<C: Cache>(
     }
 }
 
+/// The TTL that keeps `key`'s deadline, for a write that replaces its value
+/// as memcached's APPEND and INCR do: they keep the item's expiry. `None` if
+/// the key is absent. A key with no expiry gets a zero TTL, which stores it
+/// without one on the backends that keep such keys.
+fn remaining_ttl<C: Cache>(cache: &C, key: &[u8]) -> Option<Option<Duration>> {
+    match cache.expiry(key) {
+        cache_core::KeyExpiry::Absent => None,
+        cache_core::KeyExpiry::Never => Some(Some(Duration::ZERO)),
+        cache_core::KeyExpiry::At(at) => {
+            let now = cache_core::clock::now_unix_secs();
+            (at > now).then(|| Some(Duration::from_secs(u64::from(at - now))))
+        }
+    }
+}
+
+/// How many times [`read_for_cas_update`] reads a key it finds indexed but
+/// cannot read, or read but with no expiry, before it takes it as absent.
+const READ_ATTEMPTS: usize = 16;
+
+/// `key`'s value and CAS token, and the TTL that keeps its deadline (see
+/// [`remaining_ttl`]); `None` if it is absent.
+///
+/// A write that replaces the key's item can make a read in progress find
+/// it gone: on the segment backend a lookup can name the item just
+/// replaced, and on the heap the expiry, read after the value, can miss the
+/// slot the write freed. The key is then read again while it is still
+/// indexed, [`READ_ATTEMPTS`] times at most: answering as if it were absent
+/// would refuse a command that finds the new item, with the wrong status.
+/// An item that has expired but is still indexed ends the reads too.
+fn read_for_cas_update<C: Cache>(
+    cache: &C,
+    key: &[u8],
+) -> Option<(Vec<u8>, u64, Option<Duration>)> {
+    for _ in 0..READ_ATTEMPTS {
+        match cache.get_with_cas(key) {
+            Some((value, token)) => {
+                if let Some(ttl) = remaining_ttl(cache, key) {
+                    return Some((value, token, ttl));
+                }
+            }
+            None if !cache.contains(key) => return None,
+            None => {}
+        }
+    }
+    None
+}
+
+/// A memcache binary APPEND or PREPEND that carries a CAS value: add `data`
+/// to the value only if the key's CAS token is still `cas`, as memcached
+/// does. An absent key answers `Item not stored`, as without a CAS value.
+///
+/// The value and its token are read, and the result stored with
+/// [`Cache::cas`] against that token, so a write in between makes the
+/// store refuse: it answers `Key exists`, as memcached does for a token
+/// that no longer matches. The item keeps its expiry.
+#[allow(clippy::too_many_arguments)]
+fn binary_append_cas<C: Cache>(
+    cache: &C,
+    key: &[u8],
+    data: &[u8],
+    prepend: bool,
+    cas: u64,
+    opcode: Opcode,
+    opaque: u32,
+    buf: &mut [u8],
+) -> usize {
+    let not_stored = |buf: &mut [u8]| {
+        BinaryResponse::encode_error(
+            buf,
+            opcode,
+            opaque,
+            memcache_proto::binary::Status::ItemNotStored,
+        )
+    };
+    let Some((current, token, ttl)) = read_for_cas_update(cache, key) else {
+        return not_stored(buf);
+    };
+    if token != cas {
+        return BinaryResponse::encode_exists(buf, opcode, opaque);
+    }
+    let mut value = Vec::with_capacity(current.len() + data.len());
+    if prepend {
+        value.extend_from_slice(data);
+        value.extend_from_slice(&current);
+    } else {
+        value.extend_from_slice(&current);
+        value.extend_from_slice(data);
+    }
+    match cache.cas(key, &value, ttl, token) {
+        Ok(true) => BinaryResponse::encode_stored(buf, opcode, opaque, 0),
+        Ok(false) => BinaryResponse::encode_exists(buf, opcode, opaque),
+        Err(cache_core::CacheError::KeyNotFound) => not_stored(buf),
+        Err(e) => {
+            count_set_error();
+            encode_binary_cache_error(buf, &e, opcode, opaque)
+        }
+    }
+}
+
+/// A memcache binary INCREMENT or DECREMENT that carries a CAS value:
+/// change the counter only if the key's CAS token is still `cas`, as
+/// memcached does. The token is compared before the value is parsed, as in
+/// memcached, so a stale token answers `Key exists` over a value that is
+/// not a number.
+///
+/// An absent key is created from `initial` as without a CAS value:
+/// memcached does not compare the token then. It is created with ADD, so
+/// if another client creates the key first the command reads it again and
+/// compares the token with that client's item. The counter is stored with
+/// [`Cache::cas`] against the token read, and keeps its expiry; if the key
+/// is deleted in between it is created again, and if it is written, the
+/// token no longer matches.
+#[allow(clippy::too_many_arguments)]
+fn binary_counter_cas<C: Cache>(
+    cache: &C,
+    key: &[u8],
+    delta: u64,
+    initial: u64,
+    ttl: Option<Duration>,
+    decrement: bool,
+    cas: u64,
+    opcode: Opcode,
+    opaque: u32,
+    buf: &mut [u8],
+) -> usize {
+    // The same arithmetic as the backends' `increment` and `decrement`.
+    let apply = |current: u64| {
+        if decrement {
+            Ok(current.saturating_sub(delta))
+        } else {
+            current
+                .checked_add(delta)
+                .ok_or(cache_core::CacheError::Overflow)
+        }
+    };
+    let result = loop {
+        let Some((current, token, keep)) = read_for_cas_update(cache, key) else {
+            let new = match apply(initial) {
+                Ok(new) => new,
+                Err(e) => break Err(e),
+            };
+            match cache.add(key, new.to_string().as_bytes(), ttl) {
+                Ok(()) => break Ok(new),
+                Err(cache_core::CacheError::KeyExists) => continue,
+                Err(e) => break Err(e),
+            }
+        };
+        if token != cas {
+            return BinaryResponse::encode_exists(buf, opcode, opaque);
+        }
+        let Some(current) = std::str::from_utf8(&current)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+        else {
+            break Err(cache_core::CacheError::NotNumeric);
+        };
+        let new = match apply(current) {
+            Ok(new) => new,
+            Err(e) => break Err(e),
+        };
+        match cache.cas(key, new.to_string().as_bytes(), keep, token) {
+            Ok(true) => break Ok(new),
+            Ok(false) => return BinaryResponse::encode_exists(buf, opcode, opaque),
+            Err(cache_core::CacheError::KeyNotFound) => continue,
+            Err(e) => break Err(e),
+        }
+    };
+    match result {
+        // The counter is the body; the CAS field is 0, as in every reply.
+        Ok(new) => BinaryResponse::encode_counter(buf, opcode, opaque, 0, new),
+        Err(cache_core::CacheError::NotNumeric) => {
+            BinaryResponse::encode_non_numeric(buf, opcode, opaque)
+        }
+        Err(e) => encode_binary_cache_error(buf, &e, opcode, opaque),
+    }
+}
+
+/// A memcache binary DELETE or DELETEQ that carries a CAS value: remove
+/// the key only if its CAS token is still `cas`, as memcached does. A
+/// backend with no [`Cache::delete_cas`] answers `Not supported` and
+/// removes nothing.
+fn binary_delete_cas<C: Cache>(
+    cache: &C,
+    key: &[u8],
+    cas: u64,
+    opcode: Opcode,
+    opaque: u32,
+    buf: &mut [u8],
+) -> usize {
+    match cache.delete_cas(key, cas) {
+        Ok(true) => BinaryResponse::encode_deleted(buf, opcode, opaque),
+        Ok(false) => BinaryResponse::encode_exists(buf, opcode, opaque),
+        Err(cache_core::CacheError::KeyNotFound) => {
+            BinaryResponse::encode_not_found(buf, opcode, opaque)
+        }
+        Err(cache_core::CacheError::Unsupported) => BinaryResponse::encode_error(
+            buf,
+            opcode,
+            opaque,
+            memcache_proto::binary::Status::NotSupported,
+        ),
+        Err(e) => encode_binary_cache_error(buf, &e, opcode, opaque),
+    }
+}
+
+/// Execute a memcache binary request, `request_cas` being the CAS value of
+/// its header. It is the same as the command's own `cas` field, except for
+/// ADD and ADDQ, whose CAS value memcache-proto 0.0.5 drops: an ADD with a
+/// nonzero one runs as memcached runs it, as a CAS (it stores over the item
+/// whose token it names, answers `Key exists` for another token and `Key
+/// not found` for an absent key).
+#[inline]
+pub fn execute_memcache_binary_request<C: Cache>(
+    cmd: &BinaryCommand<'_>,
+    request_cas: u64,
+    cache: &C,
+    write_buf: &mut BytesMut,
+    allow_flush: bool,
+    retry_on_eviction: bool,
+) -> (bool, Option<PendingSetRetry>) {
+    if let BinaryCommand::Add {
+        key,
+        value,
+        expiration,
+        opaque,
+        ..
+    } = cmd
+        && request_cas != 0
+    {
+        SETS.increment();
+        write_buf.reserve(256);
+        let buf = write_buf.spare_capacity_mut();
+        let buf = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, buf.len()) };
+        let len = binary_cas(
+            cache,
+            key,
+            value,
+            memcache_ttl(*expiration),
+            request_cas,
+            Opcode::Add,
+            *opaque,
+            false,
+            buf,
+        );
+        unsafe { write_buf.set_len(write_buf.len() + len) };
+        return (false, None);
+    }
+    execute_memcache_binary(cmd, cache, write_buf, allow_flush, retry_on_eviction)
+}
+
+/// The CAS value in the header of the memcache binary request that
+/// `request` starts, 0 if it is too short to hold one.
+pub fn binary_request_cas(request: &[u8]) -> u64 {
+    request
+        .get(16..24)
+        .map_or(0, |cas| u64::from_be_bytes(cas.try_into().unwrap()))
+}
+
 /// Execute a Memcache binary protocol command against the cache.
 /// Returns true if the connection should be closed.
+///
+/// An ADD's CAS value is not in [`BinaryCommand::Add`]: a request that
+/// may carry one goes through [`execute_memcache_binary_request`].
 #[inline]
 pub fn execute_memcache_binary<C: Cache>(
     cmd: &BinaryCommand<'_>,
@@ -2013,71 +2274,110 @@ pub fn execute_memcache_binary<C: Cache>(
             key,
             value,
             expiration,
+            cas,
             opaque,
             ..
         } => {
             SETS.increment();
             let ttl = memcache_ttl(*expiration);
 
-            match cache.replace(key, value, ttl) {
-                Ok(()) => BinaryResponse::encode_stored(buf, Opcode::Replace, *opaque, 0),
-                Err(cache_core::CacheError::KeyNotFound) => {
-                    BinaryResponse::encode_not_found(buf, Opcode::Replace, *opaque)
-                }
-                Err(e) => {
-                    count_set_error();
-                    encode_binary_cache_error(buf, &e, Opcode::Replace, *opaque)
+            // As memcached: a REPLACE with a CAS value is a CAS.
+            if *cas != 0 {
+                binary_cas(
+                    cache,
+                    key,
+                    value,
+                    ttl,
+                    *cas,
+                    Opcode::Replace,
+                    *opaque,
+                    false,
+                    buf,
+                )
+            } else {
+                match cache.replace(key, value, ttl) {
+                    Ok(()) => BinaryResponse::encode_stored(buf, Opcode::Replace, *opaque, 0),
+                    Err(cache_core::CacheError::KeyNotFound) => {
+                        BinaryResponse::encode_not_found(buf, Opcode::Replace, *opaque)
+                    }
+                    Err(e) => {
+                        count_set_error();
+                        encode_binary_cache_error(buf, &e, Opcode::Replace, *opaque)
+                    }
                 }
             }
         }
         BinaryCommand::Append {
-            key, value, opaque, ..
+            key,
+            value,
+            cas,
+            opaque,
         } => {
             SETS.increment();
-            match cache.append(key, value) {
-                Ok(_) => BinaryResponse::encode_stored(buf, Opcode::Append, *opaque, 0),
-                Err(cache_core::CacheError::KeyNotFound) => BinaryResponse::encode_error(
-                    buf,
-                    Opcode::Append,
-                    *opaque,
-                    memcache_proto::binary::Status::ItemNotStored,
-                ),
-                Err(e) => {
-                    count_set_error();
-                    encode_binary_cache_error(buf, &e, Opcode::Append, *opaque)
+            if *cas != 0 {
+                binary_append_cas(cache, key, value, false, *cas, Opcode::Append, *opaque, buf)
+            } else {
+                match cache.append(key, value) {
+                    Ok(_) => BinaryResponse::encode_stored(buf, Opcode::Append, *opaque, 0),
+                    Err(cache_core::CacheError::KeyNotFound) => BinaryResponse::encode_error(
+                        buf,
+                        Opcode::Append,
+                        *opaque,
+                        memcache_proto::binary::Status::ItemNotStored,
+                    ),
+                    Err(e) => {
+                        count_set_error();
+                        encode_binary_cache_error(buf, &e, Opcode::Append, *opaque)
+                    }
                 }
             }
         }
         BinaryCommand::Prepend {
-            key, value, opaque, ..
+            key,
+            value,
+            cas,
+            opaque,
         } => {
             SETS.increment();
-            match cache.prepend(key, value) {
-                Ok(_) => BinaryResponse::encode_stored(buf, Opcode::Prepend, *opaque, 0),
-                Err(cache_core::CacheError::KeyNotFound) => BinaryResponse::encode_error(
-                    buf,
-                    Opcode::Prepend,
-                    *opaque,
-                    memcache_proto::binary::Status::ItemNotStored,
-                ),
-                Err(e) => {
-                    count_set_error();
-                    encode_binary_cache_error(buf, &e, Opcode::Prepend, *opaque)
+            if *cas != 0 {
+                binary_append_cas(cache, key, value, true, *cas, Opcode::Prepend, *opaque, buf)
+            } else {
+                match cache.prepend(key, value) {
+                    Ok(_) => BinaryResponse::encode_stored(buf, Opcode::Prepend, *opaque, 0),
+                    Err(cache_core::CacheError::KeyNotFound) => BinaryResponse::encode_error(
+                        buf,
+                        Opcode::Prepend,
+                        *opaque,
+                        memcache_proto::binary::Status::ItemNotStored,
+                    ),
+                    Err(e) => {
+                        count_set_error();
+                        encode_binary_cache_error(buf, &e, Opcode::Prepend, *opaque)
+                    }
                 }
             }
         }
-        BinaryCommand::Delete { key, opaque, .. } => {
+        BinaryCommand::Delete { key, cas, opaque } => {
             DELETES.increment();
-            if cache.delete(key) {
+            if *cas != 0 {
+                binary_delete_cas(cache, key, *cas, Opcode::Delete, *opaque, buf)
+            } else if cache.delete(key) {
                 BinaryResponse::encode_deleted(buf, Opcode::Delete, *opaque)
             } else {
                 BinaryResponse::encode_not_found(buf, Opcode::Delete, *opaque)
             }
         }
-        BinaryCommand::DeleteQ { key, .. } => {
+        // The caller drops a quiet command's success reply; a miss is
+        // answered, as memcached answers it.
+        BinaryCommand::DeleteQ { key, cas, opaque } => {
             DELETES.increment();
-            cache.delete(key);
-            0
+            if *cas != 0 {
+                binary_delete_cas(cache, key, *cas, Opcode::DeleteQ, *opaque, buf)
+            } else if cache.delete(key) {
+                BinaryResponse::encode_deleted(buf, Opcode::DeleteQ, *opaque)
+            } else {
+                BinaryResponse::encode_not_found(buf, Opcode::DeleteQ, *opaque)
+            }
         }
         BinaryCommand::Flush { opaque, .. } => {
             if allow_flush {
@@ -2102,23 +2402,38 @@ pub fn execute_memcache_binary<C: Cache>(
             delta,
             initial,
             expiration,
+            cas,
             opaque,
-            ..
         } => {
             let ttl = memcache_ttl(*expiration);
 
-            match cache.increment(key, *delta, Some(*initial), ttl) {
-                Ok(new_val) => {
-                    // Return the new counter value
-                    BinaryResponse::encode_counter(buf, Opcode::Increment, *opaque, new_val, 0)
+            if *cas != 0 {
+                binary_counter_cas(
+                    cache,
+                    key,
+                    *delta,
+                    *initial,
+                    ttl,
+                    false,
+                    *cas,
+                    Opcode::Increment,
+                    *opaque,
+                    buf,
+                )
+            } else {
+                match cache.increment(key, *delta, Some(*initial), ttl) {
+                    Ok(new_val) => {
+                        // The new counter value is the body, the CAS field 0.
+                        BinaryResponse::encode_counter(buf, Opcode::Increment, *opaque, 0, new_val)
+                    }
+                    Err(cache_core::CacheError::KeyNotFound) => {
+                        BinaryResponse::encode_not_found(buf, Opcode::Increment, *opaque)
+                    }
+                    Err(cache_core::CacheError::NotNumeric) => {
+                        BinaryResponse::encode_non_numeric(buf, Opcode::Increment, *opaque)
+                    }
+                    Err(e) => encode_binary_cache_error(buf, &e, Opcode::Increment, *opaque),
                 }
-                Err(cache_core::CacheError::KeyNotFound) => {
-                    BinaryResponse::encode_not_found(buf, Opcode::Increment, *opaque)
-                }
-                Err(cache_core::CacheError::NotNumeric) => {
-                    BinaryResponse::encode_non_numeric(buf, Opcode::Increment, *opaque)
-                }
-                Err(e) => encode_binary_cache_error(buf, &e, Opcode::Increment, *opaque),
             }
         }
         BinaryCommand::Decrement {
@@ -2126,23 +2441,38 @@ pub fn execute_memcache_binary<C: Cache>(
             delta,
             initial,
             expiration,
+            cas,
             opaque,
-            ..
         } => {
             let ttl = memcache_ttl(*expiration);
 
-            match cache.decrement(key, *delta, Some(*initial), ttl) {
-                Ok(new_val) => {
-                    // Return the new counter value
-                    BinaryResponse::encode_counter(buf, Opcode::Decrement, *opaque, new_val, 0)
+            if *cas != 0 {
+                binary_counter_cas(
+                    cache,
+                    key,
+                    *delta,
+                    *initial,
+                    ttl,
+                    true,
+                    *cas,
+                    Opcode::Decrement,
+                    *opaque,
+                    buf,
+                )
+            } else {
+                match cache.decrement(key, *delta, Some(*initial), ttl) {
+                    Ok(new_val) => {
+                        // The new counter value is the body, the CAS field 0.
+                        BinaryResponse::encode_counter(buf, Opcode::Decrement, *opaque, 0, new_val)
+                    }
+                    Err(cache_core::CacheError::KeyNotFound) => {
+                        BinaryResponse::encode_not_found(buf, Opcode::Decrement, *opaque)
+                    }
+                    Err(cache_core::CacheError::NotNumeric) => {
+                        BinaryResponse::encode_non_numeric(buf, Opcode::Decrement, *opaque)
+                    }
+                    Err(e) => encode_binary_cache_error(buf, &e, Opcode::Decrement, *opaque),
                 }
-                Err(cache_core::CacheError::KeyNotFound) => {
-                    BinaryResponse::encode_not_found(buf, Opcode::Decrement, *opaque)
-                }
-                Err(cache_core::CacheError::NotNumeric) => {
-                    BinaryResponse::encode_non_numeric(buf, Opcode::Decrement, *opaque)
-                }
-                Err(e) => encode_binary_cache_error(buf, &e, Opcode::Decrement, *opaque),
             }
         }
         _ => {

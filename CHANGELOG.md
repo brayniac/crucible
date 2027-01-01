@@ -25,6 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cache-core` library: `OwnEvictionFallbacks` and `OwnEvictionPending`, the exchange by which a
   read-modify-write whose own write evicted the item it read loses to a DELETE or flush; the slab
   backend uses it as the segment backend does
+- `cache-core` library: `Cache::delete_cas`, a delete that removes the key only if its CAS token is
+  the one given, for a memcache binary `Delete` with a CAS value. The segment, slab and heap
+  backends implement it; the default answers `CacheError::Unsupported`, and the server then
+  answers `Not supported` (`0x0083`)
 - `cache-core` library: `KeyLocks`, striped mutexes keyed by a key's hash. The segment, slab and
   heap backends take one around each ADD's hashtable insert
 - RESP `PTTL key` and `TTL key` on `crucible-server`, answered as Redis does: -2 when the key is
@@ -365,9 +369,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   key's CAS token is that value, as ASCII `cas` does, and otherwise answers `Key exists`
   (`0x0002`), or `Key not found` (`0x0001`) for an absent key. A binary `Get`, `GetK`, `GetQ` or
   `GetKQ` still answers CAS 0, as memcached run with `-C` does, so the token comes from ASCII
-  `gets`; a client that reads CAS 0 and sends it back stores unconditionally, as before. `Add`,
-  `Replace`, `Append`, `Prepend`, `Delete`, `Increment` and `Decrement` still ignore theirs.
+  `gets`; a client that reads CAS 0 and sends it back stores unconditionally, as before.
   Affects v0.2.0 to v0.5.1
+- The other memcache binary commands ignored a nonzero CAS value too, on every backend, so the
+  update it was to guard went through: `Add`, `Replace`, `Append`, `Prepend`, `Delete`,
+  `Increment` and `Decrement`, and their quiet forms. Each now runs as memcached 1.6.38 runs it:
+  a token other than the key's answers `Key exists` (`0x0002`) and changes nothing, and the key's
+  own token runs the command. For an absent key `Replace` and `Delete` answer `Key not found`
+  (`0x0001`) and `Append` and `Prepend` `Item not stored` (`0x0005`), as without a CAS value;
+  `Add` answers `Key not found` too, and with the key's token stores over it, as a CAS; `Increment`
+  and `Decrement` create the key from their initial value, as memcached does, comparing no token.
+  The token is compared before a counter's value is read, so a stale one over a value that is not
+  a number answers `Key exists`. `Append`, `Prepend`, `Increment` and `Decrement` keep the item's
+  expiry. The compare and the change are one step: a write by another client in between makes the
+  command answer `Key exists`, and a `Delete` removes only the item whose token it compared.
+  memcache-proto 0.0.5 drops an `Add`'s CAS value, so the server reads it from the request header.
+  Affects v0.2.0 to v0.5.1
+- A memcache binary `Increment` or `Decrement` answered its new counter in the reply's CAS field and
+  0 as the value: the arguments to memcache-proto's `encode_counter` were swapped. The value is now
+  the counter and the CAS field 0. Affects v0.2.0 to v0.5.1
+- A memcache binary `DeleteQ` of an absent key answered nothing; it answers `Key not found`, as
+  memcached does: a quiet command is silent only when it succeeds. Affects v0.2.0 to v0.5.1
 - Heap backend: with `policy = "s3fifo"`, the default, a SET that raced an ADD of the same absent
   key (memcache `add`, RESP `SET NX`) could leave its item in no eviction queue, so it was never
   evicted until the key was written again, and a cache filled with such items refused writes. The

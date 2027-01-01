@@ -82,8 +82,8 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use crate::execute::{
-    PendingSetRetry, RespVersion, SetCondition, execute_memcache, execute_memcache_binary,
-    execute_memcache_get_keys, execute_resp,
+    PendingSetRetry, RespVersion, SetCondition, binary_request_cas, execute_memcache,
+    execute_memcache_binary_request, execute_memcache_get_keys, execute_resp,
 };
 use crate::metrics::PROTOCOL_ERRORS;
 
@@ -2750,8 +2750,10 @@ impl Connection {
                     // The parser reports a quiet ADD, REPLACE, APPEND or PREPEND as
                     // the command without the quiet bit.
                     let request_opcode = Opcode::from_u8(data[1]);
-                    let (close, retry) = execute_memcache_binary(
+                    // The parser drops an ADD's CAS value; the header has it.
+                    let (close, retry) = execute_memcache_binary_request(
                         &cmd,
+                        binary_request_cas(data),
                         cache,
                         &mut self.write_buf,
                         self.allow_flush,
@@ -2981,7 +2983,14 @@ impl Connection {
         };
         let cmd = complete_binary_set(&header, request.value());
         let checkpoint = self.checkpoint();
-        execute_memcache_binary(&cmd, cache, &mut self.write_buf, self.allow_flush, false);
+        execute_memcache_binary_request(
+            &cmd,
+            cas,
+            cache,
+            &mut self.write_buf,
+            self.allow_flush,
+            false,
+        );
         if self.key_memo.pending_resolve().is_some() {
             self.drop_quiet_success(checkpoint.write_len, opcode);
             self.suspended = Some(Suspended::Resolve);
@@ -4995,6 +5004,8 @@ mod tests {
     const OP_PREPEND: u8 = 0x0f;
     const OP_APPENDQ: u8 = 0x19;
 
+    mod binary_cas;
+
     /// Storage extras: flags and expiration.
     const STORE_EXTRAS: [u8; 8] = [0; 8];
 
@@ -5485,9 +5496,11 @@ mod tests {
         assert_eq!(reply[12..16], 7u32.to_be_bytes(), "opaque");
     }
 
-    /// An ASCII `cas` and a binary SET or SETQ with a CAS value that wait on
-    /// a disk key run again as the request that arrived, with the same CAS
-    /// value. The 70,000-byte binary values are streamed.
+    /// An ASCII `cas`, and a binary SET, ADD or REPLACE or its quiet form
+    /// with a CAS value, that wait on a disk key run again as the request
+    /// that arrived, with the same CAS value. The 70,000-byte binary values
+    /// are streamed. The parser drops an ADD's CAS value: it is read from
+    /// the request's header, which a streamed value's request keeps.
     #[test]
     fn a_cas_waiting_on_a_disk_key_runs_again_with_its_cas_value() {
         const CAS: u64 = 0x0102_0304_0506_0708;
@@ -5506,6 +5519,22 @@ mod tests {
                 (
                     "SETQ",
                     binary_request_cas(OP_SETQ, &extras, b"k", &value, CAS),
+                ),
+                (
+                    "ADD",
+                    binary_request_cas(OP_ADD, &extras, b"k", &value, CAS),
+                ),
+                (
+                    "ADDQ",
+                    binary_request_cas(OP_ADDQ, &extras, b"k", &value, CAS),
+                ),
+                (
+                    "REPLACE",
+                    binary_request_cas(OP_REPLACE, &extras, b"k", &value, CAS),
+                ),
+                (
+                    "REPLACEQ",
+                    binary_request_cas(0x13, &extras, b"k", &value, CAS),
                 ),
             ] {
                 let what = format!("{name}, {len} bytes");
@@ -5533,8 +5562,10 @@ mod tests {
                 let reply = conn.pending_write_data();
                 match name {
                     "ascii" => assert_eq!(reply, b"STORED\r\n", "{what}"),
-                    "SET" => assert_eq!(binary_statuses(reply), [0], "{what}"),
-                    _ => assert!(reply.is_empty(), "{what}: a quiet success answered"),
+                    _ if name.ends_with('Q') => {
+                        assert!(reply.is_empty(), "{what}: a quiet success answered")
+                    }
+                    _ => assert_eq!(binary_statuses(reply), [0], "{what}"),
                 }
             }
         }

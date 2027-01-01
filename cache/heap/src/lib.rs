@@ -1094,6 +1094,53 @@ impl HeapCache {
         }
     }
 
+    /// Delete `key`'s string item only if its CAS token is still
+    /// `expected`; see [`Cache::delete_cas`]. The token is compared and the
+    /// entry removed while holding a read of the slot, as
+    /// [`Self::delete_item`] removes it, so the item removed is the one
+    /// whose token matched. A hash, list or set has no token: it answers
+    /// `WrongType`, as `cas` does.
+    fn delete_cas_item(&self, key: &[u8], expected: u64) -> CacheResult<bool> {
+        let verifier = self.string_verifier();
+        loop {
+            let Some((location, _freq)) = self.hashtable.lookup(key, &verifier) else {
+                return Err(CacheError::KeyNotFound);
+            };
+            let typed_loc = TypedLocation::from_location(location);
+            if typed_loc.value_type() != ValueType::String {
+                match self.unlink_if_expired(key, location) {
+                    Unlink::Live => return Err(CacheError::WrongType),
+                    Unlink::Removed(_) => return Err(CacheError::KeyNotFound),
+                    Unlink::Gone => continue,
+                }
+            }
+            let Some(slot) = self.storage.get(typed_loc.slot_index()) else {
+                continue;
+            };
+            let Some(entry) = slot.get_with_flags(typed_loc.generation(), true, true) else {
+                continue;
+            };
+            let ours = entry.key() == key;
+            let live = !entry.is_expired() && !entry.is_deleted();
+            if ours && live && entry.cas_token() != expected {
+                slot.release_read();
+                return Ok(false);
+            }
+            // A dead item is removed as DELETE removes it, and the key is
+            // absent.
+            let removed = ours && self.hashtable.remove(key, location);
+            slot.release_read();
+            if removed {
+                self.deallocate_and_track(typed_loc);
+                return if live {
+                    Ok(true)
+                } else {
+                    Err(CacheError::KeyNotFound)
+                };
+            }
+        }
+    }
+
     /// Check if a key exists. An expired item is removed and reported absent.
     fn contains_key(&self, key: &[u8]) -> bool {
         self.lookup_live(key).is_some()
@@ -2403,6 +2450,10 @@ impl Cache for HeapCache {
         }
         // Stores only if the entry still names the item whose token matched.
         self.replace_at(key, location, current_cas, value, ttl)
+    }
+
+    fn delete_cas(&self, key: &[u8], cas: u64) -> Result<bool, CacheError> {
+        self.delete_cas_item(key, cas)
     }
 
     fn increment(

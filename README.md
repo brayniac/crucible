@@ -193,10 +193,10 @@ ASCII protocol:
 
 Binary protocol:
 - **Retrieval**: `Get`, `GetK`, `GetQ`, `GetKQ`
-- **Storage**: `Set`, `SetQ`, `Add`, `Replace`
-- **CAS**: a `Set` or `SetQ` with a nonzero CAS value stores only if the key's token, as ASCII `gets` answers it, is that value. The retrieval commands answer CAS 0, as memcached run with `-C` does, so a binary client's CAS needs a token from ASCII `gets`. The other binary commands ignore their CAS value
+- **Storage**: `Set`, `Add`, `Replace`, `Append`, `Prepend`, and their quiet forms
+- **CAS**: every storage, deletion and counter command honours a nonzero CAS value, as memcached does: it runs only if the key's token, as ASCII `gets` answers it, is that value, and otherwise answers `Key exists`. For an absent key `Set`, `Add`, `Replace` and `Delete` answer `Key not found`, `Append` and `Prepend` `Item not stored`, and `Increment` and `Decrement` create the key from their initial value. An `Add` with the key's token stores over it, as a CAS. The retrieval commands answer CAS 0, as memcached run with `-C` does, so a binary client's CAS needs a token from ASCII `gets`. Versions up to v0.5.1 ignored the CAS value of every binary command
 - **Deletion**: `Delete`, `DeleteQ`
-- **Counters**: `Increment`, `Decrement`
+- **Counters**: `Increment`, `Decrement`. Not as memcached: an absent key is created from the initial value with the delta applied (an `Increment` of 1 from 7 stores 8, where memcached stores 7), and an `Increment` past 2^64 - 1 answers an error where memcached wraps around
 - **Admin**: `Noop`, `Version`, `Quit`, `Stat`, `Flush`
 
 ## Usage

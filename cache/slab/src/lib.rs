@@ -1201,6 +1201,47 @@ impl SlabCache {
         }
     }
 
+    /// Delete `key`'s item only if its CAS token is still `expected`; see
+    /// [`Cache::delete_cas`].
+    ///
+    /// The item is pinned and its value compared again with the one whose
+    /// token matched before the entry is removed at its location, as
+    /// [`Self::replace_at`] does before it swaps the entry: a slot freed and
+    /// reused since the read then holds another value, and the key is read
+    /// again. A newer item of the key with the same value has the same
+    /// token, and removing it is the same as the DELETE running after it.
+    pub fn delete_cas_item(&self, key: &[u8], expected: u64) -> CacheResult<bool> {
+        loop {
+            let Some((location, matches, read)) =
+                self.read_for_update(key, |current| self.cas_token(key, current) == expected)
+            else {
+                return Err(CacheError::KeyNotFound);
+            };
+            if !matches {
+                return Ok(false);
+            }
+            let superseded = match read {
+                ReadItem::Ram(old_value) => {
+                    let old = SlabLocation::from_location(location);
+                    match self
+                        .allocator
+                        .pin_item(old, key)
+                        // SAFETY: the pin holds a live item.
+                        .filter(|pin| unsafe { pin.header().value() } == old_value.as_slice())
+                    {
+                        Some(pin) => Superseded::Ram(old, pin),
+                        None => continue,
+                    }
+                }
+                ReadItem::Disk => Superseded::Disk(location),
+            };
+            if self.hashtable.remove(key, location) {
+                self.retire_superseded(superseded);
+                return Ok(true);
+            }
+        }
+    }
+
     /// Delete an item from the cache.
     pub fn delete_item(&self, key: &[u8]) -> bool {
         // A read-modify-write whose own write evicted the item it read can be
@@ -1514,6 +1555,10 @@ impl Cache for SlabCache {
     ) -> Result<bool, CacheError> {
         let ttl = ttl.unwrap_or(self.default_ttl);
         self.cas_item(key, value, ttl, cas)
+    }
+
+    fn delete_cas(&self, key: &[u8], cas: u64) -> Result<bool, CacheError> {
+        self.delete_cas_item(key, cas)
     }
 
     fn replace(&self, key: &[u8], value: &[u8], ttl: Option<Duration>) -> Result<(), CacheError> {

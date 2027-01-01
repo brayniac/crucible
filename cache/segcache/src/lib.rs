@@ -1151,6 +1151,10 @@ impl Cache for SegCache {
         self.inner.cas(key, value, b"", ttl, cas_token)
     }
 
+    fn delete_cas(&self, key: &[u8], cas: u64) -> Result<bool, CacheError> {
+        self.inner.delete_cas(key, CasToken::from_raw(cas))
+    }
+
     fn increment(
         &self,
         key: &[u8],

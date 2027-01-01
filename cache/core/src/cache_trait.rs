@@ -613,6 +613,23 @@ pub trait Cache: Send + Sync + 'static {
         Err(CacheError::Unsupported)
     }
 
+    /// Delete `key` only if its CAS token is still `cas`, as a memcache
+    /// binary DELETE with a CAS value does. The compare and the removal are
+    /// one step: the item removed is the one whose token matched, and a
+    /// write that lands between them keeps its value.
+    ///
+    /// - If the key doesn't exist, returns `Err(CacheError::KeyNotFound)`
+    /// - If the CAS token doesn't match, returns `Ok(false)` (EXISTS response)
+    /// - If it matches, removes the item and returns `Ok(true)`
+    ///
+    /// # Default Implementation
+    ///
+    /// Returns `Err(CacheError::Unsupported)`. A lookup of the token followed
+    /// by `delete` would remove a value another client wrote in between.
+    fn delete_cas(&self, _key: &[u8], _cas: u64) -> Result<bool, CacheError> {
+        Err(CacheError::Unsupported)
+    }
+
     /// Store an item only if the key doesn't exist (ADD/NX semantics).
     ///
     /// Returns `Ok(())` if the item was stored, `Err(CacheError::KeyExists)` if
