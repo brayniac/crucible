@@ -497,9 +497,25 @@ fn replies_reach_a_client_that_writes_after_the_close() {
     let server = start(segment_cache);
     let gets = 4;
     let expected = gets * big_get_reply_len();
+    const ATTEMPTS: usize = 5;
     for run in 0..3 {
-        let (got, reset) = write_late_after_quit(&server, gets, 3 << 20);
-        assert_eq!((got, reset), (expected, false), "run {run}");
+        for attempt in 1.. {
+            let refused_before = server::metrics::SEND_FAILURES.value();
+            let (got, reset) = write_late_after_quit(&server, gets, 3 << 20);
+            // A zero-copy send the kernel refused closes the connection
+            // without the rest of its replies, and the case runs again: see
+            // `replies_queued_before_quit_are_delivered`.
+            let refused = server::metrics::SEND_FAILURES.value() > refused_before;
+            if got == expected || !refused {
+                assert_eq!((got, reset), (expected, false), "run {run}");
+                break;
+            }
+            assert!(
+                attempt < ATTEMPTS,
+                "run {run}: the kernel refused a zero-copy send in each of {ATTEMPTS} attempts; {}",
+                zero_copy_counters()
+            );
+        }
     }
 }
 
@@ -553,9 +569,17 @@ fn probe_close_with_long_replies_unsent() {
     let gets = 4;
     let expected = gets * big_get_reply_len();
     for after in [0usize, 64 << 10, 1 << 20, 3 << 20] {
-        let (mut resets, mut lost) = (0, 0);
+        let (mut resets, mut lost, mut refused) = (0, 0, 0);
         for _ in 0..runs {
+            let refused_before = server::metrics::SEND_FAILURES.value();
             let (got, reset) = write_late_after_quit(&server, gets, after);
+            // A zero-copy send the kernel refused closes the connection
+            // without the rest of its replies: see
+            // `replies_queued_before_quit_are_delivered`.
+            if got != expected && server::metrics::SEND_FAILURES.value() > refused_before {
+                refused += 1;
+                continue;
+            }
             resets += reset as usize;
             if got != expected {
                 lost += 1;
@@ -563,7 +587,8 @@ fn probe_close_with_long_replies_unsent() {
             }
         }
         eprintln!(
-            "PROBE server long replies after={after} runs={runs} resets={resets} lost={lost}"
+            "PROBE server long replies after={after} runs={runs} resets={resets} lost={lost} \
+             refused zero-copy={refused}"
         );
     }
 }
