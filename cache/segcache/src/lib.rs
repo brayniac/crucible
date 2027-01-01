@@ -1487,6 +1487,111 @@ mod tests {
         );
     }
 
+    /// A cache of `policy` over 4 MiB of RAM with a 32 MiB disk tier, for
+    /// the demotion tests below.
+    fn policy_disk_cache(dir: &std::path::Path, policy: EvictionPolicy) -> SegCache {
+        SegCacheBuilder::new()
+            .heap_size(4 * 1024 * 1024)
+            .segment_size(256 * 1024)
+            .hashtable_power(14)
+            .eviction_policy(policy)
+            .disk_tier(
+                DiskTierConfig::new(dir.join("disk.dat"), 32 * 1024 * 1024)
+                    .recover_on_startup(false),
+            )
+            .build()
+            .expect("cache with disk tier")
+    }
+
+    /// The S3-FIFO the server builds for `policy = "s3fifo"`.
+    fn server_s3fifo() -> EvictionPolicy {
+        EvictionPolicy::S3Fifo {
+            small_queue_percent: 10,
+            demotion_threshold: 1,
+        }
+    }
+
+    /// FIFO with a disk tier demotes what it evicts, read or not, and the
+    /// demoted items are readable.
+    #[test]
+    fn fifo_with_a_disk_tier_demotes_unread_items() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = policy_disk_cache(dir.path(), EvictionPolicy::Fifo);
+        let ttl = Duration::from_secs(3600);
+        let value = [b'v'; 512];
+        let n = 16000;
+        for i in 0..n {
+            cache.set(format!("k:{i}").as_bytes(), &value, ttl).unwrap();
+        }
+
+        let stats = cache.internal_stats().unwrap();
+        assert!(stats.demotions > 0, "fifo with a disk tier demoted nothing");
+        let found = (0..n / 2)
+            .filter(|i| cache.get(format!("k:{i}").as_bytes()) == Some(value.to_vec()))
+            .count();
+        assert!(
+            found > n / 4,
+            "only {found} of the first {} items readable",
+            n / 2
+        );
+    }
+
+    /// S3-FIFO's small queue passes on to the main cache only items read
+    /// while in it; the rest become ghosts. Only the main cache demotes to
+    /// disk, so items never read are never demoted: they are gone from the
+    /// cache once the small queue evicts them, disk tier or not.
+    #[test]
+    fn s3fifo_with_a_disk_tier_does_not_demote_unread_items() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = policy_disk_cache(dir.path(), server_s3fifo());
+        let ttl = Duration::from_secs(3600);
+        let value = [b'v'; 512];
+        let n = 16000;
+        for i in 0..n {
+            cache.set(format!("k:{i}").as_bytes(), &value, ttl).unwrap();
+        }
+
+        let stats = cache.internal_stats().unwrap();
+        assert_eq!(stats.demotions, 0, "an unread item reached the disk tier");
+        assert_eq!(stats.demoted_bytes, 0);
+        // 16000 items of ~530 bytes need twice the 4 MiB of RAM: the first
+        // half was evicted, and with nothing on disk none of it is readable.
+        let found = (0..n / 2)
+            .filter(|i| cache.get(format!("k:{i}").as_bytes()).is_some())
+            .count();
+        assert_eq!(found, 0, "{found} unread, evicted items still readable");
+    }
+
+    /// S3-FIFO with a disk tier demotes items that were read while in the
+    /// small queue: they move to the main cache, whose evictions go to disk.
+    #[test]
+    fn s3fifo_with_a_disk_tier_demotes_items_read_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = policy_disk_cache(dir.path(), server_s3fifo());
+        let ttl = Duration::from_secs(3600);
+        let value = [b'v'; 512];
+        let n = 16000;
+        for i in 0..n {
+            let key = format!("k:{i}");
+            cache.set(key.as_bytes(), &value, ttl).unwrap();
+            assert!(cache.get(key.as_bytes()).is_some(), "{key} just written");
+        }
+
+        let stats = cache.internal_stats().unwrap();
+        assert!(
+            stats.demotions > 0,
+            "s3fifo demoted none of the items read once"
+        );
+        let found = (0..n / 2)
+            .filter(|i| cache.get(format!("k:{i}").as_bytes()) == Some(value.to_vec()))
+            .count();
+        assert!(
+            found > n / 4,
+            "only {found} of the first {} items readable",
+            n / 2
+        );
+    }
+
     #[test]
     fn internal_stats_reports_ram_segment_fill() {
         let cache = create_test_cache();
