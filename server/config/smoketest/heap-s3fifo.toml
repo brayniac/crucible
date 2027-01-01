@@ -7,7 +7,20 @@ threads = 2
 backend = "heap"
 policy = "s3fifo"
 heap_size = "32MB"
-hashtable_power = 14
+# 2^17 buckets = 1M slots, 64 bytes each (an 8 MiB table). The eviction
+# benchmark (benchmark-eviction-test.toml) stores 16-byte keys and 64-byte
+# values, charged (24 + 80) * 1.2 = ~125 bytes each, so this 32MB heap holds
+# ~270K items: ~26% load, under the 60% in docs/operations.md ("Hashtable
+# Sizing"). At 2^14 (131K slots) the table, not the heap, limited the cache.
+hashtable_power = 17
+
+# With policy = "s3fifo" the small queue holds small_queue_percent of the
+# slots, and an item read at most once is evicted once that many newer
+# inserts follow it, even with memory free. 50% of 1M slots (524K) is more
+# than the ~270K items the heap holds, so memory is the limit, as in
+# server/config/heap.toml. At the default 10% with 2^14 the cache held
+# ~13K items, a twentieth of the heap.
+small_queue_percent = 50
 
 [[listener]]
 protocol = "resp"

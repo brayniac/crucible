@@ -9,7 +9,16 @@ policy = "s3fifo"
 heap_size = "32MB"
 segment_size = "1MB"
 max_value_size = "64KB"
-hashtable_power = 14
+# 2^17 buckets = 1M slots, 64 bytes each (an 8 MiB table). The eviction
+# benchmark (benchmark-eviction-test.toml) stores 16-byte keys and 64-byte
+# values, ~96 bytes per item here, so this 32MB heap holds at most ~350K
+# items: ~33% load, under the 60% in docs/operations.md ("Hashtable
+# Sizing"). The small queue (10% of the heap) drops an item not read while
+# in it, so the main queue fills only with keys that return while the table
+# still holds their ghost entry. A larger table keeps more ghosts, so it
+# fills sooner: after 2.4M SETs of this benchmark the cache held ~40K items
+# at 2^14 and ~170K at 2^17.
+hashtable_power = 17
 
 [[listener]]
 protocol = "resp"

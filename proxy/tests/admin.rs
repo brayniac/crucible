@@ -16,6 +16,10 @@ use std::time::{Duration, Instant};
 
 use ringline::{AsyncEventHandler, ConnCtx, RinglineBuilder};
 
+mod common;
+
+use common::PortReservation;
+
 static TEST_MUTEX: Mutex<()> = Mutex::new(());
 
 type ProxyResult = Result<(), String>;
@@ -48,40 +52,18 @@ impl AsyncEventHandler for OkBackend {
     }
 }
 
-/// A port free now, below the kernel's ephemeral range, held by no one: see
-/// `free_port` in `async_proxy_test.rs`.
-fn free_port() -> u16 {
-    use std::sync::atomic::AtomicU32;
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    const LOW: u32 = 10_000;
-    const SPAN: u32 = 22_000;
-    let seed = std::process::id().wrapping_mul(2_654_435_761)
-        ^ std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .subsec_nanos();
-    for _ in 0..SPAN {
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let port = (LOW + seed.wrapping_add(n.wrapping_mul(7_919)) % SPAN) as u16;
-        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
-        }
-    }
-    panic!("no free port below the ephemeral range");
-}
-
 struct Backend {
     addr: SocketAddr,
+    _port: PortReservation,
     shutdown: ringline::ShutdownHandle,
     handles: Vec<JoinHandle<Result<(), ringline::Error>>>,
 }
 
 impl Backend {
     fn start() -> Self {
-        let addr: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
-        let config = ringline::ConfigBuilder::new()
-            .workers(1)
-            .pin_to_core(false)
+        let port = PortReservation::new();
+        let addr = port.addr();
+        let config = common::ringline_config()
             .sq_entries(64)
             .recv_buffer(64, 4096)
             .max_connections(64)
@@ -92,16 +74,12 @@ impl Backend {
             .bind(addr)
             .launch::<OkBackend>()
             .expect("backend launch failed");
-        let start = Instant::now();
-        while TcpStream::connect(addr).is_err() {
-            assert!(
-                start.elapsed() < Duration::from_secs(30),
-                "backend did not start"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        common::wait_for_listener(&addr.to_string(), || {
+            handles.iter().all(|h| h.is_finished())
+        });
         Backend {
             addr,
+            _port: port,
             shutdown,
             handles,
         }
@@ -152,22 +130,6 @@ drain_timeout_secs = 5
 
 fn start_proxy(config: proxy::Config, shutdown: Arc<AtomicBool>) -> JoinHandle<ProxyResult> {
     std::thread::spawn(move || proxy::run_async(&config, shutdown).map_err(|e| e.to_string()))
-}
-
-/// Wait until `addr` accepts, failing if the proxy exits first.
-fn wait_for(addr: SocketAddr, proxy: &JoinHandle<ProxyResult>) {
-    let start = Instant::now();
-    while TcpStream::connect(addr).is_err() {
-        assert!(
-            !proxy.is_finished(),
-            "the proxy exited before {addr} listened"
-        );
-        assert!(
-            start.elapsed() < Duration::from_secs(60),
-            "{addr} did not listen within 60 s"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
 }
 
 /// `GET path` over HTTP/1.1: the status and the body.
@@ -229,16 +191,18 @@ fn thread_names() -> Vec<String> {
 fn metrics_and_health_are_served() {
     let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let backend = Backend::start();
-    let listen = free_port();
-    let admin: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let listen_port = PortReservation::new();
+    let listen = listen_port.port();
+    let admin_port = PortReservation::new();
+    let admin = admin_port.addr();
     let shutdown = Arc::new(AtomicBool::new(false));
     let proxy = start_proxy(
         proxy_config(listen, backend.addr, Some(admin)),
         Arc::clone(&shutdown),
     );
     let proxy_addr: SocketAddr = format!("127.0.0.1:{listen}").parse().unwrap();
-    wait_for(proxy_addr, &proxy);
-    wait_for(admin, &proxy);
+    common::wait_for_proxy(&proxy_addr.to_string(), || proxy.is_finished());
+    common::wait_for_listener(&admin.to_string(), || proxy.is_finished());
 
     // What `no_admin_server_without_an_address` looks for.
     assert!(thread_names().iter().any(|n| n == "admin"));
@@ -304,13 +268,14 @@ fn no_admin_server_without_an_address() {
     assert_eq!(config.metrics.address, None);
 
     let backend = Backend::start();
-    let listen = free_port();
+    let listen_port = PortReservation::new();
+    let listen = listen_port.port();
     let shutdown = Arc::new(AtomicBool::new(false));
     let proxy = start_proxy(
         proxy_config(listen, backend.addr, None),
         Arc::clone(&shutdown),
     );
-    wait_for(format!("127.0.0.1:{listen}").parse().unwrap(), &proxy);
+    common::wait_for_proxy(&format!("127.0.0.1:{listen}"), || proxy.is_finished());
     let threads = thread_names();
     assert!(
         !threads.iter().any(|n| n == "admin"),
@@ -327,7 +292,8 @@ fn an_address_that_cannot_be_bound_fails_the_start() {
     let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let taken = TcpListener::bind("127.0.0.1:0").unwrap();
     let admin = taken.local_addr().unwrap();
-    let listen = free_port();
+    let listen_port = PortReservation::new();
+    let listen = listen_port.port();
     // No backend is needed: the start fails before any connection is made.
     let backend: SocketAddr = "127.0.0.1:1".parse().unwrap();
     let shutdown = Arc::new(AtomicBool::new(false));

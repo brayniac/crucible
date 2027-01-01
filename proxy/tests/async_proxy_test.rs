@@ -15,10 +15,14 @@ use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use proxy::async_worker::run_async;
 use ringline::{AsyncEventHandler, Config, ConnCtx, RinglineBuilder};
+
+mod common;
+
+use common::PortReservation;
 
 /// Serialize all async proxy tests to prevent global config channel races.
 static TEST_MUTEX: Mutex<()> = Mutex::new(());
@@ -55,73 +59,13 @@ impl AsyncEventHandler for RespEchoBackend {
 // ── Helpers ─────────────────────────────────────────────────────────
 
 fn test_krio_config() -> Config {
-    ringline::ConfigBuilder::new()
-        .workers(1)
-        .pin_to_core(false)
+    common::ringline_config()
         .sq_entries(64)
         .recv_buffer(64, 4096)
         .max_connections(64)
         .send_pool(64, 16384)
         .build()
         .expect("valid test ringline config")
-}
-
-/// A port free now, below the kernel's ephemeral range (32768 and up by
-/// default). A port from that range, as binding port 0 gives, can be taken
-/// as the source port of an outgoing connection before the server binds it;
-/// and a connect to it while nothing listens can pick it as its own source
-/// port and connect to itself, so a wait for the server ends early and the
-/// server's bind then fails.
-fn free_port() -> u16 {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    const LOW: u32 = 10_000;
-    const SPAN: u32 = 22_000;
-    let seed = std::process::id().wrapping_mul(2_654_435_761)
-        ^ std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .subsec_nanos();
-    for _ in 0..SPAN {
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let port = (LOW + seed.wrapping_add(n.wrapping_mul(7_919)) % SPAN) as u16;
-        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
-        }
-    }
-    panic!("no free port below the ephemeral range");
-}
-
-fn wait_for_server(addr: &str) {
-    for _ in 0..200 {
-        if TcpStream::connect(addr).is_ok() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    panic!("server did not start on {addr}");
-}
-
-/// Wait until the proxy started in `proxy` listens on `addr`.
-///
-/// A debug build of the proxy can take several seconds to start on a loaded
-/// machine, so there is no fixed window for it: the wait ends when the proxy
-/// listens, or fails when its thread has exited, as one that could not bind
-/// its port does. The limit only keeps a proxy that hangs from hanging the
-/// test.
-fn wait_for_proxy<T>(addr: &str, proxy: &std::thread::JoinHandle<T>) {
-    let start = Instant::now();
-    while TcpStream::connect(addr).is_err() {
-        assert!(
-            !proxy.is_finished(),
-            "the proxy exited before it listened on {addr}"
-        );
-        assert!(
-            start.elapsed() < Duration::from_secs(60),
-            "the proxy did not listen on {addr} within 60 s"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
 }
 
 fn send_resp_command(stream: &mut TcpStream, cmd: &[u8]) -> String {
@@ -171,14 +115,18 @@ fn is_complete_resp(s: &str) -> bool {
     s.ends_with("\r\n")
 }
 
-/// Start a backend ringline echo server.
+type BackendThreads = Vec<std::thread::JoinHandle<Result<(), ringline::Error>>>;
+
+/// Start a backend ringline echo server. Its port is held for as long as the
+/// returned reservation lives.
 fn start_backend() -> (
     String,
+    PortReservation,
     ringline::ShutdownHandle,
-    Vec<std::thread::JoinHandle<Result<(), ringline::Error>>>,
+    BackendThreads,
 ) {
-    let port = free_port();
-    let addr = format!("127.0.0.1:{port}");
+    let port = PortReservation::new();
+    let addr = port.addr().to_string();
 
     let bind_addr: std::net::SocketAddr = addr.parse().unwrap();
     let (shutdown, handles) = RinglineBuilder::new(test_krio_config())
@@ -186,8 +134,8 @@ fn start_backend() -> (
         .launch::<RespEchoBackend>()
         .expect("backend launch failed");
 
-    wait_for_server(&addr);
-    (addr, shutdown, handles)
+    common::wait_for_listener(&addr, || handles.iter().all(|h| h.is_finished()));
+    (addr, port, shutdown, handles)
 }
 
 /// Proxy config channel — separate from the handler's internal one.
@@ -249,15 +197,16 @@ fn start_async_proxy(
 #[test]
 fn async_proxy_ping() {
     let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-    let (backend_addr, backend_shutdown, backend_handles) = start_backend();
+    let (backend_addr, _backend_port, backend_shutdown, backend_handles) = start_backend();
 
-    let proxy_port = free_port();
+    let proxy_reservation = PortReservation::new();
+    let proxy_port = proxy_reservation.port();
     let proxy_addr = format!("127.0.0.1:{proxy_port}");
     let config = make_proxy_config(proxy_port, &backend_addr, false);
     let proxy_shutdown = Arc::new(AtomicBool::new(false));
     let proxy_handle = start_async_proxy(&config, Arc::clone(&proxy_shutdown));
 
-    wait_for_proxy(&proxy_addr, &proxy_handle);
+    common::wait_for_proxy(&proxy_addr, || proxy_handle.is_finished());
 
     // PING should be handled locally by the proxy.
     let mut stream = TcpStream::connect(&proxy_addr).unwrap();
@@ -281,15 +230,16 @@ fn async_proxy_ping() {
 #[test]
 fn async_proxy_set_get() {
     let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-    let (backend_addr, backend_shutdown, backend_handles) = start_backend();
+    let (backend_addr, _backend_port, backend_shutdown, backend_handles) = start_backend();
 
-    let proxy_port = free_port();
+    let proxy_reservation = PortReservation::new();
+    let proxy_port = proxy_reservation.port();
     let proxy_addr = format!("127.0.0.1:{proxy_port}");
     let config = make_proxy_config(proxy_port, &backend_addr, false);
     let proxy_shutdown = Arc::new(AtomicBool::new(false));
     let proxy_handle = start_async_proxy(&config, Arc::clone(&proxy_shutdown));
 
-    wait_for_proxy(&proxy_addr, &proxy_handle);
+    common::wait_for_proxy(&proxy_addr, || proxy_handle.is_finished());
 
     let mut stream = TcpStream::connect(&proxy_addr).unwrap();
     stream
@@ -325,15 +275,16 @@ fn async_proxy_set_get() {
 #[test]
 fn async_proxy_get_twice_without_pttl() {
     let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-    let (backend_addr, backend_shutdown, backend_handles) = start_backend();
+    let (backend_addr, _backend_port, backend_shutdown, backend_handles) = start_backend();
 
-    let proxy_port = free_port();
+    let proxy_reservation = PortReservation::new();
+    let proxy_port = proxy_reservation.port();
     let proxy_addr = format!("127.0.0.1:{proxy_port}");
     let config = make_proxy_config(proxy_port, &backend_addr, true);
     let proxy_shutdown = Arc::new(AtomicBool::new(false));
     let proxy_handle = start_async_proxy(&config, Arc::clone(&proxy_shutdown));
 
-    wait_for_proxy(&proxy_addr, &proxy_handle);
+    common::wait_for_proxy(&proxy_addr, || proxy_handle.is_finished());
 
     let mut stream = TcpStream::connect(&proxy_addr).unwrap();
     stream
@@ -370,15 +321,16 @@ fn async_proxy_get_twice_without_pttl() {
 #[test]
 fn async_proxy_backend_disconnect() {
     let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-    let (backend_addr, backend_shutdown, backend_handles) = start_backend();
+    let (backend_addr, _backend_port, backend_shutdown, backend_handles) = start_backend();
 
-    let proxy_port = free_port();
+    let proxy_reservation = PortReservation::new();
+    let proxy_port = proxy_reservation.port();
     let proxy_addr = format!("127.0.0.1:{proxy_port}");
     let config = make_proxy_config(proxy_port, &backend_addr, false);
     let proxy_shutdown = Arc::new(AtomicBool::new(false));
     let proxy_handle = start_async_proxy(&config, Arc::clone(&proxy_shutdown));
 
-    wait_for_proxy(&proxy_addr, &proxy_handle);
+    common::wait_for_proxy(&proxy_addr, || proxy_handle.is_finished());
 
     // Shut down the backend while the proxy is running.
     backend_shutdown.shutdown();
@@ -412,15 +364,16 @@ fn async_proxy_backend_disconnect() {
 #[test]
 fn async_proxy_multiple_clients() {
     let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-    let (backend_addr, backend_shutdown, backend_handles) = start_backend();
+    let (backend_addr, _backend_port, backend_shutdown, backend_handles) = start_backend();
 
-    let proxy_port = free_port();
+    let proxy_reservation = PortReservation::new();
+    let proxy_port = proxy_reservation.port();
     let proxy_addr = format!("127.0.0.1:{proxy_port}");
     let config = make_proxy_config(proxy_port, &backend_addr, false);
     let proxy_shutdown = Arc::new(AtomicBool::new(false));
     let proxy_handle = start_async_proxy(&config, Arc::clone(&proxy_shutdown));
 
-    wait_for_proxy(&proxy_addr, &proxy_handle);
+    common::wait_for_proxy(&proxy_addr, || proxy_handle.is_finished());
 
     // Connect multiple clients sequentially.
     for i in 0..3 {
@@ -447,15 +400,16 @@ fn async_proxy_multiple_clients() {
 fn async_proxy_idle_backend_disconnect() {
     let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     // Start backend and proxy.
-    let (backend_addr, backend_shutdown, backend_handles) = start_backend();
+    let (backend_addr, _backend_port, backend_shutdown, backend_handles) = start_backend();
 
-    let proxy_port = free_port();
+    let proxy_reservation = PortReservation::new();
+    let proxy_port = proxy_reservation.port();
     let proxy_addr = format!("127.0.0.1:{proxy_port}");
     let config = make_proxy_config(proxy_port, &backend_addr, false);
     let proxy_shutdown = Arc::new(AtomicBool::new(false));
     let proxy_handle = start_async_proxy(&config, Arc::clone(&proxy_shutdown));
 
-    wait_for_proxy(&proxy_addr, &proxy_handle);
+    common::wait_for_proxy(&proxy_addr, || proxy_handle.is_finished());
 
     // 1. Connect client, send PING, get PONG (proves proxy is working).
     let mut stream = TcpStream::connect(&proxy_addr).unwrap();

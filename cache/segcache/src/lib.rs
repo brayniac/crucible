@@ -2394,6 +2394,36 @@ mod tests {
 
     const SMALL_TABLE_SLOTS: u32 = (1 << 8) * 8;
 
+    /// Asserts that at least 85% of the last 5% of a table's worth of keys
+    /// written, the last `SMALL_TABLE_SLOTS / 20` (102) of `writes`, are
+    /// readable.
+    ///
+    /// An entry survives about one table's worth of later writes on average,
+    /// so nearly all of them are present. How many varies with the hash
+    /// seed, which is random per cache. Over 2,550 counts from 170 release
+    /// runs of the two tests that call this (CRUCIBLE-202), 93 to 102 were
+    /// readable, most often 100:
+    ///
+    /// | readable | 93 | 94 | 95 | 96 | 97  | 98  | 99  | 100 | 101 | 102 |
+    /// |----------|----|----|----|----|-----|-----|-----|-----|-----|-----|
+    /// | times    | 3  | 7  | 19 | 43 | 144 | 367 | 554 | 630 | 579 | 204 |
+    ///
+    /// The bound was 90% (92), and one CI run found 91. 85% (87) is six
+    /// under the lowest count seen. Without pass 5 of the insert the writes
+    /// are refused (which `write_distinct` asserts against), and with the
+    /// refusals ignored none of the last keys is readable. With a pass 5
+    /// that evicts the newest entry of the candidate buckets instead of the
+    /// coldest, 900 counts read 63 to 84, most often 73, so the bound fails
+    /// every one of them; a bound of 75% (77) would pass 152 of them.
+    fn assert_recent_keys_readable(cache: &SegCache, writes: u32, label: &str) {
+        let recent = SMALL_TABLE_SLOTS / 20;
+        let found = readable_range(cache, writes - recent..writes);
+        assert!(
+            found * 100 >= u64::from(recent) * 85,
+            "{label}: {found} of the last {recent} keys readable"
+        );
+    }
+
     /// With every slot of a key's candidate buckets taken, a write evicts
     /// the coldest entry there instead of being refused. Writing ten times
     /// the slot count leaves the recent keys readable and every resident
@@ -2418,14 +2448,7 @@ mod tests {
                 stats.hashtable_evictions
             );
 
-            // An entry survives about one table's worth of later writes on
-            // average, so nearly all of the last 5% of a table are present.
-            let recent = SMALL_TABLE_SLOTS / 20;
-            let found = readable_range(&cache, writes - recent..writes);
-            assert!(
-                found * 10 >= u64::from(recent) * 9,
-                "{name}: {found} of the last {recent} keys readable"
-            );
+            assert_recent_keys_readable(&cache, writes, name);
 
             // No item is live without an entry, and none is indexed twice.
             let indexed = readable_range(&cache, 0..writes);
@@ -2476,18 +2499,23 @@ mod tests {
             // way.
             let stats = Cache::internal_stats(&cache).expect("stats");
 
-            let recent = SMALL_TABLE_SLOTS / 20;
-            let found = readable_range(&cache, writes - recent..writes);
-            assert!(
-                found * 10 >= u64::from(recent) * 9,
-                "{label}: {found} of the last {recent} keys readable"
-            );
+            assert_recent_keys_readable(&cache, writes, &label);
 
             let indexed = readable_range(&cache, 0..writes);
             assert_eq!(cache.inner.resident_items(), indexed, "{label}");
 
             // Every write is indexed, evicted from the table, or lost to
             // segment eviction while still live.
+            //
+            // Neither bound below varies by chance: over 2,040 counts from
+            // 170 release runs (CRUCIBLE-202), every one found 0 live items
+            // lost and all 2,048 slots indexed. Both fail when a pass-5
+            // eviction also unlinks the other entries it scans (1,280 to
+            // 1,457 indexed, some 186,000 lost). The bound on lost items
+            // also fails without pass 5 (with the refusals ignored, they
+            // count as lost) and, under `Random`, when evicted items never
+            // free their segment, so segment eviction discards live ones
+            // (about 5,900).
             let lost_live = u64::from(writes) - indexed - stats.hashtable_evictions;
             assert!(
                 lost_live * 100 <= u64::from(SMALL_TABLE_SLOTS),

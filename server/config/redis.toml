@@ -62,6 +62,12 @@ hashtable_power = 22
 
 # Disk tier - extend cache capacity beyond RAM (optional)
 # When enabled, evicted items are demoted to disk instead of discarded.
+# A disk item keeps its hashtable entry, so hashtable_power above, sized for
+# the RAM heap only, is too small with a disk tier: size it for RAM and disk
+# together, as server/config/disk-tier.toml does. There 2^25 indexes 104GB
+# of ~1KB items. An item takes a multiple of 512 bytes on disk, so 100GB
+# holds at most ~210M items, however small: 2^26 (~40% load, a 4 GiB table)
+# is enough for any item size.
 # Uncomment to enable:
 # [cache.disk]
 # enabled = true
