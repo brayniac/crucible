@@ -663,7 +663,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and **0 for 32 or more**, when every reply goes by copy and the startup warning says so. What
   operators can do: raise the limit (`LimitMEMLOCK=infinity` in a systemd unit,
   `--ulimit memlock=-1:-1` in Docker, `ulimit -l unlimited`) so large values keep being sent
-  without a copy, and on a release before this one, raise it to avoid the hang. See `docs/operations.md`, "Locked Memory"
+  without a copy, and on a release before this one, raise it to avoid the hang. See
+  `docs/operations.md`, "Locked Memory"
 - A reply that found the worker's send copy pool full was not sent until the client sent another
   request, which a client waiting for that reply never does. Since replies past the zero-copy
   budget now go by copy, a few hundred slow clients of large values could fill the pool and stall
