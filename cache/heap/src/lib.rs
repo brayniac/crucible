@@ -244,10 +244,11 @@ pub struct HeapCache {
     add_locks: cache_core::KeyLocks,
 }
 
-/// Evictions in a row a create of a hash, list or set may lose, when that
-/// type's slots are all taken, before it gives up with `OutOfMemory`. An
-/// eviction is lost when another write unlinks its victim first; one that
-/// unlinks it keeps the freed slot for its create and ends the search.
+/// Rounds a create of a hash, list or set, finding its type's slots all
+/// taken, may wait on other threads before it gives up with `OutOfMemory`:
+/// rounds that find nothing to evict, or whose victim another write has
+/// unlinked but not yet freed (see `HeapCache::allocate_typed`). An
+/// eviction that unlinks its victim keeps the freed slot for its create.
 const FULL_TABLE_EVICTIONS: usize = 8;
 
 /// What [`HeapCache::evict_collection`] did.
@@ -265,25 +266,6 @@ enum Evicted {
     /// freed, or holds the key being created.
     Nothing,
 }
-#[cfg(test)]
-thread_local! {
-    /// DIAG (temporary): per-thread counts of refusal paths:
-    /// 0 old rounds exhausted, 1 old no victim, 2 new lost limit, 3 new nothing.
-    pub(crate) static DIAG: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
-}
-#[cfg(test)]
-pub(crate) static DIAG_OLD: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-#[cfg(test)]
-fn diag(i: usize) {
-    DIAG.with(|d| {
-        let mut v = d.get();
-        v[i] += 1;
-        d.set(v);
-    });
-}
-#[cfg(not(test))]
-fn diag(_: usize) {}
 
 /// Holds an item of any type for the S3-FIFO policy (see [`ItemHolder`]): a
 /// string as a read of its slot, a hash, list or set under its slot's lock.
@@ -1912,10 +1894,6 @@ impl HeapCache {
     ///
     /// [`Slot::stamp`]: slot::Slot::stamp
     fn allocate_typed(&self, key: &[u8], value_type: ValueType) -> CacheResult<(u32, u16, u32)> {
-        #[cfg(test)]
-        if DIAG_OLD.load(Ordering::Relaxed) {
-            return self.allocate_typed_old(key, value_type);
-        }
         if value_type == ValueType::String {
             return Err(CacheError::WrongType);
         }
@@ -1951,14 +1929,7 @@ impl HeapCache {
                     // to finish: let them run before looking again.
                     std::thread::yield_now();
                 }
-                Evicted::Lost { .. } => {
-                    diag(2);
-                    return Err(CacheError::OutOfMemory);
-                }
-                Evicted::Nothing => {
-                    diag(3);
-                    return Err(CacheError::OutOfMemory);
-                }
+                Evicted::Lost { .. } | Evicted::Nothing => return Err(CacheError::OutOfMemory),
             }
         }
     }
@@ -2085,104 +2056,6 @@ impl HeapCache {
         };
         self.bytes_used.fetch_sub(freed, Ordering::Relaxed);
         Evicted::Slot(idx)
-    }
-
-    #[cfg(test)]
-    fn allocate_typed_old(
-        &self,
-        key: &[u8],
-        value_type: ValueType,
-    ) -> CacheResult<(u32, u16, u32)> {
-        for attempt in 0..=FULL_TABLE_EVICTIONS {
-            // The slot is this create's until it publishes, so the stamp
-            // read now is the generation it allocated.
-            let allocated = match value_type {
-                ValueType::Hash => self.hash_storage.allocate().map(|(idx, generation)| {
-                    (
-                        idx,
-                        generation,
-                        self.hash_storage.get(idx).map(|s| s.stamp()),
-                    )
-                }),
-                ValueType::List => self.list_storage.allocate().map(|(idx, generation)| {
-                    (
-                        idx,
-                        generation,
-                        self.list_storage.get(idx).map(|s| s.stamp()),
-                    )
-                }),
-                ValueType::Set => self.set_storage.allocate().map(|(idx, generation)| {
-                    (
-                        idx,
-                        generation,
-                        self.set_storage.get(idx).map(|s| s.stamp()),
-                    )
-                }),
-                ValueType::String => return Err(CacheError::WrongType),
-            };
-            if let Some((idx, generation, stamp)) = allocated {
-                return Ok((idx, generation, stamp.unwrap_or(u32::from(generation))));
-            }
-            // No eviction after the last try: its slot would go unused.
-            if attempt == FULL_TABLE_EVICTIONS {
-                diag(0);
-                break;
-            }
-            if !self.evict_collection_old(value_type, key) {
-                diag(1);
-                break;
-            }
-        }
-        Err(CacheError::OutOfMemory)
-    }
-
-    /// Evict one hash, list or set of `value_type`, not `keep`'s, to free a
-    /// slot of that type. Of [`EVICTION_SAMPLES`] sampled, the least
-    /// frequently read is evicted under LFU and S3-FIFO, and the first under
-    /// random eviction. S3-FIFO's queues cannot pick an item of one type, so
-    /// it samples as LFU does here; the evicted item's queue entry is then
-    /// stale, and dropped when it reaches the head of its queue.
-    #[cfg(test)]
-    fn evict_collection_old(&self, value_type: ValueType, keep: &[u8]) -> bool {
-        let start = self.eviction_counter.fetch_add(1, Ordering::Relaxed);
-        let random = matches!(self.eviction_state, EvictionState::Random);
-        let mut victim: Option<(Vec<u8>, TypedLocation, u8)> = None;
-        for i in 0..EVICTION_SAMPLES as u32 {
-            let sampled = match value_type {
-                ValueType::Hash => self.sample_hash_slot(start, i, Some(keep)),
-                ValueType::List => self.sample_list_slot(start, i, Some(keep)),
-                ValueType::Set => self.sample_set_slot(start, i, Some(keep)),
-                ValueType::String => return false,
-            };
-            let Some((key, idx, generation)) = sampled else {
-                continue;
-            };
-            let loc = TypedLocation::with_type(value_type, idx, generation);
-            // Read without counting an access, as LFU eviction does.
-            let freq = self
-                .hashtable
-                .get_item_frequency(&key, loc.to_location())
-                .unwrap_or(0);
-            if victim.as_ref().is_none_or(|v| freq < v.2) {
-                victim = Some((key, loc, freq));
-            }
-            if random {
-                break;
-            }
-        }
-        let Some((key, loc, _)) = victim else {
-            return false;
-        };
-        // Unlinked by its exact location: a key moved to another slot, or
-        // replaced by another type, since the sample is left alone. Only the
-        // caller whose remove succeeds frees the slot.
-        if self.hashtable.remove(&key, loc.to_location()) {
-            self.deallocate_typed_slot(loc);
-            return true;
-        }
-        // Another write freed it, or will: the caller tries the allocation
-        // again.
-        true
     }
 
     /// Deallocate a typed slot.
