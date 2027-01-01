@@ -371,12 +371,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to merge, and all but one gave up. The server answered `+OK` or `STORED` and counted them in
   `SET_ERRORS`, so a client saw a later miss: up to 0.16% of SETs with 16 workers, and up to 17% on
   the cache library with few segments per TTL range. A worker now merges other segments, or waits
-  briefly for a merge in progress, before it evicts a segment whole. The wait blocks that worker: at
-  most 11 ms per SET when its CPU is free (1 ms, and 10 ms more when the SET would be refused
-  otherwise), longer on an overloaded host. With 8 threads the miss ratio fell by 1.5 to 3 points. A
-  heap of 16 segments written by 16 threads can still refuse a few SETs per million. The main cache
-  of `s3fifo` evicts the same way. Affects v0.4.1 (with `merge` set, or `s3fifo`, then the default),
-  v0.5.0 and v0.5.1
+  briefly for a merge in progress, before it evicts a segment whole. The wait blocks that worker:
+  when its CPU is free, 1 ms, and 10 ms more when the SET would be refused otherwise, for each of up
+  to four attempts to make space, so 45 ms at most with the 1 ms of `s3fifo`'s main cache; longer on
+  an overloaded host. With 8 threads the miss ratio fell by 1.5 to 3 points. A heap of 16 segments
+  written by 16 threads can still refuse a few SETs per million. The main cache of `s3fifo` evicts
+  the same way. Affects v0.4.1 (with `merge` set, or `s3fifo`, then the default), v0.5.0 and v0.5.1
 - With the segment backend, the cache could keep almost nothing once its items used more TTL
   ranges than it had segments, or after a few SETs whose TTLs no other item shared. Each TTL range
   in use holds a segment of its own, and eviction took a range's only segment only when no range

@@ -1175,9 +1175,6 @@ impl<H: Hashtable> TieredCache<H> {
         Option<crate::cache_trait::ValueRef>,
     )> {
         let layer = self.layers.first().ok_or(CacheError::OutOfMemory)?;
-        // One budget for waiting on merge passes for the whole write: its
-        // retries, and the write to layer 1, share it (`ensure_space`).
-        let _wait_budget = crate::layer::MergeWaitBudget::begin();
         // Held already: no eviction pass can help, and running one for every
         // write costs that write an expiry walk and a pass of rounds that
         // each find nothing.
@@ -1354,9 +1351,9 @@ impl<H: Hashtable> TieredCache<H> {
         let mut attempts = 0;
         let mut waits: usize = 0;
         let mut expired = false;
-        // Each attempt may wait for another thread's merge pass, within the
-        // budget `write_layer0_pinned` opened for the write, not deferring:
-        // 64 attempts and 4,096 yields could each wait otherwise.
+        // Each attempt may wait for another thread's merge pass: bounded in
+        // all for the write, or 64 attempts and 4,096 yields could each wait.
+        let _wait_budget = crate::layer::MergeWaitBudget::begin();
         loop {
             match layer.write_item_pinned(key, value, optional, ttl) {
                 Err(CacheError::OutOfMemory) if attempts < LAYER1_WRITE_ATTEMPTS => {}
@@ -1471,10 +1468,6 @@ impl<H: Hashtable> TieredCache<H> {
             CacheError::OutOfMemory => CacheError::Unsupported,
             e => e,
         };
-
-        // One budget for waiting on merge passes for the whole reservation,
-        // its retries included, as in `write_layer0_pinned`.
-        let _wait_budget = crate::layer::MergeWaitBudget::begin();
 
         // Ensure we have space in Layer 0
         self.ensure_space_for(key.len(), value_len, 0, ttl)
@@ -2973,9 +2966,11 @@ impl<H: Hashtable> TieredCache<H> {
             // Nothing this write could do gave it space, and its budget for
             // waiting is spent, while other threads' merge passes hold what
             // it could take: wait once more for one of them, bounded by
-            // `MERGE_WAIT_LAST`, rather than refuse the SET. Once per write:
-            // a retry of the write is not given it again.
-            || (layer.merges_in_flight() > 0 && wait_budget.extend_for_last_wait() && {
+            // `MERGE_WAIT_LAST`, rather than refuse the SET. Each call does,
+            // so a write that retries is given it again: given once per
+            // write, more SETs were refused (CRUCIBLE-179).
+            || (layer.merges_in_flight() > 0 && {
+                wait_budget.extend_for_last_wait();
                 #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
                 crate::segment::interpose::fire(crate::segment::interpose::ENSURE_SPACE_LAST_WAIT);
                 layer.await_merge_pass()
@@ -10863,18 +10858,6 @@ mod tests {
         );
     }
 
-    /// A single `merge` layer of 16 segments, filled with one TTL range's
-    /// items, none indexed; every segment but the tail claimed as other
-    /// threads' merge passes would, one of them counted in flight.
-    fn contended_layer0() -> TieredCache<MultiChoiceHashtable> {
-        let cache = filled_layer0(MergeConfig::default(), 0);
-        let CacheLayer::Ttl(layer) = &cache.layers[0] else {
-            panic!("a TTL layer");
-        };
-        layer.claim_all_but_tail_for_test(CONTENDED_TTL);
-        cache
-    }
-
     /// A single layer of 16 segments merging by `merge`, filled with one TTL
     /// range's items, none indexed, until `free` segments are left.
     fn filled_layer0(merge: MergeConfig, free: usize) -> TieredCache<MultiChoiceHashtable> {
@@ -10907,49 +10890,6 @@ mod tests {
             panic!("a TTL layer");
         };
         layer
-    }
-
-    /// A write's budget for waiting on other threads' merge passes is not
-    /// given again when it makes space again to retry: one `MERGE_WAIT`
-    /// and one `MERGE_WAIT_LAST` per write in all. Each `ensure_space`
-    /// opened its own, and a SET could wait four times both.
-    ///
-    /// Counted, not timed: the set's write is interrupted where a
-    /// concurrent writer would take its room, and there runs
-    /// `ensure_space` as each of the write's `WRITE_RETRIES` would.
-    ///
-    #[test]
-    #[cfg_attr(
-        miri,
-        ignore = "each wait runs on the clock to its deadline: too slow under Miri"
-    )]
-    fn a_retry_of_a_write_is_not_given_another_budget_for_waiting() {
-        use crate::segment::interpose;
-        let cache = contended_layer0();
-        let CacheLayer::Ttl(layer) = &cache.layers[0] else {
-            panic!("a TTL layer");
-        };
-        let _pass = crate::layer::MergeInFlight::enter(layer);
-        let retried = std::rc::Rc::new(std::cell::Cell::new(false));
-        let flag = std::rc::Rc::clone(&retried);
-        let cache_ptr: *const TieredCache<MultiChoiceHashtable> = &cache;
-        let hook = interpose::install(Box::new(move |phase| {
-            if phase != interpose::WRITE_BEFORE_APPEND || flag.replace(true) {
-                return;
-            }
-            // SAFETY: `cache` outlives `hook`, which uninstalls this.
-            let cache = unsafe { &*cache_ptr };
-            for _ in 0..WRITE_RETRIES {
-                let _ = cache.ensure_space(None);
-            }
-        }));
-        crate::layer::take_waits_granted();
-        let _ = cache.set(b"key", b"value", b"", CONTENDED_TTL);
-        drop(hook);
-        assert!(retried.get(), "the hook must have run");
-        let (waits, last_waits) = crate::layer::take_waits_granted();
-        assert_eq!(waits, 1, "budgets of MERGE_WAIT given");
-        assert_eq!(last_waits, 1, "budgets of MERGE_WAIT_LAST given");
     }
 
     /// A deferring write that finds passes in flight on layer 0 that will
