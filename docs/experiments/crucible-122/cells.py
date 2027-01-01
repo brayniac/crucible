@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""Print the CRUCIBLE-122 cells, one shell command per line, in run order.
+
+Usage: cells.py <phase> where phase is control, main-0.70 ... main-0.90,
+ghost, large. Each command appends one JSON line to results/<name>.json.
+"""
+import sys, os
+sys.path.insert(0, os.path.dirname(__file__))
+from shapes import SHAPES, LOADS, live
+
+BIN = os.path.join(os.environ["CARGO_TARGET_DIR"], "release/examples/cascade_vs_choices")
+OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "results")
+SEEDS = [1, 2, 3, 4]
+LIMIT = 1800  # seconds per cell
+
+def cmd(name, args):
+    path = os.path.join(OUT, name + ".json")
+    return (f"test -s {path} || (timeout {LIMIT} {BIN} {args} --label {name} > {path}.tmp "
+            f"&& mv {path}.tmp {path} || echo '{{\"label\":\"{name}\",\"cut_short\":true}}' > {path})")
+
+def main(phase):
+    if phase == "control":
+        for load in ["0.75", "0.80"]:
+            for s in SEEDS:
+                n = live(load) // 16
+                yield cmd(f"control-A-{load}-s{s}",
+                          f"choices --n 2 --power 16 --live {n} --seed {s} --discard 3 --measure 3")
+    elif phase.startswith("main-"):
+        load = phase[5:]
+        L = live(load)
+        for s in SEEDS:
+            for n in range(2, 9):
+                arm = "ABCDEFG"[n - 2]
+                yield cmd(f"main-{arm}-{load}-s{s}",
+                          f"choices --n {n} --power 20 --live {L} --seed {s} --discard 3 --measure 20")
+            for slots, arm in [(8, "H"), (16, "I")]:
+                lv = ",".join(map(str, SHAPES[(slots, load)]))
+                yield cmd(f"main-{arm}-{load}-s{s}",
+                          f"cascade --slots {slots} --levels {lv} --live {L} --seed {s} --discard 3 --measure 20")
+    elif phase == "ghost":
+        for load in ["0.80", "0.85"]:
+            for s in SEEDS:
+                for n, arm in [(2, "A"), (6, "E")]:
+                    yield cmd(f"ghost-{arm}-{load}-s{s}",
+                              f"choices --n {n} --power 20 --live {live(load)} --ghosts --seed {s} --discard 3 --measure 20")
+    elif phase == "large":
+        for load in ["0.80", "0.85"]:
+            L = live(load) * 16
+            for n in range(2, 9):
+                arm = "ABCDEFG"[n - 2]
+                yield cmd(f"large-{arm}-{load}-s1",
+                          f"choices --n {n} --power 24 --live {L} --seed 1 --discard 3 --measure 3")
+            for slots, arm in [(8, "H"), (16, "I")]:
+                shape = SHAPES[(slots, load)]
+                lv = ",".join(str(x * 16) for x in shape[:-1]) + f",{shape[-1]}"
+                yield cmd(f"large-{arm}-{load}-s1",
+                          f"cascade --slots {slots} --levels {lv} --live {L} --seed 1 --discard 3 --measure 3")
+    else:
+        sys.exit(f"unknown phase {phase}")
+
+if __name__ == "__main__":
+    os.makedirs(OUT, exist_ok=True)
+    for p in sys.argv[1:]:
+        for c in main(p):
+            print(c)
