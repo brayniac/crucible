@@ -209,10 +209,7 @@ fn build_segcache_builder(
                     format_size(config.cache.segment_size),
                     io_uring_tier.write_buffer_count,
                 );
-                eprintln!(
-                    "Disk I/O:  {} (promotion_threshold={})",
-                    backend_name, disk_config.promotion_threshold,
-                );
+                eprintln!("Disk I/O:  {}", backend_name);
                 builder = builder.io_uring_disk_tier(io_uring_tier);
             }
             DiskIoBackendConfig::Mmap => {
@@ -223,10 +220,9 @@ fn build_segcache_builder(
                     .recover_on_startup(disk_config.recover_on_startup);
 
                 eprintln!(
-                    "Disk tier: {} (mmap, sync={:?}, promotion_threshold={})",
+                    "Disk tier: {} (mmap, sync={:?})",
                     format_size(disk_config.size),
                     disk_config.sync_mode,
-                    disk_config.promotion_threshold,
                 );
                 eprintln!("Disk path: {}", disk_config.path.display());
                 builder = builder.disk_tier(disk_tier);

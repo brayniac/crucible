@@ -241,7 +241,18 @@ The segment backend supports optional disk tiering for extended capacity beyond 
 ```
 
 When enabled:
-- Items evicted from RAM are **demoted** to disk instead of discarded
+- Items evicted from RAM are **demoted** to disk instead of discarded, if they have not expired,
+  have at least `[cache.disk] demotion_threshold` reads (default 0), and the disk tier has a free
+  segment and write buffer. Otherwise they are dropped; those dropped because the disk tier had no
+  room are counted in `cache_demotion_failures`
+- With `policy = "s3fifo"`, only the main cache demotes to disk. The small (admission) queue passes
+  on to it only items whose key has been read at least once, and turns the rest into ghosts (the
+  key's tag and read count are kept, the value dropped). That is S3-FIFO's admission filter working
+  as designed: a key written and never asked for is taken for a one-hit wonder and kept off the disk
+  tier too. The count belongs to the key: an overwrite keeps it, and a GET that misses adds to the
+  ghost's, so a key written back after such a miss is passed on. SETs that bypass the small queue
+  (`cache_admission_bypasses`) are demoted unread. With every other segment policy RAM is a single
+  layer, and unread items are demoted (tests `*_with_a_disk_tier_*` in `cache/segcache/src/lib.rs`)
 - A disk hit is served from disk. The item is not promoted back to RAM; only a later write of
   the key stores it in RAM again. `[cache.disk] promotion_threshold` is accepted and has no effect
 - Effectively gives you a much larger cache; items served from disk are slower than RAM hits
@@ -305,7 +316,8 @@ How it works:
    - If frequency > 0: promote to **main FIFO**
    - If frequency == 0: evict (add to ghost set)
 3. Ghost entries track recently-evicted keys
-4. If a ghost key is re-requested: admit directly to main FIFO
+4. A GET that misses adds to the ghost's count. When the key is written again, it enters the small
+   FIFO with that count, and is promoted on eviction
 
 **Benefits:**
 - **Scan resistant**: One-hit wonders never pollute main cache, except those written while all but

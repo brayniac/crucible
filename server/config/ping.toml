@@ -1,5 +1,9 @@
-# Ping Server Configuration
-# Minimal PING/PONG server for I/O benchmarking
+# ping-server configuration (not a crucible-server configuration)
+#
+# For `ping-server` (server/src/bin/ping.rs), the minimal PING/PONG server
+# for I/O benchmarking. crucible-server refuses this file.
+#
+#   ping-server server/config/ping.toml
 
 [server]
 # Listen address

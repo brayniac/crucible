@@ -62,7 +62,9 @@ hashtable_power = 22
 # set_retry_timeout_us = 1000
 
 # Disk tier - extend cache capacity beyond RAM (optional)
-# When enabled, evicted items are demoted to disk instead of discarded.
+# When enabled, evicted items are demoted to disk instead of discarded; with
+# policy = "s3fifo" (above), only items whose key has been read are (see
+# server/config/disk-tier.toml).
 # A disk item keeps its hashtable entry, so hashtable_power above, sized for
 # the RAM heap only, is too small with a disk tier: size it for RAM and disk
 # together, as server/config/disk-tier.toml does. There 2^25 indexes 104GB

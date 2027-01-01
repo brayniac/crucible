@@ -2,7 +2,11 @@
 #
 # This configuration enables disk tiering to extend cache capacity
 # beyond available RAM. Items evicted from RAM are demoted to disk
-# storage instead of being discarded.
+# storage instead of being discarded -- with policy = "s3fifo" (below), only
+# items whose key has been read at least once: the small (admission) queue
+# drops the others, and only the main cache demotes to disk. To demote
+# unread items too, use policy = "merge" or "fifo". See "RAM → Disk Tiering"
+# in docs/design.md.
 #
 # Three I/O backends are available:
 #   "directio" (default) — io_uring with O_DIRECT on a regular file.
@@ -21,6 +25,7 @@
 [cache]
 # RAM tier configuration
 backend = "segment"
+# s3fifo: only items whose key has been read reach the disk tier (see above)
 policy = "s3fifo"
 heap_size = "4GB"
 segment_size = "1MB"
@@ -51,6 +56,9 @@ size = "100GB"
 # No effect: accepted but unused. A disk hit is served from disk and the item
 # is not promoted back to RAM; a later write of the key stores it in RAM.
 promotion_threshold = 2
+# Reads an item needs to be demoted when RAM evicts it. 0 (default) demotes
+# every item; 1 drops items never read, whatever the policy.
+# demotion_threshold = 0
 # Synchronization mode (mmap backend only):
 #   "sync"  - fsync after each write (safest, slowest)
 #   "async" - periodic background fsync (balanced, recommended)
