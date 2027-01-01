@@ -87,9 +87,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   new hash, list or set evicts one of its kind, the least read of 5 sampled (under `random`, the
   first sampled). Under `s3fifo` a collection that is not read or written again is evicted, as a
   string is, once newer inserts have filled the small queue's `small_queue_percent` of the
-  hashtable's slots, even with memory free. `memory_limit` counts what a collection allocates, as the
-  allocator rounds it: a hash of one small field is counted as about 384 bytes, a set of one
-  member 352 and a list of one element 144 (see Changed).
+  hashtable's slots, even with memory free. `memory_limit` counts what a collection allocates, as
+  the allocator rounds it: under glibc a hash of one small field is counted as about 384 bytes, a
+  set of one member 352 and a list of one element 144 (see Changed).
   The string commands see a hash, list or set under their key, as Redis's do: `GET`, `APPEND`,
   `INCR`, `DECR`, `INCRBY` and `DECRBY` answer WRONGTYPE, `SET` (with or without `XX`) replaces it
   and frees its memory, `SET NX` does not store, `MGET` answers nil for it, and `TTL` and `PTTL`
@@ -109,23 +109,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the cache was built
 
 ### Changed
-- **`heap-cache` library: a cache of small hashes, lists or sets holds fewer of them under the same
-  `memory_limit`**, and its resident memory stays near the limit. `bytes_used` now counts what a
-  collection allocates: its key, its container at the capacity it has grown to (the boxed inline
-  room an empty hash keeps for 8 fields and a set for 16 members, a map's table, a list's buffer),
-  and each field, value, element or member, each rounded up as the allocator rounds it: glibc's
-  malloc, or jemalloc with the crate's `jemalloc` feature (which the server's enables). It counted
-  the bytes of each key and element and a fixed 8 or 16 per element, about a sixth of what a hash
-  of one field uses and an eighth for a set: 524,288 collections of one 8-byte element with 12-byte
-  keys were counted as 22 to 30 MiB while resident memory grew by 192 MiB for hashes, 176 MiB for
-  sets and 72 MiB for lists, and are now counted as those 192, 176 and 72 MiB. With 10 or 100
-  elements each the count was a third to a half of the growth and is now within 3% of it under
-  glibc and 12% under jemalloc (measured by the new `collection_memory` example). What a write adds a removal or free takes back,
-  so the count is 0 once every key is deleted. A table or buffer keeps its capacity as elements
-  are removed, and its bytes stay counted until the collection is freed. The growth of a container
-  is counted as it happens, under the collection's lock, and the write evicts for it once it is
-  done, so a write that doubles a large list's buffer is past `memory_limit` by that buffer only
-  until it returns
+- **`heap-cache` library: the same `memory_limit` holds fewer small hashes, lists and sets**, and
+  resident memory now stays near the limit. With 12-byte keys and 8-byte elements under glibc, it
+  holds about 6 times fewer hashes and 8 times fewer sets of one element, and about 3.3 times
+  fewer lists, or hashes and sets of 10 to 100 elements; under jemalloc 6, 8 and 2 times fewer.
+  `bytes_used` counted an element's length and 8 or 16 bytes, so a cache of one-field hashes used
+  6.4 times what was counted. It now counts each allocation as the allocator rounds it (glibc's, or
+  jemalloc's with the `jemalloc` feature): the key, the container at its capacity, and each
+  element. The `collection_memory` example measures counted bytes within 3% of the growth of
+  resident memory under glibc and 12% under jemalloc. A container keeps its capacity, and its
+  count, as elements are removed, until the collection is freed. Its growth is evicted for after
+  the write: a push that doubles a very large list's buffer can evict many items. If the list alone
+  no longer fits, `s3fifo` evicts it too; `lfu` and `random` leave it over the limit, and writes to
+  it fail with `OutOfMemory` until another key's write evicts it
+- `crucible-proxy`: the local cache's default `hashtable_power` is 17 (was 16), 1M slots in an
+  8 MiB table (was 4 MiB), one per process, which indexes the default 64MB heap down to ~128-byte
+  items at ~50% load. At 16 the table had 524K slots, 100% load at that item size, so it could
+  evict items before the heap filled. Set `cache.hashtable_power = 16` to keep the old size
 - The I/O runtime is ringline 0.6.12 (was 0.6.8), and metrics use metriken 0.11 (was 0.9). Metric
   names and the admin output are unchanged but for a new counter, `ringline_ring_shutdown_stale`,
   which is expected to stay 0
@@ -336,6 +336,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   which the proxy never uses, at `SCHED_IDLE`, a priority that gets almost no CPU time while other
   threads want it, and a process ends only when each of its threads has run its exit. The proxy now
   starts no such pool. Affects v0.5.0 and v0.5.1
+- Server: `crucible-server` (and `ping-server`) started the same pool of 4 `SCHED_IDLE` threads
+  from ringline, which neither uses, so on a host with no idle CPU their process could exit many
+  seconds after its shutdown was complete: with 2 CPUs and 6 busy loops, `crucible-server` took
+  39 s at the median and up to 111 s from SIGTERM to its end, and now at most 1.1 s. They now
+  start no such pool; ringline's disk I/O threads are a different pool, not at `SCHED_IDLE`.
+  Affects v0.5.0 and v0.5.1 (ringline 0.6.8); v0.4.x used a ringline without this pool
 - Proxy: `[metrics] address` was read and ignored: no admin server was started, so the proxy
   served no metrics, and gave no warning. With it set, the proxy now serves `/health`, `/ready` and
   `/metrics` there, in the format of `crucible-server`'s admin server (shared with it), with the
@@ -452,8 +458,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in 1,000 REPLACEs of a present key in our runs, with 10 kB values and 16 slabs. The SET answered
   null (memcache replace answered `NOT_STORED`, and the binary protocol "key not found"), and the
   key was gone, though no other client had touched it. The new value is now stored, as on the
-  segment backend; a DEL or flush of the key by another client in between still wins. Affects
-  v0.2.0 to v0.5.1
+  segment backend; a DEL or flush of the key by another client in between still wins. It is also
+  stored when another write's eviction of the slab holding the key was under way, and then
+  abandoned, just before this write's own eviction of it. Affects v0.2.0 to v0.5.1
 - With the segment backend and a disk tier, a DEL by another client could be undone by an INCR,
   DECR, EXPIRE, APPEND, PREPEND or memcache cas whose own write was evicting the disk segment that
   held the key: the DEL answered that there was no key, and the command then stored it again. The
