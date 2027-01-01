@@ -123,39 +123,109 @@ impl Drop for MergeInFlight<'_> {
 /// (`server/src/connection.rs`).
 const MERGE_WAIT: Duration = Duration::from_millis(1);
 
-std::thread_local! {
-    /// The deadline of the current write's waits for merge passes: `None`
-    /// outside a [`MergeWaitBudget`], `Some(None)` inside one before its
-    /// first wait, when the deadline is set.
-    static MERGE_WAIT_DEADLINE: std::cell::Cell<Option<Option<std::time::Instant>>> =
-        const { std::cell::Cell::new(None) };
+/// This thread's write in progress, as far as waiting for merge passes of
+/// other threads goes; see [`MergeWaitBudget`].
+#[derive(Clone, Copy)]
+struct WriteWait {
+    /// When its waits must end; `None` before the first.
+    deadline: Option<std::time::Instant>,
+    /// Whether, finding its candidates held by other passes, the write
+    /// gives up at once instead of waiting or evicting a segment whole.
+    deferring: bool,
+    /// Whether it gave up so since deferring was set.
+    contended: bool,
 }
 
-/// One write's budget of [`MERGE_WAIT`] for waiting on merge passes, on this
-/// thread, until dropped. Nested budgets share the outermost one.
+std::thread_local! {
+    /// `None` outside a [`MergeWaitBudget`].
+    static WRITE_WAIT: std::cell::Cell<Option<WriteWait>> = const { std::cell::Cell::new(None) };
+}
+
+/// One write's budget of [`MERGE_WAIT`] for waiting on merge passes of other
+/// threads, on this thread, until dropped. Nested budgets share the
+/// outermost one.
+///
+/// Begun [`deferring`](Self::begin_deferring), a merge pass that finds
+/// every run it could take held by other passes, or no spare, gives up at
+/// once, and so does a wait for passes in flight: the write can then check
+/// whether its item fits the segment being written before it waits for a
+/// segment or evicts one whole ([`Self::stop_deferring`]).
 pub(crate) struct MergeWaitBudget {
     outermost: bool,
 }
 
 impl MergeWaitBudget {
     pub(crate) fn begin() -> Self {
-        let outermost = MERGE_WAIT_DEADLINE.with(|deadline| {
-            let outermost = deadline.get().is_none();
+        Self::open(false)
+    }
+
+    pub(crate) fn begin_deferring() -> Self {
+        Self::open(true)
+    }
+
+    fn open(deferring: bool) -> Self {
+        let outermost = WRITE_WAIT.with(|wait| {
+            let outermost = wait.get().is_none();
             if outermost {
-                deadline.set(Some(None));
+                wait.set(Some(WriteWait {
+                    deadline: None,
+                    deferring,
+                    contended: false,
+                }));
             }
             outermost
         });
         Self { outermost }
+    }
+
+    /// Whether, deferring, the write gave up because other passes held what
+    /// it could take.
+    pub(crate) fn contended(&self) -> bool {
+        WRITE_WAIT.with(|wait| wait.get().is_some_and(|w| w.contended))
+    }
+
+    /// From now on the write waits, and evicts a segment whole, as a write
+    /// in a budget begun with [`Self::begin`] does.
+    pub(crate) fn stop_deferring(&self) {
+        WRITE_WAIT.with(|wait| {
+            if let Some(w) = wait.get() {
+                wait.set(Some(WriteWait {
+                    deferring: false,
+                    contended: false,
+                    ..w
+                }));
+            }
+        });
     }
 }
 
 impl Drop for MergeWaitBudget {
     fn drop(&mut self) {
         if self.outermost {
-            MERGE_WAIT_DEADLINE.with(|deadline| deadline.set(None));
+            WRITE_WAIT.with(|wait| wait.set(None));
         }
     }
+}
+
+/// If this thread's write is deferring ([`MergeWaitBudget::begin_deferring`]),
+/// record that it gave up for passes of other threads, and return `true`.
+pub(crate) fn defer_contended() -> bool {
+    WRITE_WAIT.with(|wait| match wait.get() {
+        Some(w) if w.deferring => {
+            wait.set(Some(WriteWait {
+                contended: true,
+                ..w
+            }));
+            true
+        }
+        _ => false,
+    })
+}
+
+/// Whether this thread's write is deferring and has given up for passes of
+/// other threads.
+pub(crate) fn deferred_contended() -> bool {
+    WRITE_WAIT.with(|wait| wait.get().is_some_and(|w| w.deferring && w.contended))
 }
 
 /// [`EvictResult::Freed`] if `freed`, else [`EvictResult::NoCandidate`].
@@ -1802,14 +1872,22 @@ impl TtlLayer {
             // Ended between the two loads, or none was in flight.
             return one_ended();
         }
+        if defer_contended() {
+            return false;
+        }
         let now = std::time::Instant::now();
-        let deadline = MERGE_WAIT_DEADLINE.with(|deadline| match deadline.get() {
+        let deadline = WRITE_WAIT.with(|wait| match wait.get() {
             None => now + MERGE_WAIT,
-            Some(None) => {
-                deadline.set(Some(Some(now + MERGE_WAIT)));
+            Some(w @ WriteWait { deadline: None, .. }) => {
+                wait.set(Some(WriteWait {
+                    deadline: Some(now + MERGE_WAIT),
+                    ..w
+                }));
                 now + MERGE_WAIT
             }
-            Some(Some(at)) => at,
+            Some(WriteWait {
+                deadline: Some(at), ..
+            }) => at,
         });
         if now >= deadline {
             return one_ended();
@@ -1972,7 +2050,7 @@ impl TtlLayer {
             if let Some(spare_id) = spare_id {
                 self.pool.release(spare_id);
             }
-            if !contended {
+            if !contended || defer_contended() {
                 return EvictResult::NoCandidate;
             }
             // Other passes hold the runs this one could merge, or the spares

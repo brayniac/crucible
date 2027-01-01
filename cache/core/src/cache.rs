@@ -2945,12 +2945,24 @@ impl<H: Hashtable> TieredCache<H> {
             return Ok(());
         }
 
-        // Try to evict until we have enough space. The write's waits for
-        // merge passes of other threads are bounded in all.
-        let _wait_budget = crate::layer::MergeWaitBudget::begin();
+        // Try to evict until we have enough space. When other threads' merge
+        // passes hold what this one could take, or will free enough, it
+        // gives up at once, as `evict_until` did when it lost a claim: the
+        // write may fit the segment being written, and those passes free a
+        // segment for the next one. Only a write that does not fit waits
+        // for them, within its budget, or evicts a segment whole. Waiting
+        // or evicting whole first, every writer that found the layer short
+        // did so, and the cache evicted more than one pass's worth, hot
+        // items included (CRUCIBLE-179).
+        let wait_budget = crate::layer::MergeWaitBudget::begin_deferring();
         let made_space = self.evict_until(self.eviction_threshold)
             || fits.is_some_and(|fits| fits())
+            || (wait_budget.contended() && {
+                wait_budget.stop_deferring();
+                self.evict_until(self.eviction_threshold)
+            })
             || self.evict_sole_segments();
+        drop(wait_budget);
 
         // Timed whether or not it succeeded: a pass that ran the full attempt
         // budget and failed is the longest stall a `set` can absorb, and
@@ -3050,6 +3062,9 @@ impl<H: Hashtable> TieredCache<H> {
                 }
                 continue;
             }
+            if crate::layer::deferred_contended() {
+                return false;
+            }
 
             // Cascading: ensure downstream layers have space (bottom-up)
             // 1. Evict from disk if full (frees disk segments)
@@ -3096,8 +3111,15 @@ impl<H: Hashtable> TieredCache<H> {
                 self.evict_from_layer_by(1, true);
             }
 
+            if crate::layer::deferred_contended() {
+                return false;
+            }
+
             // 3. Evict from Layer 0 (demotes to Layer 1)
             self.evict_from_layer(0);
+            if crate::layer::deferred_contended() {
+                return layer.free_segment_count() > target;
+            }
 
             if layer.free_segment_count() > target {
                 return true;
