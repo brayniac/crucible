@@ -36,6 +36,7 @@ hugepage = "none"
 
 # SET eviction retry timeout in microseconds (async server only).
 # 0 = disable, default: 1000 (1ms).
+# A SET of 64 KiB or more is not retried; see example.toml.
 # set_retry_timeout_us = 1000
 
 # Disk tier configuration — Direct I/O (default)
