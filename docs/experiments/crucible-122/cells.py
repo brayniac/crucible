@@ -3,13 +3,15 @@
 
 Usage: cells.py <phase>... where phase is control, validate, main-0.70 ...
 main-0.90, ghost, large. Each command writes one JSON line to results/<name>.json
-(not in git). Cells already in results.jsonl are left out; to keep new results,
-run `cat results/*.json >> results.jsonl` and remove results/. Set RERUN=1 to
-print every cell.
+(not in git). Cells already in results.jsonl are left out. To keep new results,
+delete any file with `"cut_short":true` that is to be run again, run
+`cat results/*.json >> results.jsonl` and remove results/. RERUN=1
+prints every cell, to compare with results.jsonl; do not append those results,
+they would be counted twice.
 """
 import json, os, sys
 sys.path.insert(0, os.path.dirname(__file__))
-from shapes import SHAPES, LOADS, live
+from shapes import SHAPES, live
 
 BIN = os.path.join(os.environ["CARGO_TARGET_DIR"], "release/examples/cascade_vs_choices")
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "results")

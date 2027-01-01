@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Mean-field refusal rate for least-full placement among d buckets of 8 slots
-under replacement (the model in research/crucible-117-multitable-load-factor):
+under replacement:
 dx_k/dt = lam (x_{k-1}^d - x_k^d) - k (x_k - x_{k+1}); refusal = x_8^d.
 lam is set so that accepted arrivals equal departures at the given load."""
 import sys
@@ -25,5 +25,5 @@ def steady(d, load, s=8):
 
 if __name__ == "__main__":
     for load in [0.70, 0.75, 0.80, 0.85, 0.90]:
-        row = [f"{steady(d, load):.2g}" for d in range(2, 9)]
+        row = [f"{steady(d, load):.4g}" for d in range(2, 9)]
         print(load, " ".join(row))

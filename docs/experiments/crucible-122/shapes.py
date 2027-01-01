@@ -11,9 +11,8 @@ SHAPES = {
     (16, "0.85"): [368830, 123308, 27575, 4152, 672, 1],
     (16, "0.90"): [371821, 107936, 31421, 9194, 2716, 2732, 1],
 }
-LOADS = ["0.70", "0.75", "0.80", "0.85", "0.90"]
 BASE_SLOTS = 8_388_608
 
-def live(load, scale=1):
+def live(load):
     # Same live count for every arm at a load.
-    return int(round(float(load) * BASE_SLOTS)) * scale
+    return int(round(float(load) * BASE_SLOTS))

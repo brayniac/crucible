@@ -11,8 +11,9 @@
 //!   `bucket_indices`, the insert path's passes (matching ghost, empty slot in
 //!   least-full stable order, any ghost) and `lookup`'s scan order. The model
 //!   counts probes; every insert's outcome is compared with the real table's
-//!   and disagreements are reported. `--no-real` runs the model alone, and with no ghosts a
-//!   count-only copy of it (`--slot-model` keeps the slot model).
+//!   and disagreements are reported. `--no-real` runs the model alone, and
+//!   with no ghosts a count-only copy of it (`--slot-model` keeps the slot
+//!   model).
 //! - `cascade` arms are a model only: level `i` hashes a 32-bit window of the
 //!   key's 64-bit hash, rotated right by `8 * i` bits, onto its buckets with
 //!   `(window * buckets) >> 32`. An insert goes to the first level whose
@@ -553,7 +554,7 @@ fn run_cascade(a: &CascadeArgs, stats: &mut Stats) {
 fn usage() -> ! {
     eprintln!(
         "usage: cascade_vs_choices choices --n N --power P (--load F | --live L) \
-         [--ghosts] [--no-real] [--seed S] [--discard D] [--measure M] [--label X]\n       \
+         [--ghosts] [--no-real] [--slot-model] [--seed S] [--discard D] [--measure M] [--label X]\n       \
          cascade_vs_choices cascade --slots 8|16 --levels a,b,c,... --live L \
          [--seed S] [--discard D] [--measure M] [--label X]"
     );
@@ -565,6 +566,18 @@ fn main() {
     let Some(mode) = args.first().cloned() else {
         usage()
     };
+    // A misspelt option must not run the cell with a default.
+    let mut rest = args[1..].iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--ghosts" | "--no-real" | "--slot-model" => {}
+            "--n" | "--power" | "--load" | "--live" | "--slots" | "--levels" | "--seed"
+            | "--discard" | "--measure" | "--label" => {
+                rest.next();
+            }
+            _ => usage(),
+        }
+    }
     let get = |name: &str| -> Option<String> {
         args.iter()
             .position(|a| a == name)
@@ -584,13 +597,17 @@ fn main() {
     let describe = match mode.as_str() {
         "choices" => {
             let n = num("--n", 2) as usize;
-            let power = num("--power", 20) as u8;
+            let power = num("--power", 20);
+            if !(4..=32).contains(&power) {
+                usage();
+            }
+            let power = power as u8;
             let slots = 8u64 << power;
             let live = match get("--load") {
                 Some(f) => (f.parse::<f64>().unwrap_or_else(|_| usage()) * slots as f64) as u64,
                 None => num("--live", 0),
             };
-            if live == 0 || !(1..=8).contains(&n) {
+            if live == 0 || live > slots || !(1..=8).contains(&n) {
                 usage();
             }
             let ghosts = flag("--ghosts");
@@ -620,19 +637,20 @@ fn main() {
             )
         }
         "cascade" => {
-            let s = num("--slots", 8) as u8;
+            let s = num("--slots", 8);
             let levels: Vec<u64> = get("--levels")
                 .unwrap_or_else(|| usage())
                 .split(',')
                 .map(|v| v.parse().unwrap_or_else(|_| usage()))
                 .collect();
             let live = num("--live", 0);
-            if live == 0 || levels.is_empty() || !(s == 8 || s == 16) {
+            let total: u64 = levels.iter().sum();
+            if live == 0 || live > total * s || levels.contains(&0) || !(s == 8 || s == 16) {
                 usage();
             }
             run_cascade(
                 &CascadeArgs {
-                    slots: s,
+                    slots: s as u8,
                     levels: levels.clone(),
                     live,
                     seed,
@@ -641,14 +659,13 @@ fn main() {
                 },
                 &mut stats,
             );
-            let total: u64 = levels.iter().sum();
             let lv: Vec<String> = levels.iter().map(u64::to_string).collect();
             let li: Vec<String> = stats.level_inserts.iter().map(u64::to_string).collect();
             format!(
                 "\"arm\":\"cascade\",\"bucket_slots\":{s},\"levels\":[{}],\
                  \"slots\":{},\"live\":{live},\"deepest\":{},\"level_inserts\":[{}]",
                 lv.join(","),
-                total * u64::from(s),
+                total * s,
                 stats.deepest,
                 li.join(",")
             )

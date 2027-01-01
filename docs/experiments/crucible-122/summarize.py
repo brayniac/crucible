@@ -72,8 +72,7 @@ def pooled(rs):
                took_ghost=sum(r.get("took_ghost", 0) for r in rs),
                took_match=sum(r.get("took_matching_ghost", 0) for r in rs),
                deepest=max(r.get("deepest", 0) for r in rs),
-               seconds=max(r["seconds"] for r in rs),
-               cut=sum(1 for r in rs if r.get("cut_short")))
+               seconds=max(r["seconds"] for r in rs))
     if out["arm"] == "cascade":
         out["levels"] = rs[0]["levels"]
         tot = [sum(r["level_inserts"][i] for r in rs) for i in range(len(out["levels"]))]
@@ -125,11 +124,11 @@ if __name__ == "__main__" and "--decide" not in sys.argv:
 
 # Mean-field predictions (meanfield.py), refusals per attempt, N = 2..8.
 PRED = {
-    "0.70": [1.9e-3, 3.3e-8, 8.4e-17, 3.6e-30, 2.1e-49, 1e-75, 1.9e-110],
-    "0.75": [1.1e-2, 2.1e-5, 8.2e-10, 3.8e-16, 1.6e-24, 5.2e-35, 1e-47],
-    "0.80": [3.8e-2, 1.2e-3, 8.4e-6, 1.2e-8, 3.2e-12, 1.4e-16, 9.3e-22],
-    "0.85": [1.0e-1, 1.6e-2, 1.4e-3, 8.6e-5, 3.6e-6, 1.1e-7, 2.5e-9],
-    "0.90": [2.3e-1, 8.8e-2, 2.9e-2, 8.4e-3, 2.3e-3, 5.8e-4, 1.4e-4],
+    "0.70": [1.866e-3, 3.274e-8, 8.381e-17, 3.569e-30, 2.105e-49, 1.030e-75, 1.934e-110],
+    "0.75": [1.060e-2, 2.116e-5, 8.216e-10, 3.834e-16, 1.632e-24, 5.213e-35, 1.030e-47],
+    "0.80": [3.801e-2, 1.220e-3, 8.364e-6, 1.213e-8, 3.213e-12, 1.388e-16, 9.297e-22],
+    "0.85": [1.020e-1, 1.580e-2, 1.430e-3, 8.552e-5, 3.628e-6, 1.116e-7, 2.504e-9],
+    "0.90": [2.305e-1, 8.790e-2, 2.880e-2, 8.401e-3, 2.269e-3, 5.828e-4, 1.446e-4],
 }
 
 def decision(cells):
@@ -144,7 +143,7 @@ def decision(cells):
             pred = PRED[load][n - 2]
             ratio = p["rate"] / pred if pred > 0 else float("inf")
             print(f"- {n} choices: measured {fmt(p['rate'])} [{fmt(p['lo'])}, {fmt(p['hi'])}], "
-                  f"predicted {pred:.2g}, measured/predicted {ratio:.3g}, "
+                  f"predicted {pred:.4g}, measured/predicted {ratio:.3g}, "
                   f"95% upper < 1e-6: {p['hi'] < 1e-6}")
         for c in "HI":
             p = got.get(c)
@@ -152,7 +151,7 @@ def decision(cells):
             within = p["miss_lines"] <= 8
             rivals = {a: q for a, q in got.items() if a in "ABCDEFG" and q["miss_lines"] <= p["miss_lines"]}
             beats = [a for a, q in rivals.items() if p["hi"] < q["lo"]]
-            passed = within and len(beats) == len(rivals) and p["events"] >= 0
+            passed = within and len(beats) == len(rivals)
             ties = [a for a, q in rivals.items() if q["events"] == 0 and p["events"] == 0]
             print(f"- {ARMS[c]}: {p['miss_lines']:.0f} lines/miss (<= 8: {within}); "
                   f"upper {fmt(p['hi'])}; rivals {''.join(sorted(rivals))}; "
