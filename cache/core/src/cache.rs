@@ -10780,8 +10780,8 @@ mod tests {
     }
 
     /// An `s3fifo`-shaped cache for the contended-merge tests: a FIFO small
-    /// queue of 4 segments and a `merge` main cache of 8 (2 of them spares), both filled, no
-    /// item indexed.
+    /// queue of 4 segments and a `merge` main cache of 8 (2 of them
+    /// spares), both filled, no item indexed.
     fn contended_two_layers() -> TieredCache<MultiChoiceHashtable> {
         const SEGMENT: usize = 64 * 1024;
         let fifo = FifoLayerBuilder::new()
