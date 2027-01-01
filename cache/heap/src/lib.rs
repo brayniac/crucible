@@ -254,8 +254,10 @@ enum Evicted {
     /// free list, so no other create can take it before the caller.
     Slot(u32),
     /// The item sampled was unlinked by another write (a DEL, an overwrite,
-    /// another eviction) before this one could: that write frees its slot.
-    Lost,
+    /// another eviction) before this one could, or was not yet published:
+    /// the write that unlinked it frees its slot. `freed` if the slot has
+    /// been freed since the sample (its generation has moved on).
+    Lost { freed: bool },
     /// No slot of the type holds an item to evict: each is being created,
     /// freed, or holds the key being created.
     Nothing,
@@ -1884,10 +1886,21 @@ impl HeapCache {
     /// every slot of the type is taken, evict one item of the type and take
     /// the slot it freed, which no other create can take first.
     ///
-    /// `OutOfMemory` when no slot of the type holds an item to evict, or
-    /// when more than [`FULL_TABLE_EVICTIONS`] evictions in a row find
-    /// their victim already unlinked by another write. Each other outcome
-    /// returns, so the loop runs at most `FULL_TABLE_EVICTIONS + 1` rounds.
+    /// An eviction whose victim another write unlinked first is lost, and
+    /// the create samples again. A lost eviction whose victim's slot has
+    /// been freed since is another thread's progress: that thread's create
+    /// took the slot, or a DEL put it on the free list, which the next round
+    /// tries first. Those are not counted against [`FULL_TABLE_EVICTIONS`];
+    /// each is a distinct slot freed by another thread, and at most the
+    /// type's slot count of them are passed over.
+    ///
+    /// `OutOfMemory` when no slot of the type holds an item to evict, when
+    /// more than `FULL_TABLE_EVICTIONS` lost evictions find the victim's slot
+    /// not yet freed (a create that has not published it, or a write
+    /// between unlinking and freeing it), or when more than the type's slot
+    /// count find it freed. Every other round returns, so the loop runs at
+    /// most `FULL_TABLE_EVICTIONS + slots + 1` rounds, each of at most
+    /// [`EVICTION_SAMPLES`] samples.
     ///
     /// [`Slot::stamp`]: slot::Slot::stamp
     fn allocate_typed(&self, key: &[u8], value_type: ValueType) -> CacheResult<(u32, u16, u32)> {
@@ -1898,7 +1911,13 @@ impl HeapCache {
         if value_type == ValueType::String {
             return Err(CacheError::WrongType);
         }
-        let mut lost = 0;
+        let slots = match value_type {
+            ValueType::Hash => self.hash_storage.capacity(),
+            ValueType::List => self.list_storage.capacity(),
+            ValueType::Set => self.set_storage.capacity(),
+            ValueType::String => unreachable!(),
+        };
+        let (mut stalled, mut raced) = (0, 0);
         loop {
             let allocated = match value_type {
                 ValueType::Hash => self.hash_storage.allocate(),
@@ -1915,10 +1934,9 @@ impl HeapCache {
                     self.pause_at(Pause::SlotFreed);
                     return Ok(self.typed_slot_ids(value_type, idx));
                 }
-                Evicted::Lost if lost < FULL_TABLE_EVICTIONS => {
-                    lost += 1;
-                }
-                Evicted::Lost => {
+                Evicted::Lost { freed: true } if raced < slots => raced += 1,
+                Evicted::Lost { freed: false } if stalled < FULL_TABLE_EVICTIONS => stalled += 1,
+                Evicted::Lost { .. } => {
                     diag(2);
                     return Err(CacheError::OutOfMemory);
                 }
@@ -1996,10 +2014,18 @@ impl HeapCache {
         // Unlinked by its exact location: a key moved to another slot, or
         // replaced by another type, since the sample is left alone. Only the
         // caller whose remove succeeds frees the slot.
-        if !self.hashtable.remove(&key, loc.to_location()) {
-            return Evicted::Lost;
-        }
         let idx = loc.slot_index();
+        if !self.hashtable.remove(&key, loc.to_location()) {
+            let generation = match value_type {
+                ValueType::Hash => self.hash_storage.get(idx).map(|s| s.generation()),
+                ValueType::List => self.list_storage.get(idx).map(|s| s.generation()),
+                ValueType::Set => self.set_storage.get(idx).map(|s| s.generation()),
+                ValueType::String => None,
+            };
+            return Evicted::Lost {
+                freed: generation != Some(loc.generation()),
+            };
+        }
         let (freed, _) = match value_type {
             ValueType::Hash => self.hash_storage.reclaim(idx),
             ValueType::List => self.list_storage.reclaim(idx),

@@ -735,6 +735,40 @@ fn a_create_whose_evictions_are_all_lost_is_refused() {
     }
 }
 
+/// A create whose every eviction loses its victim to another write that
+/// frees the slot (here, every slot freed and taken again, by a key the
+/// hashtable does not hold, between each sample and its unlink) passes over
+/// at most the table's slot count of them, then is refused.
+#[test]
+fn a_create_whose_victims_are_all_freed_by_others_is_refused() {
+    for policy in FILLING_POLICIES {
+        let (cache, slots) = full_table(policy);
+        let cache = Arc::new(cache);
+        let (evictions, refused) = bounded({
+            let cache = Arc::clone(&cache);
+            move || {
+                fn free_all(cache: &HeapCache) {
+                    if EVICTIONS.get() == 0 {
+                        cache.hashtable.clear();
+                    }
+                    EVICTIONS.set(EVICTIONS.get() + 1);
+                    for idx in 0..cache.hash_storage.capacity() as u32 {
+                        cache.hash_storage.reclaim(idx);
+                        cache.hash_storage.init_slot(idx, b"x", None, 0);
+                    }
+                    PAUSE.set(Some((Pause::Evict, free_all)));
+                }
+                PAUSE.set(Some((Pause::Evict, free_all)));
+                let refused = cache.hset(b"new", b"f", b"v", None).map(|_| ());
+                PAUSE.set(None);
+                (EVICTIONS.get(), refused)
+            }
+        });
+        assert_eq!(refused, Err(CacheError::OutOfMemory), "{policy:?}");
+        assert_eq!(evictions, slots + 1, "{policy:?}");
+    }
+}
+
 /// A table whose slots are all taken by creates that have not written
 /// their collections has nothing to evict: a create is refused at once.
 #[test]
