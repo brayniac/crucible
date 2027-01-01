@@ -874,12 +874,18 @@ fn zero_copy_resumes_once_the_allowance_is_free() {
     set_soft_memlock(&server, Some(SQUEEZED));
     first_refused_round(&server);
     set_soft_memlock(&server, None);
+    // Other processes of the user may hold the allowance too. A refusal
+    // counted then means it is not free yet: the pause starts again, and
+    // only a resume counted after the last refusal shows zero copy in use.
+    let mut resumes = metric(&server, "zero_copy_resumes");
+    let mut refusals = 0;
     let deadline = Instant::now() + Duration::from_secs(20);
-    while metric(&server, "zero_copy_resumes") == 0 {
+    loop {
         assert!(
             Instant::now() < deadline,
-            "zero copy did not resume (if this machine runs other io_uring \
-             programs as this user, they share the allowance)"
+            "zero copy did not resume ({refusals} rounds met a refused send: \
+             if this machine runs other io_uring programs as this user, they \
+             share the allowance)"
         );
         std::thread::sleep(Duration::from_millis(250));
         let failures = metric(&server, "send_failures");
@@ -888,24 +894,36 @@ fn zero_copy_resumes_once_the_allowance_is_free() {
             got == want[..got.len().min(want.len())],
             "a reply came out of place"
         );
-        // Other processes of the user may hold the allowance: a refusal
-        // counted means it is not free yet, and the pause starts again.
-        if end == End::Closed && metric(&server, "send_failures") > failures {
+        if metric(&server, "send_failures") > failures && end != End::Stalled {
             eprintln!("a zero-copy send refused: the allowance is not free yet");
+            refusals += 1;
+            resumes = metric(&server, "zero_copy_resumes");
             continue;
         }
         assert_eq!(end, End::Full, "a send failed with the allowance free");
+        if metric(&server, "zero_copy_resumes") == resumes {
+            continue;
+        }
+        // Zero copy is in use again: a reply within the budget is not sent
+        // by copy.
+        let fallbacks = metric(&server, "zero_copy_fallbacks");
+        let failures = metric(&server, "send_failures");
+        let mut s = TcpStream::connect(server.addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(&cmd(&[b"GET", b"k0"])).unwrap();
+        let mut got = vec![0u8; reply(0).len()];
+        let read = s.read_exact(&mut got);
+        if read.is_err() && metric(&server, "send_failures") > failures {
+            eprintln!("a zero-copy send refused: the allowance is not free yet");
+            refusals += 1;
+            resumes = metric(&server, "zero_copy_resumes");
+            continue;
+        }
+        read.unwrap();
+        assert!(got == reply(0));
+        assert_eq!(metric(&server, "zero_copy_fallbacks"), fallbacks);
+        break;
     }
-    // Zero copy is in use again: a reply within the budget is not sent by
-    // copy.
-    let fallbacks = metric(&server, "zero_copy_fallbacks");
-    let mut s = TcpStream::connect(server.addr).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    s.write_all(&cmd(&[b"GET", b"k0"])).unwrap();
-    let mut got = vec![0u8; reply(0).len()];
-    s.read_exact(&mut got).unwrap();
-    assert!(got == reply(0));
-    assert_eq!(metric(&server, "zero_copy_fallbacks"), fallbacks);
 }
 
 /// A reply of a 2 KB value once the pause has run out: ringline sends a
