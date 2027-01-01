@@ -308,11 +308,7 @@ fn concurrent_writes_and_deletes_leave_nothing_counted() {
                     let e = element(round % 37 + t, 1 + round % 20);
                     // Each kind under keys of its own, so no write meets
                     // the wrong type.
-                    let (h, l, s) = (
-                        [b"h", k].concat(),
-                        [b"l", k].concat(),
-                        [b"s", k].concat(),
-                    );
+                    let (h, l, s) = ([b"h", k].concat(), [b"l", k].concat(), [b"s", k].concat());
                     match round % 7 {
                         0..=2 => {
                             cache.hset(&h, &e, &e, None).unwrap();

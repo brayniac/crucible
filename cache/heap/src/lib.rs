@@ -1855,12 +1855,28 @@ impl HeapCache {
         })
     }
 
-    /// Settle `reserved` for a write that changed its collection by `delta`
-    /// (see [`Reservation::settle`]).
-    fn settle(&self, reserved: Reservation<'_>, delta: isize) {
+    /// Settle `reserved` for a write to `key` that changed its collection
+    /// by `delta` (see [`Reservation::settle`]), and evict for the growth of
+    /// its container (see [`Self::evict_for_growth`]).
+    fn settle(&self, key: &[u8], reserved: Reservation<'_>, delta: isize) {
         #[cfg(all(test, not(feature = "loom")))]
         self.pause_at(Pause::Settle);
         reserved.settle(delta);
+        self.evict_for_growth(key);
+    }
+
+    /// Evict, as a write makes room, until the estimate is back under the
+    /// limit, after a write to `key`'s collection. A write reserves the
+    /// bytes of its elements before it writes, but the growth of the
+    /// collection's container (a list's buffer, a map's table), which only
+    /// the write sees, is counted under the collection's lock as it
+    /// happens: this evicts for it once the write is done. One load and a
+    /// compare when nothing grew past the limit. If nothing can be evicted
+    /// the write stands, past the limit, as the next write will find it.
+    fn evict_for_growth(&self, key: &[u8]) {
+        if self.estimated_memory() > self.bytes_limit {
+            let _ = self.make_room(0, Some(key));
+        }
     }
 
     /// The holder the S3-FIFO policy acts on queue entries through.
@@ -2484,7 +2500,7 @@ impl HashCache for HeapCache {
             else {
                 continue;
             };
-            self.settle(reserved, bytes_delta);
+            self.settle(key, reserved, bytes_delta);
             return Ok(created);
         }
     }
@@ -2525,6 +2541,7 @@ impl HashCache for HeapCache {
                 reserved.settle_part(hash_field_bytes(field, value.len()), bytes_delta);
                 new_count += created;
             }
+            self.evict_for_growth(key);
             return Ok(new_count);
         }
     }
@@ -2668,7 +2685,7 @@ impl HashCache for HeapCache {
             else {
                 continue;
             };
-            self.settle(reserved, bytes_delta);
+            self.settle(key, reserved, bytes_delta);
             return Ok(set);
         }
     }
@@ -2694,7 +2711,7 @@ impl HashCache for HeapCache {
                 continue;
             };
             let (new_value, bytes_delta) = result?;
-            self.settle(reserved, bytes_delta);
+            self.settle(key, reserved, bytes_delta);
             return Ok(new_value);
         }
     }
@@ -2719,7 +2736,7 @@ impl ListCache for HeapCache {
             else {
                 continue;
             };
-            self.settle(reserved, bytes_added as isize);
+            self.settle(key, reserved, bytes_added as isize);
             return Ok(len);
         }
     }
@@ -2742,7 +2759,7 @@ impl ListCache for HeapCache {
             else {
                 continue;
             };
-            self.settle(reserved, bytes_added as isize);
+            self.settle(key, reserved, bytes_added as isize);
             return Ok(len);
         }
     }
@@ -2884,7 +2901,7 @@ impl ListCache for HeapCache {
                 let reserved = self.reserve(key, element_bytes(&[value]))?;
                 match self.list_storage.lset(idx, generation, key, index, value) {
                     Some(Some(delta)) => {
-                        self.settle(reserved, delta);
+                        self.settle(key, reserved, delta);
                         Ok(())
                     }
                     Some(None) => Err(CacheError::InvalidOffset),
@@ -2924,7 +2941,7 @@ impl ListCache for HeapCache {
                 let reserved = self.reserve(key, element_bytes(values))?;
                 match self.list_storage.lpush(idx, generation, key, values, false) {
                     Some((len, bytes_added)) => {
-                        self.settle(reserved, bytes_added as isize);
+                        self.settle(key, reserved, bytes_added as isize);
                         Ok(len)
                     }
                     None => Ok(0),
@@ -2943,7 +2960,7 @@ impl ListCache for HeapCache {
                 let reserved = self.reserve(key, element_bytes(values))?;
                 match self.list_storage.rpush(idx, generation, key, values, false) {
                     Some((len, bytes_added)) => {
-                        self.settle(reserved, bytes_added as isize);
+                        self.settle(key, reserved, bytes_added as isize);
                         Ok(len)
                     }
                     None => Ok(0),
@@ -2973,7 +2990,7 @@ impl SetCache for HeapCache {
             else {
                 continue;
             };
-            self.settle(reserved, bytes_added as isize);
+            self.settle(key, reserved, bytes_added as isize);
             return Ok(added);
         }
     }

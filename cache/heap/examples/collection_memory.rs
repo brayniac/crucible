@@ -17,7 +17,11 @@
 //!
 //! Each case fills about the same number of elements in all, so the heap
 //! grows by tens of MiB and page-granular noise is small. Elements are 8
-//! bytes, as are a hash's fields and values; keys are 12 bytes.
+//! bytes, as are a hash's fields and values; keys are 12 bytes. Before the
+//! collections, as many strings are stored and kept, to fault in the
+//! hashtable, which is allocated when the cache is built and not counted.
+//! With jemalloc, the growth of its allocated, active, metadata and resident
+//! bytes is printed to stderr as well.
 
 #[cfg(feature = "jemalloc")]
 #[global_allocator]
@@ -41,8 +45,28 @@ fn rss() -> usize {
     pages * 4096
 }
 
+/// jemalloc's allocated, active, metadata and resident bytes, or 0s under
+/// another allocator.
+fn allocated() -> [usize; 4] {
+    #[cfg(feature = "jemalloc")]
+    {
+        use tikv_jemalloc_ctl::{epoch, stats};
+        epoch::advance().unwrap();
+        [
+            stats::allocated::read().unwrap(),
+            stats::active::read().unwrap(),
+            stats::metadata::read().unwrap(),
+            stats::resident::read().unwrap(),
+        ]
+    }
+    #[cfg(not(feature = "jemalloc"))]
+    [0; 4]
+}
+
 fn run_case(kind: &str, elements: usize, collections: usize) {
-    // A quarter of the hashtable's slots go to each kind of collection.
+    // A quarter of the hashtable's slots go to each kind of collection,
+    // and the table holds as many strings again (see below) at a load of
+    // at most a half.
     let mut power = 4;
     while (1usize << power) * 8 / 4 < collections {
         power += 1;
@@ -66,7 +90,16 @@ fn run_case(kind: &str, elements: usize, collections: usize) {
         .map(|i| format!("key:{i:08}").into_bytes())
         .collect();
 
+    // Fault in the hashtable's pages first, with strings kept for the
+    // run: the table is allocated when the cache is built and is not
+    // counted, but jemalloc's pages for it are resident only once written.
+    // Kept rather than deleted, so the collections cannot reuse their memory.
+    for i in 0..collections {
+        let k = format!("warm:{i:08}");
+        cache.set(k.as_bytes(), b"v", None).unwrap();
+    }
     let counted_before = cache.bytes_used();
+    let allocated_before = allocated();
     let rss_before = rss();
     for key in &keys {
         for (elem, value) in elems.iter().zip(&values) {
@@ -81,10 +114,20 @@ fn run_case(kind: &str, elements: usize, collections: usize) {
     }
     let rss_grown = rss().saturating_sub(rss_before);
     let counted = cache.bytes_used() - counted_before;
+    let after = allocated();
+    if cfg!(feature = "jemalloc") {
+        eprintln!(
+            "{kind} {elements}: jemalloc allocated/active/metadata/resident grew {:?}",
+            [0, 1, 2, 3].map(|i| after[i] as isize - allocated_before[i] as isize)
+        );
+    }
     println!("{kind} {elements} {collections} {counted} {rss_grown}");
 
     for key in &keys {
         cache.delete(key);
+    }
+    for i in 0..collections {
+        cache.delete(format!("warm:{i:08}").as_bytes());
     }
     assert_eq!(
         cache.bytes_used(),
@@ -123,6 +166,7 @@ fn main() {
                 "{}",
                 String::from_utf8_lossy(&out.stderr)
             );
+            eprint!("{}", String::from_utf8_lossy(&out.stderr));
             let line = String::from_utf8(out.stdout).expect("utf8");
             let f: Vec<&str> = line.split_whitespace().collect();
             let collections: usize = f[2].parse().unwrap();

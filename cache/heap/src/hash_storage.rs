@@ -1208,7 +1208,7 @@ mod tests {
         let (idx, _) = storage.allocate().unwrap();
         let generation = storage.init_slot(idx, b"k", None, 1).unwrap();
         let (freed, live) = storage.reclaim(idx);
-        assert_eq!((freed, live), (b"k".len() + 16, false));
+        assert_eq!((freed, live), (HashStorage::base_bytes(1), false));
         assert!(
             storage.allocate().is_none(),
             "the slot was freed for anyone"
