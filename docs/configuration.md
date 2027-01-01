@@ -145,6 +145,34 @@ inline, so it can only take work off the write path, never add a failure.
 Expiry also only runs under write pressure without it: a cache that stops
 receiving writes keeps its expired segments until something needs space.
 
+#### Disk tier
+
+```toml
+[cache.disk]
+enabled = true
+io_backend = "directio"   # "directio" (default), "nvme" or "mmap"
+path = "/var/cache/crucible/disk.dat"
+size = "100GB"
+```
+
+Segment backend only; see `server/config/disk-tier.toml` for every option.
+An item evicted from RAM is demoted to disk if it has not expired, its key has
+at least `demotion_threshold` reads (default 0: every item), and the disk tier
+has a free segment and write buffer for it; otherwise it is dropped. Items
+dropped because the disk tier had no room are counted in
+`cache_demotion_failures`.
+
+With `policy = "s3fifo"` an item must first get past the small (admission)
+queue: only the main cache demotes to disk, and the small queue passes on only
+items whose key has been read. An item written and never asked for is dropped,
+disk tier or not. The read count belongs to the key: an overwrite keeps it, and
+for a while after the small queue drops an item, a GET that misses still counts,
+so a key written back after such a miss is passed on. (SETs counted in
+`cache_admission_bypasses` skip the small queue.) The other segment policies
+have no small queue and demote unread items too. For a workload that writes
+items the disk tier should keep before anyone asks for them, use `merge` or
+`fifo`. See "RAM → Disk Tiering" in `docs/design.md`.
+
 ### Listeners
 
 ```toml

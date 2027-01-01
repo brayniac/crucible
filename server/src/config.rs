@@ -153,6 +153,8 @@ pub struct CacheConfig {
 
     /// Disk tier configuration.
     /// When enabled, items evicted from RAM are demoted to disk storage.
+    /// With `s3fifo`, only items whose key has been read; see
+    /// `docs/design.md`.
     #[serde(default)]
     pub disk: Option<DiskConfig>,
 
@@ -229,6 +231,8 @@ pub enum DiskIoBackendConfig {
 ///
 /// When enabled, the cache extends its capacity using disk storage.
 /// Items evicted from RAM are demoted to disk instead of being discarded.
+/// With `s3fifo`, only items whose key has been read; see
+/// `docs/design.md`.
 /// Segment backend only; `Config::validate` refuses an enabled disk tier with
 /// any other.
 #[derive(Debug, Clone, Deserialize)]
@@ -1352,6 +1356,58 @@ pub fn format_size(bytes: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    /// Every file under `server/config/` is a `crucible-server`
+    /// configuration that loads, or says in its first line which program it
+    /// is for instead. A file for another program (or for none, once that
+    /// program is gone) fails here until its header says so.
+    #[test]
+    fn every_sample_config_loads_or_names_its_program() {
+        fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else {
+                    out.push(path);
+                }
+            }
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("config");
+        let mut files = Vec::new();
+        walk(&root, &mut files);
+        assert!(files.len() > 10, "found only {files:?}");
+        // The programs a file here may be for instead, as its header names
+        // them.
+        const OTHERS: [&str; 2] = ["# ping-server configuration", "# cachecannon workload"];
+        let mut others = 0;
+        for path in &files {
+            let first = std::fs::read_to_string(path)
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            match Config::load(path) {
+                Ok(_) => assert!(
+                    !first.contains("not a crucible-server configuration"),
+                    "{} loads, but says it is not a crucible-server configuration",
+                    path.display()
+                ),
+                Err(e) => {
+                    assert!(
+                        OTHERS.iter().any(|o| first.starts_with(o))
+                            && first.contains("(not a crucible-server configuration)"),
+                        "{} is refused by crucible-server ({e}) and its first line, \
+                         {first:?}, does not name the program it is for",
+                        path.display()
+                    );
+                    others += 1;
+                }
+            }
+        }
+        assert_eq!(others, OTHERS.len(), "one file per other program");
+    }
 
     /// Pins the backend defaults. Segment moved to merge on measured miss
     /// ratio; heap and slab were not part of that comparison and are not

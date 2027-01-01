@@ -567,11 +567,13 @@ pub trait Cache: Send + Sync + 'static {
     /// Get a value with its CAS token for GETS response.
     ///
     /// Returns the value and a CAS token that can be used for subsequent
-    /// CAS operations. The token is unique to this version of the item.
+    /// CAS operations. A CAS with it stores only if the key still holds the
+    /// item read or, on a backend whose token is made from the value, the
+    /// same value.
     ///
     /// # Default Implementation
     ///
-    /// Returns `None` - only TieredCache-based implementations support this.
+    /// Returns `None`, for a cache with no CAS token.
     fn get_with_cas(&self, _key: &[u8]) -> Option<(Vec<u8>, u64)> {
         None
     }
@@ -583,7 +585,7 @@ pub trait Cache: Send + Sync + 'static {
     ///
     /// # Default Implementation
     ///
-    /// Returns `None` - only TieredCache-based implementations support this.
+    /// Returns `None`, for a cache with no CAS token.
     fn with_value_cas<F, R>(&self, _key: &[u8], _f: F) -> Option<(R, u64)>
     where
         F: FnOnce(&[u8]) -> R,

@@ -343,6 +343,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   memcached closes it. Affects v0.2.0 to v0.5.1
 
 ### Fixed
+- On the slab backend a memcache ASCII `get` of two or more keys answered `END`, a miss for every
+  key, though a `get` of one of them returned it; so did `gets`. `cas` answered
+  `SERVER_ERROR out of memory` and stored nothing. The server reads a `get` of several keys as a
+  `gets`, and `slab-cache` had no CAS token. A slab item's token is now a hash of its key and
+  value, keyed at random per cache, so an item is no larger, and a SET, a `get` of one key and a
+  binary GET do no more work; `gets`, `cas` and a `get` of several keys hash each value they read.
+  A `cas` stores if the key holds the value the `gets` read, even if another client wrote that same
+  value in between, which loses no update; two different values match by chance about once in 2^64.
+  Affects v0.2.0 to v0.5.1 (`gets` itself from v0.3.5, the first release to accept it)
+- A memcache binary `Set` or `SetQ` with a nonzero CAS value stored whatever the key held, on every
+  backend: the CAS value was ignored, losing the update it was to guard. It now stores only if the
+  key's CAS token is that value, as ASCII `cas` does, and otherwise answers `Key exists`
+  (`0x0002`), or `Key not found` (`0x0001`) for an absent key. A binary `Get`, `GetK`, `GetQ` or
+  `GetKQ` still answers CAS 0, as memcached run with `-C` does, so the token comes from ASCII
+  `gets`; a client that reads CAS 0 and sends it back stores unconditionally, as before. `Add`,
+  `Replace`, `Append`, `Prepend`, `Delete`, `Increment` and `Decrement` still ignore theirs.
+  Affects v0.2.0 to v0.5.1
 - Heap backend: with `policy = "s3fifo"`, the default, a SET that raced an ADD of the same absent
   key (memcache `add`, RESP `SET NX`) could leave its item in no eviction queue, so it was never
   evicted until the key was written again, and a cache filled with such items refused writes. The
@@ -1033,10 +1050,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   releases
 - A client that half-closes its connection (`shutdown(SHUT_WR)`, as `nc -N` does at the end of its
   input) after its requests, and then reads until the end of the stream, gets few or none of its
-  replies from `crucible-proxy` and `crucible-server`: the I/O runtime (ringline since v0.4.0)
-  closes the connection when the client's FIN arrives. A client that keeps its connection open
-  until it has read its replies is not affected. The fix has to come from ringline. Affects v0.2.0
-  to v0.5.1
+  replies from `crucible-proxy`, `crucible-server` and `ping-server`: the I/O runtime closes the
+  connection when the client's FIN arrives, before the server has sent the replies to the requests
+  that came with it. This holds for one request as for a pipeline. A write sent this way is usually
+  stored, though not answered; one late in a long pipeline can be lost too, for example after
+  requests whose replies come to more than 256 KiB. A client that keeps its connection open until it
+  has read its replies is not affected. Redis and memcached answer such a client, though Redis too
+  can cut off a pipeline of large replies. ringline, the I/O runtime since v0.4.0, has a fix that is
+  not in a release yet (as of 0.6.12). `crucible-server`: affects v0.2.0 to v0.5.1. In v0.3.0 to
+  v0.3.8 a short exchange is answered in full, and a longer pipeline can lose the end of its replies
+  (measured at v0.3.0, v0.3.5 and v0.3.8 with 10 GETs of 10,000 bytes). `crucible-proxy`: affects
+  v0.2.0 to v0.5.1; before v0.4.0 only the replies it forwards from the backend are lost (measured
+  at v0.2.18 and v0.3.8). `ping-server`: affected at v0.2.0, v0.4.0 and v0.5.1
 
 ## [0.5.1] - 2026-12-22
 
