@@ -194,6 +194,8 @@ buffer_size = "16KB"        # Size of each buffer
 sq_depth = 1024
 ```
 
+The driver uses a hybrid recv mode that automatically switches between multishot recv (efficient for small requests) and direct recv (zero-copy for large values).
+
 #### SQPOLL
 
 `sqpoll = true` is refused when the config is loaded, by `crucible-server` and
@@ -205,13 +207,12 @@ Failed to load config: [uring] sqpoll = true is not supported: the io_uring runt
 
 The io_uring runtime, ringline 0.6, sets up every worker's ring with
 `IORING_SETUP_COOP_TASKRUN` and, for SQPOLL, adds `IORING_SETUP_SQPOLL`. The
-kernel refuses that pair: `io_uring_setup(2)` fails with `EINVAL`, so the
-server could not start with it (releases 0.2.18 to 0.5.1 fail that way, after
-loading the config). The option stays in the config so configs that set it
+kernel refuses that pair: `io_uring_setup(2)` fails with `EINVAL`, so no
+worker could start with it (releases 0.2.18 to 0.5.1 accept the option and
+then run into this; see "SQPOLL Refused" in [operations.md](operations.md)).
+The option stays in the config so configs that set it
 to `false` keep loading, and it is allowed again once ringline sets up an
 SQPOLL ring without `COOP_TASKRUN`. `sqpoll_idle_ms` is accepted and unused.
-
-The driver uses a hybrid recv mode that automatically switches between multishot recv (efficient for small requests) and direct recv (zero-copy for large values).
 
 ## Complete Server Example
 

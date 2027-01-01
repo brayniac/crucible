@@ -378,10 +378,11 @@ Common causes:
 
 `sqpoll = true` under `[uring]` is refused when the config is loaded
 ("`[uring] sqpoll = true is not supported`"), and the server exits with
-status 1. Set `sqpoll = false` or remove it. Releases 0.2.18 to 0.5.1 instead
+status 1. Set `sqpoll = false` or remove it. Releases 0.5.0 and 0.5.1 instead
 fail to start with `io_uring_setup(2): Invalid argument (os error 22)
-(EINVAL)`; the cause is the same. See "SQPOLL" in
-[configuration.md](configuration.md).
+(EINVAL)`. Releases 0.2.18 to 0.4.1 keep running with no worker and close
+every connection without a reply; the log says at most `Invalid argument`. The
+cause is the same. See "SQPOLL" in [configuration.md](configuration.md).
 
 ### High Latency
 
