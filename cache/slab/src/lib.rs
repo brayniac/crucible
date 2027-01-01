@@ -1886,6 +1886,119 @@ mod tests {
             .count()
     }
 
+    /// GETS answers a present key's value with a nonzero token, the same
+    /// until the value changes; CAS stores only with the token of the value
+    /// the key holds, and answers `KeyNotFound` for an absent key.
+    #[test]
+    fn gets_and_cas() {
+        let cache = create_test_cache();
+        assert_eq!(Cache::get_with_cas(&cache, b"k"), None);
+        assert_eq!(
+            Cache::cas(&cache, b"k", b"x", None, 1),
+            Err(CacheError::KeyNotFound)
+        );
+        Cache::set(&cache, b"k", b"a", None).unwrap();
+        let (value, a) = Cache::get_with_cas(&cache, b"k").unwrap();
+        assert_eq!(value, b"a");
+        assert_ne!(a, 0);
+        assert_eq!(
+            Cache::with_value_cas(&cache, b"k", |v| v.len()),
+            Some((1, a))
+        );
+        assert_eq!(Cache::cas(&cache, b"k", b"b", None, a ^ 1), Ok(false));
+        assert_eq!(cache.get_item(b"k").unwrap(), b"a");
+        assert_eq!(Cache::cas(&cache, b"k", b"b", None, a), Ok(true));
+        assert_eq!(cache.get_item(b"k").unwrap(), b"b");
+        assert_eq!(Cache::cas(&cache, b"k", b"c", None, a), Ok(false));
+        let (_, b) = Cache::get_with_cas(&cache, b"k").unwrap();
+        assert_ne!(a, b);
+
+        // The token names the key as well: another key with the value
+        // does not take it.
+        Cache::set(&cache, b"other", b"b", None).unwrap();
+        assert_eq!(Cache::cas(&cache, b"other", b"z", None, b), Ok(false));
+        assert_eq!(cache.get_item(b"other").unwrap(), b"b");
+    }
+
+    /// A CAS with a token taken while the item was live answers
+    /// `KeyNotFound` once the item has expired, and does not bring it back.
+    #[test]
+    fn a_cas_of_an_expired_item_is_not_found() {
+        let cache = create_test_cache();
+        cache.set_item(b"k", b"a", Duration::from_secs(1)).unwrap();
+        let (_, a) = Cache::get_with_cas(&cache, b"k").unwrap();
+        std::thread::sleep(Duration::from_millis(2500));
+        assert_eq!(
+            Cache::cas(&cache, b"k", b"b", None, a),
+            Err(CacheError::KeyNotFound)
+        );
+        assert_eq!(cache.get_item(b"k"), None);
+    }
+
+    /// GETS answers an item in the disk tier, as GET does, and CAS stores
+    /// over it with its token.
+    #[test]
+    fn gets_and_cas_of_an_item_on_disk() {
+        use cache_core::{Hashbucket, Hashtable};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = disk_cache(&dir.path().join("slab.disk"), 8 * 1024 * 1024);
+        for i in 0..50 {
+            cache
+                .set_item(format!("c{i}").as_bytes(), b"7", Duration::from_secs(3600))
+                .unwrap();
+        }
+        write_run(&cache, "fill", 400);
+        let on_disk = |key: &[u8]| {
+            cache
+                .hashtable
+                .lookup_for_tracking(key, &cache.tiered_verifier())
+                .is_some_and(|(_, packed)| {
+                    SlabLocation::pool_id_from_location(Hashbucket::location(packed))
+                        == cache.disk_pool_id
+                })
+        };
+        let key = (0..50)
+            .map(|i| format!("c{i}").into_bytes())
+            .find(|k| on_disk(k))
+            .expect("some item was demoted to disk");
+        let (value, token) = Cache::get_with_cas(&cache, &key).expect("gets of a disk item");
+        assert_eq!(value, b"7");
+        assert_eq!(Cache::cas(&cache, &key, b"8", None, token), Ok(true));
+        assert_eq!(cache.get_item(&key).unwrap(), b"8");
+    }
+
+    /// Threads that each add 1 to a counter by GETS and CAS, retrying when
+    /// the CAS is refused, lose no update.
+    #[test]
+    fn concurrent_cas_increments_lose_no_update() {
+        let cache = std::sync::Arc::new(create_test_cache());
+        Cache::set(&*cache, b"n", b"0", None).unwrap();
+        let (threads, each) = (4, 500);
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                let cache = std::sync::Arc::clone(&cache);
+                std::thread::spawn(move || {
+                    for _ in 0..each {
+                        loop {
+                            let (value, token) = Cache::get_with_cas(&*cache, b"n").unwrap();
+                            let n: u64 = std::str::from_utf8(&value).unwrap().parse().unwrap();
+                            let next = (n + 1).to_string();
+                            if Cache::cas(&*cache, b"n", next.as_bytes(), None, token).unwrap() {
+                                break;
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        for w in workers {
+            w.join().unwrap();
+        }
+        let total = (threads * each).to_string();
+        assert_eq!(cache.get_item(b"n").unwrap(), total.as_bytes());
+    }
+
     /// An existing mmap disk file starts with every segment free: a second
     /// start stores as much as the first, and nothing from the first run is
     /// readable.
