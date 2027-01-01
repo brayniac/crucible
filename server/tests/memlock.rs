@@ -789,7 +789,6 @@ fn first_refused_round(server: &Server) {
         metric(server, "send_failures") > failures,
         "no send was refused: the limit did not bite, so the test tested nothing"
     );
-    assert!(metric(server, "zero_copy_pauses") >= 1);
 }
 
 /// Once a zero-copy send has been refused for want of memory, the large

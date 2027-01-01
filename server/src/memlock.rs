@@ -453,10 +453,16 @@ pub fn zc_mode() -> ZcMode {
 /// A send that carried zero-copy parts, sent in `mode`, completed with `r`.
 /// A failure for want of memory (`ENOMEM`, `ENOBUFS`) pauses zero copy; the
 /// success of a probe ends the pause.
+#[inline]
 pub fn zc_completed(mode: ZcMode, r: &std::io::Result<u32>) {
     if mode == ZcMode::Yes && r.is_ok() {
         return;
     }
+    zc_completed_slow(mode, r);
+}
+
+#[cold]
+fn zc_completed_slow(mode: ZcMode, r: &std::io::Result<u32>) {
     let errno = r.as_ref().err().and_then(|e| e.raw_os_error());
     let refused = matches!(errno, Some(libc::ENOMEM | libc::ENOBUFS));
     match pause().completed(mode, refused, r.is_ok(), now_ms()) {
